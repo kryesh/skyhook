@@ -232,9 +232,9 @@ impl<F: Into<RemoteFault>> From<F> for RemoteError {
     }
 }
 
-impl From<std::convert::Infallible> for RemoteFault {
-    fn from(never: std::convert::Infallible) -> Self {
-        match never {}
+impl From<!> for RemoteFault {
+    fn from(never: !) -> Self {
+        never
     }
 }
 

@@ -106,7 +106,7 @@ impl OwnedProcess {
             };
             *told.failure.lock().unwrap_or_else(PoisonError::into_inner) = failure;
             told.ended.cancel();
-            Ok::<_, std::convert::Infallible>(())
+            Ok::<_, !>(())
         });
         let call = std::mem::replace(&mut stream.owner, Box::new(()));
         let process = Self {

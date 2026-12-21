@@ -49,8 +49,8 @@ impl Resolve {
 }
 
 /// Resolve `input` in `workspace` as the OS does, as the tool will use it: an
-/// existing entry, a write target, a job's workspace, or a removal, whose own
-/// final link is not followed. A relative input resolves through the
+/// existing entry, a write target, a job's workspace, or an entry to create or
+/// remove, its final link not followed. A relative input resolves through the
 /// workspace, which need not exist yet.
 fn resolve_one(
     workspace: &Path,
@@ -67,9 +67,8 @@ fn resolve_one(
     }
     let unspelled = |native| unspelled(input, native);
     let joined = crate::fs::plain(workspace.join(input));
-    // A removal names an entry, whose own final link it does not follow,
-    // unless the input only names the workspace or a directory holding it.
-    let names_entry = kind == PathKind::Removable
+    // Creating or removing names the entry itself, not the target of a final link.
+    let names_entry = matches!(kind, PathKind::Removable | PathKind::NewEntry)
         && matches!(
             Path::new(input).components().next_back(),
             Some(Component::Normal(_))
@@ -151,6 +150,10 @@ fn resolve(
         .filter(|_| names_entry);
     let trace = trace(root, joined, entry.is_none());
     let resolved = match (kind, entry) {
+        (PathKind::NewEntry, Some((parent, name))) if !trace.requires_directory => {
+            crate::fs::canonical(parent).map(|parent| (parent.join(name), Entry::Missing))
+        }
+        (PathKind::NewEntry, _) => Err(io::Error::from_raw_os_error(IS_A_DIRECTORY)),
         (PathKind::Removable, Some((parent, name))) => {
             removable(parent, name, trace.requires_directory)
         }
@@ -257,8 +260,7 @@ fn removable(
 
 /// Whether `path` ends in a separator or `.`, which only a directory satisfies.
 fn names_directory(path: &Path) -> bool {
-    let spelled = path.as_os_str().as_encoded_bytes();
-    let spelled = spelled.strip_suffix(b".").unwrap_or(spelled);
+    let spelled = path.as_os_str().as_encoded_bytes().trim_suffix(b".");
     (spelled.last()).is_some_and(|&byte| std::path::is_separator(byte.into()))
 }
 

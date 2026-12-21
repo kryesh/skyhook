@@ -49,6 +49,7 @@ impl Store {
                 };
                 crate::store::ledger::bearing::record_scenarios(db, event, root)?;
                 let mut marks = Marks::of(finding, EventEffect::Changed);
+                marks.text(finding, SearchParts::Words);
                 for candidate in rows(
                     db,
                     "SELECT r.candidate FROM candidate_root r JOIN node n ON n.id=r.candidate WHERE \

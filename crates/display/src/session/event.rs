@@ -575,6 +575,19 @@ impl SessionEvent {
         self.kind().is_activity()
     }
 
+    /// Changes to the files a viewer reads on the session's root. A named target
+    /// can have the very same paths on a different machine.
+    pub fn root_changes(&self) -> Option<&[FileChange]> {
+        match self {
+            Self::FilesChanged {
+                target: TargetRef::Root,
+                changes,
+                ..
+            } => Some(changes),
+            _ => None,
+        }
+    }
+
     pub fn pins(&self) -> &[(skyhook_config::target::TargetName, u64)] {
         match self {
             Self::SessionStarted { targets, .. } | Self::TargetsUpserted { targets } => targets,

@@ -6,7 +6,7 @@ use leptos::prelude::*;
 
 use crate::conversation::Time;
 
-use super::{Disclosure, Elapsed, Markdown, MarkdownSize, Size, Span, Tone};
+use super::{Disclosure, DisclosureStyle, Elapsed, Markdown, MarkdownSize, Span, Tone};
 
 #[component]
 pub fn Reasoning(
@@ -26,52 +26,42 @@ pub fn Reasoning(
     #[prop(into)]
     id: String,
 ) -> impl IntoView {
-    let tone = move || {
-        if live.get() {
-            Tone::Accent
-        } else {
-            Tone::Muted
-        }
-    };
-    let meta = Signal::derive(move || {
-        (time.get().into_iter())
-            .map(|time| Span::time(time).tone(Tone::Muted).mono())
-            .collect::<Vec<_>>()
-    });
-    // Drawn again only as it becomes a line of its own or stops being one.
+    // Keep the body mounted while the section streams.
     let inline = Memo::new(move |_| title.with(Option::is_none));
     move || {
-        match inline.get() {
-        true => view! {
-            <div class="reasoning reasoning-inline">
-                <div class="reasoning-line"><Markdown text=text size=MarkdownSize::Small quiet=true line=true/></div>
-                <span class="reasoning-time">{move || time.get().map(|time| view! { <Elapsed time/> })}</span>
-            </div>
-        }
-        .into_any(),
-        false => {
-            let summary = Signal::derive(move || {
-                title.with(|title| {
-                    let Some((title, suffix)) = title else {
-                        return Vec::new();
-                    };
-                    let mut spans = vec![Span::new(title.clone()).tone(tone()).strong()];
-                    spans.extend(suffix.map(|suffix| Span::new(suffix).tone(Tone::Muted)));
-                    spans
-                })
-            });
-            let shown = move || open.get() && !text.with(String::is_empty);
-            let id = id.clone();
-            view! {
-                <div class="reasoning">
-                    <Disclosure open=open summary=summary meta=meta size=Size::Row controls=id.clone() on_toggle=on_toggle/>
-                    {move || shown().then(|| view! {
-                        <div id=id.clone() class="reasoning-body"><Markdown text=text size=MarkdownSize::Small quiet=true/></div>
-                    })}
+        if inline.get() {
+            return view! {
+                <div class="reasoning reasoning-inline">
+                    <div class="reasoning-line"><Markdown text=text size=MarkdownSize::Small quiet=true line=true/></div>
+                    <span class="reasoning-time">{move || time.get().map(|time| view! { <Elapsed time/> })}</span>
                 </div>
-            }
-            .into_any()
+            }.into_any();
         }
-    }
+        let summary = Signal::derive(move || {
+            title.with(|title| {
+                let Some((title, suffix)) = title else {
+                    return Vec::new();
+                };
+                let tone = if live.get() {
+                    Tone::Accent
+                } else {
+                    Tone::Current
+                };
+                let mut spans = vec![Span::new(title.clone()).tone(tone).strong()];
+                spans.extend(suffix.map(|suffix| Span::new(suffix).tone(Tone::Muted)));
+                spans
+            })
+        });
+        let meta =
+            Signal::derive(move || time.get().into_iter().map(Span::time).collect::<Vec<_>>());
+        let id = id.clone();
+        view! {
+            <div class="reasoning">
+                <Disclosure open=open summary=summary meta=meta style=DisclosureStyle::Heading controls=id.clone() on_toggle=on_toggle/>
+                <Show when=move || open.get()>
+                    <div id=id.clone() class="reasoning-body"><Markdown text=text size=MarkdownSize::Small/></div>
+                </Show>
+            </div>
+        }.into_any()
     }
 }

@@ -13,6 +13,7 @@ use skyhook_base::decode::{
     Tagged, Variant, Writing, kept_place, kept_secret, moved_secret,
 };
 use skyhook_base::enums::NamedEnum as _;
+use skyhook_display::config::row::{InvalidName, Name};
 
 /// The keys that lead from the entry's value to a row's.
 pub type Path = Vec<String>;
@@ -165,6 +166,19 @@ pub struct Choice {
 }
 
 impl Choice {
+    /// Always show the written reference, even if it is no longer offered.
+    pub fn references<'a>(
+        names: impl Iterator<Item = &'a str>,
+        written: Option<&str>,
+    ) -> Vec<Self> {
+        let mut choices = Vec::from_iter(names.map(Self::named));
+        if let Some(written) = written.filter(|name| !choices.iter().any(|held| held.name == *name))
+        {
+            choices.insert(0, Self::named(written));
+        }
+        choices
+    }
+
     /// A name offered as its own words.
     fn named(name: &str) -> Self {
         Self {
@@ -197,13 +211,7 @@ impl Offered {
             Names::Jump => (&self.jumps, Some(own)),
         };
         let offered = offered.iter().filter(|name| Some(name.as_str()) != own);
-        let mut choices = Vec::from_iter(offered.map(|name| Choice::named(name)));
-        if let Some(written) =
-            written.filter(|written| !choices.iter().any(|held| held.name == *written))
-        {
-            choices.insert(0, Choice::named(written));
-        }
-        choices
+        Choice::references(offered.map(String::as_str), written)
     }
 }
 
@@ -425,12 +433,31 @@ pub enum Edit {
 pub enum Unnamed {
     #[error("A name is needed.")]
     Empty,
+    #[error(transparent)]
+    Invalid(#[from] InvalidName),
     #[error("Another entry has this name.")]
     Taken,
 }
 
-/// Whether `name` may be given to an entry beside those `held` names.
-pub fn name<'a>(name: &str, mut held: impl Iterator<Item = &'a str>) -> Result<(), Unnamed> {
+/// Only document rows use the display protocol's name. Nested mappings (headers,
+/// environment variables, etc.) have their own rules.
+pub fn entry_name(
+    raw: &str,
+    current: Option<&str>,
+    taken: impl FnOnce(&Name) -> bool,
+) -> Result<Name, Unnamed> {
+    if raw.is_empty() {
+        return Err(Unnamed::Empty);
+    }
+    let name = raw.parse::<Name>()?;
+    if current != Some(raw) && taken(&name) {
+        return Err(Unnamed::Taken);
+    }
+    Ok(name)
+}
+
+/// Whether `name` may be given to a nested entry beside those `held` names.
+fn name<'a>(name: &str, mut held: impl Iterator<Item = &'a str>) -> Result<(), Unnamed> {
     match name.trim().is_empty() {
         true => Err(Unnamed::Empty),
         false if held.any(|held| held == name) => Err(Unnamed::Taken),

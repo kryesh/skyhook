@@ -8,7 +8,6 @@ use skyhook_display::session::RuntimeEvent;
 use skyhook_display::{Answer, SetApprovals};
 use skyhook_display::{Perform, Refusal};
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::sync::{mpsc, watch};
@@ -91,7 +90,7 @@ impl Broker {
                             // Nothing of the session is left to ask.
                             None => break,
                         },
-                        never = withdrawn => match never {},
+                        never = withdrawn => never,
                     }
                 }
             }
@@ -130,7 +129,7 @@ impl Pending {
 
     /// Let go of the prompts whose askers no longer wait, telling the observers of
     /// each, and wake the task when another's does.
-    fn withdrawn(&self, context: &mut Context<'_>) -> Poll<Infallible> {
+    fn withdrawn(&self, context: &mut Context<'_>) -> Poll<!> {
         let mut prompts = self.prompts.lock().unwrap();
         prompts.retain(|id, prompt| {
             let withdrawn = prompt.poll_withdrawn(context).is_ready();

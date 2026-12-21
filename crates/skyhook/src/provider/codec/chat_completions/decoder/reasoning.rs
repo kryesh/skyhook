@@ -1,12 +1,194 @@
 //! Native reasoning objects: thinking blocks and reasoning details, kept whole
 //! for replay beside the text they carry.
-use super::super::wire;
-use super::{Block, Decoder, NativeShape};
+use super::super::{ReasoningFormat, wire};
+use super::{Block, Decoder, NativeShape, Source};
 use crate::provider::codec::common::{self, replay};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use skyhook_display::provider::protocol::{Binding, ItemKind, Replay, ReplayFormat, ResponseEvent};
+use std::borrow::Cow;
+
+/// Plain text streams until the first readable native object. Native fragments
+/// may then repeat that stream before adding to it, regardless of where the
+/// answer began. The cursor advances only over the plain blocks.
+#[derive(Clone, Copy)]
+pub(super) enum Reasoning {
+    Plain,
+    Restating {
+        native: usize,
+        block: usize,
+        offset: usize,
+    },
+    Continued {
+        plain: usize,
+        native: usize,
+    },
+    Native,
+}
+
+impl Reasoning {
+    pub(super) fn plain(self, delta: &wire::Delta) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Plain => delta.reasoning_text(),
+            _ => None,
+        }
+    }
+
+    /// A new object of the same kind can carry the next part of a restatement.
+    /// Otherwise leave the cursor with the object still receiving its fragments.
+    fn fragment<'a>(
+        &mut self,
+        blocks: &'a mut [Block],
+        id: usize,
+        new: &'a str,
+    ) -> (usize, &'a str) {
+        let (start, offset, interleaved) = match *self {
+            Self::Plain => (0, 0, None),
+            Self::Restating {
+                native,
+                block,
+                offset,
+            } => {
+                let prior = (native != id).then(|| blocks[native].native().unwrap().shape);
+                (block, offset, prior)
+            }
+            Self::Continued { plain, native } if native == id => return (plain, new),
+            Self::Continued { .. } | Self::Native => return (id, new),
+        };
+        let (before, [Block::Native(current), ..]) = blocks.split_at_mut(id) else {
+            unreachable!()
+        };
+        let full = current.shape.text(&current.object);
+        if let Some(prior) = interleaved
+            && (full.len() != new.len() || prior.detail_kind() != current.shape.detail_kind())
+        {
+            return (id, new);
+        }
+        let matched = self.match_plain(before, start, offset, new);
+        if interleaved.is_some() && matched.is_none() {
+            return (id, new);
+        }
+        // A provider can repeat just the latest plain item. Retry from the object's
+        // start since earlier fragments may have matched both candidates.
+        if let Some((item, rest)) = matched.or_else(|| {
+            let latest = before
+                .iter()
+                .rposition(|block| matches!(block, Block::Reasoning(_)))?;
+            self.match_plain(before, latest, 0, full)
+        }) {
+            current.repeated = full.len() - rest.len();
+            return (item, rest);
+        }
+        *self = Self::Native;
+        current.repeated = 0;
+        (id, full)
+    }
+
+    fn match_plain<'a>(
+        &mut self,
+        before: &[Block],
+        start: usize,
+        mut offset: usize,
+        mut new: &'a str,
+    ) -> Option<(usize, &'a str)> {
+        let native = before.len();
+        let mut last = None;
+        for (block, prior) in before.iter().enumerate().skip(start) {
+            let Block::Reasoning(plain) = prior else {
+                continue;
+            };
+            let remaining = &plain[offset..];
+            if let Some(rest) = new.strip_prefix(remaining) {
+                new = rest;
+                offset = 0;
+                last = Some(block);
+            } else if remaining.starts_with(new) {
+                *self = Self::Restating {
+                    native,
+                    block,
+                    offset: offset + new.len(),
+                };
+                return Some((native, ""));
+            } else {
+                return None;
+            }
+        }
+        let plain = last?;
+        *self = Self::Continued { plain, native };
+        Some((plain, new))
+    }
+}
+
+/// A native object retained whole for replay, including any prefix already
+/// shown as plain reasoning.
+pub(super) struct Native {
+    object: Map<String, Value>,
+    shape: NativeShape,
+    /// Bytes of text already shown as plain reasoning.
+    repeated: usize,
+}
+
+impl Native {
+    pub(super) fn text(&self) -> &str {
+        self.shape.text(&self.object)
+    }
+
+    fn visible(&self) -> &str {
+        &self.text()[self.repeated..]
+    }
+
+    fn replay(&self, items: &ReasoningItems<'_>) -> Replay {
+        let signed = match self.shape {
+            NativeShape::Thinking { signed, .. } | NativeShape::Redacted { signed } => signed,
+            NativeShape::Detail { .. } => items.details_signed,
+        };
+        replay(
+            items.decoder.format.replay(),
+            &items.decoder.model,
+            &items.decoder.scope,
+            Value::Object(self.object.clone()),
+            if signed {
+                Binding::Conversation
+            } else {
+                Binding::Free
+            },
+        )
+    }
+}
+
+impl Block {
+    fn native(&self) -> Option<&Native> {
+        match self {
+            Self::Native(native) => Some(native),
+            _ => None,
+        }
+    }
+}
 
 impl Decoder {
+    /// A whole message can repeat the native sequence and add more objects.
+    /// As for plain text, keep the stream if the snapshot disagrees.
+    pub(super) fn unstreamed_native(&self, message: wire::Delta, missing: &mut wire::Delta) {
+        match self.format {
+            ReasoningFormat::ThinkingBlocks => {
+                missing.thinking_blocks = self.native_suffix(message.thinking_blocks);
+            }
+            ReasoningFormat::Details => {
+                missing.reasoning_details = self.native_suffix(message.reasoning_details);
+            }
+            ReasoningFormat::Text => {}
+        }
+    }
+
+    fn native_suffix<T>(&self, objects: Vec<wire::Native<T>>) -> Vec<wire::Native<T>> {
+        let mut objects = objects.into_iter();
+        for native in self.blocks.iter().filter_map(Block::native) {
+            if objects.next().is_none_or(|next| next.raw != native.object) {
+                return Vec::new();
+            }
+        }
+        objects.collect()
+    }
+
     /// A `thinking_blocks` entry. Thinking fragments continue the block
     /// receiving output, and a completing entry completes the latest open block
     /// whatever output came since; redacted thinking stands alone. A completing
@@ -15,36 +197,31 @@ impl Decoder {
     /// is a fragment.
     pub(super) fn thinking_block(
         &mut self,
+        source: Source,
         block: &wire::Native<wire::ThinkingBlock>,
         events: &mut Vec<ResponseEvent>,
     ) {
         let signed = block.view.is_signed();
-        let open = |block: &Block| {
-            matches!(
-                block,
-                Block::Native {
-                    shape: NativeShape::Thinking {
-                        complete: false,
-                        ..
-                    },
-                    ..
-                }
-            )
+        let open = |block: &Block| match block.native().map(|native| native.shape) {
+            Some(NativeShape::Thinking { complete, .. }) => !complete,
+            _ => false,
         };
         let complete = block.view.completes();
         let (open, shape) = match block.view {
             wire::ThinkingBlock::Other => return,
-            wire::ThinkingBlock::Thinking { .. } if complete => (
-                self.blocks.iter().rposition(open),
-                NativeShape::Thinking { complete, signed },
-            ),
-            wire::ThinkingBlock::Thinking { .. } => (
-                self.blocks
-                    .len()
-                    .checked_sub(1)
-                    .filter(|id| open(&self.blocks[*id])),
-                NativeShape::Thinking { complete, signed },
-            ),
+            wire::ThinkingBlock::Thinking { .. } => {
+                let id = if source == Source::Message {
+                    None
+                } else if complete {
+                    self.blocks.iter().rposition(open)
+                } else {
+                    self.blocks
+                        .len()
+                        .checked_sub(1)
+                        .filter(|id| open(&self.blocks[*id]))
+                };
+                (id, NativeShape::Thinking { complete, signed })
+            }
             wire::ThinkingBlock::Redacted { .. } => (None, NativeShape::Redacted { signed }),
         };
         let fragment = block.view.text().unwrap_or("");
@@ -52,21 +229,15 @@ impl Decoder {
             return;
         }
         let id = open.unwrap_or_else(|| self.open_native(shape));
-        let Block::Native {
-            object,
-            shape: current,
-        } = &mut self.blocks[id]
-        else {
+        let Block::Native(current) = &mut self.blocks[id] else {
             unreachable!()
         };
         let new = if complete {
-            fragment
-                .strip_prefix(current.text(object))
-                .unwrap_or(fragment)
+            fragment.trim_prefix(current.text())
         } else {
             fragment
         };
-        *current = shape;
+        current.shape = shape;
         self.native_fragment(id, new, &block.raw, events);
     }
 
@@ -76,40 +247,39 @@ impl Decoder {
     /// since. Every entry is replayed, even an empty one.
     pub(super) fn detail(
         &mut self,
+        source: Source,
         detail: &wire::Native<wire::Detail>,
         events: &mut Vec<ResponseEvent>,
     ) {
         let view = &detail.view;
-        let fits = |block: &Block| match block {
-            Block::Native {
-                object,
-                shape:
-                    NativeShape::Detail {
-                        index,
-                        kind,
-                        signed: false,
-                    },
-            } => view.continues(*index, *kind, object.get("id").and_then(Value::as_str)),
+        let fits = |native: &Native| match native.shape {
+            NativeShape::Detail {
+                index,
+                kind,
+                signed: false,
+            } => view.continues(index, kind, native.object.get("id").and_then(Value::as_str)),
             _ => false,
         };
-        let open = if view.signed && view.text.as_deref().is_none_or(str::is_empty) {
-            self.blocks.iter().rposition(fits)
-        } else {
-            let run = self
-                .blocks
+        let open = if source == Source::Message {
+            None
+        } else if view.signed && view.text.as_deref().is_none_or(str::is_empty) {
+            self.blocks
                 .iter()
-                .rposition(|block| !matches!(block, Block::Native { .. }))
-                .map_or(0, |id| id + 1);
-            let at_index = |block: &Block| {
-                matches!(block, Block::Native {
-                    shape: NativeShape::Detail { index, .. },
-                    ..
-                } if view.index.is_none() || *index == view.index)
-            };
-            let latest = self.blocks[run..].iter().rposition(at_index);
-            latest
-                .map(|id| run + id)
-                .filter(|id| fits(&self.blocks[*id]))
+                .rposition(|block| block.native().is_some_and(fits))
+        } else {
+            self.blocks
+                .iter()
+                .enumerate()
+                .rev()
+                .map_while(|(id, block)| Some((id, block.native()?)))
+                .find(|(_, native)| match native.shape {
+                    NativeShape::Detail { index, .. } => {
+                        view.index.is_none() || index == view.index
+                    }
+                    _ => false,
+                })
+                .filter(|(_, native)| fits(native))
+                .map(|(id, _)| id)
         };
         let id = open.unwrap_or_else(|| {
             self.open_native(NativeShape::Detail {
@@ -118,10 +288,10 @@ impl Decoder {
                 signed: false,
             })
         });
-        let Block::Native {
+        let Block::Native(Native {
             shape: NativeShape::Detail { signed, .. },
             ..
-        } = &mut self.blocks[id]
+        }) = &mut self.blocks[id]
         else {
             unreachable!()
         };
@@ -130,20 +300,13 @@ impl Decoder {
         self.native_fragment(id, new, &detail.raw, events);
     }
 
-    /// Whether this response carries native reasoning with readable text, which
-    /// then takes the place of its plain reasoning.
-    pub(super) fn reads_native(&self) -> bool {
-        self.blocks.iter().any(|block| {
-            matches!(block, Block::Native { object, shape } if !shape.text(object).is_empty())
-        })
-    }
-
     fn open_native(&mut self, shape: NativeShape) -> usize {
         let id = self.blocks.len();
-        self.blocks.push(Block::Native {
+        self.blocks.push(Block::Native(Native {
+            repeated: 0,
             object: Map::new(),
             shape,
-        });
+        }));
         id
     }
 
@@ -157,7 +320,7 @@ impl Decoder {
         raw: &Map<String, Value>,
         events: &mut Vec<ResponseEvent>,
     ) {
-        let Block::Native { object, shape } = &mut self.blocks[id] else {
+        let Block::Native(Native { object, shape, .. }) = &mut self.blocks[id] else {
             unreachable!()
         };
         for (name, value) in raw {
@@ -173,51 +336,78 @@ impl Decoder {
             }
         }
         if !new.is_empty() {
-            events.push(common::delta(id, ItemKind::Reasoning, new));
+            let (item, delta) = self.reasoning.fragment(&mut self.blocks, id, new);
+            if !delta.is_empty() {
+                events.push(common::delta(item, ItemKind::Reasoning, delta));
+            }
         }
     }
 
-    /// Whether this completion's details are signed. Details replay as one
-    /// sequence, so one signed detail binds them all.
-    pub(super) fn details_signed(&self) -> bool {
-        self.blocks.iter().any(|block| {
-            matches!(
-                block,
-                Block::Native {
-                    shape: NativeShape::Detail { signed: true, .. },
-                    ..
-                }
-            )
-        })
+    pub(super) fn reasoning_items(&self) -> ReasoningItems<'_> {
+        // A continuation can replay with the plain item only if it doesn't
+        // jump ahead of another native object.
+        let attached = match self.reasoning {
+            Reasoning::Continued { plain, native } => self.blocks[plain + 1..native]
+                .iter()
+                .all(|block| block.native().is_none())
+                .then_some(native),
+            _ => None,
+        };
+        // Details replay as one sequence, so one signed detail binds them all.
+        let details_signed = self
+            .blocks
+            .iter()
+            .filter_map(Block::native)
+            .any(|native| matches!(native.shape, NativeShape::Detail { signed: true, .. }));
+        ReasoningItems {
+            decoder: self,
+            attached,
+            details_signed,
+        }
     }
+}
 
-    /// A native object's replay: the object whole. A signed object is bound to
-    /// the exact conversation before it, like Messages thinking; an unsigned one
-    /// replays freely.
-    pub(super) fn native_replay(
-        &self,
-        object: &Map<String, Value>,
-        shape: NativeShape,
-        details_signed: bool,
-    ) -> Replay {
-        let (format, signed) = match shape {
-            NativeShape::Thinking { signed, .. } | NativeShape::Redacted { signed } => {
-                (ReplayFormat::ChatThinkingBlock, signed)
+pub(super) struct ReasoningItems<'a> {
+    decoder: &'a Decoder,
+    attached: Option<usize>,
+    details_signed: bool,
+}
+
+impl ReasoningItems<'_> {
+    /// Project the same text and identity as the deltas. Only native objects
+    /// replay once any has readable text; unmatched plain text stays local.
+    pub(super) fn item(&self, index: usize) -> Option<(String, Option<Replay>)> {
+        let decoder = self.decoder;
+        match &decoder.blocks[index] {
+            Block::Reasoning(text) => {
+                let mut text = text.clone();
+                let replay = match decoder.reasoning {
+                    Reasoning::Plain => Some(replay(
+                        ReplayFormat::ChatText,
+                        &decoder.model,
+                        &decoder.scope,
+                        json!({"text": text}),
+                        Binding::Free,
+                    )),
+                    Reasoning::Continued { plain, native } if plain == index => {
+                        let object = decoder.blocks[native].native().unwrap();
+                        text.push_str(object.visible());
+                        (self.attached == Some(native)).then(|| object.replay(self))
+                    }
+                    _ => None,
+                };
+                Some((text, replay))
             }
-            NativeShape::Detail { .. } => (ReplayFormat::ChatReasoningDetail, details_signed),
-        };
-        let binding = if signed {
-            Binding::Conversation
-        } else {
-            Binding::Free
-        };
-        replay(
-            format,
-            &self.model,
-            &self.scope,
-            Value::Object(object.clone()),
-            binding,
-        )
+            Block::Native(_) if self.attached == Some(index) => None,
+            Block::Native(object) => {
+                let text = match decoder.reasoning {
+                    Reasoning::Continued { native, .. } if native == index => "",
+                    _ => object.visible(),
+                };
+                Some((text.to_owned(), Some(object.replay(self))))
+            }
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -406,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fragment_without_text_keeps_the_text_so_far() {
+    fn native_restatements_continue_the_plain_item_across_fragments_and_answer_text() {
         for (format, field, text_field, base) in [
             (
                 ReasoningFormat::Details,
@@ -429,9 +619,11 @@ mod tests {
             };
             let fragment =
                 |text: Value, signature: Value| delta(json!({ field: [entry(text, signature)] }));
-            let reduced = reduced_as(
-                format,
+            let signed = entry(json!("Weigh both."), json!("sig"));
+            for frames in [
                 vec![
+                    // The first fragment already extends the plain prefix.
+                    delta(json!({"reasoning":"Wei"})),
                     fragment(json!("Weigh "), Value::Null),
                     fragment(Value::Null, Value::Null),
                     fragment(json!("both."), Value::Null),
@@ -439,16 +631,88 @@ mod tests {
                     delta(json!({"content":"399."})),
                     end("stop"),
                 ],
+                vec![
+                    // The repeated prefix spans fragments, including one without text.
+                    delta(json!({"reasoning":"Weigh "})),
+                    fragment(json!("Wei"), Value::Null),
+                    fragment(Value::Null, Value::Null),
+                    fragment(json!("gh bo"), Value::Null),
+                    fragment(json!("th."), Value::Null),
+                    fragment(Value::Null, json!("sig")),
+                    delta(json!({"content":"399."})),
+                    end("stop"),
+                ],
+                vec![
+                    delta(json!({"reasoning_content":"Weigh both."})),
+                    delta(json!({"content":"399."})),
+                    event(json!({"choices":[{"finish_reason":"stop", "message":{
+                        "reasoning":"Weigh both.", field: [signed], "content":"399."
+                    }}]})),
+                ],
+            ] {
+                let reduced = reduced_as(format, frames);
+                assert_eq!(reduced.streamed(ItemKind::Reasoning), ["Weigh both."]);
+                assert_eq!(reduced.streamed(ItemKind::Text), ["399."]);
+                assert_eq!(
+                    contents(reduced.items()),
+                    [reasoning("Weigh both."), text("399.")]
+                );
+                for (live, item) in reduced.blocks.iter().zip(reduced.items()) {
+                    assert_eq!(&live.block.item, item.id());
+                }
+                assert_eq!(
+                    native_replays(&reduced, format),
+                    [(signed.clone(), Binding::Conversation)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_text_can_continue_the_whole_plain_stream_or_just_the_latest_item() {
+        for (first, prefix, rest) in [
+            ("First.", "First.", "Second."),
+            ("First.", "Second.", ""),
+            ("Second option.", "Sec", "ond."),
+        ] {
+            let detail = |text: &str| json!({"type":"reasoning.text","text":text});
+            let signed =
+                |text: &str| json!({"type":"reasoning.text","text":text,"signature":"sig"});
+            let reduced = reduced_as(
+                ReasoningFormat::Details,
+                vec![
+                    delta(json!({"reasoning":first})),
+                    delta(json!({"content":"Answer."})),
+                    delta(json!({"reasoning":"Second."})),
+                    delta(json!({"content":"Checking."})),
+                    tool_delta(
+                        json!([{"index":0,"id":"c1","function":{"name":"run","arguments":"{}"}}]),
+                    ),
+                    delta(json!({"reasoning_details":[detail(prefix)]})),
+                    delta(json!({"reasoning_details":[detail(rest)]})),
+                    delta(json!({"reasoning_details":[signed(" More.")]})),
+                    end("tool_calls"),
+                ],
             );
-            assert_eq!(reduced.streamed(ItemKind::Reasoning), ["Weigh both."]);
+            assert_eq!(
+                reduced.streamed(ItemKind::Reasoning),
+                [first, "Second. More."]
+            );
             assert_eq!(
                 contents(reduced.items()),
-                [reasoning("Weigh both."), text("399.")]
+                [
+                    reasoning(first),
+                    text("Answer."),
+                    reasoning("Second. More."),
+                    text("Checking."),
+                    tool("c1", "run", json!({})),
+                ]
             );
+            assert_eq!(&reduced.blocks[2].block.item, reduced.items()[2].id());
             assert_eq!(
-                native_replays(&reduced, format),
+                native_replays(&reduced, ReasoningFormat::Details),
                 [(
-                    entry(json!("Weigh both."), json!("sig")),
+                    signed(&format!("{prefix}{rest} More.")),
                     Binding::Conversation
                 )]
             );
@@ -651,22 +915,61 @@ mod tests {
             let payloads: Vec<_> = replays.into_iter().map(|(payload, _)| payload).collect();
             assert_eq!(payloads, blobs);
         }
-        // While native objects receive output, an indexed fragment continues the
-        // latest detail at its index.
-        let entry = |kind: &str, field: &str, text: &str, index: u64| json!({"type": format!("reasoning.{kind}"), field: text, "index": index});
+        // Returning to an earlier ID at a reused index starts another detail,
+        // even when the earlier one is still unsigned.
+        let part =
+            |id: &str, text: &str| json!({"type":"reasoning.text","index":0,"id":id,"text":text});
+        let parts = [part("a", "One."), part("b", "Two."), part("a", "Three.")];
         let reduced = reduced_as(
             ReasoningFormat::Details,
-            vec![
-                delta(json!({"reasoning_details":[entry("text", "text", "a", 0),
-                    entry("summary", "summary", "s", 1), entry("text", "text", "b", 0)]})),
-                delta(json!({"reasoning_details":[entry("summary", "summary", "t", 1)]})),
-                end("stop"),
-            ],
+            vec![delta(json!({"reasoning_details":parts})), end("stop")],
         );
         assert_eq!(
-            contents(reduced.items()),
-            [reasoning("ab"), reasoning("st")]
+            reduced.streamed(ItemKind::Reasoning),
+            ["One.", "Two.", "Three."]
         );
+        assert_eq!(
+            native_replays(&reduced, ReasoningFormat::Details),
+            parts.map(|part| (part, Binding::Free))
+        );
+        // An interleaved summary can match the start or the remaining suffix of
+        // the plain text without continuing the text detail's restatement.
+        let text = |part: &str| json!({"type":"reasoning.text","text":part,"index":0});
+        let summary = |part: &str| json!({"type":"reasoning.summary","summary":part,"index":1});
+        for (prefix, rest, first, last) in [
+            ("a", "b", "a", "t"),
+            ("Check ", "config", "config", " loaded"),
+        ] {
+            let plain = format!("{prefix}{rest}");
+            let combined = format!("{first}{last}");
+            let reduced = reduced_as(
+                ReasoningFormat::Details,
+                vec![
+                    delta(json!({"reasoning":plain})),
+                    delta(json!({"reasoning_details":[text(prefix), summary(first), text(rest)]})),
+                    delta(json!({"reasoning_details":[summary(last)]})),
+                    end("stop"),
+                ],
+            );
+            assert_eq!(
+                contents(reduced.items()),
+                [reasoning(&plain), reasoning(&combined)]
+            );
+            assert_eq!(
+                reduced.streamed(ItemKind::Reasoning),
+                [plain.as_str(), combined.as_str()]
+            );
+            for (live, item) in reduced.blocks.iter().zip(reduced.items()) {
+                assert_eq!(&live.block.item, item.id());
+            }
+            assert_eq!(
+                native_replays(&reduced, ReasoningFormat::Details),
+                [
+                    (text(&plain), Binding::Free),
+                    (summary(&combined), Binding::Free),
+                ]
+            );
+        }
         // Readable fragments without an index continue the latest detail of their type.
         let text = |text: &str| {
             delta(json!({"reasoning_details":[{"type":"reasoning.text","text":text}]}))
@@ -692,8 +995,8 @@ mod tests {
     }
 
     /// A response's readable details take the place of its plain reasoning, which a
-    /// provider may stream and then send whole as a detail; it is shown live and
-    /// kept only where the response has no readable detail.
+    /// provider may stream and then send whole as a detail. Both the live response
+    /// and the completed one show it once, under the same identity.
     #[test]
     fn readable_details_take_the_place_of_plain_reasoning_per_response() {
         let signed = json!({"type":"reasoning.text","text":"Weigh both.","signature":"sig"});
@@ -708,10 +1011,8 @@ mod tests {
                 end("stop"),
             ],
         );
-        assert_eq!(
-            reduced.streamed(ItemKind::Reasoning),
-            ["Weigh both.", "Weigh both."]
-        );
+        assert_eq!(reduced.streamed(ItemKind::Reasoning), ["Weigh both."]);
+        assert_eq!(&reduced.blocks[0].block.item, reduced.items()[0].id());
         assert_eq!(
             contents(reduced.items()),
             [reasoning("Weigh both."), text("399.")]
@@ -733,6 +1034,109 @@ mod tests {
         assert_eq!(
             contents(reduced.items()),
             [reasoning(""), reasoning("Weigh."), text("399.")]
+        );
+    }
+
+    #[test]
+    fn whole_message_completes_a_streamed_opaque_prefix_with_signed_reasoning() {
+        let opaque = json!({"type":"reasoning.encrypted","data":"opaque"});
+        let signed = json!({"type":"reasoning.text","text":"Weigh.","signature":"sig"});
+        let reduced = reduced_as(
+            ReasoningFormat::Details,
+            vec![
+                delta(json!({"reasoning":"Weigh.","reasoning_details":[opaque]})),
+                delta(json!({"content":"Answer."})),
+                event(json!({"choices":[{"finish_reason":"stop", "message":{
+                    "reasoning_details":[opaque, signed], "content":"Answer."
+                }}]})),
+            ],
+        );
+        assert_eq!(reduced.streamed(ItemKind::Reasoning), ["Weigh."]);
+        assert_eq!(
+            contents(reduced.items()),
+            [reasoning(""), reasoning("Weigh."), text("Answer.")]
+        );
+        assert_eq!(
+            native_replays(&reduced, ReasoningFormat::Details),
+            [
+                (opaque, Binding::Conversation),
+                (signed, Binding::Conversation)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_diverging_native_prefix_keeps_both_texts_but_only_native_replay() {
+        let reduced = reduced_as(
+            ReasoningFormat::Details,
+            vec![
+                delta(json!({"reasoning":"Weigh both."})),
+                delta(
+                    json!({"reasoning_details":[{"type":"reasoning.summary","summary":"Weigh "}]}),
+                ),
+                delta(
+                    json!({"reasoning_details":[{"type":"reasoning.summary","summary":"three."}]}),
+                ),
+                end("stop"),
+            ],
+        );
+        assert_eq!(
+            reduced.streamed(ItemKind::Reasoning),
+            ["Weigh both.", "Weigh three."]
+        );
+        assert_eq!(
+            contents(reduced.items()),
+            [reasoning("Weigh both."), reasoning("Weigh three.")]
+        );
+        assert_eq!(
+            native_replays(&reduced, ReasoningFormat::Details),
+            [(
+                json!({"type":"reasoning.summary","summary":"Weigh three."}),
+                Binding::Free,
+            )]
+        );
+    }
+
+    #[test]
+    fn restatement_across_objects_preserves_the_signed_sequence() {
+        let details = [
+            json!({"type":"reasoning.text","text":"Weigh ","index":0}),
+            json!({"type":"reasoning.encrypted","data":"opaque","index":1}),
+            // A whole object is not a fragment of the earlier text at this index.
+            json!({"type":"reasoning.text","text":"both.","index":0,"signature":"sig"}),
+            json!({"type":"reasoning.summary","summary":"More.","index":3}),
+        ];
+        let reduced = reduced_as(
+            ReasoningFormat::Details,
+            vec![
+                delta(json!({"reasoning":"Weigh bo"})),
+                delta(json!({"content":"399."})),
+                delta(json!({"reasoning_details":[details[0], details[1]]})),
+                event(json!({"choices":[{"finish_reason":"stop", "message":{
+                    "reasoning_details": details, "content":"399."
+                }}]})),
+            ],
+        );
+        assert_eq!(
+            reduced.streamed(ItemKind::Reasoning),
+            ["Weigh both.", "More."]
+        );
+        assert_eq!(
+            contents(reduced.items()),
+            [
+                reasoning("Weigh both."),
+                text("399."),
+                reasoning(""),
+                reasoning(""),
+                reasoning(""),
+                reasoning("More.")
+            ]
+        );
+        assert_eq!(&reduced.blocks[0].block.item, reduced.items()[0].id());
+        assert_eq!(&reduced.blocks[2].block.item, reduced.items()[5].id());
+        assert_eq!(
+            native_replays(&reduced, ReasoningFormat::Details),
+            details.map(|object| (object, Binding::Conversation))
         );
     }
 

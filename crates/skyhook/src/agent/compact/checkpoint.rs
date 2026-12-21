@@ -17,7 +17,7 @@ use skyhook_display::{
     provider::protocol::{HistoryLifetime, ModelRequest},
     session::{
         CheckpointError, CompactionCheckpoint, CompactionTrigger, Message, ModelCallOrigin,
-        ModelContext, ModelPurpose, RequestSeq, SessionEvent,
+        ModelContext, ModelPurpose, SessionEvent,
     },
 };
 use std::collections::BTreeSet;
@@ -43,7 +43,6 @@ impl SessionRuntime {
         context: &mut AgentContext,
         trigger: CompactionTrigger,
         round: &mut Compaction,
-        request_sequence: &mut Option<RequestSeq>,
     ) -> Result<Compacted, HarnessError> {
         let agent = turn.agent;
         round.include_launches(self.jobs.active_launches(agent));
@@ -51,7 +50,7 @@ impl SessionRuntime {
         // made the previous summary stale. Even a stateless model must reconcile them.
         context.refresh(&self.store, agent).await?;
         let frontier = context.through();
-        let state = self.runtime_state(turn).await?;
+        let (state, todos) = self.runtime_state(turn).await?;
         let mut history = context.projected.clone();
         let mut tail = Vec::new();
         // Only the summary sees the pending response as evidence instead of native
@@ -105,14 +104,16 @@ impl SessionRuntime {
             tail,
             history_lifetime,
         };
-        let sequence = self.journal_request(agent, model, requested).await?;
-        *request_sequence = Some(sequence);
         self.store
             .load_blobs(&mut request, &mut context.blobs)
             .await?;
         let provider = context.provider()?;
-        let summarized =
-            self.summarize(turn, provider, request, sequence, &mut round.model_attempt);
+        let journaled =
+            self.journal_request(agent, model, requested, todos, &mut round.model_attempt);
+        let Some(current) = journaled.await? else {
+            return Ok(Compacted::Steered);
+        };
+        let summarized = self.summarize(turn, provider, request, current);
         let Some((attempt, continuation)) = summarized.await? else {
             return Ok(Compacted::Steered);
         };
@@ -207,11 +208,7 @@ impl SessionRuntime {
         };
         // Only a busy turn installs its compaction. Todos changed since the frontier
         // make those the summary reconciled stale, which a fresh summary can correct.
-        let owner = agent.clone();
-        let compaction = move |state: &CoreState| {
-            if !state.agents.busy(&owner) {
-                return Err(HarnessError::Interrupted);
-            }
+        let compaction = move |state: &CoreState, owner| {
             if crate::session::todo::changed_after(&state.todos, &owner, checkpoint.frontier) {
                 return Err(CompactionError::Checkpoint(CheckpointError::StaleTodos).into());
             }
@@ -226,7 +223,8 @@ impl SessionRuntime {
                 }
             }))
         };
-        self.store.commit(Command::Journal, compaction).await?;
+        self.journal_turn(agent, Command::Journal, compaction)
+            .await?;
         Ok(Compacted::Installed)
     }
 }
@@ -546,8 +544,9 @@ mod tests {
             matches!(&checkpoint.message, Message::User(blocks) if blocks.iter().any(|block| matches!(block, UserPart::Compaction { text } if text.contains(markdown))))
         );
         assert_eq!(checkpoint.todos, reconciled);
-        let found = runtime.store.inspect_todos(agent);
+        let (found, edition) = runtime.store.capture_todos(agent);
         assert_eq!(found, reconciled);
+        assert_eq!(edition, fixture.history().await.checkpoint);
         let found = runtime.store.inspect_todos(&child);
         assert_eq!(found, child_todos);
         let later = records.iter().filter(|r| r.sequence > before_sequence);

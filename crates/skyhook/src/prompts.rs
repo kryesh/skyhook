@@ -136,9 +136,9 @@ fn registered(
     let mut verbatim = BTreeMap::new();
     let sources: Vec<_> = (sources.into_iter())
         .map(|(name, source)| match source {
-            Source::Template(text) => (name, text.strip_suffix('\n').unwrap_or(text).to_owned()),
+            Source::Template(text) => (name, text.trim_suffix('\n').to_owned()),
             Source::Verbatim(text) => {
-                verbatim.insert(name, text.strip_suffix('\n').unwrap_or(text));
+                verbatim.insert(name, text.trim_suffix('\n'));
                 (name, format!("{{{{ {VERBATIM}[{name:?}] }}}}"))
             }
         })

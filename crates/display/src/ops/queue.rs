@@ -14,6 +14,19 @@ pub struct Queued {
     pub mode: Option<ModeName>,
 }
 
+impl crate::Selection {
+    /// A new prompt names both choices, even when following the root. Otherwise
+    /// it could inherit a different selection queued for the same boundary.
+    pub fn prompt(self, text: String, attachments: Vec<Attachment>) -> Queued {
+        Queued {
+            text,
+            attachments,
+            choice: Some(self.choice),
+            mode: Some(self.mode),
+        }
+    }
+}
+
 /// Queue `prompts`, in order, for the root agent's next request boundary, from a
 /// viewer that had `seen` what it did of the session when they were written. What is
 /// queued is the session's: every viewer reads it in the root's activity, by row,

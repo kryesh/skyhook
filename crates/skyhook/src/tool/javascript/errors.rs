@@ -62,12 +62,12 @@ pub(super) fn javascript_error(error: JsError) -> ToolError {
         JsError::Cancelled => ToolError::cancelled(),
         JsError::Failure { failure, returned } => ToolError::with_output(
             failure.message,
-            super::result::script_output(returned.value, failure.details, None)
+            super::result::script_output(returned.value, failure.details)
                 .with_presented(returned.presented.into_iter().collect()),
         ),
         error => ToolError::with_output(
             error.to_string(),
-            super::result::script_output(Value::Null, None, None),
+            super::result::script_output(Value::Null, None),
         ),
     };
     error

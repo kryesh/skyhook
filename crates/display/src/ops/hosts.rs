@@ -196,6 +196,22 @@ pub enum HostsPush {
 }
 
 impl Hosts {
+    pub fn machine(&self, id: MachineId) -> Option<&Machine> {
+        let at = self
+            .machines
+            .binary_search_by_key(&id.0, |machine| machine.id.0)
+            .ok()?;
+        Some(&self.machines[at])
+    }
+
+    pub fn client(&self, id: ClientId) -> Option<&Client> {
+        let at = self
+            .clients
+            .binary_search_by_key(&id.0, |client| client.id.0)
+            .ok()?;
+        Some(&self.clients[at])
+    }
+
     /// Hold what `push` says, each row in its place by its id.
     pub fn apply(&mut self, push: HostsPush) {
         match push {

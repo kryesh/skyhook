@@ -1,78 +1,44 @@
 //! The box a message is written in, with what it runs on where the message chooses that,
 //! and the button that sends it: a new session's first message, a chat's, or a message to
-//! a session's root, which also chooses the mode the next message runs in and says under
-//! it what the root's requests have used; a chat's and a session's can interrupt the reply
-//! at work. What sending refused is said under it. Its holder owns the text and what it
-//! sends with, and what is attached to it, chosen or pasted, which shows above the text
-//! until it is sent.
+//! a session's root, which also chooses the mode the next message runs in. A chat's and a
+//! session's can interrupt the reply at work. What sending refused is said under it. Its
+//! holder owns the text and what it sends with, and what is attached to it, chosen or
+//! pasted, which shows above the text until it is sent.
 //! Enter sends, as the terminal's does; Shift, Alt or Option and Enter, or Control and J,
 //! starts a new line.
 
 use std::path::PathBuf;
 
-use crate::conversation::composer::{Attachments, blank};
-use crate::draft::Choice;
+use crate::conversation::composer::{self, Attachments, blank};
 use leptos::{html, prelude::*};
-use skyhook_display::config::delegation::ModelChoice as Chosen;
 use skyhook_media::{Attachment, DecodeError, MAX_IMAGE_BYTES, Refused, Unattachable};
 use wasm_bindgen::JsCast;
 
-use super::{
-    Button, FieldNote, Glyph, Icon, IconName, ListRow, ModelPicker, PickerLook, RowControl, Size,
-    StateGlyph, Variant, narrow,
-};
+use super::{Button, FieldNote, Glyph, IconName, Size, StateGlyph, Variant, focus, narrow};
 
 /// What a composer's message starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposerKind {
-    /// A new session, whose options are chosen beside it.
-    Start,
     /// A chat, which its message chooses the model of.
     Chat,
-    /// The next turn of a session's root.
+    /// A message to a session's root, including its first.
     Session,
 }
 
-/// What a composer's message runs on, chosen in its bar.
-#[derive(Clone, Copy)]
-pub struct ComposerModel {
-    pub choices: Signal<Vec<Choice>>,
-    pub value: Signal<Option<Chosen>>,
-    pub on_pick: Callback<Chosen>,
-    pub open: Signal<bool>,
-    pub on_open: Callback<bool>,
-    /// Chosen for the next message in place of what the root runs on.
-    pub changed: Signal<bool>,
-    /// The model the root ran on, which the configuration no longer has: the message
-    /// waits until something to continue with is chosen.
-    pub gone: Signal<Option<String>>,
-}
-
-impl ComposerModel {
-    /// Whether the message waits for something to continue with: the model the root ran on
-    /// is no longer configured and nothing is chosen in its place.
-    pub fn holds_back(&self) -> bool {
-        self.gone.with(Option::is_some) && self.value.with(Option::is_none)
-    }
-}
-
 /// What a composer's message attaches, chosen in its bar or pasted into its box: each file
-/// read in the page, within what a session takes of a file, into what its holder keeps
-/// attached, in the order chosen, or why it cannot be into what its holder says was
-/// refused.
+/// read in the page within what a session takes of a file. Files and read failures stay
+/// with that message even while its composer is hidden.
 #[derive(Clone, Copy)]
 pub struct ComposerAttach {
     attached: RwSignal<Attachments>,
-    pub refused: RwSignal<Option<String>>,
     /// Reads end with the message, not the box a change of width draws again.
     tasks: crate::page::Tasks,
 }
 
 impl ComposerAttach {
-    pub fn new(refused: RwSignal<Option<String>>) -> Self {
+    pub fn new() -> Self {
         Self {
             attached: RwSignal::new(Attachments::default()),
-            refused,
             tasks: crate::page::Tasks::here(),
         }
     }
@@ -85,6 +51,14 @@ impl ComposerAttach {
         self.ready(|files| files.is_empty()) != Some(true)
     }
 
+    pub fn submit(self) {
+        self.attached.update_untracked(Attachments::submit);
+    }
+
+    pub fn accepted(self) {
+        self.attached.update(Attachments::accepted);
+    }
+
     pub fn take(self) -> Vec<Attachment> {
         self.tasks.end();
         std::mem::take(&mut *self.attached.write()).files
@@ -95,7 +69,6 @@ impl ComposerAttach {
     }
 
     fn read(self, files: web_sys::FileList) {
-        self.refused.set(None);
         let files: Vec<_> = (0..files.length()).filter_map(|at| files.get(at)).collect();
         self.attached.update(Attachments::begin);
         self.tasks.spawn(async move {
@@ -118,12 +91,7 @@ impl ComposerAttach {
                         }
                     }
                 };
-                match read {
-                    Ok(attachment) => {
-                        let _ = self.attached.try_update(|all| all.files.push(attachment));
-                    }
-                    Err(refused) => drop(self.refused.try_set(Some(refused))),
-                }
+                self.attached.update(|held| held.read(read));
             }
             self.attached.update(Attachments::finish);
         });
@@ -137,25 +105,21 @@ pub struct Secondary {
     pub on_press: Callback<()>,
 }
 
-/// The modes the next message may run in, each with what it says of itself, and the one it
-/// runs in.
-#[derive(Clone, Copy)]
-pub struct ModeChoices {
-    pub modes: Signal<Vec<(String, String)>>,
-    pub value: Signal<String>,
-    pub on_pick: Callback<String>,
-}
-
-#[derive(Clone, Copy)]
-pub struct ComposerMode {
-    pub choices: ModeChoices,
-    pub open: Signal<bool>,
-    pub on_open: Callback<bool>,
+/// A restored draft is ready to append to, not selected for replacement.
+pub fn focus_message(field: &web_sys::HtmlTextAreaElement) {
+    if let Ok(Some(_)) = document().query_selector("dialog:modal") {
+        return;
+    }
+    let end = field.text_length();
+    let _ = field.set_selection_range(end, end);
+    focus(field);
 }
 
 #[component]
 pub fn Composer(
     kind: ComposerKind,
+    #[prop(optional)] docked: bool,
+    field: NodeRef<html::Textarea>,
     #[prop(into)] placeholder: Signal<String>,
     #[prop(into)] text: Signal<String>,
     #[prop(into)] on_text: Callback<String>,
@@ -163,7 +127,7 @@ pub fn Composer(
     #[prop(into)]
     sendable: Signal<bool>,
     #[prop(into)] on_send: Callback<()>,
-    /// The send button's words, where they are not the kind's own.
+    /// The send button's label, where it differs from “Send”.
     #[prop(optional, into)]
     primary: MaybeProp<String>,
     /// The send button is the quiet one, beside continuing what stopped.
@@ -172,94 +136,72 @@ pub fn Composer(
     /// A second action beside sending, such as interrupting a root at work.
     #[prop(optional)]
     secondary: Option<Secondary>,
-    #[prop(optional_no_strip)] model: Option<ComposerModel>,
-    #[prop(optional_no_strip)] mode: Option<ComposerMode>,
+    #[prop(optional, into)] gone: Signal<Option<String>>,
+    #[prop(optional, into)] blocked: Signal<bool>,
     attach: ComposerAttach,
-    /// What the root's requests have used, said under the box.
-    #[prop(optional, into)]
-    usage: Signal<Option<String>>,
     /// What the server refused of the last send.
     #[prop(optional, into)]
     refused: MaybeProp<String>,
+    /// The model and mode controls. Their availability can change independently of the field.
+    children: Children,
 ) -> impl IntoView {
-    let (own, rows) = match kind {
-        ComposerKind::Start => ("Start session", 3),
-        ComposerKind::Chat | ComposerKind::Session => ("Send", 2),
-    };
-    let primary = Signal::derive(move || primary.get().unwrap_or_else(|| own.to_owned()));
-    let gone = Signal::derive(move || model.and_then(|model| model.gone.get()));
-    let blocked = Signal::derive(move || model.is_some_and(|model| model.holds_back()));
+    let primary = Signal::derive(move || primary.get().unwrap_or_else(|| "Send".to_owned()));
     let unsendable = Signal::derive(move || !sendable.get());
     let narrow = narrow();
     let note_id = format!(
         "composer-{}-note",
         match kind {
-            ComposerKind::Start => "start",
             ComposerKind::Chat => "chat",
             ComposerKind::Session => "session",
         }
     );
-    let refused = Signal::derive(move || refused.get().filter(|refused| !refused.is_empty()));
+    let notes = Memo::new(move |_| {
+        attach
+            .attached
+            .with(|held| composer::notes(held, refused.get()))
+    });
     let described = {
         let note_id = note_id.clone();
-        move || refused.get().map(|_| note_id.clone())
+        move || notes.with(|notes| (!notes.is_empty()).then(|| note_id.clone()))
     };
-    let picker = move |look: PickerLook| {
-        model.map(|model| {
-            view! {
-                <ModelPicker
-                    choices=model.choices
-                    value=model.value
-                    on_pick=model.on_pick
-                    open=model.open
-                    on_open=model.on_open
-                    look=look
-                    changed=model.changed
-                />
-            }
-        })
-    };
-    let empty = Signal::derive(move || {
-        text.with(|text| attach.attached.with(|held| blank(text, &held.files)))
-    });
-    let send_narrow = move || {
-        let variant = if empty.get() || quiet.get() {
-            Variant::Neutral
-        } else {
-            Variant::Primary
-        };
-        view! {
-            <Button
-                label=primary
-                variant=variant
-                size=Size::Form
-                icon=IconName::ArrowUp
-                icon_only=true
-                disabled=unsendable
-                on_press=on_send
-            />
-        }
-    };
-    // A message in the box must not hide Interrupt, even on a phone.
-    let narrow_end = move || {
+    let empty =
+        Memo::new(move |_| text.with(|text| attach.attached.with(|held| blank(text, &held.files))));
+    let actions = move || {
+        let phone = narrow.get();
         let stop = secondary.and_then(|action| {
             let label = action.label.get()?;
             Some(view! {
-                <Button label=label variant=Variant::Neutral size=Size::Form icon=IconName::Square icon_only=true on_press=action.on_press/>
+                <Button label=label variant=Variant::Neutral size=Size::Toolbar icon=IconName::Square icon_only=phone on_press=action.on_press/>
             })
         });
-        let send = (stop.is_none() || !empty.get()).then(send_narrow);
+        // A message in the box must not hide Interrupt, even on a phone.
+        let send = (!phone || stop.is_none() || !empty.get()).then(|| {
+            let variant = if quiet.get() || (phone && empty.get()) {
+                Variant::Neutral
+            } else {
+                Variant::Primary
+            };
+            view! {
+                <Button
+                    label=primary
+                    variant=variant
+                    size=Size::Toolbar
+                    icon=IconName::ArrowUp
+                    icon_only=true
+                    disabled=unsendable
+                    on_press=on_send
+                />
+            }
+        });
         (stop, send)
     };
     view! {
-        <div class="composer" class:composer-chat=kind == ComposerKind::Chat>
-            <div class="composer-row">
-            {move || narrow.get().then(|| view! { <AttachButton attach=attach narrow=true/> })}
+        <div class="composer" class:composer-docked=docked class:composer-chat=kind == ComposerKind::Chat>
             <div class="composer-box">
                 {move || gone.get().map(|gone| view! {
                     <div class="composer-gone">
-                        <ModelGone name=gone/>
-                        <span class="composer-gone-picker">{picker(PickerLook::Field)}</span>
+                        <StateGlyph glyph=Glyph::Needs size=12/>
+                        <span><span class="composer-gone-model">{gone}</span>" is no longer configured"</span>
                     </div>
                 })}
                 {move || {
@@ -268,15 +210,16 @@ pub fn Composer(
                         <div class="composer-attached">
                             {attached.into_iter().enumerate().map(|(at, attachment)| view! {
                                 <Attached attachment=attachment on_remove=Callback::new(move |()| {
-                                    attach.attached.update(|held| drop(held.files.remove(at)));
+                                    attach.attached.update(|held| held.remove(at));
                                 })/>
                             }).collect_view()}
                         </div>
                     })
                 }}
                 <textarea
+                    node_ref=field
                     aria-describedby=described
-                    rows=rows
+                    rows=2
                     placeholder=placeholder
                     prop:value=text
                     disabled=blocked
@@ -312,126 +255,28 @@ pub fn Composer(
                         }
                     }
                 ></textarea>
-                {move || {
-                    let phone = narrow.get();
-                    // Narrow, the bar holds what the message runs on alone, where it is chosen here.
-                    (!phone || mode.is_some() || model.is_some()).then(|| view! {
-                        <div class="composer-bar">
-                            {mode.map(|mode| view! { <ModeChip mode=mode/> })}
-                            {move || (model.is_some() && gone.with(Option::is_none)).then(|| view! {
-                                <span class="composer-model">{picker(PickerLook::Chip)}</span>
-                            })}
-                            {(!phone).then(|| view! {
-                                <AttachButton attach=attach narrow=false/>
-                                <span class="composer-gap"></span>
-                                {secondary.map(|Secondary { label, on_press }| move || label.get().map(|label| view! {
-                                    <Button label=label variant=Variant::Neutral size=Size::Toolbar on_press=on_press/>
-                                }))}
-                                {move || {
-                                    let variant = if quiet.get() { Variant::Neutral } else { Variant::Primary };
-                                    view! {
-                                        <Button
-                                            label=primary
-                                            variant=variant
-                                            size=Size::Toolbar
-                                            disabled=unsendable
-                                            on_press=on_send
-                                        />
-                                    }
-                                }}
-                            })}
-                        </div>
-                    })
-                }}
+                <div class="composer-bar">
+                    <AttachButton attach/>
+                    {children()}
+                    <span class="composer-gap"></span>
+                    {actions}
+                </div>
             </div>
-            {move || narrow.get().then(narrow_end)}
-            </div>
-            {move || refused.get().map(|refused| view! { <FieldNote id=note_id.clone() text=refused error=true/> })}
-            {move || usage.get().map(|usage| view! { <div class="composer-usage">{usage}</div> })}
+            {move || {
+                let notes = notes.get();
+                (!notes.is_empty()).then(|| view! {
+                    <div id=note_id.clone()>
+                        {notes.into_iter().map(|text| view! { <FieldNote text error=true/> }).collect_view()}
+                    </div>
+                })
+            }}
         </div>
     }
 }
 
-/// The mode a session's next message runs in, as a chip opening the modes offered.
+/// Choose attachments through the browser's file chooser.
 #[component]
-fn ModeChip(mode: ComposerMode) -> impl IntoView {
-    let ComposerMode {
-        choices,
-        open,
-        on_open,
-    } = mode;
-    // Picking one closes the list.
-    let picked = ModeChoices {
-        on_pick: Callback::new(move |name| {
-            on_open.run(false);
-            choices.on_pick.run(name);
-        }),
-        ..choices
-    };
-    view! {
-        <span class="composer-mode">
-            <button
-                type="button"
-                aria-haspopup="true"
-                aria-expanded=move || open.get().to_string()
-                data-sk-hover="true"
-                class="composer-mode-button"
-                on:click=move |_| on_open.run(!open.get_untracked())
-            >
-                <span>{choices.value}</span>
-                <Icon icon=IconName::ChevronDown size=10/>
-            </button>
-            {move || open.get().then(|| view! {
-                <div class="composer-mode-list" role="radiogroup">
-                    <ModeRows choices=picked/>
-                </div>
-            })}
-        </span>
-    }
-}
-
-/// The modes offered as a list of choices, each with what it says of itself.
-#[component]
-pub fn ModeRows(choices: ModeChoices) -> impl IntoView {
-    let ModeChoices {
-        modes,
-        value,
-        on_pick,
-    } = choices;
-    move || {
-        modes.get().into_iter().enumerate().map(|(at, (name, description))| {
-            let checked = {
-                let name = name.clone();
-                Signal::derive(move || value.with(|value| *value == name))
-            };
-            let press = {
-                let name = name.clone();
-                Callback::new(move |()| on_pick.run(name.clone()))
-            };
-            view! { <ListRow title=name detail=description mono=true ruled={at > 0} control=RowControl::Choice { checked, on_press: press }/> }
-        }).collect_view()
-    }
-}
-
-/// That the model a root ran on is no longer configured, by its name.
-#[component]
-pub fn ModelGone(#[prop(into)] name: Signal<String>) -> impl IntoView {
-    view! {
-        <span class="composer-gone-words">
-            <StateGlyph glyph=Glyph::Needs size=12/>
-            <span><span class="composer-gone-model">{name}</span>" is no longer configured"</span>
-        </span>
-    }
-}
-
-/// The button that chooses files to attach, through the browser's own chooser: in the bar
-/// under the text, or narrow, before it.
-#[component]
-fn AttachButton(attach: ComposerAttach, narrow: bool) -> impl IntoView {
-    let (variant, size, icon) = match narrow {
-        true => (Variant::Ghost, Size::Form, IconName::Plus),
-        false => (Variant::Chip, Size::Row, IconName::Attach),
-    };
+fn AttachButton(attach: ComposerAttach) -> impl IntoView {
     let chooser = NodeRef::<html::Input>::new();
     view! {
         <input
@@ -452,9 +297,9 @@ fn AttachButton(attach: ComposerAttach, narrow: bool) -> impl IntoView {
         />
         <Button
             label="Attach"
-            variant=variant
-            size=size
-            icon=icon
+            variant=Variant::Chip
+            size=Size::Toolbar
+            icon=IconName::Attach
             icon_only=true
             on_press=move |()| {
                 if let Some(chooser) = chooser.get_untracked() {

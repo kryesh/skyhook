@@ -204,7 +204,8 @@ mod tests {
     };
 
     /// An environment recorded beneath a test is for the candidate it tests, as that candidate
-    /// stands after a merge, unless it names another.
+    /// stands after a merge, unless it names another. A candidate's view lists only those
+    /// recorded for it.
     #[test]
     fn an_environment_beneath_a_test_is_for_its_candidate() {
         let (_session, store, actor) = fixture();
@@ -240,10 +241,21 @@ mod tests {
                 })
                 .unwrap()
         };
-        assert_eq!(prepared(environment(&preparer, None)), Some(kept.0));
+        let own = environment(&preparer, None);
+        assert_eq!(prepared(own), Some(kept.0));
         let other = validated(&store, &actor, "c").candidate;
         assert_eq!(prepared(environment(&preparer, Some(other))), Some(other.0));
         assert_eq!(prepared(environment(&actor, None)), None);
+        let NodeView::Candidate(view) = store.node(kept.into()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            view.environments
+                .iter()
+                .map(|environment| environment.id)
+                .collect::<Vec<_>>(),
+            [own]
+        );
     }
 
     /// An environment serves recorded interfaces at absolute addresses, each once, and evidence

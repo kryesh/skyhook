@@ -3,7 +3,10 @@ use crate::display::local::{Aside, Kept, Sessions};
 use crate::remote::Sessionless;
 use crate::session::SessionStore;
 use skyhook_base::files::{Beginning, DirectoryNames};
-use skyhook_display::{Directories, Draft, List, Place, Stats, StatsList, Workspaces};
+use skyhook_display::{
+    Directories, Draft, ForgetWorkspace, List, Place, SaveWorkspace, SetSidebar, Sidebar, Stats,
+    StatsList,
+};
 use skyhook_display::{Perform, Refusal};
 use skyhook_worker::op::Subdirectories;
 
@@ -46,9 +49,27 @@ impl Perform<Sessions> for StatsList {
     }
 }
 
-impl Perform<Sessions> for Workspaces {
+impl Perform<Sessions> for Sidebar {
     async fn perform(self, on: &Sessions) -> Result<Self::Reply, Refusal> {
-        on.host().workspaces(self.machine, self.after).await
+        on.host().sidebar().await
+    }
+}
+
+impl Perform<Sessions> for SetSidebar {
+    async fn perform(self, on: &Sessions) -> Result<Self::Reply, Refusal> {
+        on.host().set_sidebar(self.0).await
+    }
+}
+
+impl Perform<Sessions> for SaveWorkspace {
+    async fn perform(self, on: &Sessions) -> Result<Self::Reply, Refusal> {
+        on.host().save_workspace(self).await
+    }
+}
+
+impl Perform<Sessions> for ForgetWorkspace {
+    async fn perform(self, on: &Sessions) -> Result<Self::Reply, Refusal> {
+        on.host().forget_workspace(self).await
     }
 }
 

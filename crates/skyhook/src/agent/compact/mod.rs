@@ -24,7 +24,7 @@ pub(super) mod summary;
 /// What survives a fresh summary request, even if a job finished during the last one.
 #[derive(Default)]
 struct Compaction {
-    model_attempt: u64,
+    model_attempt: Option<AttemptRef>,
     fit: SummaryFit,
     ceiling: Option<NonZeroU64>,
     origins: BTreeSet<MessageSeq>,
@@ -95,28 +95,19 @@ impl SessionRuntime {
     ) -> Result<Compacted, TurnError> {
         let mut round = Compaction::default();
         for attempt in 1..=MAX_COMPACTION_ATTEMPTS {
-            let mut request_sequence = None;
-            let attempted = round.model_attempt;
-            let result = self
-                .compact_inner(turn, context, trigger, &mut round, &mut request_sequence)
-                .await;
-            // Only an attempt of this summary request belongs to its outcome, and the
-            // count moves only once an attempt's start commits.
-            let failure = match request_sequence {
-                None => CompactionFailure::BeforeRequest,
-                Some(request) if round.model_attempt > attempted => {
-                    CompactionFailure::Attempted(AttemptRef {
-                        request,
-                        attempt: round.model_attempt,
-                    })
-                }
-                Some(request) => CompactionFailure::Requested(request),
+            let previous = round.model_attempt;
+            let result = self.compact_inner(turn, context, trigger, &mut round).await;
+            // A request commits with its first attempt. A failure before that
+            // commit must not name a previous round's attempt.
+            let failure = match round.model_attempt {
+                Some(id) if Some(id) != previous => CompactionFailure::Attempted(id),
+                _ => CompactionFailure::BeforeRequest,
             };
             match result {
                 Ok(outcome) => return Ok(outcome),
                 // Refused before it requested anything, the turn ends interrupted
                 // with no compaction to fail.
-                Err(HarnessError::Interrupted) if request_sequence.is_none() => {
+                Err(HarnessError::Interrupted) if failure == CompactionFailure::BeforeRequest => {
                     return Err(HarnessError::Interrupted.into());
                 }
                 Err(error) => {
@@ -334,9 +325,9 @@ mod tests {
         }
     }
 
-    /// An interrupt that lands before the summary's attempt starts fails the round
-    /// as requested; one after it fails the round on that attempt, the last thing
-    /// sent. The failure names only an attempt that committed.
+    /// An interrupt that lands as the summary's request commits, or once it is sent,
+    /// fails the round on its attempt, the last thing sent: the request commits with
+    /// its first attempt. The failure names only an attempt that committed.
     #[tokio::test]
     async fn an_interrupt_either_side_of_a_summary_attempt_start_fails_on_what_committed() {
         use skyhook_display::provider::protocol::HistoryLifetime;
@@ -375,6 +366,7 @@ mod tests {
             };
             let attempts = events!(&records, SessionEvent::ModelAttemptStarted(attempt)
                 if Some(attempt.request) == failure.request() => *attempt);
+            assert!(failure.attempt().is_some(), "{started}");
             assert_eq!(failure.attempt(), attempts.last().copied(), "{started}");
             fixture.session.shutdown().await.unwrap();
         }
@@ -506,7 +498,7 @@ mod tests {
                 "{:?}",
                 ended.event
             );
-            let ledger = crate::session::tests::ledger(&fixture.session.runtime.store);
+            let ledger = crate::session::tests::fold(&records);
             let ended = ledger.facts.get(&ended.sequence);
             assert!(
                 matches!(ended, Some(skyhook_display::session::Fact::EndedOn)),

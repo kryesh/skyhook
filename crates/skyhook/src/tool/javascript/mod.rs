@@ -40,78 +40,61 @@ mod tests {
         buffers: 32 * 1024 * 1024,
     };
 
-    // Tests may eagerly inspect the console; production hydrates job captures on collection.
-    pub(super) async fn evaluate(
-        source: impl Into<String>,
-        executor: ToolExecutor,
-        context: ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let saved = executor.jobs().output(context.job()).await;
-        let captured = evaluate_captured(source.into(), executor, context, LIMITS).await;
-        let mut output = captured?;
-        let console = saved
-            .test_bytes("/result/console")
-            .map(|bytes| String::from_utf8(bytes).expect("console is UTF-8"))
-            .unwrap_or_default();
-        output.value["console"] = Value::String(console);
-        Ok(output)
-    }
-
     #[derive(Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub(super) struct Echo {
         pub(super) value: String,
     }
 
+    /// One running script job. Each evaluation runs in a fresh isolate.
     pub(super) struct TestScope {
-        // Keep the job alive while the test drives evaluation directly.
+        pub(super) executor: ToolExecutor,
+        pub(super) context: ToolContext,
         _worker: crate::job::tests::JobWorker,
         _root: tempfile::TempDir,
     }
 
-    pub(super) async fn test_runtime(
-        builder: ToolRegistryBuilder,
-    ) -> (TestScope, ToolExecutor, ToolContext) {
-        let runtime = TestRuntime::new().await;
-        let spec = crate::tests::job_spec("script");
-        let lease = runtime
-            .jobs
-            .create(&runtime.agent, spec)
-            .await
-            .unwrap()
-            .test_run()
-            .await;
-        let executor = runtime.executor(builder);
-        let (context, worker) = runtime.tool_context(lease);
-        (
-            TestScope {
+    impl TestScope {
+        pub(super) async fn new(builder: ToolRegistryBuilder) -> Self {
+            let runtime = TestRuntime::new().await;
+            let spec = crate::tests::job_spec("script");
+            let lease = runtime.jobs.test_running(&runtime.agent, spec).await;
+            let (context, worker) = runtime.tool_context(lease);
+            Self {
+                executor: runtime.executor(builder),
+                context,
                 _worker: worker,
                 _root: runtime.root,
-            },
-            executor,
-            context,
-        )
-    }
+            }
+        }
 
-    /// A runtime whose `echo` tool returns its `value`.
-    pub(super) async fn echo_runtime() -> (TestScope, ToolExecutor, ToolContext) {
-        let mut builder = ToolRegistryBuilder::default();
-        let echo = |_, input: Echo| async move { Ok(input.value) };
-        builder
-            .register::<Echo>(
-                "echo",
-                "echo",
-                ToolOptions::default().result::<String>(),
-                crate::tests::serving(echo),
+        pub(super) async fn plain() -> Self {
+            Self::new(ToolRegistryBuilder::default()).await
+        }
+
+        pub(super) async fn echo() -> Self {
+            let mut builder = ToolRegistryBuilder::default();
+            let echo = |_, input: Echo| async move { Ok(input.value) };
+            builder
+                .register::<Echo>(
+                    "echo",
+                    "echo",
+                    ToolOptions::default().result::<String>(),
+                    crate::tests::serving(echo),
+                )
+                .unwrap();
+            Self::new(builder).await
+        }
+
+        pub(super) async fn evaluate(&self, source: &str) -> Result<ToolOutput, ToolError> {
+            evaluate_captured(
+                source.into(),
+                self.executor.clone(),
+                self.context.clone(),
+                LIMITS,
             )
-            .unwrap();
-        test_runtime(builder).await
-    }
-
-    /// Evaluates `source` against an executor with no registered tools.
-    pub(super) async fn plain(source: &str) -> Result<ToolOutput, ToolError> {
-        let (_scope, executor, context) = test_runtime(ToolRegistryBuilder::default()).await;
-        evaluate(source, executor, context).await
+            .await
+        }
     }
 
     // Standalone wrapper regressions: no executor, jobs, or external processes are needed.

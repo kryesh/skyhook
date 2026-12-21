@@ -20,10 +20,9 @@ pub enum TabNote {
     Warn,
 }
 
-/// A tab of the pane: its key and label, and what it says beside them.
+/// A group the schema names, and what its tab says beside the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneTab {
-    pub key: String,
     pub label: String,
     pub note: Option<TabNote>,
 }
@@ -42,8 +41,12 @@ pub fn SettingsPaneHeader(
     /// The action that takes the entry away: Delete, unless it names its own.
     #[prop(default = "Delete".to_owned(), into)]
     action: String,
+    /// The action's target when the title can show an unsaved name.
+    #[prop(optional, into)]
+    confirm_name: MaybeProp<String>,
     #[prop(optional, into)] confirm_text: MaybeProp<String>,
     #[prop(into)] dirty: Signal<bool>,
+    #[prop(optional, into)] save_disabled: Signal<bool>,
     #[prop(default = true)] deletable: bool,
     #[prop(optional, into)] tabs: Signal<Vec<PaneTab>>,
     #[prop(optional, into)] tab: Signal<String>,
@@ -78,7 +81,7 @@ pub fn SettingsPaneHeader(
         deleting.set(shown);
     };
     let named = move || {
-        let title = title.get();
+        let title = confirm_name.get().unwrap_or_else(|| title.get());
         if title.is_empty() {
             "this entry".to_owned()
         } else {
@@ -106,14 +109,14 @@ pub fn SettingsPaneHeader(
                 Tab {
                     count,
                     note,
-                    ..Tab::new(tab.key, tab.label)
+                    ..Tab::new(tab.label.clone(), tab.label)
                 }
             })
             .collect::<Vec<_>>()
     });
     let confirm_id = {
         let action = action.clone();
-        move || format!("{}-{}", action.to_lowercase(), super::slug(&title.get()))
+        move || format!("{}-{}", action.to_lowercase(), super::slug(&named()))
     };
     let confirm_title = {
         let action = action.clone();
@@ -133,7 +136,7 @@ pub fn SettingsPaneHeader(
                 {move || dirty.get().then(|| view! {
                     <span class="settings-pane-header-save">
                         <Button label="Revert" variant=Variant::Neutral size=Size::Toolbar on_press=super::forward(on_revert)/>
-                        <Button label="Save" variant=Variant::Primary size=Size::Toolbar on_press=super::forward(on_save)/>
+                        <Button label="Save" variant=Variant::Primary size=Size::Toolbar disabled=save_disabled on_press=super::forward(on_save)/>
                     </span>
                 })}
                 {deletable.then(|| view! {

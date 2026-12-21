@@ -18,7 +18,7 @@ pub fn FailureCard(
     #[prop(into)]
     lapsed: Signal<Option<Lapsed>>,
 ) -> impl IntoView {
-    let lines = failure.lines();
+    let lines = &failure.lines;
     let width = lines
         .iter()
         .map(|(range, _)| range.chars().count())
@@ -56,7 +56,7 @@ pub fn FailureCard(
         .collect();
     view! {
         <CardFrame labelled=id.clone()>
-            <CardHeader glyph=Glyph::Failed id=id.clone() title=skyhook_display::words::TURN_FAILED text=failure.summary().unwrap_or_default() meta=at/>
+            <CardHeader glyph=Glyph::Failed id=id.clone() title=failure.title text=failure.summary meta=at/>
             <div class="failure-card-body">
                 <div class="failure-card-wide"><CodeBlock code=wide plain=true/></div>
                 <div class="failure-card-narrow"><CodeBlock code=stacked plain=true wrap=true/></div>

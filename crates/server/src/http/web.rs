@@ -61,8 +61,15 @@ const GUARDED: [(HeaderName, &str); 4] = [
     ),
 ];
 
-/// The client's files as a build of it staged them, which make its build.
+/// The web client embedded by the binary, or read from its staging directory in debug builds.
 pub struct WebClient {
+    files: Files,
+    #[cfg(debug_assertions)]
+    load: Box<dyn Fn() -> Files + Send + Sync>,
+}
+
+/// One build. A file served under its digest must always have the bytes we hashed.
+struct Files {
     build: Build,
     page: Option<Bytes>,
     assets: HashMap<String, Asset>,
@@ -77,8 +84,23 @@ struct Asset {
 impl WebClient {
     /// The client made of the files `names` lists, each of which `load` reads: the page
     /// from `index.html`, and every other file as an asset, served compressed where a
-    /// copy of it under `.br` is among them.
-    pub fn from_embedded_assets<N: AsRef<str>>(
+    /// copy of it under `.br` is among them. A debug server lists and reads the files
+    /// again on each page load.
+    pub fn from_embedded_assets<N: AsRef<str>, I: IntoIterator<Item = N>>(
+        names: impl Fn() -> I + Send + Sync + 'static,
+        load: impl Fn(&str) -> Option<Cow<'static, [u8]>> + Send + Sync + 'static,
+    ) -> Self {
+        let load = move || Files::read(names(), &load);
+        Self {
+            files: load(),
+            #[cfg(debug_assertions)]
+            load: Box::new(load),
+        }
+    }
+}
+
+impl Files {
+    fn read<N: AsRef<str>>(
         names: impl IntoIterator<Item = N>,
         load: impl Fn(&str) -> Option<Cow<'static, [u8]>>,
     ) -> Self {
@@ -131,38 +153,87 @@ impl WebClient {
             assets,
         }
     }
+
+    fn under(mut self, base: &str) -> Self {
+        self.page = self.page.map(|page| {
+            let page = String::from_utf8_lossy(&page);
+            Bytes::from(
+                page.replace(BASE, base)
+                    .replace(BUILD, &self.build.to_string()),
+            )
+        });
+        self
+    }
 }
 
 /// A server whose client was not built: it has no page, and its build is that of no files.
 impl Default for WebClient {
     fn default() -> Self {
-        Self::from_embedded_assets([""; 0], |_| None)
+        Self::from_embedded_assets(|| [""; 0], |_| None)
     }
 }
 
 /// The client as a deployment serves it, its page given the base and the build.
 #[derive(Clone)]
-pub(crate) struct Site(Arc<WebClient>);
+pub(crate) struct Site {
+    #[cfg(not(debug_assertions))]
+    files: Arc<Files>,
+    #[cfg(debug_assertions)]
+    staged: Arc<Staged>,
+}
+
+#[cfg(debug_assertions)]
+struct Staged {
+    current: std::sync::Mutex<Arc<Files>>,
+    load: Box<dyn Fn() -> Files + Send + Sync>,
+    base: String,
+    reading: tokio::sync::Mutex<()>,
+}
 
 impl Site {
     /// `client` under `url`, its public URL, whose path is the page's base.
-    pub(crate) fn new(mut client: WebClient, url: &PublicUrl) -> Self {
-        let (base, build) = (url.base().replace('&', "&amp;"), client.build.to_string());
-        client.page = client.page.map(|page| {
-            let page = String::from_utf8_lossy(&page);
-            Bytes::from(page.replace(BASE, &base).replace(BUILD, &build))
-        });
-        Self(Arc::new(client))
+    pub(crate) fn new(client: WebClient, url: &PublicUrl) -> Self {
+        let base = url.base().replace('&', "&amp;");
+        let files = Arc::new(client.files.under(&base));
+        Self {
+            #[cfg(not(debug_assertions))]
+            files,
+            #[cfg(debug_assertions)]
+            staged: Arc::new(Staged {
+                current: std::sync::Mutex::new(files),
+                load: client.load,
+                base,
+                reading: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn current(&self) -> &Files {
+        &self.files
+    }
+
+    #[cfg(debug_assertions)]
+    fn current(&self) -> Arc<Files> {
+        self.staged.current.lock().unwrap().clone()
+    }
+
+    /// Only a page load picks up a new build. Serialize those reads so an older one
+    /// cannot publish last, leaving assets and the advertised build available meanwhile.
+    #[cfg(debug_assertions)]
+    async fn refresh(&self) {
+        let _reading = self.staged.reading.lock().await;
+        let staged = self.staged.clone();
+        let files = skyhook_base::blocking(move || (staged.load)().under(&staged.base)).await;
+        *self.staged.current.lock().unwrap() = Arc::new(files);
     }
 
     pub(crate) fn build(&self) -> Build {
-        self.0.build
+        self.current().build
     }
 
-    /// Whether there is a page to serve: a debug server started before the client was
-    /// staged has none.
     pub(crate) fn has_page(&self) -> bool {
-        self.0.page.is_some()
+        self.current().page.is_some()
     }
 }
 
@@ -180,10 +251,12 @@ async fn page(State(site): State<Site>, method: Method, uri: Uri) -> Result<Resp
     let reserved = RESERVED.iter().any(|reserved| {
         (path.strip_prefix(reserved)).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     });
-    let page = match (&method, reserved, &site.0.page) {
-        (&Method::GET | &Method::HEAD, false, Some(page)) => page.clone(),
-        _ => return Err(Error::NoRoute),
-    };
+    if reserved || !matches!(method, Method::GET | Method::HEAD) {
+        return Err(Error::NoRoute);
+    }
+    #[cfg(debug_assertions)]
+    site.refresh().await;
+    let page = site.current().page.clone().ok_or(Error::NoRoute)?;
     let headers = [
         (CONTENT_TYPE, kind(PAGE)),
         // Every load asks again, so a tab opened after an upgrade loads the new build.
@@ -199,7 +272,7 @@ async fn asset(
     Path((build, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
-    let served = &site.0;
+    let served = site.current();
     let asset = match build.parse::<Build>() {
         Ok(build) if build == served.build => served.assets.get(&path),
         _ => None,
@@ -262,9 +335,11 @@ mod tests {
             ("boot.js.br", b"brotli"),
             ("skyhook-web_bg.wasm", b"\0asm"),
         ];
-        let load = |name: &str| (files.iter()).find(|(file, _)| *file == name);
-        let load = |name: &str| load(name).map(|(_, bytes)| Cow::Borrowed(*bytes));
-        WebClient::from_embedded_assets(files.map(|(name, _)| name), load)
+        let load = move |name: &str| {
+            let (_, bytes) = files.iter().find(|(file, _)| *file == name)?;
+            Some(Cow::Borrowed(*bytes))
+        };
+        WebClient::from_embedded_assets(move || files.map(|(name, _)| name), load)
     }
 
     async fn get(
@@ -281,6 +356,46 @@ mod tests {
         let (parts, body) = response.await.unwrap().into_parts();
         let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         (parts.status, parts.headers, body)
+    }
+
+    /// A client first staged after startup, then rebuilt with only an asset changed.
+    /// The page publishes the build its assets and the display connection will use.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn a_page_load_picks_up_the_staged_build() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let names = move || {
+            std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        };
+        let root = directory.path().to_owned();
+        let client = WebClient::from_embedded_assets(names, move |name| {
+            std::fs::read(root.join(name)).ok().map(Cow::Owned)
+        });
+        let site = Site::new(client, &"https://skyhook.example/ui".parse().unwrap());
+        assert_eq!(get(&site, "/", None).await.0, StatusCode::NOT_FOUND);
+
+        let root = directory.path();
+        std::fs::write(root.join(PAGE), "%skyhook.base%assets/%skyhook.build%/a.js").unwrap();
+        std::fs::write(root.join("a.js"), "one").unwrap();
+        let (_, _, page) = get(&site, "/", None).await;
+        let first = site.build();
+        let asset = format!("/assets/{first}/a.js");
+        assert_eq!(page, format!("/ui{asset}"));
+
+        std::fs::write(root.join("a.js"), "two").unwrap();
+        assert_eq!(get(&site, &asset, None).await.2, "one");
+        let (_, _, page) = get(&site, "/sessions/123", None).await;
+        let next = site.build();
+        assert_ne!(next, first);
+        assert_eq!(page, format!("/ui/assets/{next}/a.js"));
+        assert_eq!(get(&site, &asset, None).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            get(&site, &format!("/assets/{next}/a.js"), None).await.2,
+            "two"
+        );
     }
 
     /// Any path not the server's own answers the page, under the public URL's path and with

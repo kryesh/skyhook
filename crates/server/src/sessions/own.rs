@@ -82,7 +82,9 @@ pub(super) mod tests {
         link::{Enrols, Whose},
         sessions::{
             machine::tests::closed,
-            tests::{Hosted, ended, plain, prompt, provider},
+            tests::{
+                Hosted, ended, last, plain, preferences_for, prompt, provider, selection, submit,
+            },
         },
         tests::{bounded, until},
     };
@@ -261,7 +263,7 @@ pub(super) mod tests {
         bounded(terminal.sessions.call(List::newest()))
             .await
             .unwrap();
-        let alice = caller(&hosted.app.accounts, "alice").await.account;
+        let alice = hosted.app.accounts.named("alice").await;
         let clients = hosted.app.links.clients(&alice).await.unwrap();
         let listed: Vec<_> = clients.iter().map(|client| client.name.as_str()).collect();
         assert_eq!(listed, ["laptop"]);
@@ -383,7 +385,7 @@ pub(super) mod tests {
         let web = hosted.connect("alice").await;
         let listed = bounded(web.call(List::newest())).await.unwrap().rows;
         assert_eq!(Vec::from_iter(listed.iter().map(|row| row.id)), [session]);
-        let client = caller(&hosted.app.accounts, "alice").await.account;
+        let client = hosted.app.accounts.named("alice").await;
         let client = hosted.app.links.clients(&client).await.unwrap()[0].id;
         let site = Site::Client {
             client,
@@ -796,6 +798,73 @@ pub(super) mod tests {
         assert_eq!(listed(&web).await, BTreeSet::from([own, theirs]));
     }
 
+    #[tokio::test]
+    async fn a_terminal_remembers_only_its_products_selection_in_its_own_directory() {
+        let hosted = Hosted::start().await;
+        let identity = registered(&hosted, "alice").await;
+        let ((_root, root), (_other, other)) = (directory(), directory());
+        let plain = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
+        let tools = tether_of("tools", &hosted, &identity, &root, SPEAKS)
+            .await
+            .unwrap();
+        let elsewhere = tether(&hosted, &identity, &other, SPEAKS).await.unwrap();
+        let viewer = plain.open("skyhook").await;
+        hosted.model.says("ok");
+        let read = preferences_for("skyhook", Place::Own);
+        submit(&viewer, &plain.sessions, read.clone()).await;
+        let wrong = last(&tools.sessions, read).await;
+        assert!(matches!(wrong, Err(Refused::NotOffered { .. })));
+        for (terminal, product) in [(&tools, "tools"), (&elsewhere, "skyhook")] {
+            let request = preferences_for(product, Place::Own);
+            assert_eq!(last(&terminal.sessions, request).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_session_uses_the_configured_mode_and_leaves_the_terminals_choice_alone() {
+        use skyhook_display::{Attendance::Batch, Draft, DraftPlace};
+
+        let hosted = Hosted::start().await;
+        let identity = registered(&hosted, "alice").await;
+        let (_root, root) = directory();
+        let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
+        let sessions = &terminal.sessions;
+        let viewer = terminal.open("skyhook").await;
+        hosted.model.says("ok");
+        let read = preferences_for("skyhook", Place::Own);
+        let prior = submit(&viewer, sessions, read.clone()).await;
+
+        std::fs::create_dir(root.join(".skyhook")).unwrap();
+        let written = "default_mode: look\nmodes:\n  look: {capabilities: [read]}\n";
+        std::fs::write(root.join(".skyhook/config.yaml"), written).unwrap();
+        let draft = Draft {
+            product: "skyhook".parse().unwrap(),
+            place: DraftPlace::Own,
+            attendance: Batch,
+            blocked: ModeCapabilities::empty(),
+        };
+        let catalog = bounded(sessions.catalog(draft)).await.unwrap();
+        assert_eq!(catalog.default_mode.as_str(), "look");
+        let mut opening = crate::sessions::tests::opening(&catalog, Place::Own);
+        if let Opening::New {
+            attendance,
+            message,
+            ..
+        } = &mut opening
+        {
+            *attendance = Batch;
+            *message = Some(skyhook_display::FirstMessage {
+                text: "batch".into(),
+                attachments: vec![],
+            });
+        }
+        hosted.model.says("ok");
+        let batch = bounded(sessions.open(opening)).await.unwrap();
+        assert_eq!(selection(&batch).await.mode.as_str(), "look");
+        crate::sessions::listed::tests::settled(&hosted).await;
+        assert_eq!(last(sessions, read).await.unwrap(), Some(prior));
+    }
+
     /// A terminal joins an open session only as it would resume it closed: not another
     /// product's, a chat among them, nor one rooted in another directory, though each is open.
     /// The same client's terminal in the same directory joins its session, and a
@@ -1037,7 +1106,7 @@ pub(super) mod tests {
         let system = hosted.data.join("skills");
         crate::skills::tests::placed(&system, "kit", "---\ndescription: The kit\n---\nUse it.");
         crate::skills::tests::placed(&system, "both", "---\ndescription: System's\n---\n.");
-        let alice = caller(&hosted.app.accounts, "alice").await.account.id;
+        let alice = hosted.app.accounts.named("alice").await.id;
         let own = hosted.app.layers.skills(Layer::User, alice);
         crate::skills::tests::placed(&own, "both", "---\ndescription: Alice's\n---\n.");
         crate::skills::tests::placed(&own, "broken", "---\ndescription: [unterminated\n---\n");

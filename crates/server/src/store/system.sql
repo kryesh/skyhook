@@ -146,7 +146,6 @@ CREATE TABLE outdated (
 -- A session the server keeps for the account that opened it: the product that created
 -- it, by its host name, and where its root works. Its journal and files are in
 -- `users/<account>/sessions/<id>/`, which go with the account or the session.
--- `recorded` orders sessions created in the same millisecond for workspace pages.
 --
 -- With it, its list row as the session last told it: what its journal says once it is
 -- closed. `first_prompt` is the first text its root was sent, as the session tells it,

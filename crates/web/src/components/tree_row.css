@@ -33,3 +33,13 @@ a.tree-row-open { text-decoration: none; }
 .tree-row:focus-within .tree-row-actions { display: flex; }
 .tree-row-glyph { flex: none; display: flex; align-items: center; padding-right: 8px; }
 .tree-row-refused { padding: 0 8px 4px calc(var(--sk-pad-toolbar) * var(--tree-row-depth) + var(--sk-h-row) + 2px); }
+.tree-row-unsaved { font-size: 10px; color: var(--sk-accent); }
+@container file-explorer (max-width: 240px) {
+  .tree-row:has(.tree-row-actions) { flex-wrap: wrap; }
+  .tree-row-actions { order: 1; justify-content: flex-end; width: 100%; }
+}
+
+@media (hover: none) {
+  .tree-row:has(.tree-row-actions) { flex-wrap: wrap; }
+  .tree-row-actions { display: flex; order: 1; flex-wrap: wrap; justify-content: flex-end; width: 100%; }
+}

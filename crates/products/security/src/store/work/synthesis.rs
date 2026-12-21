@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::Serialize;
-use skyhook::db::{Db, enum_column, params};
+use skyhook::db::{Db, enum_column};
 use skyhook_base::enums::NamedEnum;
 use skyhook_base::job::JobId;
 
@@ -63,24 +63,22 @@ pub(crate) struct Synthesis {
     pub(crate) exhausted: Vec<Exhausted>,
     pub(crate) asked: Vec<Asked>,
     pub(crate) unproven: Vec<Unproven>,
-    /// Components no path steps through.
+    /// Components in scope no path steps through.
     pub(crate) unreached: Vec<ComponentId>,
     pub(crate) uncovered: Vec<Uncovered>,
     pub(crate) outside: Outside,
 }
 
-/// Every subject each phase owes with no task of it live, offered or exhausted.
-type OwedWork = BTreeMap<Phase, Vec<queues::Owed>>;
-
-fn owed_work(db: &Db, spent: &queues::Spent) -> Result<OwedWork> {
-    (Phase::ALL.into_iter())
-        .map(|phase| Ok((phase, queues::owed(db, phase, spent)?)))
-        .collect()
-}
-
-/// How many of a phase's `owed` subjects may still start: those not exhausted.
-fn offered(owed: &[queues::Owed]) -> u64 {
-    owed.iter().filter(|owed| !owed.exhausted).count() as u64
+/// Keep every phase in the result, even when it cannot owe any subjects.
+fn by_phase<T: Default>(db: &Db, read: impl Fn(Phase) -> Result<T>) -> Result<BTreeMap<Phase, T>> {
+    let mut work: BTreeMap<_, _> = Phase::ALL
+        .into_iter()
+        .map(|phase| (phase, T::default()))
+        .collect();
+    for phase in queues::possible(db)? {
+        work.insert(phase, read(phase)?);
+    }
+    Ok(work)
 }
 
 fn running(db: &Db) -> Result<BTreeMap<Phase, u64>> {
@@ -94,23 +92,80 @@ fn running(db: &Db) -> Result<BTreeMap<Phase, u64>> {
     )
 }
 
-/// The deployment premises for the user to answer, oldest first, while a live candidate rests on
-/// one: carrying a proposal, or undecided and not left open while the candidate's review waits on
-/// it or its unproven verdict stands on it.
+/// What a synthesis reports of single nodes beside the work owed, kept as the research
+/// records leave it and derived again for the nodes a write can move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, NamedEnum)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::store) enum Fact {
+    /// A live unretracted path enters outside the scope, or a live candidate starts there.
+    Outside,
+    /// A live unswept path reads a recorded caller-supplied state on an interface no
+    /// environment serves.
+    Waiting,
+    /// A deployment premise is for the user to answer, while a live candidate rests on it:
+    /// carrying a proposal, or undecided and not left open while the candidate's review waits
+    /// on it or its unproven verdict stands on it.
+    Asked,
+}
+
+impl Fact {
+    /// The nodes bound as `?1` the fact holds of.
+    const fn holds(self) -> &'static str {
+        match self {
+            Self::Outside => concat!(
+                queues::raw!(
+                    "path",
+                    concat!(
+                        "(SELECT status!='retracted' FROM path WHERE node=n.id) AND ",
+                        scope::unscoped!("n.id")
+                    )
+                ),
+                " UNION ALL ",
+                queues::raw!("candidate", scope::candidate_outside!("n.id"))
+            ),
+            Self::Waiting => queues::raw!(
+                "path",
+                concat!(
+                    "(SELECT status='unswept' FROM path WHERE node=n.id) AND ",
+                    queues::uncovered!("n.id")
+                )
+            ),
+            Self::Asked => queues::raw!(
+                "premise",
+                concat!(
+                    "EXISTS (SELECT 1 FROM premise_standing p WHERE p.node=n.id AND \
+                     p.scope='deployment' AND EXISTS (SELECT 1 FROM (",
+                    crate::store::ledger::facts::premise_candidates!("p.node"),
+                    ") ap JOIN node an ON an.id=ap.candidate WHERE an.merged_into IS NULL AND \
+                     (p.proposed IS NOT NULL OR (p.status='undecided' AND NOT p.left_open AND (",
+                    queues::owing!("review", "ap.candidate"),
+                    " OR EXISTS (SELECT 1 FROM candidate_held ak WHERE ak.candidate=ap.candidate \
+                     AND ",
+                    queues::unproven!("ak"),
+                    "))))))"
+                )
+            ),
+        }
+    }
+}
+
+/// Derive again whether `fact` holds of each of `nodes`, and keep it.
+pub(in crate::store) fn keep(db: &Db, fact: Fact, nodes: &[NodeId]) -> Result<()> {
+    const KEPT: [&str; 2] = [
+        "DELETE FROM node_fact WHERE fact=?1 AND node IN (SELECT value FROM json_each(?2)) AND \
+         node NOT IN (SELECT value FROM json_each(?3))",
+        "INSERT INTO node_fact(fact,node,kind) SELECT ?1,n.id,n.kind FROM json_each(?2) j CROSS \
+         JOIN node n ON n.id=j.value WHERE true ON CONFLICT DO NOTHING",
+    ];
+    crate::store::ledger::fold::keep_set(db, fact.holds(), KEPT, fact.as_str(), nodes)
+}
+
+/// The deployment premises for the user to answer, oldest first.
 fn asked(db: &Db) -> Result<Vec<Asked>> {
     rows(
         db,
-        concat!(
-            "SELECT p.node,n.title FROM premise_standing p JOIN node n ON n.id=p.node WHERE \
-             p.scope='deployment' AND n.merged_into IS NULL AND EXISTS (SELECT 1 FROM (",
-            crate::store::ledger::facts::premise_candidates!("p.node"),
-            ") ap JOIN node an ON an.id=ap.candidate WHERE an.merged_into IS NULL AND \
-             (p.proposed IS NOT NULL OR (p.status='undecided' AND NOT p.left_open AND (",
-            queues::review_owed!("ap.candidate"),
-            " OR EXISTS (SELECT 1 FROM candidate_core ak WHERE ak.candidate=ap.candidate AND ",
-            queues::unproven!("ak"),
-            "))))) ORDER BY p.node"
-        ),
+        "SELECT f.node,n.title FROM node_fact f CROSS JOIN node n ON n.id=f.node WHERE \
+         f.fact='asked' ORDER BY f.node",
         Vec::new(),
         |row| {
             Ok(Asked {
@@ -121,13 +176,17 @@ fn asked(db: &Db) -> Result<Vec<Asked>> {
     )
 }
 
-/// The live recorded components no live path steps through but a retracted one, as `c.node`.
+/// The live recorded components in scope no live path steps through but a retracted one, as
+/// `c.node`.
 macro_rules! unreached {
     () => {
-        "SELECT c.node FROM component c JOIN node n ON n.id=c.node WHERE n.merged_into IS NULL AND \
-         c.status='recorded' AND NOT EXISTS (SELECT 1 FROM path_step s JOIN node sn ON \
-         sn.id=s.path JOIN path sp ON sp.node=s.path WHERE s.component=c.node AND \
-         sn.merged_into IS NULL AND sp.status!='retracted')"
+        concat!(
+            "SELECT c.node",
+            $crate::store::work::scope::scoped_components!(),
+            " AND NOT EXISTS (SELECT 1 FROM path_step s JOIN node sn ON sn.id=s.path JOIN path \
+             sp ON sp.node=s.path WHERE s.component=c.node AND sn.merged_into IS NULL AND \
+             sp.status!='retracted')"
+        )
     };
 }
 pub(in crate::store) use unreached;
@@ -137,16 +196,14 @@ pub(in crate::store) use unreached;
 macro_rules! uncovered_interfaces {
     () => {
         concat!(
-            "SELECT xi.interface,count(DISTINCT p.node) FROM path p JOIN node pn ON pn.id=p.node \
-             JOIN path_state xs ON xs.path=p.node AND xs.access='read' JOIN state xo ON \
-             xo.node=xs.state AND xo.scope IN ('input','handed') JOIN interface_location xi ON \
-             xi.location=xs.location WHERE pn.merged_into IS NULL AND p.status='unswept' AND \
-             xo.status='recorded' AND ",
-            queues::probed!("p.node"),
+            "SELECT xi.interface,count(DISTINCT w.node) FROM node_fact w CROSS JOIN ",
+            crate::store::ledger::facts::driven_reads!("xs", "w.node"),
+            " JOIN interface_location xi ON xi.location=xs.location WHERE w.fact='waiting' AND ",
+            queues::probed!("w.node"),
             " AND NOT ",
             queues::served!("xi.interface"),
             " AND NOT ",
-            scope::unscoped!("p.node"),
+            scope::unscoped!("w.node"),
             " GROUP BY xi.interface"
         )
     };
@@ -154,10 +211,7 @@ macro_rules! uncovered_interfaces {
 
 pub(in crate::store) fn summary(db: &Db) -> Result<Summary> {
     Ok(Summary {
-        owed: Phase::ALL
-            .into_iter()
-            .map(|phase| Ok((phase, queues::summary(db, phase)?)))
-            .collect::<Result<_>>()?,
+        owed: by_phase(db, |phase| queues::summary(db, phase))?,
         running: Summary::running_subjects(db)?,
         asked: asked(db)?,
         uncovered: count(
@@ -171,48 +225,29 @@ pub(in crate::store) fn summary(db: &Db) -> Result<Summary> {
 /// A synthesis as one snapshot finds it, without the replies of its exhausted subjects, with
 /// the job of each one's last task: [`Store::synthesis`] reads the replies outside the snapshot.
 fn synthesis(db: &Db, spent: &queues::Spent) -> Result<(Synthesis, Vec<Option<JobId>>)> {
-    let work = owed_work(db, spent)?;
-    let owed = (work.iter())
-        .map(|(phase, owed)| (*phase, offered(owed)))
+    let work = by_phase(db, |phase| queues::owed(db, phase, spent))?;
+    let owed = work
+        .iter()
+        .map(|(&phase, work)| (phase, work.offered))
         .collect();
-    let (mut exhausted, mut jobs) = (Vec::new(), Vec::new());
-    let entries = work
-        .into_iter()
-        .flat_map(|(phase, owed)| owed.into_iter().map(move |entry| (phase, entry)));
-    for (phase, entry) in entries.filter(|(_, entry)| entry.exhausted) {
-        let tried = rows(
-            db,
-            "SELECT t.id,t.job FROM task_node tn JOIN task t ON t.id=tn.task WHERE tn.phase=?1 AND \
-             tn.node=?2 AND tn.basis=?3 ORDER BY tn.task",
-            params![phase, entry.node, entry.basis],
-            |row| Ok((TaskId(row.get(0)?), tasks::journal_job(row.get(1)?)?)),
-        )?;
-        jobs.push(tried.last().map(|(_, job)| *job));
-        exhausted.push(Exhausted {
-            phase,
-            node: entry.node,
-            title: entry.title,
-            tasks: tried.into_iter().map(|(task, _)| task).collect(),
-            reply: None,
-        });
-    }
-    let unproven = rows(
+    let (exhausted, jobs) = work.into_values().flat_map(|work| work.exhausted).unzip();
+    let mut unproven = rows(
         db,
-        "SELECT c.candidate,n.title FROM candidate_result c JOIN node n ON n.id=c.candidate \
-         WHERE c.verdict='unproven' AND (SELECT state FROM candidate_state WHERE \
-         candidate=c.candidate)='unproven' ORDER BY c.candidate",
+        "SELECT h.candidate,n.title FROM candidate_held h CROSS JOIN node n ON n.id=h.candidate \
+         WHERE h.state='unproven' ORDER BY h.candidate",
         Vec::new(),
-        |row| Ok((CandidateId(row.get(0)?), row.get::<String>(1)?)),
-    )?
-    .into_iter()
-    .map(|(candidate, title)| {
-        Ok(Unproven {
-            premises: reads::undecided_premises(db, candidate.into())?,
-            candidate,
-            title,
-        })
-    })
-    .collect::<Result<_>>()?;
+        |row| {
+            Ok(Unproven {
+                candidate: CandidateId(row.get(0)?),
+                title: row.get(1)?,
+                premises: Vec::new(),
+            })
+        },
+    )?;
+    let mut premises = reads::undecided_premises(db, unproven.iter().map(|entry| entry.candidate))?;
+    for entry in &mut unproven {
+        entry.premises = premises.remove(&entry.candidate).unwrap_or_default();
+    }
     let synthesis = Synthesis {
         owed,
         unproven,
@@ -271,8 +306,8 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::tests::{
-        HIGH, assess, begun, component, end_job, fixture, operation, path_from, premise, scenario,
-        sweep, text, verdict,
+        HIGH, begun, component, end_job, fixture, operation, path_from, premise, review_at,
+        scenario, sweep, text,
     };
     use crate::store::work::queues::tests::queued;
 
@@ -339,24 +374,41 @@ mod tests {
         };
         store.set_status(&actor, left, &text("left open")).unwrap();
         assert_eq!(asked(), [unanswered], "left open");
-        assess(&store, parser.candidate, HIGH);
-        verdict(&store, parser.candidate, Verdict::Unproven);
+        review_at(&store, parser.candidate, HIGH, Verdict::Unproven);
         assert_eq!(asked(), [unanswered], "an unproven verdict stands on it");
     }
 
-    /// A candidate left unproven is listed with the undecided premises of its chain alone.
+    /// Unproven candidates keep only their own undecided premises, each once even when
+    /// both a path and a flaw rely on it.
     #[test]
-    fn an_unproven_candidate_is_listed_with_its_undecided_premises() {
+    fn unproven_candidates_are_listed_with_their_undecided_premises() {
         let (_session, store, actor) = fixture();
-        let scenario = scenario(&store, &actor, "decoder");
-        sweep(&store, scenario.path);
-        assess(&store, scenario.candidate, HIGH);
-        let [open, decided] = [PremiseScope::Code, PremiseScope::Deployment]
-            .map(|scope| premise(&store, &actor, scope));
-        let rests = [open, decided].map(|premise| Edge::FlawPremise {
-            flaw: scenario.flaw,
-            premise,
-        });
+        let [first, second] = ["decoder", "parser"].map(|name| scenario(&store, &actor, name));
+        let open = premise(&store, &actor, PremiseScope::Code);
+        let decided = premise(&store, &actor, PremiseScope::Deployment);
+        let other = premise(&store, &actor, PremiseScope::Code);
+        let rests = [
+            Edge::FlawPremise {
+                flaw: first.flaw,
+                premise: open,
+            },
+            Edge::FlawPremise {
+                flaw: first.flaw,
+                premise: decided,
+            },
+            Edge::FlawPremise {
+                flaw: second.flaw,
+                premise: other,
+            },
+            Edge::PathPremise {
+                path: second.path,
+                premise: other,
+            },
+            Edge::PathPremise {
+                path: second.path,
+                premise: open,
+            },
+        ];
         store.relink(&actor, &rests, &[]).unwrap();
         let holds = StatusChange::Premise {
             id: decided,
@@ -365,7 +417,10 @@ mod tests {
         store
             .set_status(&actor, holds, &text("the user runs it"))
             .unwrap();
-        verdict(&store, scenario.candidate, Verdict::Unproven);
+        for candidate in [first, second] {
+            sweep(&store, candidate.path);
+            review_at(&store, candidate.candidate, HIGH, Verdict::Unproven);
+        }
         let unproven = store.synthesis(&[]).unwrap().unproven;
         assert_eq!(
             (unproven.iter())
@@ -374,7 +429,10 @@ mod tests {
                     entry.premises.iter().map(|p| p.id).collect()
                 ))
                 .collect::<Vec<(CandidateId, Vec<PremiseId>)>>(),
-            [(scenario.candidate, vec![open])]
+            [
+                (first.candidate, vec![open]),
+                (second.candidate, vec![open, other])
+            ]
         );
     }
 

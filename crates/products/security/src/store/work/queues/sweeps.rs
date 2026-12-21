@@ -18,7 +18,6 @@ macro_rules! unswept {
         )
     };
 }
-pub(super) use unswept;
 
 /// None of path `$p`'s reads of recorded caller-supplied states sits in code: its sweep is a
 /// probe, which observes or disassembles what it cannot read.
@@ -57,12 +56,13 @@ macro_rules! uncovered {
             "EXISTS (SELECT 1 FROM ",
             $crate::store::ledger::facts::driven_reads!("xs", $p),
             " JOIN interface_location xi ON xi.location=xs.location WHERE NOT ",
-            served!("xi.interface"),
+            $crate::store::work::queues::served!("xi.interface"),
             ")"
         )
     };
 }
-pub(super) use uncovered;
+
+pub(in crate::store) use uncovered;
 
 /// Path `$p` owes a sweep: it is unswept and one of its input reads sits in code.
 macro_rules! sweep_owed {
@@ -70,7 +70,6 @@ macro_rules! sweep_owed {
         concat!("(", unswept!($p), " AND NOT ", probed!($p), ")")
     };
 }
-pub(super) use sweep_owed;
 
 /// Path `$p` owes a probe: it is unswept, none of its input reads sits in code, every
 /// interface they sit on is served, and the session's probes can read binaries where one sits
@@ -92,57 +91,93 @@ macro_rules! probe_owed {
         )
     };
 }
-pub(super) use probe_owed;
-
-/// Path `$p`'s sweep is owed and not exhausted.
-macro_rules! sweep_pending {
-    ($p:expr) => {
-        pending!("sweep", $p, sweep_owed!($p))
-    };
-}
-pub(super) use sweep_pending;
 
 /// Path `$p`'s sweep or probe is owed and not exhausted.
 macro_rules! structure_pending {
     ($p:expr) => {
         concat!(
             "(",
-            sweep_pending!($p),
+            pending!("sweep", $p),
             " OR ",
-            pending!("probe", $p, probe_owed!($p)),
+            pending!("probe", $p),
             ")"
         )
     };
 }
 pub(in crate::store) use structure_pending;
 
+/// How many unretracted paths access state `$s`: the more, the likelier a state keys a bundle.
+macro_rules! reach {
+    ($s:expr) => {
+        concat!(
+            "(SELECT count(DISTINCT kc.path) FROM path_state kc JOIN path kq ON kq.node=kc.path AND \
+             kq.status!='retracted' WHERE kc.state=",
+            $s,
+            ")"
+        )
+    };
+}
+
+/// A bundle's `br`: the [`reach`] of each recorded `$scopes` state the paths `$paths` selects
+/// access, counted once for every member ranking it; with no arguments, state `ks.state`'s.
+macro_rules! reached {
+    () => {
+        "(SELECT br.reach FROM br WHERE br.state=ks.state)"
+    };
+    ($paths:expr, $scopes:literal) => {
+        concat!(
+            "br(state,reach) AS MATERIALIZED (SELECT rs.state,",
+            reach!("rs.state"),
+            " FROM (SELECT DISTINCT ks.state FROM (",
+            $paths,
+            ") rp CROSS JOIN path_state ks ON ks.path=rp.path CROSS JOIN state kt ON \
+             kt.node=ks.state AND kt.scope IN (",
+            $scopes,
+            ") AND kt.status='recorded') rs)"
+        )
+    };
+}
+
 /// The state keying path `$p`'s sweep bundle: of the recorded handed states it reads or writes,
 /// the one the most unretracted paths access, the instance handle every call on that instance
 /// shares, so those calls bundle together whatever order their states were recorded in; else
 /// the recorded instance state the most such paths access; none when it accesses neither. Ties
-/// go to the lowest.
+/// go to the lowest. `$reach` ranks state `ks.state`.
 macro_rules! key_state {
-    ($p:expr) => {
+    ($p:expr, $reach:expr) => {
         concat!(
             "coalesce(",
-            key_state!(@ concat!("=", $p), "handed"),
+            key_state!(@ concat!("=", $p), "handed", $reach),
             ",",
-            key_state!(@ concat!("=", $p), "instance"),
+            key_state!(@ concat!("=", $p), "instance", $reach),
             ")"
         )
     };
-    // Of the recorded `$scope` states the paths `ks.path$paths` selects access, the one the most
-    // unretracted paths access, ties to the lowest.
-    (@ $paths:expr, $scope:literal) => {
+    // Of the recorded `$scope` states the paths `ks.path$paths` selects access, the one `$reach`
+    // ranks highest, ties to the lowest. Read from the paths' accesses: the scope's states are
+    // the run's, nearly all accessed by none of them.
+    (@ $paths:expr, $scope:literal, $reach:expr) => {
         concat!(
-            "(SELECT ks.state FROM path_state ks JOIN state kt ON kt.node=ks.state AND \
+            "(SELECT ks.state FROM path_state ks CROSS JOIN state kt ON kt.node=ks.state AND \
              kt.scope='",
             $scope,
             "' AND kt.status='recorded' WHERE ks.path",
             $paths,
-            " GROUP BY ks.state ORDER BY (SELECT count(DISTINCT kc.path) FROM path_state kc JOIN path \
-             kq ON kq.node=kc.path AND kq.status!='retracted' WHERE kc.state=ks.state) DESC,ks.state \
-             LIMIT 1)"
+            " GROUP BY ks.state ORDER BY ",
+            $reach,
+            " DESC,ks.state LIMIT 1)"
+        )
+    };
+}
+
+/// The unretracted paths writing the states `kw.state$states` selects.
+macro_rules! writers {
+    ($states:expr) => {
+        concat!(
+            "SELECT kw.path FROM path_state kw JOIN path kp ON kp.node=kw.path AND \
+             kp.status!='retracted' WHERE kw.state",
+            $states,
+            " AND kw.access='write'"
         )
     };
 }
@@ -150,19 +185,14 @@ macro_rules! key_state {
 /// The state keying state `$s`'s check bundle: a handed state itself; an instance state, the
 /// handed state its unretracted writer paths access that the most such paths access, as a path's
 /// sweep is keyed, so the value a call hands back is checked with what its producers leave in the
-/// instance the next call resumes from; else the state itself.
+/// instance the next call resumes from; else the state itself. `$reach` ranks state `ks.state`.
 macro_rules! check_key {
-    ($s:expr) => {
+    ($s:expr, $reach:expr) => {
         concat!(
             "coalesce((SELECT kh.node FROM state kh WHERE kh.node=",
             $s,
             " AND kh.scope='handed'),",
-            key_state!(@ concat!(
-                " IN (SELECT kw.path FROM path_state kw JOIN path kp ON kp.node=kw.path AND \
-                 kp.status!='retracted' WHERE kw.state=",
-                $s,
-                " AND kw.access='write')"
-            ), "handed"),
+            key_state!(@ concat!(" IN (", writers!(concat!("=", $s)), ")"), "handed", $reach),
             ",",
             $s,
             ")"
@@ -202,40 +232,34 @@ macro_rules! check_owed {
         )
     };
 }
-pub(super) use check_owed;
-
-/// State `$s`'s check is owed and not exhausted.
-macro_rules! check_pending {
-    ($s:expr) => {
-        pending!("check", $s, check_owed!($s))
-    };
-}
-pub(super) use check_pending;
 
 /// Ready once the components its path steps through owe no pending look. Bundled by state: a
 /// path goes with every ready one sharing the state its sweep's bundle is keyed on, and alone
 /// when it accesses none.
 pub(super) const SWEEP: Sql = phase_sql!(
+    inventoried;
     "sweep",
     "path",
     sweep_owed!("n.id"),
-    inventoried!("n.id"),
     "NULL",
     concat!(
-        "SELECT value FROM json_each(?1) UNION SELECT bs.path FROM path_state bs WHERE bs.state=",
-        key_state!("(SELECT value FROM json_each(?1))"),
-        " AND ",
-        key_state!("bs.path"),
-        "=bs.state"
+        "WITH bk(state) AS MATERIALIZED (SELECT ",
+        key_state!("?1", reach!("ks.state")),
+        "),bp(path) AS MATERIALIZED (SELECT DISTINCT bs.path FROM bk CROSS JOIN path_state bs ON \
+         bs.state=bk.state),",
+        reached!("SELECT path FROM bp", "'handed','instance'"),
+        " SELECT bp.path FROM bp WHERE ",
+        key_state!("bp.path", reached!()),
+        "=(SELECT state FROM bk)"
     )
 );
 
 /// Ready, as a sweep is, once the components its path steps through owe no pending look.
 pub(super) const PROBE: Sql = phase_sql!(
+    inventoried;
     "probe",
     "path",
     probe_owed!("n.id"),
-    inventoried!("n.id"),
     "NULL",
     "NULL"
 );
@@ -255,14 +279,14 @@ pub(super) const CHECK: Sql = phase_sql!(
     ),
     "NULL",
     concat!(
-        "SELECT value FROM json_each(?1) UNION SELECT ",
-        check_key!("(SELECT value FROM json_each(?1))"),
-        " UNION SELECT bw.state FROM path_state bh JOIN path_state bw ON bw.path=bh.path AND \
-         bw.access='write' WHERE bh.state=",
-        check_key!("(SELECT value FROM json_each(?1))"),
-        " AND ",
-        check_key!("bw.state"),
-        "=bh.state"
+        "WITH bk(state) AS MATERIALIZED (SELECT ",
+        check_key!("?1", reach!("ks.state")),
+        "),bw(state) AS MATERIALIZED (SELECT DISTINCT bw.state FROM bk CROSS JOIN path_state bh \
+         ON bh.state=bk.state CROSS JOIN path_state bw ON bw.path=bh.path AND bw.access='write'),",
+        reached!(writers!(" IN (SELECT state FROM bw)"), "'handed'"),
+        " SELECT state FROM bk UNION SELECT bw.state FROM bw WHERE ",
+        check_key!("bw.state", reached!()),
+        "=(SELECT state FROM bk)"
     )
 );
 
@@ -270,9 +294,9 @@ pub(super) const CHECK: Sql = phase_sql!(
 mod tests {
     use super::*;
     use crate::store::tests::{
-        HIGH, access, assess, begun, check, component, daemon, decide, end_job, fixture,
-        fixture_working, flaw, location, operation, path, path_from, premise, restep, scenario,
-        serve, state, sweep, text, upserted, validated, verdict, workable_blocking,
+        HIGH, access, assess, begun, check, component, daemon, decide, end_job, fixture, flaw,
+        location, operation, path, path_from, premise, restep, scenario, serve, state, sweep, text,
+        upserted, validated, verdict, workable, workable_blocking,
     };
     use crate::store::work::queues::inventory::tests::{entered, look};
     use crate::store::work::queues::tests::{exhaust, queued, status};
@@ -306,8 +330,9 @@ mod tests {
             Status::Validated,
             "its candidate's review stays settled"
         );
-        exhaust(&store, &sweep_work);
+        let tasks = exhaust(&store, &sweep_work);
         let exhausted = store.synthesis(&[]).unwrap().exhausted;
+        assert_eq!(exhausted[0].tasks, tasks);
         assert_eq!(
             exhausted
                 .iter()
@@ -635,7 +660,20 @@ mod tests {
         component(&store, &actor, "admin");
         let binary = path_from(&store, &actor, "service", &[gateway], daemon(0x4013a0));
         let api = |name| path_from(&store, &actor, name, &[gateway], operation("gateway-api"));
-        let (exhausted, probing, swept) = (api("upload"), api("download"), api("list"));
+        let upload = api("upload");
+
+        // Each kind of probe is owed only where the session's probes can read it.
+        let live = crate::capabilities::SecurityCapability::Live.capability();
+        for (blocked, probed, covered) in [(live, binary, false), (Capability::Exec, upload, true)]
+        {
+            let limited = workable_blocking(CapabilitySet::from_iter([blocked]));
+            store.open_run(None, &limited).unwrap();
+            assert_eq!(owed(Phase::Probe), [NodeId::from(probed)]);
+            assert_eq!(uncovered(&store).is_empty(), covered);
+        }
+        store.open_run(None, &workable()).unwrap();
+
+        let (probing, swept) = (api("download"), api("list"));
         let admin = NewState::Input(NewInput {
             title: text("admin"),
             body: text("an entry recorded in error"),
@@ -647,7 +685,7 @@ mod tests {
                 .upsert(&actor, &Upsert::Create(NewNode::State(admin)))
                 .unwrap(),
         );
-        let link = access(exhausted, admin, Access::Read, operation("admin-api"));
+        let link = access(upload, admin, Access::Read, operation("admin-api"));
         store.relink(&actor, &[link], &[]).unwrap();
         let retracted = StatusChange::State(StateMark::Retracted { id: admin });
         store
@@ -656,7 +694,7 @@ mod tests {
         serve(&store, &actor, &["gateway-api"]).unwrap();
         sweep(&store, swept);
         exhaust(&store, &Begin::Probe(Listed::of([binary])));
-        exhaust(&store, &Begin::Probe(Listed::of([exhausted])));
+        exhaust(&store, &Begin::Probe(Listed::of([upload])));
         let (prober, _, _) = begun(&store, &Begin::Probe(Listed::of([probing])));
         serve(&store, &prober, &["gateway-api"]).unwrap();
         assert!(
@@ -668,22 +706,8 @@ mod tests {
         serve(&store, &actor, &["gateway-api"]).unwrap();
         assert_eq!(
             queued(&store, Phase::Probe),
-            [NodeId::from(binary), exhausted.into()]
+            [NodeId::from(binary), upload.into()]
         );
-
-        // Each kind of probe is owed only where the session's probes can read it.
-        let live = crate::capabilities::SecurityCapability::Live.capability();
-        for (blocked, reads_binary) in [(live, true), (Capability::Exec, false)] {
-            let workable = workable_blocking(CapabilitySet::from_iter([blocked]));
-            let (_session, store, actor) = fixture_working(&workable);
-            let gateway = component(&store, &actor, "gateway");
-            let api = path_from(&store, &actor, "api", &[gateway], operation("gateway-api"));
-            let binary = path_from(&store, &actor, "daemon", &[gateway], daemon(0x4012a0));
-            serve(&store, &actor, &["gateway-api"]).unwrap();
-            let probed = NodeId::from(if reads_binary { binary } else { api });
-            assert_eq!(queued(&store, Phase::Probe), [probed]);
-            assert_eq!(uncovered(&store).is_empty(), !reads_binary);
-        }
     }
 
     /// A path's sweep waits while a component it steps through, at any place, owes a look:

@@ -153,7 +153,7 @@ impl RunState {
                     count(coverage.outside.paths),
                     part(coverage.outside.paths, paths),
                 ),
-                row(0, "components", count(components), None),
+                row(0, "components in scope", count(components), None),
                 row(
                     1,
                     "reached",

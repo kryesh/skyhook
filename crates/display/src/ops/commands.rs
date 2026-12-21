@@ -131,6 +131,17 @@ pub struct Activate {
 #[derive(Serialize, Deserialize)]
 pub struct Shutdown;
 
+/// Edit entries on the session's root as its viewer. Relative paths resolve in the
+/// workspace. Creates and renames never replace an existing entry. Renaming or
+/// deleting a link acts on the link itself; deleting a directory removes its tree.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WorkspaceEdit {
+    CreateFile { path: TargetPath },
+    CreateFolder { path: TargetPath },
+    Rename { path: TargetPath, to: TargetPath },
+    Delete { path: TargetPath },
+}
+
 /// Replace the file `path` on the session's root with `content`, and the pieces that
 /// follow it while `rest` says more follows, as the person viewing the session: a path
 /// that is not absolute resolves in the session's workspace. A save is refused, changing

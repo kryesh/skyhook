@@ -1,7 +1,7 @@
-/* Segmented: segments share one edge and sit 2px inside the step; a pill draws its own. */
+/* Segmented: segments sit inside a shared edge; a pill draws its own. */
 .segmented {
-  box-sizing: border-box; flex: none; max-width: 100%; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0;
-  border: 1px solid var(--sk-edge); border-radius: var(--sk-radius-control); overflow: hidden;
+  box-sizing: border-box; flex: none; max-width: 100%; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 1px; padding: 1px;
+  border: 1px solid var(--sk-hairline); border-radius: var(--sk-radius-card); overflow: hidden;
   font-family: var(--sk-font-body); line-height: 1;
 }
 .segmented-mono { font-family: var(--sk-font-mono); }
@@ -10,20 +10,20 @@
 .segmented-row { --seg-h: var(--sk-h-row); font-size: var(--sk-text-row); }
 .segmented-toolbar { --seg-h: var(--sk-h-toolbar); font-size: var(--sk-text-toolbar); }
 .segmented-form { --seg-h: var(--sk-h-form); font-size: var(--sk-text-form); }
-.segmented-touch { --seg-h: var(--sk-h-touch); font-size: var(--sk-text-touch); }
 .segmented-option {
   box-sizing: border-box; flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
-  min-width: 0; height: calc(var(--seg-h) - 2px); padding: 0 8px; background: transparent; border: 0; border-radius: 0;
-  font-family: inherit; font-size: inherit; font-weight: 400; white-space: nowrap; color: var(--sk-ink-muted); cursor: pointer;
+  min-width: 0; height: calc(var(--seg-h) - 4px); padding: 0 8px; background: transparent; border: 0; border-radius: var(--sk-radius-control);
+  font-family: inherit; font-size: inherit; font-weight: 480; white-space: nowrap; color: var(--sk-ink-2); cursor: pointer;
 }
 .segmented-icon-only { min-width: calc(var(--seg-h) + 2px); padding: 0; }
 .segmented-warn { color: var(--sk-warn); }
-.segmented-on { background: var(--sk-selected); color: var(--sk-ink-strong); font-weight: var(--sk-weight-selected); }
-.segmented-pills { gap: 5px; border: 0; }
+.segmented-on { background: var(--sk-current); color: var(--sk-accent); font-weight: var(--sk-weight-selected); }
+.segmented-icon-only.segmented-on { background: var(--sk-selected); color: var(--sk-ink); }
+.segmented-pills { padding: 0; gap: 5px; border: 0; }
 .segmented-pills .segmented-option {
   height: var(--seg-h); border: 1px solid var(--sk-edge); border-radius: var(--sk-radius-control); color: var(--sk-ink);
 }
 .segmented-pills .segmented-icon-only { min-width: calc(var(--seg-h) + 4px); }
 .segmented-pills .segmented-warn { color: var(--sk-warn); }
 .segmented-pills .segmented-warn:not(.segmented-on) { border-color: var(--sk-warn-edge); }
-.segmented-pills .segmented-on { color: var(--sk-ink-strong); }
+.segmented-pills .segmented-on { color: var(--sk-accent); border-color: var(--sk-accent); }

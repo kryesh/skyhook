@@ -20,8 +20,8 @@ use crate::tui::wrapping::{clipped, wrap_plain};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use skyhook_display::config::mode::ModeName;
 use skyhook_display::interaction::ApprovalMode;
+use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 /// One input row between the composer's padding rows.
@@ -405,16 +405,25 @@ fn footer_model(app: &App) -> Label<'_> {
             let served = catalog.model(&outline.model);
             model_label(&outline.model, served.map(|model| &model.served))
         }
-        _ => choice_label(&catalog, &app.choice),
+        _ => app.choice.as_ref().map_or_else(
+            || "No model available".to_owned(),
+            |choice| choice_label(&catalog, choice),
+        ),
     };
-    let root = (!child).then_some((&app.mode, app.approvals()));
+    let root = (!child).then(|| {
+        let mode = match catalog.held_mode(&app.mode) {
+            Some(mode) => Cow::Borrowed(mode.as_str()),
+            None => Cow::Owned(format!("{} · unavailable", app.mode)),
+        };
+        (mode, app.approvals())
+    });
     Label { root, model }
 }
 
 /// What the footer says of the viewed agent: the root's mode and approval mode, then
 /// its model.
 struct Label<'a> {
-    root: Option<(&'a ModeName, Option<ApprovalMode>)>,
+    root: Option<(Cow<'a, str>, Option<ApprovalMode>)>,
     model: String,
 }
 
@@ -422,7 +431,7 @@ impl Label<'_> {
     /// The label as `width` holds it, without the approval word where the whole would
     /// not fit.
     fn within(&self, width: usize) -> String {
-        let Some((mode, approvals)) = self.root else {
+        let Some((mode, approvals)) = &self.root else {
             return self.model.clone();
         };
         let model = &self.model;
@@ -594,6 +603,7 @@ mod tests {
     #[tokio::test]
     async fn sidebar_narrows_only_the_transcript_and_persists_its_toggle() {
         let (_root, mut app, mut model, _session) = played_fixture().await;
+        app.persist_preferences();
         let text = "right-aligned user text ".repeat(12);
         let asked = ask(app.viewer().unwrap(), &text);
         observe_record(&mut app, committed(user)).await;

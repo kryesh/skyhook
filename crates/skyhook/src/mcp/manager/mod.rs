@@ -511,8 +511,12 @@ def handle(request):
         name = params['name']
         if name == 'echo' and params.get('arguments', {}).get('oversized_frame'):
             with lock:
-                sys.stdout.write('x' * (frame + 1) + '\n')
-                sys.stdout.flush()
+                chunk = b'x' * (64 * 1024)
+                count, rest = divmod(frame + 1, len(chunk))
+                for _ in range(count):
+                    sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.write(chunk[:rest] + b'\n')
+                sys.stdout.buffer.flush()
             with open(os.environ['MCP_TEST_STARTED'], 'w') as f:
                 f.write('sent')
             return

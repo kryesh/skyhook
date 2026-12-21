@@ -32,12 +32,9 @@ impl ToolExecutor {
         lease: crate::job::JobLease,
     ) -> Result<StartedExecution, ToolError> {
         let fallback = prepare_fallback(&plan);
-        let started = match lease.cancellation_token().is_cancelled() {
-            true => Ok(self.cancelled(lease).await),
-            false => match lease.pending().await {
-                Ok(lease) => self.admit(plan, lease).await,
-                Err(error) => ended(error),
-            },
+        let started = match lease.pending().await {
+            Ok(lease) => self.admit(plan, lease).await,
+            Err(error) => ended(error),
         };
         match started {
             Ok(StartedExecution::Failed(job, error)) => {
@@ -129,7 +126,7 @@ impl ToolExecutor {
                     Err(RemoteError {
                         fault: RemoteFault::Cancelled,
                         ..
-                    }) => return Ok(self.cancelled(lease).await),
+                    }) => return Ok(answered(lease.cancel_before_start().await)),
                     Err(error) => {
                         let error = ToolError::from(error).or(PartialContext::new(
                             Operation::Connect,
@@ -380,10 +377,6 @@ impl ToolExecutor {
             ));
         }
         Ok(plan)
-    }
-
-    async fn cancelled<S>(&self, lease: crate::job::JobLease<S>) -> StartedExecution {
-        (self.fail_start(lease, ToolError::cancelled_before_start())).await
     }
 
     /// End a start with `error`, which its call reports as its job's end. One that

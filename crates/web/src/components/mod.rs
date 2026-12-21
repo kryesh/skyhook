@@ -27,7 +27,7 @@ mod disclosure;
 mod failure_card;
 mod field;
 mod field_note;
-mod host_card;
+mod file_view;
 mod host_table;
 mod icon;
 mod image;
@@ -36,26 +36,23 @@ mod item_list;
 mod kept;
 mod key_value;
 mod list_beside;
-mod list_panel;
 mod list_row;
 mod load_more;
 mod machine_health;
-mod machine_list;
 mod machine_workspaces;
 mod main_header;
 mod markdown;
 mod message;
 mod message_queue;
 mod meter;
-mod model_choice;
+mod mode_picker;
 mod model_picker;
-mod nav_item;
 mod new_session_summary;
 mod notice;
 mod option_card;
 mod owner_choice;
 mod page_header;
-mod picker_sheet;
+mod picker_button;
 mod product_badge;
 mod product_picker;
 mod question_card;
@@ -68,8 +65,6 @@ mod section_label;
 mod segmented;
 mod select;
 mod session_filters;
-mod session_groups;
-mod session_options;
 mod session_row;
 mod session_section;
 mod session_table;
@@ -95,17 +90,20 @@ mod stat_tile;
 mod state_glyph;
 mod steps;
 mod switch;
+mod switcher;
 mod tabs;
 mod tag;
 mod todo_list;
 mod tool_calls;
 mod tool_data;
 mod transcript;
+mod tree_edits;
 mod tree_row;
 mod wordmark;
 mod workspace_picker;
 
-pub use app_frame::AppFrame;
+pub use crate::hosts::HostLine;
+pub use app_frame::{AppFrame, SidebarToggle};
 pub use approval_card::{ApprovalCard, Approve, scope_words};
 pub use approvals_choice::ApprovalsChoice;
 pub use ask_card::AskCard;
@@ -117,77 +115,68 @@ pub use change_mark::{ChangeMark, Mark};
 pub use check::{Check, CheckKind};
 pub use code_block::{Code, CodeBlock, CodeLine, LineMark, coloured};
 pub use code_editor::{Bar, CodeEditor};
-pub use composer::{
-    Composer, ComposerAttach, ComposerKind, ComposerMode, ComposerModel, ModeChoices, ModeRows,
-    ModelGone, Secondary, object_url,
-};
+pub use composer::{Composer, ComposerAttach, ComposerKind, Secondary, focus_message, object_url};
 pub use confirm::Confirm;
-pub use connect_machine::{ConnectMachine, Enrolment};
+pub use connect_machine::ConnectMachine;
 pub use connected::Connected;
 pub use copy_button::CopyButton;
 pub use daemon_download::DaemonDownload;
 pub use data_table::{
     Cell, Choose, Column, Content, DataTable, Detail, Frame, More, Row, Sorted, Width, by_key,
-    by_place, reveal_row,
+    by_place,
 };
 pub use device_sign_in::DeviceSignIn;
-pub use disclosure::Disclosure;
+pub use disclosure::{Disclosure, DisclosureStyle};
 pub use failure_card::FailureCard;
-pub use field::{Control, Field, Source};
+pub use field::{ChoiceField, Control, Field};
 pub use field_note::FieldNote;
-pub use host_card::HostCard;
-pub use host_table::{HostLine, HostTable, HostView, glyph as host_glyph};
+pub use file_view::{Drawn, FileView};
+pub use host_table::{HostTable, glyph as host_glyph};
 pub use icon::{Icon, IconName};
 pub use image::Image;
 pub use input::{Completes, Edge, Input};
 pub use item_list::ItemList;
 pub use kept::Kept;
 pub use key_value::{KeyValue, Pair};
-pub use list_beside::ListBeside;
-pub use list_panel::ListPanel;
+pub use list_beside::{ListBeside, ListLayout};
 pub use list_row::{ListRow, RowControl};
-pub use load_more::{LoadMore, MoreKind, MoreVariant};
+pub use load_more::{LoadMore, MoreVariant, ScrollMore};
 pub use machine_health::{MachineHealth, Samples};
-pub use machine_list::MachineList;
 pub use machine_workspaces::{MachineWorkspaces, Workspace};
 pub use main_header::MainHeader;
 pub use markdown::{FileLinks, FilePictures, Markdown, MarkdownPage, MarkdownSize};
-pub use message::{Author, Message};
+pub use message::Message;
 pub use message_queue::MessageQueue;
 pub use meter::{Meter, MeterSize, Readout};
-pub use model_choice::ModelChoice;
-pub use model_picker::{ModelPicker, PickerLook};
-pub use nav_item::NavItem;
+pub use mode_picker::ModePicker;
+pub use model_picker::ModelPicker;
 pub use new_session_summary::NewSessionSummary;
 pub use notice::{Notice, NoticeTone};
 pub use option_card::OptionCard;
-pub use page_header::{Level, ListSearch, PageHeader};
-pub use picker_sheet::{Approvals, PickerSheet};
+pub use page_header::{Level, PageHeader};
+use picker_button::PickerButton;
 pub use product_badge::{Badge, ProductBadge};
-pub use product_picker::{Product, ProductPicker};
+pub use product_picker::ProductPicker;
 pub use question_card::QuestionCard;
-pub use rail::{NavLink, Rail, Shown};
 pub use reasoning::Reasoning;
 pub use scope_form::scope_fields;
-pub use screen::{Screen, narrow};
+pub use screen::{Screen, narrow, observe_width};
 pub use secret_field::SecretField;
 pub use section_label::SectionLabel;
 pub use segmented::{Segment, Segmented};
 pub use select::{Opt, Select};
 pub use session_filters::SessionFilters;
 pub use todo_list::TodoList;
-pub use tool_calls::ToolCalls;
+pub use tool_calls::{CallPages, MoreCalls, ToolCalls};
 pub use tool_data::{ToolArguments, ToolSection, output_part};
 pub use transcript::{Opened, Standing, Transcript};
 
 pub use owner_choice::OwnerChoice;
-pub use session_groups::SessionGroups;
-pub use session_options::SessionOptions;
 pub use session_row::{Density, Meta, SessionRow, glyph as session_glyph};
-pub use session_section::{Older, SessionSection};
+pub use session_section::SessionSection;
 pub use session_table::SessionTable;
 pub use setting_folds::SettingFolds;
-pub use setting_rows::{Notes, OnEdit, Placed, SettingRows};
+pub use setting_rows::{Notes, OnEdit, Placed, SettingField, SettingRows};
 pub use setting_table::SettingTable;
 pub use settings_entry_table::SettingsEntryTable;
 pub use settings_list::{ListItem, Plus, SettingsList, Switched};
@@ -195,23 +184,25 @@ pub use settings_list_pane::SettingsListPane;
 pub use settings_list_row::SettingsListRow;
 pub use settings_pane::SettingsPane;
 pub use settings_pane_header::{PaneTab, SettingsPaneHeader, TabNote};
-pub use settings_scope_tabs::{Scoped, SettingsScopeTabs};
+pub use settings_scope_tabs::SettingsScopeTabs;
 pub use settings_table_pane::SettingsTablePane;
 pub use sheet::Sheet;
 pub use sign_in_card::SignInCard;
 pub use spans::{Elapsed, Span, Spans};
 pub use sparkline::Sparkline;
-pub use split_pane::SplitPane;
+pub use split_pane::{SPLIT_WIDTH, SplitPane};
 pub use stale_notice::StaleNotice;
 pub use stat_tile::StatTile;
 pub use state_glyph::{Glyph, StateGlyph};
 pub use steps::{Step, StepSecret, StepState, Steps};
 pub use switch::Switch;
+pub use switcher::{Shortcut, SwitchItem, Switcher, SwitcherHandle, install_shortcuts};
 pub use tabs::{Tab, TabAside, TabVariant, Tabs};
 pub use tag::Tag;
+pub use tree_edits::{Naming, TreeEditState, TreeEdits};
 pub use tree_row::TreeRow;
 pub use wordmark::Wordmark;
-pub use workspace_picker::WorkspacePicker;
+pub use workspace_picker::WorkspacePath;
 
 use leptos::prelude::{Callable as _, Callback};
 
@@ -301,6 +292,21 @@ impl TagTone {
             Self::Caution => "caution",
         }
     }
+}
+
+fn in_path<T: wasm_bindgen::JsCast>(event: &web_sys::Event) -> bool {
+    use wasm_bindgen::JsCast as _;
+    event
+        .composed_path()
+        .iter()
+        .any(|node| node.is_instance_of::<T>())
+}
+
+/// Move keyboard focus without scrolling the page or any of the panes around it.
+pub fn focus(element: &web_sys::HtmlElement) {
+    let options = web_sys::FocusOptions::new();
+    options.set_prevent_scroll(true);
+    let _ = element.focus_with_options(&options);
 }
 
 /// An id an element can be named by, from words: lower case, every run of other

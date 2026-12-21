@@ -21,9 +21,9 @@ SKYHOOK_ADMIN_PASSWORD='$argon2id$v=19$m=65536,t=3,p=1$<salt>$<hash>' \
 skyhook-server
 ```
 
-From a checkout, `cargo run -p skyhook-server` builds and runs a debug build of it, which serves
-the web client [`just build-web`](../development/setup.md#common-tasks) built before it started,
-and none without one; `just build-server-release` leaves a
+From a checkout, `cargo run -p skyhook-server` builds and runs a debug server. Run
+[`just build-web`](../development/setup.md#common-tasks) to build or update its web
+client, then refresh the page. `just build-server-release` leaves a
 [release build](../development/setup.md#release-builds) of it in `bin/`.
 
 The server is configured by environment variables alone:
@@ -101,7 +101,7 @@ it is waiting for. A second stop signal ends the server at once.
 ## The image
 
 `just image` builds the server as a container image, `skyhook-server`, tagged with its version,
-such as `skyhook-server:0.8.2`, and `latest`, for the platform of the machine that builds it;
+such as `skyhook-server:0.8.3`, and `latest`, for the platform of the machine that builds it;
 see [release builds](../development/setup.md#release-builds). The image holds the server,
 which is one statically linked program with its [web client](#the-web-client) inside, the
 [daemons](#downloading-the-daemon) and
@@ -154,7 +154,7 @@ following; `lock` and `system.db` are made as it first starts, the rest as each 
 
 | File | Holds |
 | --- | --- |
-| `system.db` | Accounts, the hashes of their passwords and of their sign-in tokens, the OIDC identity each was made for; the machines and clients enrolled, with their public keys; which accounts each machine is granted to; the enrolment tokens, each beside its hash; the system layer and each account's layer: its [configuration](#configuration), [instruction text](#skills-and-instruction-text) and provider logins; which account each [session](#sessions) is of, its product and its place, and for a session on a machine, the machine and the workspace there, or that the machine was deleted; and what the session list shows of each session: the first prompt it was sent, its title, its mode, for a chat the first line of its newest answer, and its state. |
+| `system.db` | Accounts, the hashes of their passwords and of their sign-in tokens, the OIDC identity each was made for; the machines and clients enrolled, with their public keys; which accounts each machine is granted to; the enrolment tokens, each beside its hash; the system layer and each account's layer: its [configuration](#configuration), [instruction text](#skills-and-instruction-text) and provider logins; each account's [personal preferences](#personal-preferences), [saved workspaces](#saved-workspaces) and their titles; which account each [session](#sessions) is of, its product and its place, and for a session on a machine, the machine and the workspace there, or that the machine was deleted; and what the session list shows of each session: the first prompt it was sent, its title, its mode, for a chat the first line of its newest answer, and its state. |
 | `lock` | Nothing: a running server holds a lock on it. |
 | `skills/` | The system layer's [skills](#skills-and-instruction-text), a directory each. |
 | `.skyhook+staging/` | Private uploads in progress, in the layer's `skills/` or its nearest existing parent. |
@@ -444,7 +444,7 @@ its account's role from [the role claim](#admins-by-role), over any role an admi
 {
   "sign_in": {"oidc": true, "password": false},
   "build": "5c1f0e9a2b7d4386",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "public_url": "https://skyhook.example",
   "daemons": [{"os": "linux", "arch": "x86_64"}, {"os": "windows", "arch": "x86_64"}],
   "roles_follow_oidc": true
@@ -716,8 +716,8 @@ connections.
 ### Downloading the daemon
 
 If a Linux daemon exited with status 2, [automatic updates](daemon.md#automatic-updates)
-already installed a replacement. Restart it. For a manual update, **Machines** offers
-**Download daemon** for an out-of-date machine if the server carries its platform.
+already installed a replacement. Restart it. For a manual update, **Settings → Machines**
+offers **Download daemon** for an out-of-date machine if the server carries its platform.
 Otherwise get the matching daemon from the server's release. If no public URL
 is configured and the server listens on `0.0.0.0` or `::`, the web client's install commands
 use the address you opened in your browser.
@@ -839,6 +839,21 @@ place keeps the value the row holds there, or, written `{"set": true, "from": ["
 a save that keeps a secret where the row holds none is refused there. A secret written as where
 it is read from is read as that. A section, an entry's name and a key are 1 to 200 printable characters with no space
 at either end, in a request's path and in the [seed](#the-seed) alike.
+
+When you rename an entry in **Settings**, **Delete** still asks about its saved name until
+you save the rename. If another edit makes your save stale, **Overwrite** applies only to
+the name you submitted. For a rename, this can replace an entry created under that name
+since you started editing. To use a different name, change it and choose **Save**.
+
+Some products build a delegation from child assignments in their own settings. They use the
+shared assignments by default. In **Settings → Configuration → Delegations**, choose **All**
+to see shared entries or **Mine** for just your own. To make your own, choose **Add personal**
+for the product, **Add a child**, then **Save**. Each assignment replaces only the shared one
+for the same model. **Delete** on your delegation removes your assignments and restores the
+shared ones. If the server refuses the deletion, you can retry or cancel without losing
+unsaved edits. If an assignment changed, **Overwrite** deletes the assignments you
+confirmed, not any added since. An admin can use **Add shared** under **All** to set the
+first shared assignment.
 
 ### What each layer may hold
 
@@ -1117,7 +1132,7 @@ Nothing that names the entry is renamed with it:
 
 - `default_model` and `default_mode` are refused unless the same save names the new name;
 - a delegation naming a renamed provider's model leaves that model out, and a
-  `default_delegation` naming a renamed delegation leaves new sessions on `default_model`, each
+  `default_delegation` naming a renamed delegation falls back to `default_model`, each
   said as a session opens;
 - a target routed through a renamed target is marked with a `fault` and left out of sessions,
   as after a delete;
@@ -1316,6 +1331,68 @@ workspace. The server checks each against what it
 offers the account as the session opens, and a session resumed is opened in the place it was
 kept with.
 
+### Personal preferences
+
+The web client and [tethered or attached terminals](tethering.md) share your account's
+preferences. Other accounts have their own, even on a shared machine. For each product in
+each workspace, the server remembers the last model or delegation and mode it accepted.
+The same path on two machines or registered command lines counts as two workspaces.
+**Chats** has its own defaults per product, independent of any workspace.
+
+A new draft uses those choices unless you pick others. If the model or delegation is no
+longer listed, the draft tries the configured choice, the default model, then the first
+entry in catalog order, skipping unlisted choices. It keeps your mode if available. If the mode is missing, the draft uses the default mode without resetting
+your model or delegation. Resuming keeps the session's recorded choices instead. Batch jobs
+neither read nor change preferences.
+
+Recent models and delegations are shared across all workspaces and products, including
+Chats. The picker shows only listed choices, most recent first, then the rest in catalog
+order, without duplicates. For example, a model you use in Chat can move to the top of
+the picker in a workspace without becoming its default.
+
+Connected clients follow these changes as messages are accepted and root turns continued.
+The last choice the server accepts wins, even if replies arrive out of order or a client
+disconnects before receiving its reply. A refusal or a retry that doesn't continue the
+root changes nothing. A new draft holds its model and mode while you compose or have a
+picker open. If you haven't chosen any settings, the draft catches up as soon as the
+message and attachments are clear and the picker is closed.
+
+The terminal sidebar setting also applies across your account. Browser layout settings
+stay in the browser. Preferences don't change your configuration or save approvals.
+
+### Saved workspaces
+
+You can save a directory on a [machine](#sessions-on-machines) you may use before opening
+any session there. The machine resolves the path just as it does for a new session. This
+requires an existing directory and an online machine. Saving a workspace creates neither a
+directory nor a session. Give it a title, or use the directory name. The saved path and
+title are yours alone, even on a shared machine. An admin sees only their own.
+Changes appear in all your connected tabs, including changes made through the API.
+
+You can name a directory already saved or used by one of your sessions without reaching the
+host, even after a grant is withdrawn. For a [client](#clients), you can name only a root
+from your own tethered sessions, not choose a new directory. Saving gives no right to open a
+session there. Forgetting a workspace leaves the directory and all sessions intact. Deleting
+a session leaves the saved workspace; deleting the machine or client forgets its workspaces.
+
+#### The workspace API
+
+Under `/api/v1`, signed in as for the [account API](#the-account-api):
+
+| Request | Body | Answer |
+| --- | --- | --- |
+| `GET /workspaces` | | `200`, an array of the caller's saved workspaces, not every directory with a session |
+| `PUT /workspaces` | `{"host", "path"}` and optionally `"title"` | `200`, the saved workspace with its resolved path and current title |
+| `DELETE /workspaces` | `{"host", "path"}` as returned | `204`, whether or not it was saved |
+
+For example, `PUT` with `{"host":{"machine":7},"path":"~/src","title":"Tools"}` might return
+`{"host":{"machine":7},"path":"/home/alice/src","title":"Tools"}`. Use that host and exact path
+for later changes. A client host looks like `{"client":8}`. Omitting `title` keeps any existing
+title at the resolved path. Sending `null` or a blank title resets it to `null`, meaning the
+directory name. An unavailable machine or unresolvable directory for a new path answers
+`422 request`; a machine you may not use or an unknown client root answers `404 no_machine`
+or `404 no_client`.
+
 ### The scratch place
 
 In the scratch place, the session's root is the server's own process, working in a scratch
@@ -1407,8 +1484,8 @@ machine can be read by other accounts' sessions there.
 The machines an account may use are the system machines granted to it and its own; being an
 admin adds none. On the display connection, a front end subscribes to the machines and clients
 its account is listed ([machines and clients](#machines-and-clients)).
-In the web form, typing a workspace selects its machine, even if it was the default. If the
-machine goes offline, the path stays with it. Selecting another machine clears the path.
+In the [web client](#chats-and-workspaces), a workspace names a directory on one particular
+machine. If the machine goes offline, wait for it to return or choose another workspace.
 A model, delegation or mode you chose stays selected if it becomes unavailable, including when
 its provider signs out. Wait for it to return or choose a replacement before starting.
 
@@ -1749,6 +1826,11 @@ revoked; the daemon stopping in order ends it alike, told the machine's daemon s
 the account drops it. Signing out everywhere or changing the account's password ends nothing of
 it: only revoking the machine does.
 
+The same display connection reads and updates [personal preferences](#personal-preferences).
+A command line can read the account's recent choices and change its terminal sidebar
+setting. The server saves choices when a session accepts a message or root continuation,
+using that session's product and workspace.
+
 The display connection lists products by where the front end can open them: scratch or
 machines for a signed-in front end, its own product and directory for a tethered terminal,
 and its own product and machine for an attached command line. A draft specifies the product,
@@ -1760,9 +1842,9 @@ A valid draft lists modes and grants, MCP servers and defaults, and models with 
 provider, name, wire model, context size and image support. Only providers defined by the
 account disclose their API address and codec. No credentials or system configuration bodies
 are sent. Pickers omit models and delegations that run on signed-out providers. A terminal
-can still name one explicitly, but its first request fails without a login. The form
-preselects the configured choice if listed, then the default model, then the first listed
-model, or nothing if none is listed.
+can still name one explicitly, but its first request fails without a login. Without a listed
+[remembered choice](#personal-preferences), the form preselects the configured choice if
+listed, then the default model if listed, then the first listed choice, or nothing if none is listed.
 
 Viewers see the session's catalog as it was at opening, its attendance and its session and
 product warnings. The connection
@@ -1844,27 +1926,139 @@ stays disconnected. Copy any work you want to keep before choosing **Reload**.
 Navigating away from the web client closes the connection and releases any message you
 were editing in the queue. Switching tabs does not. When you load or refresh the page,
 return with Back or Forward, or lose the connection, the page checks straight away
-whether you are signed in. As soon as the server confirms it, the page tries to connect.
-After a failed attempt, the page waits half a second before trying again. The wait
-doubles with each failure up to 30 seconds, even in the foreground.
+whether you are signed in. As soon as the server confirms it, the page refreshes your
+role and nickname and tries to connect. After a failed attempt, the page waits half a
+second before trying again. The wait doubles with each failure up to 30 seconds, even
+in the foreground.
 
 A browser that is not signed in is shown the sign-in screen, with the ways the server offers:
 single sign-on through the [OIDC provider](#signing-in-with-oidc), a password, or both. A
 single sign-on that does not sign the browser in returns to the screen saying why. Under
 `/docs` it is shown this documentation instead, with a link to sign in.
 
+### Chats and workspaces
+
+Select **Chats** or a workspace in the sidebar. If it has sessions, you return to the last
+one you visited there in this tab, or the most recent one on your first visit. On a narrow
+screen, **Show sidebar** opens the sidebar over the page. **Workspaces**, **Settings** and
+**Docs** leave neither Chats nor a workspace selected.
+
+Use the browser's Back and Forward buttons to retrace visits made by clicking or using
+shortcuts. In a new session draft, you can also go back to the previous workspace or
+product without losing the message or attachments. Selecting the current session or
+draft again focuses its message box without adding another visit.
+
+**Workspaces** lists your saved directories alongside every directory your sessions use,
+including those on [tethered clients](#own-sessions). Each row shows the host and full path.
+Sessions without a host, including those whose machine or client was deleted, appear in the
+sidebar under **Other sessions**.
+
+To save a directory before starting a session there, choose **Workspaces → New workspace**.
+Pick an online machine, enter the directory and choose **Save workspace**. The server keeps
+saved directories and optional titles for your account. By default, `/srv/site` appears as
+**site**. If two machines have that path, you could name one workspace “Staging” and the
+other “Production”. Use **Edit** to set or clear a title. For a workspace with no sessions,
+**Forget workspace** removes the entry from your account without touching the files.
+
+In **Chats**, choose **New chat** to start a [chat](#chat-sessions). In a workspace,
+**New session** opens a draft for the current product. The arrow beside it lists only
+the other available products. Choose one to open its draft immediately in the same
+workspace.
+
+To switch workspaces in the draft, choose a saved workspace or one your sessions
+already use. To work in another directory, choose **New workspace**
+and save it from the draft. Selecting or saving a workspace keeps your message,
+attachments and explicit choices. [Defaults](#personal-preferences) follow the workspace.
+If a link names an unknown workspace, choose a workspace before starting. Start
+sessions on a tethered client from its command line.
+
+In the draft, the product beside **New session** lists the other products you can use.
+Choosing one switches the draft immediately, keeping the workspace, message and
+attachments but resetting product-specific choices. Choose the model or delegation and
+mode in the message box, just as in an open session. Where available, use **Approvals**
+in the header to set the starting policy. Review the mode's capabilities and the
+delegation's child models, choose MCP servers and fill in any product-specific scope
+before sending.
+
+Chats and each workspace have separate lists in the sidebar:
+
+- **Needs you** shows only the chats or sessions here with unanswered questions or
+  approvals. Badges on Chats and other workspaces show how many need you elsewhere.
+- **Pin** moves a row from **Recent** to **Pinned**. The browser remembers pins for your
+  account.
+- **History** searches titles and first prompts within the current workspace or Chats.
+  You can filter by state, sort and select rows to delete on any screen. Copy the address
+  to return to that workspace, including on a tethered client, or to **Other sessions**.
+  Opening `/sessions` without a workspace takes you to the last one you visited in this tab
+  if it is still listed, otherwise the first one. A link to a workspace that is no longer
+  listed shows it as unavailable instead.
+
+Under **Settings → Account → Defaults**, set your model, delegation, approvals and
+delegation depth. Choose **Shared** or clear the depth to inherit the server setting.
+Admins set the server-wide values under **Settings → Configuration → Defaults**, where
+only shared models and delegations are offered.
+
 Under **Settings → Account → Notifications**, choose which desktop notifications to receive
 in this browser. While the page is connected, notifications cover all your active sessions,
-including chats and sessions outside the recent list. **Needs you** reports new approvals or
+including those in other workspaces. **Needs you** reports new approvals or
 questions. If the turn fails or finishes at the same time, you get **Needs you** if enabled,
 otherwise **Turn failed** or **Turn finished** if enabled. Reconnecting does not replay missed
 notifications. Select a notification to open its session.
+
+### Keyboard shortcuts
+
+Press `Ctrl+X`, release it, then press the second key. For example, `Ctrl+X` then `G`
+opens the workspace switcher. With text selected, `Ctrl+X` still cuts it.
+
+| After `Ctrl+X` | Action where available |
+| --- | --- |
+| `G` | Switch workspace or go to Chats. |
+| `S` | Switch chat or session in the current list. |
+| `N` | Start a new chat or session here. |
+| `R` | Expand **Needs you** and focus the first item. |
+| `B` | Show or hide the sidebar. |
+| `A` | Choose an agent and open its conversation. |
+| `↑`, `↓` | Cycle through agents. |
+| `←`, `→` | Cycle through workbench tabs, across both panes from the last tab used. |
+| `M` | Choose a model or delegation. |
+| `P` | Choose a mode. |
+| `V` | Choose the session's [approval mode](#approval-modes). |
+
+Keyboard shortcuts open switchers in the centre of the main view. Clicking a button opens
+its switcher beside it. Type to search, for example by machine or path in the workspace
+switcher, or by name or target in the agent switcher. Move with `↑` and `↓`, then press
+`Enter` to choose or `Esc` to cancel. `Home` and `End` go to the first and last matches;
+`Page Up` and `Page Down` move a page at a time. The highlight follows your choice if
+activity reorders the list. A new search highlights the first match. Clearing the search
+returns to the current item if it is listed.
+
+### The workbench
 
 Chats open at full width. Other sessions open side by side where there is room: Conversation,
 Requests and Jobs on the left, Agents, Files, Changes and the product's own views on the right.
 In a single pane, all these tabs share one strip, with Agents beside Conversation. The view
 toggle remembers the width of chats and the layout of other sessions separately in this browser.
 A narrow screen shows a single pane without changing that choice.
+
+In **Files**, use **New file** or **New folder** above the tree to add to the workspace
+root, or use the same actions on a folder. Choose **Rename** on a file or folder to give it
+a new name. Press `Enter` to accept a name or `Escape` to cancel. Open tabs and unsaved
+edits follow a rename, including those inside a renamed folder. Confirming **Delete**
+removes the file or the entire folder, including unsaved edits. Use **Find a file** to
+search by name and **Hidden files** to include names beginning with a dot.
+
+In **Files** and **Settings → Skills**, use **Save** (`Ctrl+S` or `Cmd+S` in the editor)
+for the current file. **Revert** discards your edits. If the file changed elsewhere,
+**Reload** takes that version and **Overwrite** replaces it with your edits.
+
+The tree marks Git changes with **A** (added), **U** (untracked), **M** (modified) or
+**D** (deleted). A dot marks unsaved edits separately. Folders show changes inside them
+even when collapsed, with **M** for a mix of Git changes.
+
+**Changes** compares the current files in your workspace with the last Git commit (`HEAD`),
+including changes made outside the session. Select a file to jump to its diff, switch between
+**Unified** and **Side by side**, or choose **Open** to view the file in **Files**. Outside
+a Git repository, the tab says “Not in a repository.”
 
 **Files** directory listings and **Changes** diffs use the repository's Git index. Split
 indexes (`core.splitIndex`) are **unsupported**. If you see “a split index, whose shared index
@@ -1874,21 +2068,80 @@ index is corrupt.
 **Agents** shows the whole session as a tree, including finished agents. Select a row to see
 that agent's live todos, running jobs, brief and details. Its conversation, requests and jobs
 follow the selection, keeping your place in each agent's history. Select a running agent job
-to inspect its child without leaving the current tab. Other running jobs open in Jobs. The
-totals, scope and grants of the session stay with the tree, whichever agent you select.
-**Usage and context** shows the selected agent's context occupancy as a meter and token count.
+to inspect its child without leaving the current tab. The totals, scope and grants of the
+session stay with the tree, whichever agent you select.
+
+The circles in the tree and agent switcher show how much of each agent's context window
+is in use, not its total input over the session. In the bottom bar, the circle follows the
+agent you're viewing, while usage totals stay with the root. Hover over the circle for
+token counts or see **Usage and context** in **Agents**. A dash means there's no percentage
+available.
+
 In **Environment**, root previews which MCP servers sending in the selected mode would add
 or remove. A child shows the servers its current mode grants.
 
-Open a tool call in Conversation or a job in Jobs to inspect its arguments and output.
-Expand nested fields or compare records with matching columns in a table. The copy icon
-beside **Arguments** or **Output** copies the data the browser received as JSON, including
-preview and truncation information but not additional pages you open. A code block's icon
-copies just its contents. The icon below a reply copies the whole response as Markdown.
+**Requests** and **Jobs** load more rows as you scroll down, in the selected sort order.
+If loading fails, select **Retry loading** at the end of the table.
+
+**Requests** numbers the selected agent's **Agent** and **Compaction** requests together.
+A request is **Pending** before its first attempt and **Receiving** during an attempt.
+**Retrying** names the next attempt. Open a request to see retries and failures, including a
+failure before any attempt started.
+
+**Jobs** keeps a script's calls visible below it in the order it made them. Indented
+tool names show which script made each call. In Jobs and the conversation, scroll to
+see more of a script's calls. If loading fails, you can retry there. Sorting, paging and
+the counts on **All** and **Running** go by top-level jobs, keeping each family together.
+**Running** shows running or waiting jobs and the scripts above them, even if a script has
+already finished. A job waiting for approval counts as running if its timer has started,
+as it can on restart. **Time** compares elapsed and finished durations. Jobs that haven't
+started come first in ascending order and last in descending order.
+Timers keep ticking, but the order stays put between updates.
+
+Opening warnings stay above the root conversation as you scroll. **Dismiss warnings**
+hides those messages for this visit, but new warnings still appear.
+
+In Conversation and Chat, your messages appear on the right under **You**. When you
+inspect a child, its brief and later messages from its parent appear there under **Parent**.
+The agent's replies appear on the left.
+
+An agent's reasoning starts open in **Conversation** and folded in **Chat**. Chat shows
+steps as they happen, then groups finished steps under a summary. Open it to review the
+steps. A single line of reasoning stays in the conversation. A script stays visible while
+its calls are running. When Chat shows a question or approval on a card, only that call
+moves out of the conversation, not the other calls made alongside it.
+
+Each tool call in Conversation and Chat shows its status, with a green tick for success.
+Open a call there or in Jobs to see the same details, including its arguments and output.
+Both views follow the same live output. **Show all of it** expands a long field only
+where you open it. A command's exit code or signal appears in its output, separate from
+the job's state. To stop a job, choose **Cancel job** and confirm.
+
+A script's calls stay visible, indented beneath its row. Open the script to inspect its
+source and output without closing any of its calls. If the return value is the only field
+in a script's result, you see the value directly. JSON copies keep the original result.
+
+Structured data appears as an outline, including objects and arrays read from `.json`
+files. Hover over a row to trace its path. Open a branch to see more than its preview,
+or choose **Show … more** for the rest of a long array. Array indices start at zero.
+With a row focused, `↑` and `↓` move between visible rows, `Home` and `End` to the first
+and last. `←` folds a branch or moves to its parent; `→` opens it or moves to its first child.
+
+The copy icon beside **Arguments** or **Output** copies the data the browser received
+as JSON, including preview and truncation information but not additional pages you open.
+A code block's icon copies just its contents. The icon below a reply copies the whole
+response as Markdown.
 
 Consecutive job events share a collapsed row in the receiving agent's conversation.
-Expand it to see child messages and completions in delivery order. **Open in Jobs** shows
-the job as it stands now, even if it has run again since that event.
+Expand it to read the messages, questions, results and errors in delivery order. Each event
+shows what the agent received at the time, even if the job has run again since.
+**Input requested** marks a question even after it has been answered. The copy icon
+beside an event copies its original data as JSON, including any preview information.
+
+Before its next request, the root agent receives a list of paths changed in **Files**,
+including deleted files and folders. Each path counts once. For example, renaming a
+folder shows **Changed 2 paths** for its old and new names. These changes alone don't
+start a turn.
 
 Fold a branch with its chevron without changing the selection. In the tree, `↑` and `↓` move
 between visible agents, `Home` and `End` to the first and last. `←` folds a branch or moves to
@@ -1904,15 +2157,30 @@ New breaks follow the first ending in the file, or use LF if it has none. The fi
 **Changes** show changes to line endings alone. A hunk with different endings labels them
 `[LF]` and `[CRLF]`; `[no newline]` marks an unterminated last line.
 
-If a reopened session's mode now grants more capabilities, select the mode again to accept
-them or choose another before sending or continuing. Use **Choose mode** in the message box
-or tap the session title on a phone. This also works in Chat, even though it has only one mode.
+### Messages and approvals
 
-The message box sends to the root even while you inspect a child. Wait for files you chose
-or pasted to finish loading before sending or saving. While the root is busy, messages queue
-for its next model request. Sending a message or switching models or delegations during a
-retry countdown interrupts the wait. **Continue** resumes a stopped turn with the available
-messages, using your draft’s model and mode, not an unfinished edit’s. Look above the message box or in the session menu.
+Choose the model or delegation and mode in the message box. If a recorded or picked
+choice is unavailable on reopening, restore or replace it before sending or continuing.
+A missing mode stays visible by name and is marked **unavailable**. If the mode
+now grants more capabilities, select it again to accept them or choose another.
+**Choose mode** also appears in Chat when you need to accept a change to its only mode.
+
+For sessions with an [approval mode](#approval-modes), use **Approvals** in the session
+header. This choice applies to all viewers, not just the message you're writing. **Allow**
+approves all pending requests and skips future approval prompts until the session unloads
+or you switch back to **Ask**.
+
+The message box sends to the root. Inspecting a child hides the box. Choose **Back to root**
+to return to your draft and attachments.
+
+Wait for files you chose or pasted to finish loading before sending or saving. A file error
+appears with the message you were writing. Choosing another file clears that error without
+hiding why a send or queue change failed.
+
+While the root is busy, messages queue for its next model request. Sending a message or
+switching models or delegations during a retry countdown interrupts the wait. **Continue** resumes
+a stopped turn with the available messages, using your draft’s model and mode, not an
+unfinished edit’s. Look above the message box or in the session menu.
 
 Expand a preview to read the full message. In chat or the workbench you can remove a waiting
 message or choose **Edit**. This sets aside your draft, attachments and choices. The message's
@@ -1926,8 +2194,43 @@ pressed **Save** or **Cancel edit**, switching sessions lets it finish. Only a f
 brings the replacement back under **Not sent**.
 **Restore** brings an unsent message back into the box without merging it with your draft.
 
-Questions and approvals belong to the whole session. **Needs you** brings them back, including
-questions you dismissed. Sending a message leaves all questions and approvals open.
+Questions and approvals belong to the whole session. They appear above the message box in the
+agent pane. **Needs you** brings them back, including questions you dismissed, and opens
+**Conversation** if the agent pane is hidden. On a phone they open in a sheet over the current
+tab instead. Sending a message leaves all questions and approvals open.
+
+No answer starts selected, even when marked **Recommended**. Pick a suggestion (or several
+when offered), or type your own answer. Text beside a selection is a comment. Press a
+suggestion again to clear it. Choose **Review all** at any time, even on a phone.
+**Send answers** sends every complete batch and leaves the others open.
+
+### Managing machines and skills
+
+Open **Settings → Machines** to find a machine or tethered client. Choose
+**Connect a machine** for the enrolment token and daemon installation commands. An admin
+can enrol a system machine instead of a personal one. Once the machine appears, check its
+key against the one the daemon printed.
+
+Select a machine to see its connection, load and your sessions by directory. Use
+**New session** to choose a workspace or save a new one with this machine preselected.
+For machines you manage, change **Name**, **Starts in** or **Target** (visibility as a
+target), then choose **Save**. You can also configure targets and
+[MCP servers](#mcp-servers-per-machine) here.
+
+On a system machine, an admin can add an account name under **Granted to**, including
+their own. Grants take effect without **Save**. Removing an account and confirming
+**Withdraw** stops that account's sessions on the machine. See [Machines](#machines) for
+what access a grant gives. To retire a machine or client, choose **Revoke**, then **Delete**
+to remove it from the list.
+
+Under **Settings → Skills**, select a [skill](#skills-and-instruction-text) or choose
+**Add a skill**. Search the file explorer, resize it by dragging the divider or open it
+with **Files** on a narrow screen. Open `SKILL.md` and supporting files in separate tabs,
+even across skills. Use the explorer to add, rename or delete files and folders.
+
+A mark on a tab indicates unsaved changes. [Saving and reverting](#the-workbench) work
+as in Files. Closing a tab doesn't discard edits: reopen the file in the explorer while
+still in Skills to pick up where you left off.
 
 ## Refusals
 
@@ -1958,7 +2261,7 @@ following; a refused configuration change also carries
 | `409` | `login_replaced` | Another sign-in of the entry began, or the entry changed, before this one showed its code. |
 | `409` | `taken` | A [skill's file](#the-skills-api) is moved or renamed to a path or a name that is there. |
 | `412` | `stale` | A [configuration row](#the-configuration-api) or a [skill's file](#the-skills-api) a save names is not as the save read it. |
-| `400`, `413`, `415`, `422` | `request` | The path or the body cannot be read as what the request takes, is larger than the route takes, names a value as an entry or a section of entries as a value, renames a value, writes a machine's row no machine holds or a product's settings by machine, or sets in an account's layer settings only the system layer sets; a skill's path leads outside it, or names a directory or nothing a file can be put at; a WebSocket endpoint is asked for no WebSocket. |
+| `400`, `413`, `415`, `422` | `request` | The path or the body cannot be read as what the request takes, is larger than the route takes, names a value as an entry or a section of entries as a value, renames a value, writes a machine's row no machine holds or a product's settings by machine, or sets in an account's layer settings only the system layer sets; a skill's path leads outside it, or names a directory or nothing a file can be put at; a WebSocket endpoint is asked for no WebSocket; or a new [workspace](#saved-workspaces) cannot be resolved. |
 | `413` | `too_large` | The instruction text would be larger than 1 MiB. |
 | `422` | `invalid_config` | The configuration the change would make is refused, or the provider entry to sign in is not one a session could use. |
 | `422` | `invalid_skill` | The `SKILL.md` would not be read as one, or is the skill's own to delete; the message says why. |

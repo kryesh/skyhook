@@ -6,23 +6,27 @@
 mod drafts;
 mod values;
 
-pub use drafts::{Diagnostic, Draft, Drafts, Refused, Saving};
-pub use values::{SentValues, ValuesDraft, top};
+pub use drafts::{Draft, Drafts, Saving};
+pub use values::{DefaultKey, SentValues, ValueAction, ValuesDraft};
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use skyhook_base::decode::{Layer, Record};
+use skyhook_base::decode::{Layer, Record, Segment};
 use skyhook_config::target::MachineName;
 use skyhook_display::MachineOwner;
 use skyhook_display::accounts::AccountName;
 use skyhook_display::config::Revision;
-use skyhook_display::config::effective::{EffectiveEntry, Origin, Routes, Shared, Shown};
+use skyhook_display::config::effective::{
+    Configuration, EffectiveEntry, Origin, Routes, Shared, Shown,
+};
 use skyhook_display::config::row::{Name, Row};
 use skyhook_display::config::skill::SkillDirectory;
 use skyhook_display::mcp::McpDefault;
 use skyhook_display::provider::model::{ModelName, ModelRef, ProviderName};
 
-use crate::settings::{self, Edit, Offered};
+use crate::settings::{self, Edit, Offered, Path};
 
 /// Whose an entry, or a machine, is: the system's, shared with every account; the
 /// account's own; or another account's, by its name, which only an admin is served and none
@@ -112,7 +116,7 @@ impl Owner {
 }
 
 /// Which of what a settings list holds it shows: what the account owns, or all of it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tab {
     Mine,
     #[default]
@@ -145,6 +149,77 @@ impl Shows {
         };
         layers.filter(held).collect()
     }
+
+    /// A product declares one delegation table. Each owner with rows in it has one
+    /// list entry; writable layers without rows are creation choices instead.
+    pub fn delegation(&self, held: &Configuration, section: &Name) -> DelegationTable {
+        let mut rows = BTreeMap::<Owner, Vec<EffectiveEntry>>::new();
+        // Include the system rows an admin's own rows replace, just as in the editor.
+        for entry in held.shown() {
+            if !matches!(&entry.row, Row::Entry { machine: None, section: at, .. } if at == section)
+            {
+                continue;
+            }
+            let owner = Owner::of(&entry.layer);
+            if self.holds(&owner) {
+                rows.entry(owner).or_default().push(entry);
+            }
+        }
+        let mut adds = self.adds(held.admin);
+        adds.retain(|layer| {
+            let owner = Owner::in_layer(*layer);
+            self.holds(&owner) && !rows.contains_key(&owner)
+        });
+        DelegationTable { rows, adds }
+    }
+}
+
+#[derive(Default, PartialEq)]
+pub struct DelegationTable {
+    pub rows: BTreeMap<Owner, Vec<EffectiveEntry>>,
+    pub adds: Vec<Layer>,
+}
+
+/// The shared document's entry sections. Product documents declare their own names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Providers,
+    Delegations,
+    Mcp,
+    Modes,
+    Targets,
+}
+
+impl Section {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Providers => "providers",
+            Self::Delegations => "delegations",
+            Self::Mcp => "mcp",
+            Self::Modes => "modes",
+            Self::Targets => "targets",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Providers => "Providers",
+            Self::Delegations => "Delegations",
+            Self::Mcp => "MCP servers",
+            Self::Modes => "Modes",
+            Self::Targets => "Targets",
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Providers => "provider",
+            Self::Delegations => "delegation",
+            Self::Mcp => "server",
+            Self::Modes => "mode",
+            Self::Targets => "target",
+        }
+    }
 }
 
 /// Which entries a screen edits: those of one section, of the document's top level or of
@@ -153,7 +228,7 @@ impl Shows {
 /// the account switches each on or off for its new sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kind {
-    pub section: Name,
+    pub section: Section,
     pub machine: Option<MachineName>,
     pub origin: Option<MachineName>,
     pub switched_by: Option<Name>,
@@ -166,9 +241,9 @@ pub const ORIGIN: &str = "origin";
 
 impl Kind {
     /// The entries of `section` of the top level.
-    pub fn of(section: &str) -> Self {
+    pub fn of(section: Section) -> Self {
         Self {
-            section: section.parse().expect("a section's name is a row's name"),
+            section,
             machine: None,
             origin: None,
             switched_by: None,
@@ -219,7 +294,7 @@ impl Kind {
         else {
             return false;
         };
-        if *section != self.section
+        if section.as_str() != self.section.key()
             || *machine != self.machine
             || self.shadowed.contains(&Owner::of(&entry.layer))
         {
@@ -241,7 +316,7 @@ impl Kind {
     pub fn row(&self, name: Name) -> Row {
         Row::Entry {
             machine: self.machine.clone(),
-            section: self.section.clone(),
+            section: self.section.key().parse().expect("a section key"),
             name,
         }
     }
@@ -313,16 +388,46 @@ struct Edits {
 }
 
 impl Edits {
-    fn submit(&mut self, before: Expected) {
-        self.submitted = Some((self.typed, before));
+    fn saving(&self) -> bool {
+        self.submitted.is_some()
     }
 
-    fn saved(&mut self, written: Expected) {
+    fn changed(&self) -> bool {
+        self.typed != 0
+    }
+
+    fn edit(&mut self) {
+        self.typed += 1;
+    }
+
+    /// Typing back to the old value during a save is an edit over the submitted
+    /// value. Only release the original revision once we know the answer.
+    fn settle(&mut self, at: &Expected, unchanged: bool) -> bool {
+        if self.saving() || (self.changed() && !unchanged) {
+            return false;
+        }
+        self.typed = 0;
+        self.expected.clone_from(at);
+        true
+    }
+
+    /// The condition checks the revision editing started from. Keep the read
+    /// being replaced separately: even Overwrite can get ahead of the push.
+    fn submit(&mut self, before: Expected, overwrite: bool) -> Option<Expected> {
+        self.submitted = Some((self.typed, before));
+        (!overwrite).then(|| self.expected.clone())
+    }
+
+    fn cancel(&mut self) {
+        self.submitted = None;
+    }
+
+    fn saved(&mut self, revision: Option<Revision>) {
         let (typed, before) = self.submitted.take().expect("a submitted edit");
         if typed == self.typed {
             self.typed = 0;
         }
-        self.expected = written;
+        self.expected = revision.map_or(Expected::Absent, Expected::Revision);
         self.past.push(before);
     }
 
@@ -337,6 +442,69 @@ impl Edits {
         }
         self.past.clear();
         true
+    }
+}
+
+/// A configuration request that failed, before placing any diagnostics on a form.
+#[derive(Debug, PartialEq)]
+pub struct Refusal {
+    pub message: String,
+    pub diagnostics: Vec<Diagnostic>,
+    pub stale: bool,
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize)]
+pub struct Diagnostic {
+    #[serde(flatten)]
+    pub row: Option<Row>,
+    #[serde(default)]
+    pub path: Vec<Segment>,
+    pub message: String,
+}
+
+/// Field notes, any form-wide error and the action eligible for Overwrite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Feedback<A = drafts::Action> {
+    pub notes: Vec<(Path, String)>,
+    pub said: Option<String>,
+    pub stale: Option<A>,
+}
+
+impl Refusal {
+    fn feedback<A>(
+        self,
+        action: A,
+        place: impl Fn(&Row, &[String]) -> Option<Path>,
+    ) -> Feedback<A> {
+        let mut notes = Vec::new();
+        let mut whole = Vec::new();
+        for diagnostic in self.diagnostics {
+            let at = diagnostic.row.as_ref().and_then(|row| {
+                let path: Path = diagnostic
+                    .path
+                    .into_iter()
+                    .map(|segment| match segment {
+                        Segment::Key(key) => key,
+                        Segment::Index(index) => index.to_string(),
+                    })
+                    .collect();
+                place(row, &path)
+            });
+            match at {
+                Some(path) => notes.push((path, diagnostic.message)),
+                None => whole.push(diagnostic.message),
+            }
+        }
+        let said = match (whole.is_empty(), notes.is_empty()) {
+            (false, _) => Some(whole.join(" ")),
+            (true, true) => Some(self.message),
+            (true, false) => None,
+        };
+        Feedback {
+            notes,
+            said,
+            stale: self.stale.then_some(action),
+        }
     }
 }
 
@@ -357,7 +525,7 @@ pub enum Change {
 #[serde(rename_all = "snake_case")]
 pub enum Grantee {
     Every,
-    Account(String),
+    Account(AccountName),
 }
 
 /// A row a change wrote, and the revision it is left at, which its next change names.
@@ -411,33 +579,31 @@ pub fn items<'a>(kind: &Kind, shows: &Shows, held: &'a [EffectiveEntry]) -> Vec<
     items
 }
 
-/// The kind's entries of `held` the account's sessions run with: none of another account's.
-pub fn run_with<'a>(kind: &Kind, held: &'a [EffectiveEntry]) -> Vec<Item<'a>> {
-    let all = Shows {
-        only: None,
+/// The entries a setting in this layer can name. System settings can only name shared
+/// entries, even when the admin's own entry replaces one for their sessions.
+pub fn run_with<'a>(kind: &Kind, layer: Layer, held: &'a [EffectiveEntry]) -> Vec<Item<'a>> {
+    let shows = Shows {
+        only: (layer == Layer::System).then_some(Owner::Shared),
         tab: Tab::All,
     };
-    let items = items(kind, &all, held).into_iter();
-    items
-        .filter(|item| !matches!(item.key, Key::Saved(Owner::Account(_), _)))
-        .collect()
-}
-
-/// What a setting that names another entry is offered of what the account's sessions run
-/// with of `held`: the models of the providers, each as a model is named, of a row the
-/// account's own takes the place of, the account's; and of the targets, what `routes` say a
-/// target may name.
-pub fn offered(held: &[EffectiveEntry], routes: Option<&Routes>) -> Offered {
-    let items = run_with(&Kind::of("providers"), held);
-    let replaced = Vec::from_iter(
-        items
+    let mut listed = items(kind, &shows, held);
+    if layer == Layer::User {
+        let replaced: BTreeSet<_> = listed
             .iter()
             .filter(|item| item.replaces)
-            .map(|item| item.entry.row.clone()),
-    );
-    let listed = items
-        .into_iter()
-        .filter(|item| item.replaces || !replaced.contains(&item.entry.row));
+            .map(|item| &item.entry.row)
+            .collect();
+        listed.retain(|item| {
+            !matches!(item.key, Key::Saved(Owner::Account(_), _))
+                && (item.replaces || !replaced.contains(&item.entry.row))
+        });
+    }
+    listed
+}
+
+/// The models of the providers visible in this layer, named as `provider/model`.
+pub fn models(held: &[EffectiveEntry], layer: Layer) -> Vec<String> {
+    let listed = run_with(&Kind::of(Section::Providers), layer, held);
     let mut models = Vec::new();
     for item in listed {
         let Ok(provider) = item.name.parse::<ProviderName>() else {
@@ -464,8 +630,13 @@ pub fn offered(held: &[EffectiveEntry], routes: Option<&Routes>) -> Offered {
         let named = named.filter_map(|(model, _)| model.parse::<ModelName>().ok());
         models.extend(named.map(|model| ModelRef::new(provider.clone(), model).to_string()));
     }
+    models
+}
+
+/// The models the account's sessions run with and the targets its routes may name.
+pub fn offered(held: &[EffectiveEntry], routes: Option<&Routes>) -> Offered {
     Offered {
-        models,
+        models: models(held, Layer::User),
         targets: routes
             .map(|routes| routes.origins.clone())
             .unwrap_or_default(),
@@ -545,6 +716,14 @@ mod tests {
 
     use super::*;
 
+    pub(super) fn refusal(message: &str, stale: bool) -> Refusal {
+        Refusal {
+            message: message.to_owned(),
+            diagnostics: Vec::new(),
+            stale,
+        }
+    }
+
     pub(super) fn written(
         layer: Origin,
         row: Row,
@@ -570,7 +749,7 @@ mod tests {
     }
 
     fn server(name: &str) -> Row {
-        Kind::of("mcp").row(name.parse().unwrap())
+        Kind::of(Section::Mcp).row(name.parse().unwrap())
     }
 
     fn switches() -> Row {
@@ -598,10 +777,10 @@ mod tests {
 
     /// A setting naming another entry is offered the models of the providers listed, each
     /// named `provider/model`, of a provider the account's own takes the place of, the
-    /// account's models alone.
+    /// account's models alone. System defaults see the original provider instead.
     #[test]
     fn the_models_listed_are_offered() {
-        let provider = |name: &str| Kind::of("providers").row(name.parse().unwrap());
+        let provider = |name: &str| Kind::of(Section::Providers).row(name.parse().unwrap());
         let models = |names: &[&str]| {
             let named = names.iter().map(|name| ((*name).to_owned(), json!({})));
             json!({ "models": Value::Object(named.collect()) })
@@ -610,9 +789,11 @@ mod tests {
             written(Origin::System, provider("p"), models(&["x"]), "1", false),
             written(Origin::System, provider("q"), models(&["y"]), "2", false),
             written(Origin::User, provider("q"), models(&["z"]), "4", true),
+            written(Origin::User, provider("r"), models(&["local"]), "5", false),
         ];
         let offered = offered(&held, None);
-        assert_eq!(offered.models, ["p/x", "q/z"]);
+        assert_eq!(offered.models, ["p/x", "q/z", "r/local"]);
+        assert_eq!(super::models(&held, Layer::System), ["p/x", "q/y"]);
     }
 
     /// All shows each entry served by whose it is, a built-in one the system's, both a
@@ -633,7 +814,7 @@ mod tests {
         ];
         let listed = |tab| {
             let shows = Shows { only: None, tab };
-            let items = items(&Kind::of("mcp"), &shows, &held).into_iter();
+            let items = items(&Kind::of(Section::Mcp), &shows, &held).into_iter();
             let listed = items.map(|item| (item.name, item.key.owner().words(), item.replaces));
             listed.collect::<Vec<_>>()
         };
@@ -649,7 +830,7 @@ mod tests {
             ]
         );
         assert_eq!(listed(Tab::Mine), [row("a", "You", true)]);
-        let ran = run_with(&Kind::of("mcp"), &held).into_iter();
+        let ran = run_with(&Kind::of(Section::Mcp), Layer::User, &held).into_iter();
         assert!(
             ran.map(|item| item.key.owner())
                 .all(|owner| owner != Owner::of(&carol()))
@@ -672,13 +853,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_products_delegation_is_listed_only_for_owners_with_children() {
+        let section: Name = "assignments".parse().unwrap();
+        let child = |layer, name: &str| {
+            let row = Row::Entry {
+                machine: None,
+                section: section.clone(),
+                name: name.parse().unwrap(),
+            };
+            written(layer, row, json!({}), "1", false)
+        };
+        let mut held = Configuration::default();
+        held.entries.push(written(
+            Origin::User,
+            server("other"),
+            json!({}),
+            "1",
+            false,
+        ));
+        let listed = |tab, held: &Configuration| {
+            let shown = Shows { only: None, tab }.delegation(held, &section);
+            (Vec::from_iter(shown.rows.into_keys()), shown.adds)
+        };
+        let all = |held: &Configuration| listed(Tab::All, held);
+        assert_eq!(all(&held), (vec![], vec![Layer::User]));
+        held.admin = true;
+        assert_eq!(all(&held), (vec![], vec![Layer::User, Layer::System]));
+        assert_eq!(listed(Tab::Mine, &held), (vec![], vec![Layer::User]));
+
+        let shared = child(Origin::System, "one");
+        held.entries.push(shared.clone());
+        assert_eq!(all(&held), (vec![Owner::Shared], vec![Layer::User]));
+        let other = Owner::Account("carol".parse().unwrap());
+        held.entries = vec![
+            EffectiveEntry {
+                replaces: true,
+                replaced: Some(Box::new(shared)),
+                ..child(Origin::User, "one")
+            },
+            child(Origin::User, "two"),
+            child(Origin::Account("carol".parse().unwrap()), "one"),
+        ];
+        assert_eq!(all(&held), (vec![Owner::Shared, Owner::You, other], vec![]));
+        assert_eq!(listed(Tab::Mine, &held), (vec![Owner::You], vec![]));
+    }
+
     /// Switching an entry writes the account's switches whole, the others kept, over the
     /// revision read, or over none where the account has none.
     #[test]
     fn a_switch_writes_the_accounts_switches_whole() {
         let kind = Kind {
             switched_by: "mcp_defaults".parse().ok(),
-            ..Kind::of("mcp")
+            ..Kind::of(Section::Mcp)
         };
         let mut held = vec![written(Origin::System, server("a"), json!({}), "1", false)];
         let first = kind.switch("a", true, &held).map(|change| change.expected);

@@ -15,6 +15,13 @@ pub(crate) struct AgentTodos {
     set: RecordSeq,
 }
 
+/// Which journal entry carries a state, and which list that state captured.
+#[derive(Clone, Copy)]
+pub(super) struct StateTodos {
+    pub entry: RecordSeq,
+    pub edition: RecordSeq,
+}
+
 /// Fold one committed record into every agent's list.
 pub(crate) fn apply(agents: &mut BTreeMap<AgentId, AgentTodos>, record: &EventRecord) {
     let items = match &record.event {
@@ -92,11 +99,17 @@ impl SessionStore {
         .await
     }
 
-    /// `agent`'s list.
-    pub(crate) fn inspect_todos(&self, agent: &AgentId) -> Vec<TodoItem> {
-        self.read(|state| {
-            (state.todos.get(agent)).map_or_else(Vec::new, |state| state.items.clone())
+    /// The items and their journal source in the same read. A clear still advances
+    /// `set` for compaction, but an empty state needs no item rows.
+    pub(crate) fn capture_todos(&self, agent: &AgentId) -> (Vec<TodoItem>, Option<RecordSeq>) {
+        self.read(|state| match state.todos.get(agent) {
+            Some(list) if !list.items.is_empty() => (list.items.clone(), Some(list.set)),
+            _ => (Vec::new(), None),
         })
+    }
+
+    pub(crate) fn inspect_todos(&self, agent: &AgentId) -> Vec<TodoItem> {
+        self.capture_todos(agent).0
     }
 }
 
@@ -117,6 +130,7 @@ mod tests {
             item("Change", TodoStatus::Pending),
         ];
         store.replace_todos(agent, listed.clone()).await.unwrap();
+        let before = store.capture_todos(agent);
         let short = TodoUpdate::Statuses(vec![TodoStatus::Completed]);
         let short = store.replace_todos(agent, short).await.unwrap_err();
         assert!(matches!(
@@ -129,12 +143,46 @@ mod tests {
         assert_eq!(store.inspect_todos(agent), listed);
         let statuses = TodoUpdate::Statuses(vec![TodoStatus::Completed, TodoStatus::InProgress]);
         store.replace_todos(agent, statuses).await.unwrap();
-        assert_eq!(
-            store.inspect_todos(agent),
-            [
-                item("Inspect", TodoStatus::Completed),
-                item("Change", TodoStatus::InProgress)
-            ]
-        );
+        let updated = vec![
+            item("Inspect", TodoStatus::Completed),
+            item("Change", TodoStatus::InProgress),
+        ];
+        assert_eq!(store.inspect_todos(agent), updated);
+        let after = store.capture_todos(agent);
+        store.replace_todos(agent, Vec::new()).await.unwrap();
+        let cleared = store.capture_todos(agent);
+        store.replace_todos(agent, listed.clone()).await.unwrap();
+
+        // All three states predate the latest edit. None of their source entries
+        // is in the history projection.
+        use skyhook_display::session::{Message, RuntimeState};
+        for (todos, edition) in [before, after, cleared] {
+            let state = RuntimeState {
+                time: chrono::DateTime::UNIX_EPOCH,
+                jobs: Vec::new(),
+                todos,
+                location: skyhook_tools::target::ExecutionLocation::root("/".into()),
+                host: None,
+            };
+            let event = crate::session::tests::committed(Message::State(state));
+            let entries = vec![(agent.clone(), event)];
+            store
+                .commit(Command::Journal, move |core| {
+                    let plan = Plan::journal(entries).state_todos(core.next_sequence(), edition);
+                    Ok::<_, SessionError>(plan)
+                })
+                .await
+                .unwrap();
+        }
+        let history = crate::session::tests::projected(store, agent).await;
+        let lists: Vec<_> = history
+            .messages
+            .into_iter()
+            .filter_map(|entry| match entry.message {
+                Message::State(state) => Some(state.todos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists, [listed, updated, Vec::new()]);
     }
 }

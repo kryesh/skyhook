@@ -1,17 +1,17 @@
 //! Dispatch a delta's output by block kind, assemble visible text, and build
 //! the completed items.
 use super::super::{NATIVE, ReasoningFormat, wire};
-use super::{Block, Decoder, Settlement};
-use crate::provider::codec::common::{self, replay};
-use serde_json::json;
+use super::{Block, Decoder, Settlement, Source};
+use crate::provider::codec::common;
 use skyhook_display::provider::{
     ProviderError,
-    protocol::{AssistantItem, Binding, ItemKind, ReplayFormat, ResponseEvent},
+    protocol::{AssistantItem, ItemKind, ResponseEvent},
 };
 
 impl Decoder {
-    pub(super) fn delta(
+    pub(super) fn output(
         &mut self,
+        source: Source,
         delta: &wire::Delta,
         events: &mut Vec<ResponseEvent>,
     ) -> Result<(), ProviderError> {
@@ -24,21 +24,17 @@ impl Decoder {
         match self.format {
             ReasoningFormat::ThinkingBlocks => {
                 for block in &delta.thinking_blocks {
-                    self.thinking_block(block, events);
+                    self.thinking_block(source, block, events);
                 }
             }
             ReasoningFormat::Details => {
                 for detail in &delta.reasoning_details {
-                    self.detail(detail, events);
+                    self.detail(source, detail, events);
                 }
             }
             ReasoningFormat::Text => {}
         }
-        // A provider may stream plain reasoning and also send it as native objects,
-        // whose text takes its place in the response; see `items`.
-        if !self.reads_native()
-            && let Some(text) = delta.reasoning_text()
-        {
+        if let Some(text) = self.reasoning.plain(delta) {
             self.visible_delta(&text, true, events);
         }
         for text in [delta.content.as_deref(), delta.refusal.as_deref()]
@@ -62,48 +58,31 @@ impl Decoder {
         if self.blocks.is_empty() {
             return message;
         }
-        let streamed = |reasoning: bool| -> String {
-            self.blocks
-                .iter()
-                .filter_map(|block| match (block, reasoning) {
+        let remainder = |reasoning: bool, full: &str| {
+            let mut rest = full;
+            for block in &self.blocks {
+                match (block, reasoning) {
                     (Block::Text(text), false) | (Block::Reasoning(text), true) => {
-                        Some(text.as_str())
+                        rest = rest.strip_prefix(text)?;
                     }
-                    (Block::Native { object, shape }, true) => Some(shape.text(object)),
-                    _ => None,
-                })
-                .collect()
-        };
-        let remainder = |streamed: String, full: Option<&str>| {
-            full.and_then(|full| full.strip_prefix(streamed.as_str()))
-                .filter(|rest| !rest.is_empty())
-                .map(str::to_owned)
+                    _ => {}
+                }
+            }
+            (!rest.is_empty()).then(|| rest.to_owned())
         };
         let visible = [message.content.as_deref(), message.refusal.as_deref()]
             .into_iter()
             .flatten()
             .collect::<String>();
-        let streamed_native = self
-            .blocks
-            .iter()
-            .any(|block| matches!(block, Block::Native { .. }));
-        // Whole native objects come from the message only in the field this decoder
-        // replays, and only when none were streamed; any other field would repeat
-        // reasoning as text.
         let mut missing = wire::Delta {
-            reasoning_content: remainder(streamed(true), message.reasoning_text().as_deref()),
-            content: remainder(streamed(false), Some(&visible)),
+            reasoning_content: self
+                .reasoning
+                .plain(&message)
+                .and_then(|text| remainder(true, &text)),
+            content: remainder(false, &visible),
             ..Default::default()
         };
-        if !streamed_native {
-            match self.format {
-                ReasoningFormat::ThinkingBlocks => {
-                    missing.thinking_blocks = message.thinking_blocks
-                }
-                ReasoningFormat::Details => missing.reasoning_details = message.reasoning_details,
-                ReasoningFormat::Text => {}
-            }
-        }
+        self.unstreamed_native(message, &mut missing);
         missing
     }
 
@@ -141,32 +120,20 @@ impl Decoder {
 
     /// The completed items in block order. Tool calls are dropped when the finish
     /// does not authorize them, and otherwise must be complete and well formed.
-    /// Plain reasoning is dropped from a response whose native objects carry text.
     pub(super) fn items(&self, discard_tools: bool) -> Result<Vec<AssistantItem>, ProviderError> {
         let mut ids = self.call_ids();
-        let details_signed = self.details_signed();
-        let reads_native = self.reads_native();
+        let reasoning = self.reasoning_items();
         let mut items = Vec::new();
         for (index, block) in self.blocks.iter().enumerate() {
-            let (id, position) = (index.to_string(), common::position(index)?);
+            let position = common::position(index)?;
+            let id = index.to_string();
             items.push(match block {
                 Block::Text(text) => AssistantItem::text(id, position, text.clone()),
-                Block::Reasoning(_) if reads_native => continue,
-                Block::Reasoning(text) => {
-                    let payload = json!({"text": text});
-                    let replay = replay(
-                        ReplayFormat::ChatText,
-                        &self.model,
-                        &self.scope,
-                        payload,
-                        Binding::Free,
-                    );
-                    AssistantItem::reasoning(id, position, text.clone(), Some(replay))
-                }
-                Block::Native { object, shape } => {
-                    let replay = self.native_replay(object, *shape, details_signed);
-                    let text = shape.text(object).to_owned();
-                    AssistantItem::reasoning(id, position, text, Some(replay))
+                Block::Reasoning(_) | Block::Native(_) => {
+                    let Some((text, replay)) = reasoning.item(index) else {
+                        continue;
+                    };
+                    AssistantItem::reasoning(id, position, text, replay)
                 }
                 Block::Omitted => continue,
                 Block::Tool(_) if discard_tools => continue,

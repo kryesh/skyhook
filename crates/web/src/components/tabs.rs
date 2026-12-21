@@ -19,9 +19,9 @@ pub enum TabAside {
     Warn,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Tab {
-    pub key: String,
+#[derive(Clone, Debug)]
+pub struct Tab<K> {
+    pub key: K,
     pub label: String,
     pub count: Option<u64>,
     /// The count runs live, in the accent.
@@ -34,20 +34,28 @@ pub struct Tab {
     pub on_close: Option<Callback<()>>,
 }
 
-impl Tab {
-    pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
+impl<K> Tab<K> {
+    pub fn new(key: K, label: impl Into<String>) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: label.into(),
-            ..Self::default()
+            count: None,
+            live: false,
+            badge: None,
+            note: None,
+            href: None,
+            mark: None,
+            on_close: None,
         }
     }
 }
 
 #[component]
-pub fn Tabs(
-    #[prop(into)] tabs: Signal<Vec<Tab>>,
-    #[prop(optional, into)] active: Signal<String>,
+pub fn Tabs<K: Clone + Eq + Send + Sync + 'static>(
+    #[prop(into)] tabs: Signal<Vec<Tab<K>>>,
+    /// Without a selection the strip highlights the first tab.
+    #[prop(into)]
+    active: MaybeProp<K>,
     #[prop(optional)] variant: TabVariant,
     /// The strip draws the panel ground under it.
     #[prop(default = true)]
@@ -55,28 +63,24 @@ pub fn Tabs(
     #[prop(default = 8)] inset: u32,
     /// Told the tab picked; links need none.
     #[prop(optional, into)]
-    on_pick: Option<Callback<String>>,
+    on_pick: Option<Callback<K>>,
 ) -> impl IntoView {
     let sub = variant == TabVariant::Sub;
-    let links = move || tabs.with(|tabs| tabs.iter().any(|tab| tab.href.is_some()));
     let strip = move || {
         let tabs = tabs.get();
-        let first = tabs.first().map(|tab| tab.key.clone()).unwrap_or_default();
-        let active = Signal::derive(move || {
-            let active = active.get();
-            if active.is_empty() {
-                first.clone()
-            } else {
-                active
-            }
-        });
+        let links = tabs.iter().any(|tab| tab.href.is_some());
+        let closable = tabs.iter().any(|tab| tab.on_close.is_some());
+        let bar = NodeRef::<leptos::html::Div>::new();
         let mut previous_badge = true;
-        tabs.into_iter()
-            .map(|tab| {
+        let items = tabs.into_iter().enumerate()
+            .map(|(at, tab)| {
                 let divider = tab.badge.is_some() && !previous_badge;
                 previous_badge = tab.badge.is_some();
                 let key = tab.key.clone();
-                let on = Signal::derive(move || active.get() == key);
+                let on = Signal::derive(move || active.with(|active| match active {
+                    Some(active) => *active == key,
+                    None => at == 0,
+                }));
                 let Tab {
                     key,
                     label,
@@ -89,7 +93,7 @@ pub fn Tabs(
                     on_close,
                 } = tab;
                 let inner = view! {
-                    {label.clone()}
+                    {label}
                     {count.map(|count| view! { <span class="tabs-count" class:tabs-live=live>{count}</span> })}
                     {badge.map(|badge| view! { <ProductBadge badge/> })}
                     {note.map(|note| match note {
@@ -98,6 +102,19 @@ pub fn Tabs(
                     })}
                     {mark.map(|mark| view! { <ChangeMark mark/> })}
                 };
+                let button = NodeRef::<leptos::html::Button>::new();
+                let group = NodeRef::<leptos::html::Span>::new();
+                if !links {
+                    Effect::new(move |_| {
+                        if on.get() && let Some(strip) = bar.get() {
+                            if let Some(group) = group.get() {
+                                reveal(&strip, &group);
+                            } else if let Some(button) = button.get() {
+                                reveal(&strip, &button);
+                            }
+                        }
+                    });
+                }
                 let tab = match href {
                     Some(href) => Either::Left(view! {
                         <a
@@ -113,6 +130,7 @@ pub fn Tabs(
                     None => Either::Right(view! {
                         <button
                             type="button"
+                            node_ref=button
                             role="tab"
                             aria-selected=move || on.get().to_string()
                             data-sk-hover=move || (!on.get()).to_string()
@@ -128,27 +146,52 @@ pub fn Tabs(
                         </button>
                     }),
                 };
-                let close = on_close.map(|close| {
-                    view! {
-                        <span class="tabs-close">
-                            <Button
-                                label="Close"
-                                variant=Variant::Ghost
-                                size=Size::Row
-                                icon=IconName::Close
-                                icon_only=true
-                                on_press=close
-                            />
+                let tab = match on_close {
+                    None => Either::Left(tab),
+                    Some(close) => Either::Right(view! {
+                        <span
+                            node_ref=group
+                            class="tabs-closable"
+                            on:mousedown=|event| {
+                                // Suppress middle-button autoscroll before the click.
+                                if event.button() == 1 {
+                                    event.prevent_default();
+                                }
+                            }
+                            on:auxclick=move |event| {
+                                if event.button() == 1 {
+                                    event.prevent_default();
+                                    close.run(());
+                                }
+                            }
+                        >
+                            {tab}
+                            <span class="tabs-close">
+                                <Button
+                                    label="Close"
+                                    variant=Variant::Ghost
+                                    size=Size::Row
+                                    icon=IconName::Close
+                                    icon_only=true
+                                    on_press=close
+                                />
+                            </span>
                         </span>
-                    }
-                });
+                    }),
+                };
                 view! {
                     {divider.then(|| view! { <span aria-hidden="true" class="tabs-divider"></span> })}
                     {tab}
-                    {close}
                 }
             })
-            .collect_view()
+            .collect_view();
+        if links {
+            Either::Left(view! { <nav class="tabs-strip">{items}</nav> })
+        } else {
+            Either::Right(view! {
+                <div role="tablist" class="tabs-strip" class:tabs-scroll=closable node_ref=bar>{items}</div>
+            })
+        }
     };
     let class = format!(
         "tabs{}{}",
@@ -157,10 +200,18 @@ pub fn Tabs(
     );
     view! {
         <div class=class style:padding=format!("0 {inset}px")>
-            {move || match links() {
-                true => Either::Left(view! { <nav class="tabs-strip">{strip()}</nav> }),
-                false => Either::Right(view! { <div role="tablist" class="tabs-strip">{strip()}</div> }),
-            }}
+            {strip}
         </div>
+    }
+}
+
+// Shortcuts and the file explorer may pick an offscreen tab. Scroll only the
+// strip, including the close button when present.
+fn reveal(strip: &web_sys::HtmlElement, tab: &web_sys::HtmlElement) {
+    let view = strip.get_bounding_client_rect();
+    let rect = tab.get_bounding_client_rect();
+    let shift = (rect.left() - view.left()).min(0.0) + (rect.right() - view.right()).max(0.0);
+    if shift != 0.0 {
+        strip.set_scroll_left(strip.scroll_left() + shift.round() as i32);
     }
 }

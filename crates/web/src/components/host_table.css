@@ -5,3 +5,12 @@
   line-height: var(--sk-leading-body); color: var(--sk-ink);
 }
 .host-table > .data-table { margin-top: -1px; }
+.host-table [data-table="machines"] .data-table-row { min-height: var(--sk-h-form); font-size: var(--sk-text-body); }
+.host-table [data-table="machines"] .data-table-lit { box-shadow: inset 2px 0 var(--sk-accent); }
+.host-table [data-table="machines"] .data-table-lit .spans-strong { color: var(--sk-link); }
+/* A meter is not an action; the whole row, including its meters, opens the peer. */
+.host-table .data-table-view { pointer-events: none; }
+.host-table [data-table="machines"] .meter { --meter-h: 4px; --sk-meter-track: var(--sk-edge); }
+.host-table [data-table="machines"] :nth-child(1 of .data-table-cell:has(.meter)) { --sk-meter: var(--sk-link); }
+.host-table [data-table="machines"] :nth-child(2 of .data-table-cell:has(.meter)) { --sk-meter: var(--sk-info); }
+.host-table [data-table="machines"] :nth-child(3 of .data-table-cell:has(.meter)) { --sk-meter: var(--sk-ink-muted); }

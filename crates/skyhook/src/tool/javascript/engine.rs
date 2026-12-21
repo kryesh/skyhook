@@ -367,6 +367,8 @@ static VTABLE: v8::RustAllocatorVtable<Buffers> = v8::RustAllocatorVtable {
     allocate_uninitialized,
     free,
     drop: release,
+    // Let Buffers record refusals rather than have V8 reject a size before calling it.
+    max_allocation_size: None,
 };
 
 #[cfg(test)]
@@ -376,12 +378,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::tests::bounded;
-    use crate::tool::javascript::tests::{LIMITS, plain};
+    use crate::tool::javascript::tests::{LIMITS, TestScope};
     use skyhook_base::failure::Effects;
     use skyhook_tools::diagnostic::Cause;
 
     #[tokio::test]
     async fn memory_limits_reject_buffers_and_end_scripts_that_exhaust_the_heap() {
+        let scope = TestScope::plain().await;
         // ArrayBuffer storage counts together against its limit, before
         // allocating; storage that is freed restores capacity.
         let source = &format!(
@@ -389,14 +392,17 @@ mod tests {
              new ArrayBuffer(1);",
             LIMITS.buffers / 2
         );
-        let (diagnostic, output) = bounded(plain(source)).await.unwrap_err().into_parts();
+        let (diagnostic, output) = bounded(scope.evaluate(source))
+            .await
+            .unwrap_err()
+            .into_parts();
         assert_matches!(&diagnostic.cause, Cause::Message(message)
                 if message.starts_with("RangeError: Array buffer allocation failed"),
             "{diagnostic:?}"
         );
         assert_eq!(output.unwrap().value["value"], Value::Null);
 
-        let output = bounded(plain(&format!(
+        let output = bounded(scope.evaluate(&format!(
             "const exceed = () => {{ {source} }}; let caught = false; \
              try {{ exceed(); }} catch (_) {{ caught = true; }} \
              return {{caught, bytes: new Uint8Array(1024).length}};"
@@ -408,7 +414,7 @@ mod tests {
             json!({"caught": true, "bytes": 1024})
         );
         // A refused buffer stays a catchable RangeError with the heap well past half full.
-        let output = bounded(plain(&format!(
+        let output = bounded(scope.evaluate(&format!(
             "const kept = new Array({}).fill(1.5); \
              try {{ new ArrayBuffer({}); }} catch (error) {{ return [error.name, kept.length]; }}",
             LIMITS.heap * 3 / 4 / 8,
@@ -434,7 +440,10 @@ mod tests {
                 LIMITS.heap / 8
             ),
         ] {
-            let diagnostic = bounded(plain(&source)).await.unwrap_err().diagnostic();
+            let diagnostic = bounded(scope.evaluate(&source))
+                .await
+                .unwrap_err()
+                .diagnostic();
             assert_eq!(diagnostic.context.effects, Effects::Unknown);
             assert_eq!(
                 diagnostic.cause,

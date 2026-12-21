@@ -471,7 +471,16 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
     }
     match view {
         NodeView::Component(component) => {
-            lines.push(line("status", vec![record_status(component.status)]));
+            lines.push(line(
+                "status",
+                vec![
+                    record_status(component.status),
+                    match component.in_scope {
+                        true => "in scope".into(),
+                        false => Cell::new("outside scope", Tone::Muted),
+                    },
+                ],
+            ));
             lines.push(line("files", vec![component.files.join(" ").into()]));
             lines.push(line(
                 "paths",
@@ -484,19 +493,21 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
         }
         NodeView::Path(path) => {
             lines.push(line("status", vec![path_status(path.status)]));
-            lines.extend(listed(
-                "steps",
-                (path.steps.iter()).map(|step| {
-                    vec![
-                        Cell::new(format!("{}.", step.position + 1), Tone::Muted),
-                        id(step.component.id),
-                        step.location
-                            .as_ref()
-                            .map_or_else(dash, |at| at.to_string().into()),
-                        step.note.clone().into(),
-                    ]
-                }),
-            ));
+            for (label, steps) in [("ahead", &path.ahead), ("steps", &path.steps)] {
+                lines.extend(listed(
+                    label,
+                    (steps.iter().enumerate()).map(|(index, step)| {
+                        vec![
+                            Cell::new(format!("{}.", index + 1), Tone::Muted),
+                            id(step.component.id),
+                            step.location
+                                .as_ref()
+                                .map_or_else(dash, |at| at.to_string().into()),
+                            step.note.clone().into(),
+                        ]
+                    }),
+                ));
+            }
             lines.extend(listed(
                 "states",
                 (path.states.iter()).map(|state| {
@@ -941,8 +952,8 @@ mod tests {
     use crate::store::{
         Begin, Edge, Listed, PremiseScope, Verdict,
         tests::{
-            HIGH, assess, begun, component, fixture, job_state as set_job, path, premise, scenario,
-            sweep, text, verdict,
+            HIGH, assess, begun, component, edit, fixture, job_state as set_job, path, premise,
+            review_at, scenario, sweep, text,
         },
     };
 
@@ -968,8 +979,7 @@ mod tests {
     fn open_sections_list_records_in_order_with_detail_for_open_records() {
         let (_session, store, actor) = fixture();
         let [first, second] = ["decoder", "parser"].map(|name| scenario(&store, &actor, name));
-        assess(&store, second.candidate, HIGH);
-        verdict(&store, second.candidate, Verdict::Validated);
+        review_at(&store, second.candidate, HIGH, Verdict::Validated);
         let rests = Edge::FlawPremise {
             flaw: second.flaw,
             premise: premise(&store, &actor, PremiseScope::Code),
@@ -1133,6 +1143,21 @@ mod tests {
             keys,
             [severe.candidate, minor.candidate, unassessed.candidate].map(|id| id.to_string())
         );
+    }
+
+    #[test]
+    fn component_detail_tracks_scope_edits() {
+        let (_session, store, actor) = fixture();
+        let id = component(&store, &actor, "decoder");
+        let shows = |scope: &str| {
+            let lines = node_detail(&store.node(id.into()).unwrap());
+            lines
+                .iter()
+                .any(|line| line.cells.iter().any(|cell| cell.text == scope))
+        };
+        assert!(shows("in scope"));
+        edit(&store, &actor, id, serde_json::json!({"in_scope": false})).unwrap();
+        assert!(shows("outside scope"));
     }
 
     /// Paths list unswept first, each with the work it owes and its latest task.

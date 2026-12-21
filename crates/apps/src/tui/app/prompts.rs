@@ -3,7 +3,7 @@ use crate::tui::editor::{EditOutcome, Editor, TextField};
 use crate::tui::viewport::Viewport;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
 use skyhook_display::Answer;
-use skyhook_display::agent::{Question, QuestionAnswer, QuestionReply, Written};
+use skyhook_display::agent::{Question, QuestionAnswer, QuestionPicks, QuestionReply, Written};
 use skyhook_display::identity::AgentId;
 use skyhook_display::interaction::{ApprovalReply, Asked, Dismissed, PromptAnswer, PromptId};
 use skyhook_display::tool::policy::AuthorizationRequest;
@@ -43,7 +43,7 @@ struct QuestionDraft {
     question: Question,
     input: PromptInput,
     /// Which options a question taking several has ticked, by index.
-    ticked: Vec<bool>,
+    ticked: QuestionPicks,
     answer: Option<QuestionAnswer>,
 }
 
@@ -52,7 +52,7 @@ impl QuestionDraft {
     fn new(question: Question) -> Self {
         Self {
             input: PromptInput::default(),
-            ticked: vec![false; question.options.len()],
+            ticked: QuestionPicks::default(),
             answer: None,
             question,
         }
@@ -62,24 +62,20 @@ impl QuestionDraft {
         QuestionPage::Question(&self.question, &self.input, &self.ticked)
     }
 
-    /// The answer the page gives `question` as it stands: the focused suggestion, or for a
-    /// question taking several the ticked ones, and the written text. Text typed while a
-    /// suggestion is focused comments on what is picked; typed on the last choice it is an
-    /// answer.
-    fn answer(&self) -> Option<QuestionAnswer> {
+    /// Enter on a single suggestion explicitly accepts it. On a multiple-choice
+    /// page it confirms just the ticks, regardless of which suggestion has focus.
+    fn accept(&self) -> Option<QuestionAnswer> {
         let question = &self.question;
         let focused = self.input.choice < question.options.len();
-        let picked: Vec<usize> = match question.multiple {
-            true => (self.ticked.iter().enumerate())
-                .filter_map(|(at, ticked)| ticked.then_some(at))
-                .collect(),
-            false => focused.then_some(self.input.choice).into_iter().collect(),
+        let single =
+            (focused && !question.multiple).then(|| QuestionPicks::only(self.input.choice));
+        let picked = single.as_ref().unwrap_or(&self.ticked);
+        let written = if focused {
+            Written::Comment
+        } else {
+            Written::Answer
         };
-        let written = match focused {
-            true => Written::Comment,
-            false => Written::Answer,
-        };
-        QuestionAnswer::chosen(question, &picked, self.input.editor.text(), written)
+        QuestionAnswer::chosen(question, picked, self.input.editor.text(), written)
     }
 }
 
@@ -132,7 +128,7 @@ impl Batch {
     /// Confirm this page. A single question submits at once; several go through review.
     fn confirm(&mut self) -> Option<QuestionReply> {
         if let Some(draft) = self.drafts.get_mut(self.index) {
-            draft.answer = Some(draft.answer()?);
+            draft.answer = Some(draft.accept()?);
             let count = self.drafts.len();
             if count > 1 {
                 let next = if self.index + 1 < count {
@@ -296,7 +292,7 @@ impl UiPrompt {
 
 /// A question page as the panel lays it out.
 pub enum QuestionPage<'a> {
-    Question(&'a Question, &'a PromptInput, &'a [bool]),
+    Question(&'a Question, &'a PromptInput, &'a QuestionPicks),
     /// The summary of every question's answer so far, as Markdown.
     Review(String),
 }
@@ -317,9 +313,9 @@ impl QuestionPage<'_> {
                 .map(|(_, label)| ((*label).to_owned(), String::new()));
             return review.collect();
         };
-        (question.options.iter().zip(ticked.iter()).enumerate())
-            .map(|(index, (option, ticked))| {
-                let ticked = match (question.multiple, ticked) {
+        (question.options.iter().enumerate())
+            .map(|(index, option)| {
+                let ticked = match (question.multiple, ticked.contains(index)) {
                     (false, _) => "",
                     (true, true) => "[x] ",
                     (true, false) => "[ ] ",
@@ -356,7 +352,7 @@ impl QuestionPage<'_> {
             Self::Question(question, input, ticked)
                 if question.multiple
                     && input.choice < question.options.len()
-                    && !ticked.contains(&true) =>
+                    && ticked.is_empty() =>
             {
                 "Answer:"
             }
@@ -386,7 +382,7 @@ fn approval_items(
         (ApprovalAction::Details, "Details"),
     ];
     if request.permissions.iter().any(|p| p.proposed.is_some()) {
-        items.push((ApprovalAction::Grant, "Allow proposed scope until unload"));
+        items.push((ApprovalAction::Grant, skyhook_display::words::ALLOW_SCOPE));
     }
     items
 }
@@ -427,15 +423,15 @@ impl App {
         let takes_text = self.prompt_takes_text();
         let multiple = self.multiple_pages();
         let editing_page = multiple && self.page_index() < self.question_count();
-        let old_choice = self.prompt_input().choice;
         let mut answer_changed = false;
-        let old_index = self.page_index();
         let tickable = self.tickable();
         match key.code {
             KeyCode::Char(' ') if tickable && !self.page_editing() => {
                 let batch = self.batch_mut().expect("checkbox on a question");
-                let ticked = &mut batch.drafts[old_index].ticked[old_choice];
-                *ticked = !*ticked;
+                let draft = &mut batch.drafts[batch.index];
+                draft
+                    .ticked
+                    .toggle(draft.input.choice, draft.question.multiple);
                 answer_changed = true;
             }
             KeyCode::Esc => {
@@ -486,11 +482,7 @@ impl App {
                 answer_changed = edit.text_changed();
             }
         }
-        if editing_page
-            && key.code != KeyCode::Enter
-            && self.page_index() == old_index
-            && (self.prompt_input().choice != old_choice || answer_changed)
-        {
+        if editing_page && answer_changed {
             self.invalidate_page();
         }
     }
@@ -723,9 +715,9 @@ impl App {
     }
     /// Whether the current row has a checkbox, even while editing its comment.
     pub fn tickable(&self) -> bool {
-        self.batch()
-            .and_then(Batch::current)
-            .is_some_and(|draft| draft.question.multiple && draft.input.choice < draft.ticked.len())
+        self.batch().and_then(Batch::current).is_some_and(|draft| {
+            draft.question.multiple && draft.input.choice < draft.question.options.len()
+        })
     }
     /// Whether the front prompt asks questions on pages to switch between.
     pub fn multiple_pages(&self) -> bool {
@@ -945,8 +937,13 @@ mod tests {
         };
         use TabState::{Answered, Current, Open};
         assert_eq!(app.question_tabs(), tabs([Current, Open, Open]));
-        key(&mut app, Enter, M::NONE);
+        press(&mut app, &[Down, Right]);
+        assert_eq!(app.question_tabs(), tabs([Open, Current, Open]));
+        press(&mut app, &[Left, Enter]);
         assert_eq!(app.question_tabs(), tabs([Answered, Current, Open]));
+        // Inspecting another suggestion does not replace a confirmed answer.
+        press(&mut app, &[Left, Up, Right]);
+        assert_eq!(confirmed_answers(&app), texts(&[("auth", "Second")]));
     }
 
     #[tokio::test]

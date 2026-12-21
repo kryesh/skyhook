@@ -71,7 +71,54 @@ pub enum RequestFailure {
     Compaction(#[from] CompactionFault),
 }
 
+impl ModelPurpose {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Compaction => "Compaction",
+        }
+    }
+}
+
+/// A request row needs neither the provider's error nor a copy of the response.
+/// Backoff names the upcoming attempt, not the one that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestStatus {
+    Pending,
+    Receiving,
+    Retrying { next: u64 },
+    Failed,
+    Interrupted,
+    Completed,
+}
+
+impl RequestStatus {
+    pub fn label(self) -> String {
+        match self {
+            Self::Pending => "Pending".into(),
+            Self::Receiving => "Receiving".into(),
+            Self::Retrying { next } => crate::words::retrying(next),
+            Self::Failed => "Failed".into(),
+            Self::Interrupted => "Interrupted".into(),
+            Self::Completed => "Completed".into(),
+        }
+    }
+}
+
 impl RequestPhase {
+    pub fn status(&self) -> RequestStatus {
+        match self {
+            Self::Requested => RequestStatus::Pending,
+            Self::Open { .. } => RequestStatus::Receiving,
+            Self::Retrying { attempt, .. } => RequestStatus::Retrying {
+                next: attempt.saturating_add(1),
+            },
+            Self::Failed { .. } => RequestStatus::Failed,
+            Self::Interrupted { .. } => RequestStatus::Interrupted,
+            Self::Completed { .. } => RequestStatus::Completed,
+        }
+    }
+
     /// When a settled request left its last attempt; `None` while it may still
     /// produce an outcome.
     pub fn settled_at(&self) -> Option<i64> {
@@ -156,7 +203,68 @@ pub struct RequestRecord {
     pub phased: RecordSeq,
 }
 
+/// A run of retries, or the final failure, which may precede the first attempt.
+#[derive(Clone, Copy)]
+pub enum FailedAttempts<'a> {
+    Retried(&'a FailureRun),
+    Final(Option<u64>, &'a RequestFailure),
+}
+
+impl FailedAttempts<'_> {
+    pub fn label(self) -> String {
+        match self {
+            Self::Retried(run) => crate::words::attempts(run.first, run.last),
+            Self::Final(Some(attempt), _) => crate::words::attempts(attempt, attempt),
+            Self::Final(None, _) => String::new(),
+        }
+    }
+
+    pub fn error(self) -> String {
+        match self {
+            Self::Retried(run) => run.failure.to_string(),
+            Self::Final(_, failure) => failure.to_string(),
+        }
+    }
+
+    pub fn waited(self) -> Option<String> {
+        let Self::Retried(run) = self else {
+            return None;
+        };
+        let delays: Vec<_> = run
+            .delays
+            .iter()
+            .map(|delay| crate::words::duration(delay.millis() as i64))
+            .collect();
+        (!delays.is_empty()).then(|| format!("retried after {}", delays.join(", then ")))
+    }
+}
+
 impl RequestRecord {
+    /// Read a pending request as interrupted without advancing its phase record.
+    pub fn stop(&mut self, at: i64) -> bool {
+        if self.phase.settled_at().is_some() {
+            return false;
+        }
+        self.phase = RequestPhase::Interrupted {
+            attempt: self.phase.last_attempt(),
+            at,
+        };
+        true
+    }
+
+    /// Consecutive attempts that failed alike share a line. The terminal failure
+    /// always gets its own line, even when it matches the last retry.
+    pub fn failures(&self) -> impl Iterator<Item = FailedAttempts<'_>> {
+        let retried = self.retried.iter().map(FailedAttempts::Retried);
+        let failed = match &self.phase {
+            RequestPhase::Failed {
+                attempt, failure, ..
+            } => Some(FailedAttempts::Final(*attempt, failure)),
+            _ => None,
+        };
+        retried.chain(failed)
+    }
+
     /// Count `attempt`, whose failure its phase retries after `delay`, into its runs.
     fn retry(&mut self, attempt: u64, delay: RetryDelay) {
         let RequestPhase::Retrying { failure, .. } = &self.phase else {
@@ -296,9 +404,9 @@ impl ResidentLedger {
                 let profile = profile.clone();
                 // A newer request supersedes whatever the previous one left pending.
                 interrupted = self.interrupt(agent, record);
-                let number = (self.latest.get(agent))
-                    .and_then(|previous| self.requests.get(previous))
-                    .map_or(RequestNumber::FIRST, |previous| previous.number.next());
+                let number = self
+                    .latest_number(agent)
+                    .map_or(RequestNumber::FIRST, RequestNumber::next);
                 let request = record.sequence.request();
                 self.requests.insert(
                     request,
@@ -530,20 +638,28 @@ impl ResidentLedger {
     /// Read every pending request as interrupted at `at`, as a session whose
     /// work stopped leaves it, returning those it changed.
     pub fn stop(&mut self, at: i64) -> Vec<RequestSeq> {
-        let mut stopped = Vec::new();
-        for (request, record) in &mut self.requests {
-            if record.phase.settled_at().is_none() {
-                let attempt = record.phase.last_attempt();
-                record.phase = RequestPhase::Interrupted { attempt, at };
-                stopped.push(*request);
-            }
-        }
-        stopped
+        self.requests
+            .iter_mut()
+            .filter_map(|(request, record)| record.stop(at).then_some(*request))
+            .collect()
     }
 
     /// `request`, while it is its agent's newest.
     pub fn get(&self, request: RequestSeq) -> Option<&RequestRecord> {
         self.requests.get(&request)
+    }
+
+    /// A page can see a commit before the observation does. Prefer the live
+    /// request on a tie: stopping the session settles it without a new record.
+    pub fn freshest<'a>(
+        &'a self,
+        request: RequestSeq,
+        page: Option<&'a RequestRecord>,
+    ) -> Option<&'a RequestRecord> {
+        match (self.get(request), page) {
+            (Some(live), Some(page)) if page.phased > live.phased => Some(page),
+            (live, page) => live.or(page),
+        }
     }
 
     /// Each agent's newest request, in sequence order.
@@ -554,6 +670,11 @@ impl ResidentLedger {
     /// The agent's newest request, whatever its phase.
     pub fn latest(&self, agent: &AgentId) -> Option<RequestSeq> {
         self.latest.get(agent).copied()
+    }
+
+    /// The newest number also counts all requests so far, including compactions.
+    pub fn latest_number(&self, agent: &AgentId) -> Option<RequestNumber> {
+        self.get(self.latest(agent)?).map(|request| request.number)
     }
 
     /// The agent's newest request while it is still pending.
@@ -648,6 +769,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stop_overrides_the_pages_open_attempt_without_a_new_record() {
+        let mut journal = Journal::new();
+        let context = crate::session::event::tests::context(ModelPurpose::Agent, profile());
+        let (context, _) = journal.record(SessionEvent::ModelContext { context });
+        let request = journal.record(requested(context)).0.request();
+        journal.record(attempt(request, 1));
+        let page = journal.ledger.get(request).unwrap().clone();
+        journal.ledger.stop(3000);
+        let shown = journal.ledger.freshest(request, Some(&page)).unwrap();
+        assert_eq!(
+            shown.phase,
+            RequestPhase::Interrupted {
+                attempt: Some(1),
+                at: 3000
+            }
+        );
+    }
+
     /// A turn ends on its request's failure only as that failure: another one
     /// right behind a failure the turn recovered from, such as a refusal at
     /// the boundary after an overflow, is not that request's.
@@ -662,6 +802,75 @@ mod tests {
         journal.failed(boom());
         let (_, fact) = journal.record(SessionEvent::AgentFailed { failure: boom() });
         assert_eq!(fact, Some(Fact::EndedOn));
+    }
+
+    #[test]
+    fn retries_keep_the_request_number_and_a_final_failure_is_separate() {
+        use crate::provider::ProviderErrorKind;
+        let mut journal = Journal::new();
+        let context = crate::session::event::tests::context(ModelPurpose::Agent, profile());
+        let (context, _) = journal.record(SessionEvent::ModelContext { context });
+        let request = journal.record(requested(context)).0.request();
+        assert_eq!(
+            journal.ledger.get(request).unwrap().phase.status().label(),
+            "Pending"
+        );
+        for (n, seconds) in [(1, 4), (2, 9)] {
+            journal.record(attempt(request, n));
+            assert_eq!(
+                journal.ledger.get(request).unwrap().phase.status().label(),
+                "Receiving"
+            );
+            journal.record(SessionEvent::ModelFailed {
+                attempt: AttemptRef {
+                    request,
+                    attempt: n,
+                },
+                failure: AttemptFailure::Retrying {
+                    message: "over capacity".into(),
+                    kind: ProviderErrorKind::Unavailable,
+                    delay: std::time::Duration::from_secs(seconds).into(),
+                },
+            });
+        }
+        assert_eq!(
+            journal.ledger.get(request).unwrap().phase.status().label(),
+            "Retrying · attempt 3"
+        );
+        assert_eq!(
+            journal.ledger.latest_number(&journal.agent),
+            Some(RequestNumber::FIRST)
+        );
+        journal.record(attempt(request, 3));
+        journal.record(SessionEvent::ModelFailed {
+            attempt: AttemptRef {
+                request,
+                attempt: 3,
+            },
+            failure: AttemptFailure::Final(Failure::Other("stopped".into())),
+        });
+        let lines: Vec<_> = journal.ledger.get(request).unwrap().failures().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].label(), "attempts 1–2");
+        assert_eq!(
+            lines[0].waited().as_deref(),
+            Some("retried after 4.0s, then 9.0s")
+        );
+        assert_eq!(lines[1].label(), "attempt 3");
+        assert_eq!(lines[1].error(), "stopped");
+        let context = crate::session::event::tests::context(ModelPurpose::Compaction, profile());
+        let (context, _) = journal.record(SessionEvent::ModelContext { context });
+        let early = journal.record(requested(context)).0.request();
+        journal.record(SessionEvent::CompactionFailed {
+            failure: CompactionFailure::Requested(early),
+            error: CompactionFault::Other("before sending".into()),
+        });
+        let early = journal.ledger.get(early).unwrap();
+        assert_eq!(early.number, RequestNumber::FIRST.next());
+        assert_eq!(early.attempts, 0);
+        let failure = early.failures().next().unwrap();
+        assert_eq!(failure.label(), "");
+        assert_eq!(failure.error(), "before sending");
     }
 
     /// A result answers its agent's unanswered call of that id.

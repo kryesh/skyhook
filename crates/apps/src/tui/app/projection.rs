@@ -94,6 +94,21 @@ impl App {
             | RuntimeEvent::Granted(_)
             | RuntimeEvent::Lapsed(_) => {}
         }
+        // An approval can open or close without a journal change to its job.
+        let prompt = match &event.event {
+            RuntimeEvent::Asked { asked, .. } => asked.approval_job(),
+            RuntimeEvent::Unasked(id) => self
+                .snapshot
+                .views
+                .prompts
+                .get(id)
+                .and_then(|asked| asked.approval_job()),
+            _ => None,
+        };
+        if let Some(job) = prompt {
+            self.content_cache.invalidate_job(job);
+            self.content_dirty = true;
+        }
         let applied = self.snapshot.apply(event);
         if let Some(shown) = shown {
             self.show_warnings(&shown);

@@ -152,6 +152,19 @@ pub enum RemoveKind {
     Symlink,
 }
 
+/// Create a directory where there is no entry yet.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CreateDir {
+    pub path: TargetPath,
+}
+
+/// Move an entry to an unoccupied name without following a final link.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Rename {
+    pub path: TargetPath,
+    pub to: TargetPath,
+}
+
 /// Create a directory and its missing parents.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CreateDirs {

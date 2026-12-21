@@ -20,6 +20,8 @@ pub(crate) struct NewComponent {
     /// Whether it receives external input: operator configuration, CI jobs others can trigger
     /// and reading state an attacker-driven flow writes count
     pub(crate) input: bool,
+    /// Whether the run's scope includes it: only paths entering such a component owe work
+    pub(crate) in_scope: bool,
     #[serde(default)]
     pub(crate) files: Listed<Text>,
     #[serde(default)]
@@ -32,6 +34,7 @@ pub(crate) struct ComponentEdit {
     pub(crate) title: Option<Text>,
     pub(crate) body: Option<Text>,
     pub(crate) input: Option<bool>,
+    pub(crate) in_scope: Option<bool>,
     #[serde(default)]
     pub(crate) files: Listed<Text>,
     #[serde(default)]
@@ -63,6 +66,9 @@ pub(crate) struct NewPath {
     /// Its steps through components, in order, its entry first
     #[serde(default)]
     pub(crate) steps: Listed<PathStep>,
+    /// Its steps before the entry, in order: the target's code that reaches it
+    #[serde(default)]
+    pub(crate) ahead: Listed<PathStep>,
 }
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -70,8 +76,10 @@ pub(crate) struct PathEdit {
     pub(crate) id: PathId,
     pub(crate) title: Option<Text>,
     pub(crate) body: Option<Text>,
-    /// Its whole list of steps, in order
+    /// Its whole list of steps, in order, its entry first
     pub(crate) steps: Option<Listed<PathStep>>,
+    /// Its whole list of steps before the entry, in order
+    pub(crate) ahead: Option<Listed<PathStep>>,
 }
 
 /// An input state with its trust and the read defining it.
@@ -278,17 +286,33 @@ fn set(db: &Db, sql: &'static str, node: NodeId, value: Option<libsql::Value>) -
     Ok(db.execute(sql, vec![node.sql(), value])? > 0)
 }
 
+fn set_location(
+    db: &Db,
+    sql: &'static str,
+    node: NodeId,
+    value: Option<libsql::Value>,
+    marks: &mut Marks,
+) -> Result<bool> {
+    let changed = set(db, sql, node, value)?;
+    if changed {
+        marks.text(node, SearchParts::Sites);
+    }
+    Ok(changed)
+}
+
 /// What a component owns by name, each name owned by one component with the event that gave it
 /// there: its files and its interfaces.
 struct Owned {
+    parts: SearchParts,
     owner: &'static str,
     own: &'static str,
     transfer: &'static str,
 }
 
 macro_rules! owned {
-    ($table:literal, $column:literal) => {
+    ($table:literal, $column:literal, $parts:ident) => {
         Owned {
+            parts: SearchParts::$parts,
             transfer: concat!(
                 "INSERT INTO ",
                 $column,
@@ -310,8 +334,8 @@ macro_rules! owned {
     };
 }
 
-const FILES: Owned = owned!("component_file", "file");
-const INTERFACES: Owned = owned!("component_interface", "interface");
+const FILES: Owned = owned!("component_file", "file", Sites);
+const INTERFACES: Owned = owned!("component_interface", "interface", Words);
 
 impl Owned {
     /// `names` owned by `component` from `event`; each one owned elsewhere before only
@@ -336,8 +360,12 @@ impl Owned {
             if let Some(owner) = owner {
                 db.execute(self.transfer, params![event, name, owner, component])?;
                 marks.mark(owner, EventEffect::Concerns);
+                marks.text(owner, self.parts);
             }
             changed = true;
+        }
+        if changed {
+            marks.text(component, self.parts);
         }
         Ok(changed)
     }
@@ -359,8 +387,8 @@ impl Detail for NewComponent {
     const KIND: NodeKind = NodeKind::Component;
     fn create(&self, db: &Db, node: NodeId, event: EventId, marks: &mut Marks) -> Result<()> {
         db.execute(
-            "INSERT INTO component(node,input) VALUES (?1,?2)",
-            params![node, self.input],
+            "INSERT INTO component(node,input,in_scope) VALUES (?1,?2,?3)",
+            params![node, self.input, self.in_scope],
         )?;
         FILES.own(db, node, event, &self.files, marks)?;
         INTERFACES.own(db, node, event, &self.interfaces, marks)?;
@@ -370,7 +398,13 @@ impl Detail for NewComponent {
 impl DetailEdit for ComponentEdit {
     fn edit(&self, db: &Db, node: NodeId, event: EventId, marks: &mut Marks) -> Result<bool> {
         let input = "UPDATE component SET input=?2 WHERE node=?1 AND input!=?2";
+        let in_scope = "UPDATE component SET in_scope=?2 WHERE node=?1 AND in_scope!=?2";
+        let rescoped = set(db, in_scope, node, self.in_scope.map(Sql::sql))?;
+        if rescoped {
+            marks.rescoped(node);
+        }
         Ok(set(db, input, node, self.input.map(Sql::sql))?
+            | rescoped
             | FILES.own(db, node, event, &self.files, marks)?
             | INTERFACES.own(db, node, event, &self.interfaces, marks)?)
     }
@@ -380,21 +414,24 @@ impl Detail for NewPath {
     const KIND: NodeKind = NodeKind::Path;
     fn create(&self, db: &Db, node: NodeId, _: EventId, marks: &mut Marks) -> Result<()> {
         db.execute("INSERT INTO path(node) VALUES (?1)", params![node])?;
-        set_steps(db, node, &self.steps, marks)?;
+        set_steps(db, node, Some(&self.ahead), Some(&self.steps), marks)?;
         Ok(())
     }
 }
 impl DetailEdit for PathEdit {
     fn edit(&self, db: &Db, node: NodeId, _: EventId, marks: &mut Marks) -> Result<bool> {
-        match &self.steps {
-            Some(steps) => set_steps(db, node, steps, marks),
-            None => Ok(false),
-        }
+        set_steps(
+            db,
+            node,
+            self.ahead.as_deref(),
+            self.steps.as_deref(),
+            marks,
+        )
     }
 }
 
 /// A path's step as it is stored: its live component, location and note.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Stepped {
     component: ComponentId,
     location: Option<LocationId>,
@@ -417,19 +454,56 @@ impl Entry for Stepped {
     }
 }
 
-/// Give path `node` `steps` through their live components in order, in place of the ones it
-/// has; each component joining or leaving it is concerned: whether they changed.
-fn set_steps(db: &Db, node: NodeId, steps: &[PathStep], marks: &mut Marks) -> Result<bool> {
-    let wanted = (steps.iter())
-        .map(|step| {
-            Ok(Stepped {
-                component: live(db, step.component)?,
-                location: optional_location(db, step.location.as_ref())?,
-                note: step.note.clone(),
+/// Give path `node` the steps `ahead` of its entry and the `steps` from it on, each list given
+/// in place of the one it has, through their live components in order; each component joining
+/// or leaving it is concerned: whether they changed.
+fn set_steps(
+    db: &Db,
+    node: NodeId,
+    ahead: Option<&[PathStep]>,
+    steps: Option<&[PathStep]>,
+    marks: &mut Marks,
+) -> Result<bool> {
+    if ahead.is_none() && steps.is_none() {
+        return Ok(false);
+    }
+    let stepped = |steps: &[PathStep]| {
+        (steps.iter())
+            .map(|step| {
+                Ok(Stepped {
+                    component: live(db, step.component)?,
+                    location: optional_location(db, step.location.as_ref())?,
+                    note: step.note.clone(),
+                })
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(STEPS.set(db, node, &wanted, marks)?.is_some())
+            .collect::<Result<Vec<_>>>()
+    };
+    let held: Vec<Stepped> = STEPS.held(db, node)?;
+    let before = "SELECT count(*) FROM path_step WHERE path=?1 AND position<0";
+    let before = stored(db, before, params![node], |row| Ok(row.get::<u32>(0)?))? as usize;
+    let (held_ahead, held_steps) = held.split_at(before);
+    let (ahead, steps) = (
+        ahead.map(stepped).transpose()?,
+        steps.map(stepped).transpose()?,
+    );
+    let ahead = ahead.as_deref().unwrap_or(held_ahead);
+    let wanted = [ahead, steps.as_deref().unwrap_or(held_steps)].concat();
+    let first = |ahead: usize| -(ahead as i64);
+    if !STEPS.replace(
+        db,
+        node,
+        (first(before), &held),
+        (first(ahead.len()), &wanted),
+        marks,
+    )? {
+        return Ok(false);
+    }
+    for step in &held {
+        marks.stepped(step.component);
+    }
+    marks.rerouted(node);
+    marks.text(node, SearchParts::Both);
+    Ok(true)
 }
 
 impl NewInput {
@@ -493,7 +567,7 @@ impl Detail for StateScoped<(LocationId, Trust)> {
     }
 }
 impl DetailEdit for StateEdit {
-    fn edit(&self, db: &Db, node: NodeId, _: EventId, _: &mut Marks) -> Result<bool> {
+    fn edit(&self, db: &Db, node: NodeId, _: EventId, marks: &mut Marks) -> Result<bool> {
         if self.location.is_none() && self.trust.is_none() {
             return Ok(false);
         }
@@ -515,12 +589,17 @@ impl DetailEdit for StateEdit {
         {
             return Err(Error::StateAt(state));
         }
+        if location.is_some() {
+            marks.vacates(db, node)?;
+        }
         let (located, trusted) = (
             "UPDATE input_state SET location=?2 WHERE state=?1 AND location!=?2",
             "UPDATE input_state SET trust=?2 WHERE state=?1 AND trust!=?2",
         );
-        Ok(set(db, located, node, location.map(Sql::sql))?
-            | set(db, trusted, node, self.trust.map(Sql::sql))?)
+        Ok(
+            set_location(db, located, node, location.map(Sql::sql), marks)?
+                | set(db, trusted, node, self.trust.map(Sql::sql))?,
+        )
     }
 }
 
@@ -536,7 +615,7 @@ impl Detail for NewPremise {
     }
 }
 impl DetailEdit for PremiseEdit {
-    fn edit(&self, db: &Db, node: NodeId, _: EventId, _: &mut Marks) -> Result<bool> {
+    fn edit(&self, db: &Db, node: NodeId, _: EventId, marks: &mut Marks) -> Result<bool> {
         let (scoped, located) = (
             "UPDATE premise SET scope=?2 WHERE node=?1 AND scope!=?2",
             "UPDATE premise SET location=?2 WHERE node=?1 AND location IS NOT ?2",
@@ -547,7 +626,7 @@ impl DetailEdit for PremiseEdit {
             .map(|at| optional_location(db, at.as_ref()))
             .transpose()?;
         Ok(set(db, scoped, node, self.scope.map(Sql::sql))?
-            | set(db, located, node, location.map(Sql::sql))?)
+            | set_location(db, located, node, location.map(Sql::sql), marks)?)
     }
 }
 
@@ -567,7 +646,7 @@ impl Detail for NewFlaw {
     }
 }
 impl DetailEdit for FlawEdit {
-    fn edit(&self, db: &Db, node: NodeId, _: EventId, _: &mut Marks) -> Result<bool> {
+    fn edit(&self, db: &Db, node: NodeId, _: EventId, marks: &mut Marks) -> Result<bool> {
         let (moved, located, classed) = (
             "UPDATE flaw SET component=?2 WHERE node=?1 AND component!=?2",
             "UPDATE flaw SET location=?2 WHERE node=?1 AND location!=?2",
@@ -577,7 +656,7 @@ impl DetailEdit for FlawEdit {
         let location = optional_location(db, self.location.as_ref())?;
         let cwe = self.cwe.map(|cwe| cwe.map(NonZeroU32::get));
         Ok(set(db, moved, node, component.map(Sql::sql))?
-            | set(db, located, node, location.map(Sql::sql))?
+            | set_location(db, located, node, location.map(Sql::sql), marks)?
             | set(db, classed, node, cwe.map(Sql::sql))?)
     }
 }
@@ -659,9 +738,8 @@ impl OrderedList {
         rows(db, self.held, params![node.into()], E::read)
     }
 
-    /// Give node `node` the list `wanted` in place of the one it has, rewriting it past the
-    /// prefix they share, each node joining or leaving it concerned: the list it held, unless
-    /// that was `wanted` already.
+    /// Give node `node` the list `wanted` in place of the one it has, each node joining or
+    /// leaving it concerned: the list it held, unless that was `wanted` already.
     pub(in crate::store) fn set<E: Entry>(
         &self,
         db: &Db,
@@ -671,23 +749,41 @@ impl OrderedList {
     ) -> Result<Option<Vec<E>>> {
         let node = node.into();
         let held = self.held(db, node)?;
-        if held == wanted {
-            return Ok(None);
+        let changed = self.replace(db, node, (0, &held), (0, wanted), marks)?;
+        Ok(changed.then_some(held))
+    }
+
+    /// Give node `node` the list `wanted` from position `first` on, in place of `held`, the
+    /// one it has from position `at` on, rewriting it past the prefix they share, each node
+    /// joining or leaving it concerned: whether they differ.
+    fn replace<E: Entry>(
+        &self,
+        db: &Db,
+        node: NodeId,
+        (at, held): (i64, &[E]),
+        (first, wanted): (i64, &[E]),
+        marks: &mut Marks,
+    ) -> Result<bool> {
+        if at == first && held == wanted {
+            return Ok(false);
         }
-        let kept = (held.iter().zip(wanted))
-            .take_while(|(held, wanted)| held == wanted)
-            .count();
-        db.execute(self.clear, params![node, kept])?;
-        for (position, entry) in wanted.iter().enumerate().skip(kept) {
-            let mut values = params![node, position];
+        let kept = match at == first {
+            true => (held.iter().zip(wanted))
+                .take_while(|(held, wanted)| held == wanted)
+                .count(),
+            false => 0,
+        };
+        db.execute(self.clear, params![node, at.min(first) + kept as i64])?;
+        for (index, entry) in wanted.iter().enumerate().skip(kept) {
+            let mut values = params![node, first + index as i64];
             values.extend(entry.values());
             db.execute(self.insert, values)?;
         }
         let members = |list: &[E]| -> BTreeSet<NodeId> { list.iter().map(E::node).collect() };
-        for id in members(&held).symmetric_difference(&members(wanted)) {
+        for id in members(held).symmetric_difference(&members(wanted)) {
             marks.mark(*id, EventEffect::Concerns);
         }
-        Ok(Some(held))
+        Ok(true)
     }
 }
 
@@ -752,6 +848,7 @@ fn create<D: Detail>(
             params![D::KIND, text.0, text.1],
         )?);
         let mut marks = Marks::of(node, EventEffect::Changed);
+        marks.text(node, SearchParts::Both);
         new.create(db, node, event, &mut marks)?;
         Ok((UpsertResult::Written(node), marks))
     })
@@ -770,13 +867,16 @@ fn edit(
             "UPDATE node SET title=?2 WHERE id=?1 AND title!=?2",
             "UPDATE node SET body=?2 WHERE id=?1 AND body!=?2",
         );
-        set(db, titled, node, title.map(Sql::sql))?;
         let mut marks = Marks::default();
-        let changed =
-            edit.edit(db, node, event, &mut marks)? | set(db, bodied, node, body.map(Sql::sql))?;
+        let title = set(db, titled, node, title.map(Sql::sql))?;
+        let detail = edit.edit(db, node, event, &mut marks)?;
+        let body = set(db, bodied, node, body.map(Sql::sql))?;
+        if title || body {
+            marks.text(node, SearchParts::Words);
+        }
         marks.mark(
             node,
-            match changed {
+            match detail || body {
                 true => EventEffect::Changed,
                 false => EventEffect::Concerns,
             },
@@ -988,6 +1088,7 @@ impl Store {
                             true => {
                                 marks.mark(node, EventEffect::Standing);
                                 marks.accesses(db, node)?;
+                                marks.rerouted(node);
                             }
                             false => marks.alone(node),
                         }
@@ -1000,6 +1101,7 @@ impl Store {
                         db.execute(sql, params![node, event])?;
                         // The event's marks retain its premises. Only the latest check's set
                         // belongs in the live graph, even if it omits an earlier premise.
+                        marks.releases(db, node)?;
                         db.execute("DELETE FROM state_premise WHERE state=?1", params![node])?;
                         for premise in rests_on {
                             let premise = live(db, premise)?;
@@ -1097,11 +1199,11 @@ mod tests {
         let at = json!({"code": {"file": "inflate.c", "start_line": 3, "end_line": 4}});
         let decoder = upsert(
             json!({"kind": "component", "title": "decoder", "body": "inflate", "input": true,
-            "files": ["inflate.c"], "interfaces": ["inflate-api"]}),
+            "in_scope": true, "files": ["inflate.c"], "interfaces": ["inflate-api"]}),
         );
         let tables = upsert(
             json!({"kind": "component", "title": "tables", "body": "huffman", "input": false,
-            "files": ["tables.c"]}),
+            "in_scope": false, "files": ["tables.c"]}),
         );
         let input = upsert(json!({"kind": "state", "title": "socket", "body": "reads",
             "scope": "input", "location": at, "trust": "untrusted"}));

@@ -3,7 +3,7 @@
 //! product's page is laid out. Times of day are told by the page that shows them, which
 //! knows the reader's zone.
 use indexmap::IndexMap;
-use indexmap::map::Entry;
+use skyhook_display::{Direction, SortedRow};
 
 pub mod agents;
 pub mod changes;
@@ -11,6 +11,82 @@ pub mod files;
 pub mod jobs;
 pub mod product;
 pub mod requests;
+
+/// What the agent pane shows of the agent watched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentTab {
+    Conversation,
+    Requests,
+    Jobs,
+}
+
+/// A view of the session beside the agent pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum View {
+    Agents,
+    Files,
+    Changes,
+    Product(usize),
+}
+
+impl View {
+    pub fn all(products: usize) -> Vec<Self> {
+        [Self::Agents, Self::Files, Self::Changes]
+            .into_iter()
+            .chain((0..products).map(Self::Product))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Agent(AgentTab),
+    Session(View),
+}
+
+impl Pane {
+    pub fn side(self) -> Side {
+        match self {
+            Self::Agent(_) => Side::Left,
+            Self::Session(_) => Side::Right,
+        }
+    }
+
+    /// The shortcuts follow the strips from left to right. In one strip, Agents
+    /// comes immediately after Conversation.
+    pub fn order(views: &[View], split: bool) -> Vec<Self> {
+        let mut order = vec![Self::Agent(AgentTab::Conversation)];
+        if !split {
+            order.push(Self::Session(View::Agents));
+        }
+        order.extend([Self::Agent(AgentTab::Requests), Self::Agent(AgentTab::Jobs)]);
+        order.extend(
+            views
+                .iter()
+                .copied()
+                .filter(|view| split || *view != View::Agents)
+                .map(Self::Session),
+        );
+        order
+    }
+}
+
+/// Cycle through the workbench's tabs or its agents in display order, wrapping at either end.
+pub fn adjacent<T>(items: &[T], current: impl Fn(&T) -> bool, forward: bool) -> Option<&T> {
+    let at = items.iter().position(current)?;
+    let next = if forward {
+        at + 1
+    } else {
+        at + items.len() - 1
+    };
+    items.get(next % items.len())
+}
 
 /// `n` of what `one` names, said with `many` past one: `1 child`, `2 children`.
 pub fn counted(n: u64, one: &str, many: &str) -> String {
@@ -20,55 +96,30 @@ pub fn counted(n: u64, one: &str, many: &str) -> String {
     }
 }
 
-/// A list its source pages in the order it was asked for, as far as it has been read: its
-/// rows are never ordered here. A row the session moves is taken where it stands, and stays
-/// there until the list is read again. A row new to the session, newer than every row it had
-/// as the list was read, leads where the list reads newest first from its start, the one
-/// order its place is known in; in any other order its place is the source's to say, so the
-/// list is read again as far as it was read.
-pub struct Listed<T: Keyed> {
+/// A sorted prefix through the source's last boundary, independent of the
+/// current position (or continued presence) of the row it came from.
+pub struct Listed<T: SortedRow> {
     rows: IndexMap<T::Key, T>,
-    /// Where the source stopped, independent of rows moved or already held.
     pub next: Option<T::Cursor>,
-    newest_first: bool,
-    /// The newest row the session had as the list was read, or has placed since: a row no
-    /// newer is one of the source's, held or past what was read.
-    frontier: Option<T::Key>,
+    column: T::Column,
+    direction: Direction,
 }
 
-/// What a listed row is known by, a newer row's key above an older's.
-pub trait Keyed {
-    type Key: Ord + Copy + std::hash::Hash;
-    type Cursor: Clone + 'static;
-    fn key(&self) -> Self::Key;
-}
-
-/// What a row the session moved does to a list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Moved {
-    /// It changes nothing held.
-    Unchanged,
-    /// It took its place among the rows held.
-    Taken,
-    /// Its place is the source's to say: the list is to be read again.
-    Unplaced,
-}
-
-/// One page in flight. A fresh read will replace even the rows already shown; a
-/// continuation will keep them, so it need only remember changes to unseen rows.
-pub struct Reading<T: Keyed> {
+/// A page sees at least the records observed before it was asked for. Keep the
+/// last change to each row during the read, even a change outside the old prefix.
+pub struct Reading<T: SortedRow> {
     first: Option<Listed<T>>,
     changes: IndexMap<T::Key, T>,
 }
 
-impl<T: Keyed + PartialEq + Clone> Reading<T> {
-    pub fn first(newest_first: bool, frontier: Option<T::Key>) -> Self {
+impl<T: SortedRow> Reading<T> {
+    pub fn first(column: T::Column, direction: Direction) -> Self {
         Self {
             first: Some(Listed {
                 rows: IndexMap::new(),
                 next: None,
-                newest_first,
-                frontier,
+                column,
+                direction,
             }),
             ..Self::more()
         }
@@ -81,51 +132,35 @@ impl<T: Keyed + PartialEq + Clone> Reading<T> {
         }
     }
 
-    /// Keep what is shown live too. Replacing a key in the queue keeps its original
-    /// arrival order: a later change to a new row must not move it past a newer one.
-    pub fn moved(&mut self, held: Option<&mut Listed<T>>, row: T) -> Moved {
-        let key = row.key();
-        let Some(held) = held.filter(|list| list.rows.contains_key(&key) || list.leads(key)) else {
-            self.changes.insert(key, row);
-            return Moved::Unchanged;
-        };
-        if self.first.is_some() {
-            self.changes.insert(key, row.clone());
-        }
-        held.moved(row)
+    pub fn moved(&mut self, held: Option<&mut Listed<T>>, row: T) -> bool {
+        let changed = held.is_some_and(|held| held.moved(row.clone()));
+        self.changes.insert(row.key(), row);
+        changed
     }
 
-    /// Install the source order and cursor before taking the most recent change per
-    /// key. Only a new row still unplaced calls for another read, once for the batch.
-    pub fn answered(
-        self,
-        held: &mut Option<Listed<T>>,
-        rows: Vec<T>,
-        next: Option<T::Cursor>,
-    ) -> bool {
-        let list = if let Some(mut first) = self.first {
-            first.rows = rows.into_iter().map(|row| (row.key(), row)).collect();
-            first.frontier = first.rows.keys().copied().chain(first.frontier).max();
-            held.insert(first)
-        } else {
-            // A continuation says nothing about new rows ahead of its cursor.
-            // It must neither advance the frontier nor overwrite live rows.
-            let list = held.as_mut().expect("a continuation extends a list");
-            for row in rows {
-                list.rows.entry(row.key()).or_insert(row);
-            }
-            list
+    pub fn answered(self, held: &mut Option<Listed<T>>, rows: Vec<T>, next: Option<T::Cursor>) {
+        let list = match self.first {
+            Some(first) => held.insert(first),
+            None => held.as_mut().expect("a continuation extends a list"),
         };
         list.next = next;
-        let mut again = false;
-        for row in self.changes.into_values() {
-            again |= list.moved(row) == Moved::Unplaced;
+        // Number never changes. Other columns may have moved between reading
+        // the index and collecting the rows, even on the same page.
+        if list.column == T::NUMBER {
+            list.rows
+                .extend(rows.into_iter().map(|row| (row.key(), row)));
+        } else {
+            for row in rows {
+                list.moved(row);
+            }
         }
-        again
+        for row in self.changes.into_values() {
+            list.moved(row);
+        }
     }
 }
 
-impl<T: Keyed> Listed<T> {
+impl<T: SortedRow> Listed<T> {
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &T> {
         self.rows.values()
     }
@@ -134,39 +169,37 @@ impl<T: Keyed> Listed<T> {
         self.rows.get(&key)
     }
 
-    /// Whether its order reads newest first from its start.
-    pub fn newest_first(&self) -> bool {
-        self.newest_first
-    }
-
-    fn leads(&self, key: T::Key) -> bool {
-        self.newest_first && self.frontier < Some(key)
-    }
-
-    /// Take a live row in place, advancing the frontier even when only the source
-    /// knows where to put it.
-    pub fn moved(&mut self, row: T) -> Moved
-    where
-        T: PartialEq,
-    {
+    /// A change can cross the boundary either way, including a previously
+    /// unseen row moving into the prefix. Never move the boundary with it.
+    pub fn moved(&mut self, row: T) -> bool {
         let key = row.key();
-        match self.rows.entry(key) {
-            Entry::Occupied(held) if held.get() == &row => Moved::Unchanged,
-            Entry::Occupied(mut held) => {
-                held.insert(row);
-                Moved::Taken
-            }
-            Entry::Vacant(_) if self.frontier >= Some(key) => Moved::Unchanged,
-            Entry::Vacant(place) => {
-                self.frontier = Some(key);
-                if self.newest_first {
-                    place.shift_insert(0, row);
-                    Moved::Taken
-                } else {
-                    Moved::Unplaced
-                }
-            }
+        let position = row.position(self.column);
+        if self
+            .next
+            .as_ref()
+            .is_some_and(|end| T::compare(&position, end, self.direction).is_gt())
+        {
+            return self.rows.shift_remove(&key).is_some();
         }
+        let compare = |held: &T| T::compare(&held.position(self.column), &position, self.direction);
+        let mut from = None;
+        if let Some((index, _, held)) = self.rows.get_full_mut(&key) {
+            if *held == row {
+                return false;
+            }
+            if self.column == T::NUMBER || compare(held).is_eq() {
+                *held = row;
+                return true;
+            }
+            from = Some(index);
+        }
+        let mut at = self.rows.partition_point(|_, held| compare(held).is_lt());
+        // shift_insert removes the old row before inserting at the new index.
+        if from.is_some_and(|old| old < at) {
+            at -= 1;
+        }
+        self.rows.shift_insert(at, key, row);
+        true
     }
 }
 
@@ -174,72 +207,130 @@ impl<T: Keyed> Listed<T> {
 mod tests {
     use super::*;
 
-    impl Keyed for (u32, &'static str) {
-        type Key = u32;
-        type Cursor = &'static str;
-
-        fn key(&self) -> u32 {
-            self.0
+    #[test]
+    fn cycling_follows_the_strip_in_both_directions() {
+        use AgentTab::{Conversation, Jobs, Requests};
+        use Pane::{Agent, Session};
+        use View::{Agents, Files, Product};
+        let views = View::all(2);
+        for split in [false, true] {
+            let tabs = Pane::order(&views, split);
+            let from = |key, forward| adjacent(&tabs, |tab| *tab == key, forward).copied();
+            assert_eq!(from(Agent(Conversation), false), Some(Session(Product(1))));
+            assert_eq!(from(Session(Product(1)), true), Some(Agent(Conversation)));
+            assert_eq!(from(Session(Product(0)), true), Some(Session(Product(1))));
+            let (before, after) = if split {
+                (Agent(Jobs), Session(Files))
+            } else {
+                (Agent(Conversation), Agent(Requests))
+            };
+            assert_eq!(from(Session(Agents), false), Some(before));
+            assert_eq!(from(Session(Agents), true), Some(after));
         }
     }
 
-    /// For every prefix of both the page and the changes, compare first reads,
-    /// replacements and overlapping continuations with the last value for each key
-    /// in source order. The continuation may return only a row we already have.
+    /// A row crossing the end in either direction during a continuation must
+    /// appear exactly once when the next boundary catches up. A page may still
+    /// contain its old position or omit the row altogether.
     #[test]
-    fn pages_with_live_changes_show_the_latest_rows_in_source_order() {
-        let updates = [
-            (1, "a"),
-            (5, "new"),
-            (2, "b"),
-            (6, "later"),
-            (5, "done"),
-            (3, "c"),
-            (2, "ended"),
-        ];
-        for (newest, keys) in [
-            (true, [4_u32, 3, 2, 1]),
-            (false, [2, 4, 1, 3]),
-            (false, [2, 4, 5, 1]), // the read itself may have seen a new key
-        ] {
-            let source = keys.map(|key| (key, "read"));
-            for (prior, start) in [(0, 0), (2, 0), (2, 1)] {
-                for end in prior..=keys.len() {
-                    for n in 0..=updates.len() {
-                        let first = || Reading::first(newest, Some(4));
-                        let mut held = None;
-                        if prior != 0 {
-                            first().answered(&mut held, source[..prior].to_vec(), Some("old"));
-                        }
-                        let mut page = if start == 0 { first() } else { Reading::more() };
-                        let changes = &updates[..n];
-                        for &row in changes {
-                            assert_ne!(page.moved(held.as_mut(), row), Moved::Unplaced);
-                        }
-                        let next = (end < keys.len()).then_some("next");
-                        let again = page.answered(&mut held, source[start..end].to_vec(), next);
-                        let mut list = held.unwrap();
-                        let latest = |key| changes.iter().rev().find(|row| row.0 == key).copied();
-                        let mut expected: Vec<_> = [6, 5]
-                            .into_iter()
-                            .filter(|_| newest)
-                            .filter_map(latest)
-                            .collect();
-                        for &row in &source[..end] {
-                            expected.push(latest(row.0).unwrap_or(row));
-                        }
-                        assert_eq!(list.rows().copied().collect::<Vec<_>>(), expected);
-                        assert_eq!(list.next, next);
-                        let missing = changes
-                            .iter()
-                            .any(|row| row.0 > 4 && !keys[..end].contains(&row.0));
-                        assert_eq!(again, !newest && missing);
-                        if let Some(&row) = changes.last() {
-                            assert_eq!(list.moved(row), Moved::Unchanged);
-                        }
-                    }
-                }
+    fn live_rows_cross_both_the_old_and_incoming_page_boundaries() {
+        use crate::conversation::tests::request;
+        use skyhook_display::{
+            RequestColumn,
+            session::{RecordSeq, RequestPhase, RequestRow},
+        };
+        let column = RequestColumn::Output;
+        let row = |id, tokens| {
+            let mut record = request(RequestPhase::Requested);
+            record.usage.output_tokens = Some(tokens);
+            (RecordSeq::new(id).request(), record)
+        };
+        let shown = |held: &Option<Listed<RequestRow>>| {
+            held.as_ref()
+                .unwrap()
+                .rows()
+                .map(|r| r.0.get())
+                .collect::<Vec<_>>()
+        };
+        for direction in [Direction::Ascending, Direction::Descending] {
+            let at = |id, n| {
+                row(
+                    id,
+                    if direction == Direction::Ascending {
+                        n
+                    } else {
+                        100 - n
+                    },
+                )
+            };
+            let first = || Reading::first(column, direction);
+            let mut held = None;
+            // An entire page can move out of range while loading. Scrolling
+            // must still be able to continue from its original boundary.
+            let mut page = first();
+            page.moved(None, at(1, 35));
+            let end = at(1, 10).position(column);
+            page.answered(&mut held, vec![at(1, 10)], Some(end.clone()));
+            assert!(shown(&held).is_empty());
+            assert_eq!(held.as_ref().unwrap().next, Some(end));
+            for _ in 0..2 {
+                let mut page = first();
+                page.moved(held.as_mut(), at(5, 5));
+                page.moved(held.as_mut(), at(6, 70));
+                page.moved(held.as_mut(), at(5, 15));
+                let end = at(2, 20).position(column);
+                page.answered(&mut held, vec![at(1, 10), at(2, 20)], Some(end));
+                assert_eq!(shown(&held), [1, 5, 2]);
             }
+            let mut next = Reading::more();
+            next.moved(held.as_mut(), at(2, 60));
+            next.moved(held.as_mut(), at(3, 5));
+            next.moved(held.as_mut(), at(1, 35));
+            next.moved(held.as_mut(), at(7, 25));
+            assert_eq!(shown(&held), [3, 5]);
+            let end = at(4, 40).position(column);
+            next.answered(&mut held, vec![at(3, 30), at(4, 40)], Some(end.clone()));
+            assert_eq!(shown(&held), [3, 5, 7, 1, 4]);
+            let list = held.as_mut().unwrap();
+            list.moved(at(4, 6));
+            list.moved(at(3, 36));
+            assert_eq!(list.next, Some(end));
+            assert_eq!(shown(&held), [4, 5, 7, 1, 3]);
+            Reading::more().answered(&mut held, vec![at(2, 60), at(6, 70)], None);
+            assert_eq!(shown(&held), [4, 5, 7, 1, 3, 2, 6]);
         }
+    }
+
+    #[test]
+    fn newest_first_keeps_live_rows_through_overlapping_pages() {
+        use crate::conversation::tests::job;
+        use skyhook_display::JobColumn;
+        let column = JobColumn::Number;
+        let mut held = None;
+        let mut first = Reading::first(column, Direction::Descending);
+        let row = |id| job(id, 1, "call");
+        first.moved(None, row(5));
+        first.moved(None, row(6));
+        let changed = job(5, 1, "changed");
+        first.moved(None, changed.clone());
+        first.answered(
+            &mut held,
+            vec![row(5), row(4)],
+            Some(row(4).position(column)),
+        );
+        let mut next = Reading::more();
+        next.moved(held.as_mut(), row(7));
+        next.moved(held.as_mut(), row(2));
+        next.answered(
+            &mut held,
+            vec![row(3), row(2)],
+            Some(row(2).position(column)),
+        );
+        let list = held.unwrap();
+        assert_eq!(
+            list.rows().map(|row| row.id.get()).collect::<Vec<_>>(),
+            [7, 6, 5, 4, 3, 2]
+        );
+        assert_eq!(list.get(changed.id), Some(&changed));
     }
 }

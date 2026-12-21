@@ -5,13 +5,13 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use skyhook_tools::schema::input_schema_for;
+use skyhook_tools::schema::shared_input_schema;
 
 use super::{
     Admitted, Arguments, RegisteredTool, RegistryError, ToolOptions, ToolPlacement,
     envelope::{NAME, TARGET},
     options::SchemaOrigin,
-    schema::{check_conditional, validate_name, validate_output_schema, validate_schema},
+    schema::{check_conditional, validate_name, validate_schema},
     surface::{CatalogTools, ToolRegistry},
 };
 use skyhook_tools::target::ExecutionLocation;
@@ -65,7 +65,7 @@ impl ToolRegistryBuilder {
         + Sync
         + 'static,
     ) -> Result<&mut Self, RegistryError> {
-        let schema = Arc::new(input_schema_for::<I>());
+        let schema = shared_input_schema::<I>();
         let typed = schema.clone();
         let admit = move |arguments: &Arguments, location: &ExecutionLocation| {
             admit(deserialize_arguments::<I>(&typed, arguments)?, location)
@@ -80,7 +80,7 @@ impl ToolRegistryBuilder {
         name: impl Into<String>,
         description: impl Into<String>,
         input_schema: impl Into<Arc<Value>>,
-        options: ToolOptions,
+        mut options: ToolOptions,
         admit: impl Fn(&Arguments, &ExecutionLocation) -> Result<Admitted, AdmissionError>
         + Send
         + Sync
@@ -101,10 +101,7 @@ impl ToolRegistryBuilder {
         let name = name.into();
         validate_name(&name)?;
         check_conditional(&input_schema, &options.conditional_inputs, "input")?;
-        if let Some(schema) = &options.output_schema {
-            check_conditional(schema, &options.conditional_outputs, "output")?;
-            validate_output_schema(schema)?;
-        }
+        options.prepare_output()?;
         if options.supports_name && input_schema["properties"].get(NAME).is_some() {
             return Err(RegistryError::Schema(
                 "named tools reserve the name argument for job metadata".to_owned(),
@@ -238,6 +235,55 @@ mod tests {
         assert!(!output.is_valid(&json!({
             "defaulted": false, "choice": {"kind": "empty"}
         })));
+    }
+
+    #[test]
+    fn handwritten_results_keep_the_same_normalized_schema() {
+        use crate::tool::catalog::{ResultDocs, definitions};
+        use skyhook_display::identity::{AgentId, SessionId};
+
+        let root = AgentId::root(SessionId::from_bytes([1; 16]));
+        let manual = "Read.\n\nResult: the saved text.";
+        let options = ToolOptions::default().result_docs(ResultDocs::Described);
+        for (options, description, expected) in [
+            (options, manual, manual),
+            (
+                ToolOptions::default(),
+                "Read.",
+                "Read.\n\nResult: `JobView<string>`",
+            ),
+        ] {
+            let mut builder = ToolRegistryBuilder::default();
+            let options = options.result::<String>();
+            builder
+                .register::<Empty>("read", description, options, |_| unreachable!())
+                .unwrap();
+            let surface = builder
+                .build()
+                .surface_for_agent(&CapabilitySet::default(), None, &root);
+            let spec = surface.get("read").unwrap();
+            let schema = spec.result_schema.as_deref().unwrap();
+            assert_eq!(schema["type"], "string");
+            assert!(schema.get("$schema").is_none());
+            assert_eq!(definitions(&surface)[0].description, expected);
+        }
+    }
+
+    #[test]
+    fn conditional_outputs_must_name_objects_before_and_after_normalization() {
+        let schema = crate::tool::catalog::ResultSchema::from(json!({
+            "properties": {"payload": true}, "format": {}
+        }));
+        let options = || ToolOptions::default().output_schema(schema.clone());
+        tool::<Empty>(options()).unwrap();
+        for pointer in ["/properties/payload", "/format"] {
+            let conditional =
+                options().conditional_output(pointer, "extra", Capability::Targets, json!({}));
+            assert!(matches!(
+                tool::<Empty>(conditional),
+                Err(RegistryError::Schema(_))
+            ));
+        }
     }
 
     #[test]

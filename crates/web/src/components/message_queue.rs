@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use skyhook_display::agent::RowId;
 use skyhook_display::session::{ObservedActivity, QueueState, QueuedRow};
 
-use super::{Button, Disclosure, Markdown, MarkdownSize, Size, Span, Variant};
+use super::{Button, Disclosure, DisclosureStyle, Markdown, MarkdownSize, Size, Span, Variant};
 
 #[component]
 pub fn MessageQueue(
@@ -39,7 +39,7 @@ pub fn MessageQueue(
             view! { <span class="message-queue-attachments">{preview}</span> }.into_any()
         } else {
             view! {
-                <Disclosure open=open summary=vec![Span::new(preview)] size=Size::Row
+                <Disclosure open=open summary=vec![Span::new(preview)] style=DisclosureStyle::Row
                     controls=id.clone() on_toggle=move |next| open.set(next)/>
             }
             .into_any()

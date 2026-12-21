@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use skyhook::prompts::{Prompts, Source, Templates};
 
-const SOURCES: [(&str, Source); 29] = skyhook::templates!["security":
+const SOURCES: [(&str, Source); 30] = skyhook::templates!["security":
     Template "persona.md",
     Template "orchestrate.md",
     Template "target.md",
@@ -25,6 +25,7 @@ const SOURCES: [(&str, Source); 29] = skyhook::templates!["security":
     Template "poc.md",
     Template "report.md",
     Template "recording.md",
+    Template "scope.md",
     Template "sweep-rules.md",
     Template "cvss.md",
     Template "scripts/scheduler.js",
@@ -59,13 +60,17 @@ mod tests {
     use skyhook::config::mode::Instructions;
     use skyhook_display::{
         config::mode::Mode,
+        identity::AgentId,
         tool::policy::{Capability, CapabilitySet},
     };
 
     use super::*;
     use crate::{
         capabilities::SecurityCapability,
-        store::{NodeId, NodeView, PathId, Store, Verdict},
+        store::{
+            ComponentId, NodeId, PathId, Store, Verdict,
+            tests::{HIGH, NONE, component, flaw, path, scenario, sweep},
+        },
         tools::tests::{Fixture, bounded, capabilities},
     };
 
@@ -73,18 +78,19 @@ mod tests {
     /// inputs.
     fn script(name: &str) -> String {
         let root = crate::modes::root();
+        let modes = crate::modes::modes();
         let mode = Mode {
             instructions: Some(Instructions::Template(
                 format!("security/scripts/{name}").parse().unwrap(),
             )),
-            ..crate::modes::modes()[&root].clone()
+            ..modes[&root].clone()
         };
         let agent = skyhook::prompts::Agent {
             depth: 0,
             available_depth: 1,
             capabilities: mode.capabilities.set(),
             mode: Some(&root),
-            modes: &crate::modes::modes(),
+            modes: &modes,
             workspace: &"/workspace".into(),
             target: &skyhook_config::target::TargetRef::Root,
             definition: None,
@@ -95,20 +101,6 @@ mod tests {
         let text = edition.instructions.unwrap();
         text.as_str().split_once('\n').unwrap().1.to_owned()
     }
-
-    /// Records one input state, component and path reading it, a flaw on the component and a
-    /// candidate of it along the path, assessed critical; binds their ids.
-    const DISCOVER: &str = r#"
-        const research = async (action, args) => (await tool['research_' + action](args)).unwrap();
-        const at = (file, line) => ({code: {file, start_line: line, end_line: line}});
-        const component = await research('upsert', {record:{kind:'component',title:'parser',body:'request parser',input:false,files:['input.c']}});
-        const input = await research('upsert', {record:{kind:'state',scope:'input',title:'request',body:'raw request bytes',location:at('input.c',1),trust:'untrusted'}});
-        const path = await research('upsert', {record:{kind:'path',title:'request parsing',body:'raw request parsing',steps:[{component,note:'parse is called on every request'}]}});
-        await research('link', {add:[{path_state:{path,state:input,access:'read',location:at('input.c',1)}}]});
-        const flaw = await research('upsert', {record:{kind:'flaw',title:'Unchecked copy',body:'the request length is copied into a fixed buffer',component,location:at('input.c',8),cwe:120}});
-        const candidate = await research('upsert', {record:{kind:'candidate',title:'Unchecked copy',body:'request length overflows a fixed buffer',paths:[path],flaws:[flaw]}});
-        await research('assess', {candidate,vector:'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N',note:'unauthenticated request controls memory corruption'});
-    "#;
 
     impl Fixture {
         /// A run whose children are [`Children`] deciding by brief with `then`, with every mode
@@ -142,14 +134,19 @@ mod tests {
                 config.questions = Some(questions);
                 config
             };
-            Self::built(capabilities, harness).await
+            Self::built(capabilities, crate::tools::registry().unwrap(), harness).await
         }
 
-        async fn discover(&self) -> Value {
-            self.script(format!(
-                "{DISCOVER}\nreturn {{input, path, component, flaw, candidate}};"
-            ))
-            .await
+        /// Prepare the graph without launching script jobs for the setup calls.
+        async fn seed<T: Send + 'static>(
+            &self,
+            setup: impl FnOnce(&Store, &AgentId) -> T + Send + 'static,
+        ) -> T {
+            let store = Store::of(self.session.store().extension().unwrap());
+            let agent = self.session.root_agent().clone();
+            tokio::task::spawn_blocking(move || setup(&store, &agent))
+                .await
+                .unwrap()
         }
     }
 
@@ -169,25 +166,32 @@ mod tests {
             if brief.ends_with("unproven") {
                 Then::Record(|id| review_calls(id, Verdict::Unproven))
             } else {
-                scripted(brief)
+                Then::Record(|id| review_calls(id, Verdict::Validated))
             }
         })
         .await;
         let group = r#"
+            const research = async (action, args) => (await tool['research_' + action](args)).unwrap();
+            const at = (file, line) => ({code: {file, start_line: line, end_line: line}});
+            const component = await research('upsert', {record:{kind:'component',title:'parser',body:'request parser',input:false,in_scope:true,files:['input.c']}});
+            const input = await research('upsert', {record:{kind:'state',scope:'input',title:'request',body:'raw request bytes',location:at('input.c',1),trust:'untrusted'}});
+            const path = await research('upsert', {record:{kind:'path',title:'request parsing',body:'raw request parsing',steps:[{component,note:'parse is called on every request'}]}});
+            await research('link', {add:[{path_state:{path,state:input,access:'read',location:at('input.c',1)}}]});
+            const flaw = await research('upsert', {record:{kind:'flaw',title:'Unchecked copy',body:'the request length is copied into a fixed buffer',component,location:at('input.c',8),cwe:120}});
+            const candidate = await research('upsert', {record:{kind:'candidate',title:'Unchecked copy',body:'request length overflows a fixed buffer',paths:[path],flaws:[flaw]}});
+            await research('assess', {candidate,vector:'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N',note:'unauthenticated request controls memory corruption'});
             const deployment = await research('upsert', {record:{kind:'premise',scope:'deployment',title:'profile',body:'the profile is enabled'}});
             const other = await research('upsert', {record:{kind:'path',title:'profile',body:'optional profile',steps:[{component,note:'parse'}]}});
             await research('link', {add:[{path_premise:{path:other,premise:deployment}}]});
             const sibling = await research('upsert', {record:{kind:'candidate',title:'optional',body:'optional input',paths:[other],flaws:[flaw]}});
             const review = (id, verdict) => tool.agent({mode:'validate',depth:1,name:`validate-${id}`,prompt:`Review candidate ${id}. ${verdict}`});
             await review(sibling, 'unproven');
-            const test = {candidate,result:'failed',note:'no crash'};
             await review(candidate, 'validated');
-            await research('test', test);
-            await review(candidate, 'validated');
-            const settling = await research('test', test);
+            await research('test', {candidate,result:'unavailable',note:'missing environment'});
+            const settling = await research('test', {candidate,result:'failed',note:'no crash'});
             return {flaw, candidate, sibling, settling, deployment};
         "#;
-        let ids = fixture.script(format!("{DISCOVER}\n{group}")).await;
+        let ids = fixture.script(group).await;
         let synthesis = fixture.success("research_synthesis", json!({})).await;
         assert_eq!(synthesis["asked"][0]["premise"], ids["deployment"]);
         let body = script("report-scenarios.js");
@@ -221,61 +225,53 @@ mod tests {
     #[tokio::test]
     async fn the_validation_script_lists_an_undecided_premise_and_a_flaw_off_its_actions() {
         let fixture = Fixture::new(all_capabilities()).await;
-        let ids = fixture.discover().await;
+        let (first, later, other) = fixture
+            .seed(|store, agent| {
+                let first = scenario(store, agent, "parser");
+                let (later, second) = sweep_path(store, agent, "store");
+                (first, later, flaw(store, agent, second))
+            })
+            .await;
+        let candidate = first.candidate;
         let premise = fixture
             .success("research_upsert", json!({"record":{"kind":"premise","title":"the listener is enabled","body":"set at startup","scope":"code"}}))
             .await;
-        let link = json!({"add":[{"flaw_premise":{"flaw":ids["flaw"],"premise":premise}}]});
+        let link = json!({"add":[{"flaw_premise":{"flaw":first.flaw,"premise":premise}}]});
         fixture.success("research_link", link).await;
         let body = script("validate-gaps.js");
         let gaps = async || {
             let result = fixture
-                .script(format!(
-                    "const candidates = [{}];\n{body}",
-                    ids["candidate"]
-                ))
+                .script(format!("const candidates = [{candidate}];\n{body}"))
                 .await;
             result[0]["gaps"].clone()
         };
         let undecided = format!(
             "code premise {premise} of flaw {} is undecided: the listener is enabled",
-            ids["flaw"]
+            first.flaw
         );
         assert_eq!(gaps().await, json!([undecided]));
-        let later = fixture.script(format!(r#"
-            const research = async (action, args) => (await tool['research_' + action](args)).unwrap();
-            const at = (file, line) => ({{code: {{file, start_line: line, end_line: line}}}});
-            const component = await research('upsert', {{record:{{kind:'component',title:'store',body:'session store',input:false,files:['store.c']}}}});
-            const input = await research('upsert', {{record:{{kind:'state',scope:'input',title:'login',body:'login form',location:at('store.c',1),trust:'untrusted'}}}});
-            const path = await research('upsert', {{record:{{kind:'path',title:'login',body:'login writes the session',steps:[{{component,note:'writes'}}]}}}});
-            await research('link', {{add:[{{path_state:{{path,state:input,access:'read',location:at('store.c',1)}}}}]}});
-            const flaw = await research('upsert', {{record:{{kind:'flaw',title:'Stale session',body:'kept after logout',component,location:at('store.c',4)}}}});
-            await research('upsert', {{record:{{kind:'candidate',id:{candidate},flaws:[{root},flaw]}}}});
-            return {{path, flaw}};
-        "#, candidate = ids["candidate"], root = ids["flaw"])).await;
-        let off = format!(
-            "flaw {} lies off every action's steps: a missing step or action?",
-            later["flaw"]
-        );
+        let chain =
+            json!({"record":{"kind":"candidate","id":candidate,"flaws":[first.flaw, other]}});
+        fixture.success("research_upsert", chain).await;
+        let off = format!("flaw {other} lies off every action's steps: a missing step or action?");
         assert_eq!(gaps().await, json!([undecided, off]));
-        let actions = json!({"record":{"kind":"candidate","id":ids["candidate"],"paths":[ids["path"],later["path"]]}});
+        let actions =
+            json!({"record":{"kind":"candidate","id":candidate,"paths":[first.path, later]}});
         fixture.success("research_upsert", actions).await;
         assert_eq!(gaps().await, json!([undecided]));
-        let link = json!({"add":[{"path_premise":{"path":later["path"],"premise":premise}}]});
+        let link = json!({"add":[{"path_premise":{"path":later,"premise":premise}}]});
         fixture.success("research_link", link).await;
-        let repeated = json!({"record":{"kind":"candidate","id":ids["candidate"],"paths":[later["path"],ids["path"],later["path"]]}});
+        let repeated = json!({"record":{"kind":"candidate","id":candidate,"paths":[later, first.path, later]}});
         fixture.success("research_upsert", repeated).await;
-        let on_path = format!(
-            "code premise {premise} of path {} is undecided: the listener is enabled",
-            later["path"]
-        );
+        let on_path =
+            format!("code premise {premise} of path {later} is undecided: the listener is enabled");
         assert_eq!(gaps().await, json!([undecided, on_path]), "once per path");
         fixture.close().await;
     }
 
     /// The target's mapping script records a component per entry of the map, receiving
-    /// external input as the entry says, with the files its patterns match that no earlier
-    /// entry took.
+    /// external input and in the scope as the entry says, with the files its patterns match
+    /// that no earlier entry took.
     #[tokio::test]
     async fn the_mapping_script_assigns_each_file_once() {
         let fixture = Fixture::new(all_capabilities()).await;
@@ -285,18 +281,22 @@ mod tests {
             std::fs::write(path, "int x;\n").unwrap();
         }
         let body = script("target-map.js");
-        let map = r#"[{title: "net", body: "network input", input: true, patterns: ["src/net/**"]}, {title: "core", body: "the rest", input: false, patterns: ["src/**"]}]"#;
+        let map = r#"[{title: "net", body: "network input", input: true, in_scope: false, patterns: ["src/net/**"]}, {title: "core", body: "the rest", input: false, in_scope: true, patterns: ["src/**"]}]"#;
         let result = fixture.script(format!("const map = {map};\n{body}")).await;
         let mut files = Vec::new();
         for id in result["components"].as_array().unwrap() {
             let node = fixture.success("research_node", json!({"id":id})).await;
-            files.push((node["input"].clone(), node["files"].clone()));
+            let flags = [&node["input"], &node["in_scope"]].map(Value::clone);
+            files.push((flags, node["files"].clone()));
         }
         assert_eq!(
             files,
             [
-                (json!(true), json!(["src/net/a.c", "src/net/b.c"])),
-                (json!(false), json!(["src/parse.c"]))
+                (
+                    [json!(true), json!(false)],
+                    json!(["src/net/a.c", "src/net/b.c"])
+                ),
+                ([json!(false), json!(true)], json!(["src/parse.c"]))
             ],
             "{result}"
         );
@@ -320,8 +320,8 @@ mod tests {
         }
         let path = fixture.script(r#"
             const research = async (action, args) => (await tool['research_' + action](args)).unwrap();
-            const parser = await research('upsert', {record:{kind:'component',title:'parser',body:'parses',input:false,files:['src/a.c','src/b.c']}});
-            const main = await research('upsert', {record:{kind:'component',title:'main',body:'starts',input:false,files:['main.c']}});
+            const parser = await research('upsert', {record:{kind:'component',title:'parser',body:'parses',input:false,in_scope:true,files:['src/a.c','src/b.c']}});
+            const main = await research('upsert', {record:{kind:'component',title:'main',body:'starts',input:false,in_scope:true,files:['main.c']}});
             const path = await research('upsert', {record:{kind:'path',title:'request',body:'request',steps:[{component:main,note:'reads'},{component:parser,note:'parses'}]}});
             return path;
         "#).await;
@@ -369,20 +369,12 @@ mod tests {
         )]
     });
 
-    /// Confirms the flaw it began.
-    const CONFIRM: Then = Then::Record(|flaw| {
-        vec![(
-            "research_set_status",
-            json!({"record": {"kind": "flaw", "id": flaw, "status": "confirmed"}, "note": "no consequence"}),
-        )]
-    });
-
     /// Score the candidate a review began, then record its verdict.
     fn review_calls(candidate: &Value, verdict: Verdict) -> Vec<(&'static str, Value)> {
         vec![
             (
                 "research_assess",
-                json!({"candidate": candidate, "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", "note": "unauthenticated request controls memory corruption"}),
+                json!({"candidate": candidate, "vector": HIGH, "note": "unauthenticated request controls memory corruption"}),
             ),
             (
                 "research_verdict",
@@ -514,22 +506,10 @@ mod tests {
         };
         const receive = () => new Promise(() => {});";
 
-    /// A path per name in `names`, each through a component of its own and owing a sweep.
-    async fn sweeps(fixture: &Fixture, names: std::ops::Range<usize>) -> Vec<PathId> {
-        use crate::store::tests::{component, path};
-        let store = Store::of(fixture.session.store().extension().unwrap());
-        let agent = fixture.session.root_agent().clone();
-        tokio::task::spawn_blocking(move || {
-            names
-                .map(|i| {
-                    let name = format!("part{i}");
-                    let component = component(&store, &agent, &name);
-                    path(&store, &agent, &name, &[component])
-                })
-                .collect()
-        })
-        .await
-        .unwrap()
+    /// A path through its own component, owing a sweep.
+    fn sweep_path(store: &Store, agent: &AgentId, name: &str) -> (PathId, ComponentId) {
+        let component = component(store, agent, name);
+        (path(store, agent, name, &[component]), component)
     }
 
     /// The scheduler's launch briefs, each cut to its first sentence: its work and subjects.
@@ -552,7 +532,10 @@ mod tests {
             }
         })
         .await;
-        let wide = sweeps(&fixture, 0..2).await;
+        let scheduler = script("scheduler.js");
+        let wide = fixture
+            .seed(|store, agent| ["a", "b"].map(|name| sweep_path(store, agent, name).0))
+            .await;
         // The first launch begins once the other sweep is exhausted.
         let stubs = "let launched = 0, waiting = null, begin;
             const held = [], real = globalThis.tool;
@@ -575,7 +558,7 @@ mod tests {
             const receive = () => new Promise(() => {});
             const workers = 1001, artifacts = 'artifacts', source = '.';";
         let returned = "{launched, held, exhausted: outcome.synthesis.exhausted.length}";
-        let result = run_template(&fixture, stubs, &script("scheduler.js"), returned).await;
+        let result = run_template(&fixture, stubs, &scheduler, returned).await;
         assert_eq!(result["launched"], json!(4), "{result}");
         assert_eq!(result["exhausted"], json!(2), "{result}");
         let held = result["held"].as_array().unwrap();
@@ -584,19 +567,14 @@ mod tests {
             "{result}"
         );
 
-        let paths = sweeps(&fixture, 2..5).await;
-        let store = Store::of(fixture.session.store().extension().unwrap());
-        let agent = fixture.session.root_agent().clone();
+        let (paths, flaw) = fixture
+            .seed(|store, agent| {
+                let paths = ["c", "d", "e"].map(|name| sweep_path(store, agent, name));
+                let flaw = flaw(store, agent, paths[0].1);
+                (paths.map(|(path, _)| path), flaw)
+            })
+            .await;
         let first = paths[0];
-        let flaw = tokio::task::spawn_blocking(move || {
-            let NodeView::Path(view) = store.node(first.into()).unwrap() else {
-                panic!("a path")
-            };
-            let component = i64::from(view.steps[0].component.id).try_into().unwrap();
-            crate::store::tests::flaw(&store, &agent, component)
-        })
-        .await
-        .unwrap();
         unbegun.set(format!("Sweep path {first}.")).unwrap();
         let stubs = format!(
             "let rows = 0;
@@ -607,7 +585,7 @@ mod tests {
         let returned = format!(
             "{{rows, started: {HEADS}, exhausted: outcome.synthesis.exhausted.map(e => [e.phase, e.node]), reply: outcome.synthesis.exhausted.find(e => e.node === {first}).reply}}"
         );
-        let mut result = run_template(&fixture, &stubs, &script("scheduler.js"), &returned).await;
+        let mut result = run_template(&fixture, &stubs, &scheduler, &returned).await;
         let rows = result["rows"].take().as_u64().unwrap();
         let reply = result["reply"].take();
         let launches = paths
@@ -635,17 +613,6 @@ mod tests {
         fixture.close().await;
     }
 
-    /// Sweeps, chains confirming their flaws, and reviews scoring and validating their
-    /// candidates recorded; any other work fails.
-    fn scripted(brief: &str) -> Then {
-        match brief.split(' ').next() {
-            Some("Sweep") => SWEEP,
-            Some("Chain") => CONFIRM,
-            Some("Review") => Then::Record(|id| review_calls(id, Verdict::Validated)),
-            _ => Then::Fail,
-        }
-    }
-
     /// A task's read returns its finished child's reply after its job ended, by the id the
     /// synthesis names for the subject its tasks left exhausted.
     #[tokio::test]
@@ -659,7 +626,9 @@ mod tests {
             })
         })
         .await;
-        let path = sweeps(&fixture, 0..1).await[0];
+        let (path, _) = fixture
+            .seed(|store, agent| sweep_path(store, agent, "decoder"))
+            .await;
         let result = fixture.script(format!(r#"
             for (let i = 0; i < 2; i++) await tool.agent({{mode: "sweep", depth: 1, name: `sweep-${{i}}`, prompt: "Sweep path {path}."}});
             const [exhausted] = (await tool.research_synthesis()).unwrap().exhausted;
@@ -690,18 +659,26 @@ mod tests {
     /// review; once the question closes, the same run starts it.
     #[tokio::test]
     async fn the_scheduler_holds_reviews_while_the_root_asks() {
-        use crate::store::tests::{scenario, sweep};
-        let fixture = Fixture::asking(scripted, Arc::new(Unanswered)).await;
-        let other = sweeps(&fixture, 0..1).await[0];
-        let store = Store::of(fixture.session.store().extension().unwrap());
-        let agent = fixture.session.root_agent().clone();
-        let scenario = tokio::task::spawn_blocking(move || {
-            let scenario = scenario(&store, &agent, "service");
-            sweep(&store, scenario.path);
-            scenario
-        })
-        .await
-        .unwrap();
+        // A score below threshold completes the review without follow-up work.
+        let respond = |brief: &str| match brief.split(' ').next() {
+            Some("Sweep") => SWEEP,
+            Some("Review") => Then::Record(|candidate| {
+                vec![(
+                    "research_assess",
+                    json!({"candidate": candidate, "vector": NONE, "note": "no impact"}),
+                )]
+            }),
+            _ => Then::Fail,
+        };
+        let fixture = Fixture::asking(respond, Arc::new(Unanswered)).await;
+        let (other, candidate) = fixture
+            .seed(|store, agent| {
+                let (other, _) = sweep_path(store, agent, "other");
+                let service = scenario(store, agent, "service");
+                sweep(store, service.path);
+                (other, service.candidate)
+            })
+            .await;
         // The question closes in the scheduler's wait for it once the sweep is done, when only
         // that wait keeps the run going.
         let stubs = "let open = true, swept;
@@ -710,7 +687,7 @@ mod tests {
             const sleep = async () => { await done; if (open) { open = false; await real.control({job: question, cancel: true}); } };
             const tool = {
                 jobs: real.jobs, research_startable: real.research_startable,
-            research_synthesis: real.research_synthesis,
+                research_synthesis: real.research_synthesis,
                 agent: async args => {
                     started.push([args.prompt.split('. ')[0], open]);
                     const result = await real.agent(args);
@@ -721,13 +698,12 @@ mod tests {
             const receive = () => new Promise(() => {});
             const workers = 2, artifacts = 'artifacts', source = '.';";
         let result = run_template(&fixture, stubs, &script("scheduler.js"), "started").await;
-        let candidate = scenario.candidate;
         assert_eq!(
-            result.as_array().unwrap()[..2],
-            [
-                json!([format!("Sweep path {other}"), true]),
-                json!([format!("Review candidate {candidate}"), false]),
-            ]
+            result,
+            json!([
+                [format!("Sweep path {other}"), true],
+                [format!("Review candidate {candidate}"), false],
+            ])
         );
         fixture.close().await;
     }
@@ -753,8 +729,9 @@ mod tests {
             }
         })
         .await;
-        let paths = sweeps(&fixture, 0..2).await;
-        let (decoder, parser) = (paths[0], paths[1]);
+        let [decoder, parser] = fixture
+            .seed(|store, agent| ["decoder", "parser"].map(|name| sweep_path(store, agent, name).0))
+            .await;
         parsing.set(format!("Sweep path {parser}.")).unwrap();
         // The decoder's second launch never reaches its child.
         let killed = format!(
@@ -799,9 +776,8 @@ mod tests {
             killing.store(false, SeqCst);
         };
         // Killed, the script fails; what it left is the store's.
-        let run = fixture
-            .session
-            .run_script(format!("{killed}\n{}", script("scheduler.js")));
+        let scheduler = script("scheduler.js");
+        let run = fixture.session.run_script(format!("{killed}\n{scheduler}"));
         let _ = bounded(async { tokio::join!(run, tried) }).await;
 
         let stubs =
@@ -809,7 +785,7 @@ mod tests {
         let returned = format!(
             "{{started: {HEADS}, exhausted: outcome.synthesis.exhausted.map(e => [e.phase, e.node])}}"
         );
-        let result = run_template(&fixture, &stubs, &script("scheduler.js"), &returned).await;
+        let result = run_template(&fixture, &stubs, &scheduler, &returned).await;
         assert_eq!(
             result,
             json!({

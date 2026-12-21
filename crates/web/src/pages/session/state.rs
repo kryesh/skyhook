@@ -7,7 +7,7 @@
 //! forward from where it ends. The task ends with the screen, or with its connection, after
 //! which the next connection joins the session again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::pin;
 
 use futures_channel::mpsc;
@@ -22,7 +22,8 @@ use skyhook_display::job::JobEnvelope;
 use skyhook_display::product::form::ScopeForm;
 use skyhook_display::remote::{Sessions, Updates, Viewer};
 use skyhook_display::session::{
-    EventRecord, ObservationSnapshot, Outlines, Page, RecordSeq, RequestSeq, RuntimeEvent, Turns,
+    Applied, EventRecord, ObservationSnapshot, Outlines, Page, RecordSeq, RequestSeq, RuntimeEvent,
+    Turns,
 };
 use skyhook_display::wire::ViewerRequest;
 use skyhook_display::{
@@ -30,6 +31,7 @@ use skyhook_display::{
     Refusal, ViewerFacts, Want,
 };
 
+use crate::components::CallPages;
 use crate::conversation::{Window, Windows};
 
 /// Records a transcript page reads, and jobs or requests a list page reads.
@@ -47,8 +49,14 @@ pub enum Phase {
     Closed(Closure),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CallRead {
+    Reading,
+    Failed,
+}
+
 /// What a pane folds of each record the session applies.
-type Fold = std::rc::Rc<dyn Fn(&EventRecord)>;
+type Fold = std::rc::Rc<dyn Fn(&EventRecord, &Applied)>;
 
 #[derive(Clone, Copy)]
 pub struct Live {
@@ -64,6 +72,8 @@ pub struct Live {
     /// Told of each event folded, never of a streamed delta: what reads only what events
     /// change follows this and reads the observation untracked.
     pub events: Trigger,
+    /// Only the streaming ranges and the reader following their end need each delta.
+    pub responses: Trigger,
     pub outlines: RwSignal<Outlines, LocalStorage>,
     /// The jobs that run child agents, which name those agents, as the outlines' read left
     /// them and as the session let go of each: [`Live::owner`] reads one.
@@ -91,8 +101,8 @@ pub struct Live {
     pub revealing: RwSignal<Option<(RecordSeq, RequestSeq)>>,
     selections: StoredValue<Option<mpsc::UnboundedSender<AgentId>>, LocalStorage>,
     running: StoredValue<Option<AbortHandle>, LocalStorage>,
-    /// The scripts whose next page of calls is being read.
-    asking: StoredValue<HashSet<JobId>>,
+    /// A failure belongs to one page, not to later pages of the same script.
+    asking: RwSignal<HashMap<(JobId, Option<JobId>), CallRead>>,
     /// Where the reads beside the fold run, dropped with the screen.
     tasks: crate::page::Tasks,
     /// Reads and reveals that belong only to the current window.
@@ -110,13 +120,6 @@ pub struct Live {
     /// Why the session's root cannot be read now, in the server's words, where that is
     /// known: the session closed, could not be joined, or its host cannot be reached.
     pub unreadable: Memo<Option<String>>,
-}
-
-/// Name a child by its owner job, otherwise show the agent's own label.
-pub(super) fn agent_name(agent: &AgentId, owner: Option<&JobEnvelope>) -> String {
-    owner
-        .and_then(|job| job.spec.name.as_ref())
-        .map_or_else(|| agent.label(), ToString::to_string)
 }
 
 impl Live {
@@ -152,6 +155,7 @@ impl Live {
             snapshot: RwSignal::new_local(None),
             windows,
             events: Trigger::new(),
+            responses: Trigger::new(),
             outlines: RwSignal::new_local(Outlines::default()),
             owners: RwSignal::new_local(HashMap::new()),
             turns: RwSignal::new_local(Turns::default()),
@@ -165,7 +169,7 @@ impl Live {
             revealing: RwSignal::new(None),
             selections: StoredValue::new_local(None),
             running: StoredValue::new_local(None),
-            asking: StoredValue::new(HashSet::new()),
+            asking: RwSignal::new(HashMap::new()),
             tasks: crate::page::Tasks::here(),
             pages: crate::page::Tasks::here(),
             unreached,
@@ -234,12 +238,11 @@ impl Live {
     fn stop_pages(&self) {
         self.pages.end();
         self.reading.set(false);
-        self.asking.update_value(HashSet::clear);
+        self.asking.update(HashMap::clear);
     }
 
-    /// Give `fold` each record the session applies from now on, for the life of the calling
-    /// owner.
-    pub fn on_record(&self, fold: impl Fn(&EventRecord) + 'static) {
+    /// Give `fold` each record and what it changed for the life of the calling owner.
+    pub fn on_record(&self, fold: impl Fn(&EventRecord, &Applied) + 'static) {
         let folds = self.folds;
         let taken = folds.with_value(|folds| folds.last().map_or(0, |(at, _)| at + 1));
         folds.update_value(|folds| folds.push((taken, std::rc::Rc::new(fold))));
@@ -290,14 +293,67 @@ impl Live {
         true
     }
 
-    /// Read the next page of the calls the script with job `parent` made, unless it is being
-    /// read.
-    pub fn more_calls(&self, parent: JobId) {
-        if let Some(viewer) = self.viewer()
-            && self.asking.try_update_value(|asking| asking.insert(parent)) == Some(true)
-        {
-            self.read_calls(viewer, parent);
+    pub fn call_pages(self) -> CallPages {
+        CallPages {
+            observed: self.observed.read_only(),
+            read: Callback::new(move |page| self.more_calls([page])),
+            failed: Callback::new(move |page| {
+                self.viewer.with(Option::is_none)
+                    || self
+                        .asking
+                        .with(|asking| asking.get(&page) == Some(&CallRead::Failed))
+            }),
         }
+    }
+
+    /// Read the scripts' next pages together. A second view of the same marker
+    /// neither starts another read nor advances past the page it showed.
+    pub fn more_calls(&self, pages: impl IntoIterator<Item = (JobId, Option<JobId>)>) {
+        let Some(viewer) = self.viewer() else {
+            return;
+        };
+        let wanted = self.windows.with_untracked(|windows| {
+            let window = windows.current()?;
+            let mut asking = self.asking.write();
+            let pages: Vec<_> = pages
+                .into_iter()
+                .filter(|&(parent, after)| {
+                    window.calls_after(parent) == Some(after)
+                        && asking.insert((parent, after), CallRead::Reading)
+                            != Some(CallRead::Reading)
+                })
+                .collect();
+            (!pages.is_empty()).then(|| (window.agent().clone(), pages))
+        });
+        let Some((agent, pages)) = wanted else {
+            return;
+        };
+        let read = Load {
+            agent,
+            want: Want::Children(pages.clone()),
+            page: PAGE,
+            list: LIST,
+        };
+        let live = *self;
+        self.pages.spawn(async move {
+            let result = viewer.call(read).await;
+            live.asking.update(|asking| {
+                for page in pages {
+                    if result.is_err() {
+                        asking.insert(page, CallRead::Failed);
+                    } else {
+                        asking.remove(&page);
+                    }
+                }
+            });
+            if let Ok(Loaded { children, .. }) = result {
+                live.windows.try_update(|windows| {
+                    if let Some(window) = windows.current_mut() {
+                        window.read_calls(children);
+                    }
+                });
+            }
+        });
     }
 
     /// Ask the session `op`, telling `done` its reply, or none where it was refused, and
@@ -356,8 +412,8 @@ impl Live {
             .outlines
             .with(|outlines| outlines.get(agent)?.owner_job);
         owner
-            .and_then(|job| self.owner(job, |job| agent_name(agent, Some(job))))
-            .unwrap_or_else(|| agent.label())
+            .and_then(|job| self.owner(job, |job| agent.display_name(Some(job))))
+            .unwrap_or_else(|| agent.default_name())
     }
 
     /// What `read` reads of the job `job`, which runs a child agent, as the session last
@@ -592,50 +648,19 @@ impl Live {
         });
     }
 
-    /// Read the next page of the calls of the script with job `parent` into the window.
-    fn read_calls(&self, viewer: Viewer, parent: JobId) {
-        let wanted = self.windows.with_untracked(|window| {
-            let window = window.current()?;
-            Some((window.agent().clone(), window.calls_after(parent)?))
-        });
-        let live = *self;
-        let asked = move || {
-            live.asking
-                .try_update_value(|asking| asking.remove(&parent));
-        };
-        let Some((agent, after)) = wanted else {
-            return asked();
-        };
-        let read = Load {
-            agent: agent.clone(),
-            want: Want::Children(vec![(parent, after)]),
-            page: PAGE,
-            list: LIST,
-        };
-        self.pages.spawn(async move {
-            if let Ok(Loaded { children, .. }) = viewer.call(read).await {
-                live.windows.try_update(|window| {
-                    if let Some(window) = window.current_mut() {
-                        window.read_calls(children);
-                    }
-                });
-            }
-            asked();
-        });
-    }
-
     /// Fold one of the session's updates, or say how following ends where it lags.
     fn take(&self, update: skyhook_display::Update) -> Option<Followed> {
         match update {
             skyhook_display::Update::Event(event) => self.fold(event),
             skyhook_display::Update::Response(streamed) => {
-                let fits = self.snapshot.try_update(|snapshot| {
+                let fits = self.snapshot.try_update_untracked(|snapshot| {
                     let snapshot = snapshot.as_mut()?;
                     Some(snapshot.streamed(streamed.agent, streamed.request, streamed.change))
                 });
                 if let Some(Some(Err(Missed::Lagged))) = fits {
                     return Some(Followed::Again);
                 }
+                self.responses.notify();
             }
         }
         None
@@ -650,7 +675,9 @@ impl Live {
         };
         let applied = self.snapshot.try_update(|snapshot| {
             let snapshot = snapshot.as_mut()?;
-            let applied = snapshot.apply(event);
+            let applied = self
+                .windows
+                .try_update_untracked(|windows| windows.apply(snapshot, event))?;
             let turn = record.as_ref().and_then(|record| {
                 let activity = snapshot.activity.get(&record.agent)?;
                 activity.state.is_busy().then_some(activity.since)
@@ -668,7 +695,7 @@ impl Live {
                     .collect::<Vec<_>>()
             });
             for fold in folds {
-                fold(record);
+                fold(record, &applied);
             }
         }
         let Some(record) = record else {

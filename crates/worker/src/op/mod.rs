@@ -19,8 +19,8 @@ pub use fetch::{
     SaveTo, UrlError,
 };
 pub use files::{
-    Content, CreateDirs, Mode, Read, ReadEnd, ReadEvent, ReadMode, Remove, RemoveKind, Replace,
-    SHOWN_LINES, Subdirectories, Write, Written,
+    Content, CreateDir, CreateDirs, Mode, Read, ReadEnd, ReadEvent, ReadMode, Remove, RemoveKind,
+    Rename, Replace, SHOWN_LINES, Subdirectories, Write, Written,
 };
 pub use path::{PathKind, Resolve, Workspace};
 pub use relay::{Open, StreamOutput};

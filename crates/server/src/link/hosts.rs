@@ -10,7 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use libsql::Row;
 use skyhook::db::{Db, DbResult, params};
-use skyhook_display::{self as display, HostDelta, HostId, Hosts, MachineOwner};
+use skyhook_display::{self as display, HostDelta, Hosts, MachineOwner};
 
 use super::{
     Error, Links,
@@ -470,10 +470,7 @@ impl Watched {
         let mut changes = Vec::new();
         for ((kind, peer), before) in self.before {
             let now = Self::rows(db, &self.notices, online, (kind, peer))?;
-            let removed = match kind {
-                Role::Machine => HostId::Machine(peer.into()),
-                Role::Client => HostId::Client(display::ClientId(peer.0)),
-            };
+            let removed = peer.host(kind);
             let mut held = HashMap::<_, _>::from_iter(before);
             for (account, row) in now {
                 if held.remove(&account).as_ref() != Some(&row) {
@@ -659,7 +656,7 @@ mod tests {
             let sessions = hosted.connect(account).await;
             let (hosts, subscription) = bounded(sessions.subscribe_hosts()).await.unwrap();
             Self {
-                account: caller(&hosted.app.accounts, account).await.account,
+                account: hosted.app.accounts.named(account).await,
                 hosts,
                 subscription,
             }

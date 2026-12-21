@@ -436,8 +436,7 @@ fn check_private(file: &std::fs::File, owner: u32) -> Result<(), FileProblem> {
 /// whitespace.
 fn value(bytes: &[u8]) -> Result<Secret, TextProblem> {
     let text = std::str::from_utf8(bytes).map_err(|_| TextProblem::NotUtf8)?;
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    match text.strip_suffix('\r').unwrap_or(text) {
+    match text.trim_suffix('\n').trim_suffix('\r') {
         text if text.trim().is_empty() => Err(TextProblem::Empty),
         text => Ok(Zeroizing::new(text.to_owned())),
     }

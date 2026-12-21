@@ -43,12 +43,18 @@ Startup without initial input opens an empty draft; no session is created until 
 script is submitted. These options belong to session execution only: a subcommand accepts
 just its own options, after its name.
 
+For a new interactive session the model, delegation and mode options override your
+[last accepted choices](../guide/terminal-interface.md#model-selection-and-ui-state) for
+this product in this workspace. The terminal uses your local preferences when standalone
+and your server account's when tethered or attached. `--resume` uses the session's recorded
+choices instead of preferences.
+
 ## Batch
 
 `skyhook batch` runs exactly one prompt or script without a terminal, then exits. It takes the
 session options above except that `--prompt` or `--script` is required. A new batch session
-uses configured defaults for omitted choices. Batch never reads or changes the terminal's
-saved choices. On resume, use `--model` or `--delegation` to replace an unavailable selection.
+uses configured defaults for omitted choices. Batch never reads or changes local or server
+preferences. On resume, use `--model` or `--delegation` to replace an unavailable selection.
 If the mode needs [reselection](../guide/permissions.md#modes), resume with a prompt and
 `--mode` before running a script.
 

@@ -1,22 +1,26 @@
-//! The watched agent's conversation, requests or jobs, above the session's root
-//! composer. A child agent is shown with the way back to the root.
+//! The watched agent's conversation, requests or jobs. The root has a message
+//! box; a child has a way back to the root.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use leptos::{html, prelude::*};
+use skyhook_display::Shelter;
 use skyhook_display::config::row::Named;
 use skyhook_display::config::skill::TheirSkills;
-use wasm_bindgen::JsCast;
 
 use crate::components::{
-    Button, Glyph, Kept, Notice, NoticeTone, Opened, Size, Standing, Transcript, Variant,
+    Button, Glyph, IconName, Kept, Notice, NoticeTone, Opened, Size, Standing, Transcript, Variant,
 };
+use crate::conversation::chat::Cards;
+use crate::conversation::composer::usage;
 use crate::conversation::tools::RowKey;
-use crate::conversation::{Drawn, Failure, Items, Key, standing};
+use crate::conversation::{Drawn, Failure, Items, Key, Under, standing};
 use crate::live::{self, Configuring};
-use crate::pages::shell::Held;
+use crate::pages::shell::{Compose, Held, Navigation};
 use skyhook_display::identity::AgentId;
+use skyhook_display::session::RecordSeq;
 
+use super::agents::ContextRing;
 use super::asks::InlineAsks;
 use super::composer::SessionComposer;
 use super::jobs::JobsView;
@@ -35,40 +39,95 @@ struct Place {
     top: Option<i32>,
 }
 
+/// Keep a signal per range, including across page reads that move it in the list.
+#[derive(Default)]
+struct Ranges {
+    rows: BTreeMap<RecordSeq, ArcRwSignal<Items>>,
+    unauthenticated: bool,
+}
+
+impl Ranges {
+    fn apply(&mut self, changes: crate::conversation::Changes) -> bool {
+        let count = self.rows.len();
+        let changed = changes.replace
+            || !changes.removed.is_empty()
+            || self.unauthenticated != changes.unauthenticated;
+        for key in changes.removed {
+            self.rows.remove(&key);
+        }
+        self.unauthenticated = changes.unauthenticated;
+        let old = if changes.replace {
+            std::mem::take(&mut self.rows)
+        } else {
+            BTreeMap::new()
+        };
+        for (key, items) in changes.ranges {
+            if let Some(row) = self.rows.get(&key).or_else(|| old.get(&key)) {
+                if row.with_untracked(|held| *held != items) {
+                    row.set(items);
+                }
+                if changes.replace {
+                    self.rows.insert(key, row.clone());
+                }
+            } else {
+                self.rows.insert(key, ArcRwSignal::new(items));
+            }
+        }
+        changed || count != self.rows.len()
+    }
+}
+
 #[component]
 pub fn AgentPane() -> impl IntoView {
     let shown = expect_context::<Shown>();
     let narrow = Signal::derive(move || shown.mode.narrow());
     let live = shown.live;
     let tab = shown.bench.tab;
-    let child = Memo::new(move |_| {
-        let (watched, root) = (shown.watched.get()?, shown.root.get()?);
-        (watched != root).then_some(watched)
-    });
-    let name_of = move |agent: &skyhook_display::identity::AgentId| live.name(agent);
-    let parent = Memo::new(move |_| {
-        let child = child.get()?;
-        Some(name_of(&child.parent()?))
-    });
-    let items = Memo::new(move |_| {
-        live.events.track();
-        let parent = parent.get();
-        live.windows.with(|window| {
-            live.snapshot
-                .with_untracked(|snapshot| match (window.current(), snapshot) {
-                    (Some(window), Some(snapshot)) => window.items(snapshot, parent.as_deref()),
-                    _ => Items::default(),
-                })
+    let child = shown.child;
+    let warnings = Memo::new(move |_| {
+        if child.get().is_some() {
+            return None;
+        }
+        live.snapshot.with(|snapshot| {
+            let lines = shown
+                .dismissed_warnings
+                .read()
+                .remaining(&snapshot.as_ref()?.warnings);
+            (!lines.is_empty()).then_some(lines)
         })
     });
-    let history =
-        Signal::derive(move || items.with(|items| items.settled(shown.chat.get()).to_vec()));
-    let tail = Memo::new(move |_| {
+    let ranges = Memo::new_owning(move |held: Option<Ranges>| {
+        live.events.track();
+        live.windows.track();
+        let mut held = held.unwrap_or_default();
+        let changes = live.snapshot.with_untracked(|snapshot| {
+            let snapshot = snapshot.as_ref()?;
+            let mut windows = live.windows.write_untracked();
+            let window = windows.current_mut()?;
+            let outlines = live.outlines.read();
+            let caller = outlines
+                .get(window.agent())
+                .map(|agent| &agent.location.target);
+            Some(window.project(snapshot, caller))
+        });
+        let Some(changes) = changes else {
+            return (Ranges::default(), true);
+        };
+        let changed = held.apply(changes);
+        (held, changed)
+    });
+    let items =
+        Memo::new(move |_| ranges.with(|ranges| ranges.rows.values().cloned().collect::<Vec<_>>()));
+    let tail = move |items: &Items| {
+        if !items.streaming() {
+            return Vec::new();
+        }
+        live.responses.track();
         live.snapshot.with(|snapshot| match snapshot {
-            Some(snapshot) => items.with(|items| items.tail(snapshot, shown.chat.get())),
+            Some(snapshot) => items.tail(snapshot, shown.chat.get()),
             None => Vec::new(),
         })
-    });
+    };
     let standing = Memo::new(move |_| {
         let agent = shown.watched.get()?;
         live.snapshot.with(|snapshot| {
@@ -85,14 +144,24 @@ pub fn AgentPane() -> impl IntoView {
     });
     // The shared configuration, followed while a failure shown may be a lapsed login, which
     // says whether its provider keeps one now.
-    let unauthenticated = Memo::new(move |_| items.with(Items::unauthenticated));
+    let unauthenticated = Memo::new(move |_| ranges.with(|ranges| ranges.unauthenticated));
     let held = expect_context::<Held>();
     let configuration = live::follow(held.link, move || {
         unauthenticated
             .get()
             .then_some(Configuring(Named::Config, TheirSkills::Hidden))
     });
+    let cards = Memo::new(move |_| {
+        let card = shown.pending.card.read();
+        let watched = shown.watched.read();
+        match (card.as_ref(), watched.as_ref()) {
+            (Some(card), Some(agent)) => Cards::of(card, agent),
+            _ => Cards::default(),
+        }
+    });
     let opened = Opened {
+        families: shown.active_jobs.families,
+        cards,
         chosen: RwSignal::new(HashMap::new()),
         rows: RwSignal::new(Vec::new()),
         panel: Callback::new(|row| view! { <ToolDetails row=row/> }.into_any()),
@@ -102,7 +171,7 @@ pub fn AgentPane() -> impl IntoView {
             let drawn = StoredValue::new_local(Drawn::default());
             Memo::new(move |_| {
                 live.events.track();
-                live.windows.with(|window| {
+                let mut under = live.windows.with(|window| {
                     live.snapshot
                         .with_untracked(|snapshot| match (window.current(), snapshot) {
                             (Some(window), Some(snapshot)) => drawn
@@ -110,14 +179,15 @@ pub fn AgentPane() -> impl IntoView {
                                 .unwrap_or_default(),
                             _ => Vec::new(),
                         })
-                })
+                });
+                if shown.chat.get() {
+                    let cards = cards.read();
+                    under.retain(|line| !matches!(line, Under::Row(_, row) if cards.shows(row)));
+                }
+                under
             })
         }),
-        more: Callback::new(move |parent| live.more_calls(parent)),
-        jobs: {
-            let reveal = Callback::new(move |job| shown.show_jobs(job));
-            Signal::derive(move || (!shown.chat.get()).then_some(reveal))
-        },
+        pages: live.call_pages(),
         attachment: Callback::new(attachment),
         lapsed: Callback::new(move |failure: Failure| {
             Signal::derive(move || {
@@ -127,7 +197,6 @@ pub fn AgentPane() -> impl IntoView {
             })
         }),
     };
-    let beside = Memo::new(move |_| shown.mode.split());
     let talk = Memo::new(move |_| shown.chat.get() || tab.get() == AgentTab::Conversation);
     let on = move |at: AgentTab| Signal::derive(move || !shown.chat.get() && tab.get() == at);
     // Hidden, the conversation has no size to follow its end in or to fill: it is placed
@@ -190,9 +259,10 @@ pub fn AgentPane() -> impl IntoView {
     // and each page read before, which may draw nothing: back where the reader was against
     // the end, or at the end while they follow it.
     Effect::new(move |_| {
-        items.track();
-        tail.track();
+        live.events.track();
+        live.responses.track();
         standing.track();
+        warnings.track();
         live.windows.track();
         live.reading.track();
         shown.watched.track();
@@ -269,9 +339,9 @@ pub fn AgentPane() -> impl IntoView {
         });
     });
     view! {
-        <section class="agent-pane" class:agent-pane-beside=beside>
+        <section class="agent-pane">
             {move || child.get().map(|child| {
-                let name = name_of(&child);
+                let name = live.name(&child);
                 view! {
                     <div class="agent-pane-child">
                         <span>"Showing "<span class="agent-pane-child-name">{name}</span></span>
@@ -288,20 +358,29 @@ pub fn AgentPane() -> impl IntoView {
                 <div class="agent-pane-warnings"><Notice tone=NoticeTone::Bad lines=vec![refused]/></div>
             })}
             <Kept shown=talk class="agent-pane-view">
+                {move || warnings.get().map(|lines| {
+                    let count = crate::workbench::counted(lines.len() as u64, "warning", "warnings");
+                    let title = format!("Opened with {count}");
+                    let dismiss = move |()| {
+                        if let Some(lines) = warnings.read_untracked().as_ref() {
+                            shown.dismissed_warnings.update(|dismissed| dismissed.dismiss(lines));
+                        }
+                    };
+                    let label = title.clone();
+                    view! {
+                        <div class="agent-pane-notices" class:agent-pane-narrow=narrow>
+                            <div class="agent-pane-lines" tabindex="0" role="region" aria-label=label>
+                                <Notice tone=NoticeTone::Warn title lines/>
+                            </div>
+                            <Button label="Dismiss warnings" icon=IconName::Close icon_only=true
+                                variant=Variant::Ghost size=Size::Row on_press=dismiss/>
+                        </div>
+                    }
+                })}
                 <div class="agent-pane-scroll" tabindex="-1" node_ref=scroller on:scroll=scrolled>
                     <div class="agent-pane-column" class:agent-pane-narrow=narrow>
                         {move || live.reading.get().then(|| view! { <div class="agent-pane-reading"></div> })}
-                        {move || {
-                            let warnings = live.snapshot.with(|s| s.as_ref().map(|s| s.warnings.clone()).unwrap_or_default());
-                            (!warnings.is_empty() && child.get().is_none()).then(|| {
-                                let title = match warnings.len() {
-                                    1 => "Opened with 1 warning".to_owned(),
-                                    count => format!("Opened with {count} warnings"),
-                                };
-                                view! { <div class="agent-pane-warnings"><Notice tone=NoticeTone::Warn title=title lines=warnings/></div> }
-                            })
-                        }}
-                        <Transcript items=history tail=tail chat=shown.chat opened=opened standing=standing/>
+                        <Transcript items=items tail=tail chat=shown.chat opened=opened standing=standing/>
                         {move || (live.phase.get() == Phase::Open && live.windows.with(|w| w.current().is_some_and(|w| w.is_empty()))).then(|| view! {
                             <Notice boxed=false lines=vec!["No messages yet.".to_owned()]/>
                         })}
@@ -312,7 +391,7 @@ pub fn AgentPane() -> impl IntoView {
             <Kept shown=on(AgentTab::Jobs) class="agent-pane-view"><JobsView/></Kept>
             <div class="agent-pane-foot">
                 <div class="agent-pane-column" class:agent-pane-narrow=narrow>
-                    {move || shown.chat.get().then(|| view! { <InlineAsks/> })}
+                    <InlineAsks/>
                     <SessionEnd/>
                 </div>
             </div>
@@ -329,16 +408,22 @@ fn SessionEnd() -> impl IntoView {
         live.snapshot
             .with(|snapshot| Some(snapshot.as_ref()?.phase.failure()?.to_string()))
     });
-    // Whether the box had focus last, which it takes again when it is drawn again as the
-    // session is joined again: taken out of the page, it gave focus to nothing.
+    // The router can briefly show the new address in the outgoing route. Only
+    // the mounted, writable composer takes the selection. Yield to other controls
+    // while it opens, and remember if rejoining removed a focused field.
+    let navigation = expect_context::<Navigation>();
+    let selected = Compose::Session(shown.detail);
     let typing = StoredValue::new(false);
     let focus = window_event_listener(leptos::ev::focusin, move |event| {
-        let target = event
-            .target()
-            .and_then(|target| target.dyn_into::<web_sys::Element>().ok());
-        let inside =
-            target.and_then(|target| target.closest(".agent-pane-foot .composer").ok().flatten());
-        typing.set_value(inside.is_some());
+        if navigation.compose.get_untracked() == Some(selected) {
+            navigation.compose.set(None);
+        }
+        let target = event_target::<web_sys::Element>(&event);
+        typing.set_value(
+            target
+                .matches(".agent-pane-foot .composer-text")
+                .unwrap_or(false),
+        );
     });
     on_cleanup(move || focus.remove());
     // Drawn again only as what ends the pane changes, never as the session is observed again.
@@ -383,24 +468,53 @@ fn SessionEnd() -> impl IntoView {
         .into_any(),
         End::Composer => {
             if typing.get_value() {
-                request_animation_frame(move || {
-                    let document = web_sys::window().and_then(|window| window.document());
-                    let field = document.and_then(|document| {
-                        document
-                            .query_selector(".agent-pane-foot .composer textarea")
-                            .ok()
-                            .flatten()
-                    });
-                    if let Some(field) =
-                        field.and_then(|field| field.dyn_into::<web_sys::HtmlElement>().ok())
-                    {
-                        let _ = field.focus();
-                    }
-                });
+                navigation.compose.set(Some(selected));
             }
-            view! { <SessionComposer/> }.into_any()
+            view! { <SessionComposer/><ComposerScope/> }.into_any()
         }
         End::Opening => ().into_any(),
+    }
+}
+
+/// The session's location or chat label, the root's usage and the watched agent's context.
+#[component]
+fn ComposerScope() -> impl IntoView {
+    let shown = expect_context::<Shown>();
+    let live = shown.live;
+    let location = move || {
+        if shown.chat.get() {
+            return None;
+        }
+        let Shelter { name, path } = Shelter::of(&shown.site.get()?);
+        Some(match path {
+            Some(path) => format!("{name}:{path}"),
+            None => name,
+        })
+    };
+    let used = Memo::new(move |_| {
+        if shown.chat.get() {
+            return None;
+        }
+        let root = shown.root.get()?;
+        live.snapshot.with(|snapshot| {
+            let snapshot = snapshot.as_ref()?;
+            Some(snapshot.usage.get(&root).copied().unwrap_or_default())
+        })
+    });
+    let gauge = Memo::new(move |_| {
+        let agent = shown.watched.get()?;
+        let context = live
+            .snapshot
+            .with(|snapshot| snapshot.as_ref()?.views.context.get(&agent).cloned());
+        Some((live.name(&agent), context))
+    });
+    view! {
+        <div class="composer-scope">
+            {move || shown.chat.get().then_some("Chat")}
+            {move || location().map(|path| view! { <span class="composer-location" title=path>{path.clone()}</span> })}
+            {move || used.get().map(|totals| view! { <span class="composer-usage">{usage(&totals)}</span> })}
+            {move || gauge.get().map(|(name, context)| view! { <ContextRing name context caption=true/> })}
+        </div>
     }
 }
 

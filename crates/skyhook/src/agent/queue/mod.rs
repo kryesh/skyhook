@@ -214,6 +214,7 @@ impl SessionHandle {
         &self,
         prompts: Vec<Queued>,
         seen: Seen,
+        accepted: Option<super::Accepted>,
     ) -> Result<Vec<RowId>, HarnessError> {
         if prompts.is_empty() {
             return Ok(Vec::new());
@@ -232,7 +233,11 @@ impl SessionHandle {
         self.running().await?;
         // Queued with the releases, so the turn the root's held wait returns to
         // finds the batch at its next request boundary.
-        let queued = Submitted::Queued { inputs, seen };
+        let queued = Submitted::Queued {
+            inputs,
+            seen,
+            accepted,
+        };
         self.runtime.redirect(&self.root, queued).await
     }
 
@@ -437,13 +442,11 @@ pub(super) mod tests {
     }
 
     /// Committed history as a provider would receive it.
-    fn committed(session: &SessionHandle) -> Vec<Sent> {
-        let records = session.runtime.store.records();
+    fn committed(records: &[Arc<EventRecord>]) -> Vec<Sent> {
         events!(records, SessionEvent::MessageCommitted { message } => crate::agent::tests::sent(message))
     }
 
-    pub(in crate::agent) fn model_changes(session: &SessionHandle) -> Vec<String> {
-        let records = session.runtime.store.records();
+    pub(in crate::agent) fn model_changes(records: &[Arc<EventRecord>]) -> Vec<String> {
         events!(records, SessionEvent::ModelChanged { profile, .. } => profile.name.to_string())
     }
 
@@ -532,7 +535,10 @@ pub(super) mod tests {
                 "test:later"
             ]
         );
-        assert_eq!(model_changes(&session), ["queue-test/second"]);
+        assert_eq!(
+            model_changes(&session.store().records()),
+            ["queue-test/second"]
+        );
         tracking.release(2);
         stop(&session).await;
     }
@@ -563,7 +569,7 @@ pub(super) mod tests {
             }
             let choice = "queue-test/third".parse::<ModelRef>().unwrap().into();
             let options = session.selection(Some(&choice), None).unwrap();
-            let taken = bounded(session.continuation(options)).await.unwrap();
+            let taken = bounded(session.continuation(options, None)).await.unwrap();
             assert!(!taken.is_empty());
             assert_eq!(taken.answer.is_none(), continue_first);
             if continue_first {
@@ -597,7 +603,7 @@ pub(super) mod tests {
         assert!(bounded(initial).await.unwrap().is_err());
         let choice = "queue-test/blind".parse::<ModelRef>().unwrap().into();
         let options = session.selection(Some(&choice), None).unwrap();
-        let taken = bounded(session.continuation(options)).await.unwrap();
+        let taken = bounded(session.continuation(options, None)).await.unwrap();
         let continued = taken.answer.unwrap();
         let request = tracking.pass(1).await;
         assert_eq!(texts(request.messages()), ["test:initial"]);
@@ -651,10 +657,11 @@ pub(super) mod tests {
                     } else {
                         assert_eq!(ended.unwrap(), "answer-0");
                     }
-                    assert_eq!(failures(&session).len(), 1);
                     until_held(&session, &rows).await;
-                    assert_eq!(texts(&committed(&session)), ["test:initial"]);
-                    assert!(model_changes(&session).is_empty());
+                    let records = session.store().records();
+                    assert_eq!(failures(&records).len(), 1);
+                    assert_eq!(texts(&committed(&records)), ["test:initial"]);
+                    assert!(model_changes(&records).is_empty());
                     if matches!(withdraw_at, Withdraw::After) {
                         for text in rows.drain(..) {
                             assert!(withdraw(&session, text).await);
@@ -684,8 +691,9 @@ pub(super) mod tests {
                 assert_eq!(texts(next.messages()), rows);
                 assert_eq!(bounded(answer).await.unwrap().unwrap(), "answer-1");
                 stop(&session).await;
-                assert_eq!(texts(&committed(&session)), rows);
-                assert_eq!(model_changes(&session), [format!("queue-test/{model}")]);
+                let records = session.store().records();
+                assert_eq!(texts(&committed(&records)), rows);
+                assert_eq!(model_changes(&records), [format!("queue-test/{model}")]);
                 assert_eq!(count(&tracking), 2);
             }
         }
@@ -734,8 +742,9 @@ pub(super) mod tests {
             assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-0");
             assert_eq!(turn(&session, &session.root), Turn::Idle);
             stop(&session).await;
-            assert_eq!(model_changes(&session).is_empty(), take_back);
-            let failures = failures(&session);
+            let records = session.store().records();
+            assert_eq!(model_changes(&records).is_empty(), take_back);
+            let failures = failures(&records);
             assert_matches!(&failures[..], [failure] if failure.contains("does not support image inputs"));
         }
     }
@@ -749,15 +758,15 @@ pub(super) mod tests {
         tracking.request(0).await;
         tracking.release(0);
         assert_eq!(bounded(prompted).await.unwrap().unwrap(), "answer-0");
-        let records = session.runtime.store.records().len();
+        let before = session.store().applied();
         let third = session.selection(
             Some(&"queue-test/third".parse::<ModelRef>().unwrap().into()),
             None,
         );
         let idle = bounded(continue_turn_with(&session, third.unwrap())).await;
         assert!(idle.unwrap().is_empty());
-        assert!(model_changes(&session).is_empty());
-        assert_eq!(session.runtime.store.records().len(), records);
+        assert!(model_changes(&session.store().records()).is_empty());
+        assert_eq!(session.store().applied(), before);
         stop(&session).await;
     }
 
@@ -770,11 +779,11 @@ pub(super) mod tests {
         let many = queued("test:many-images", many, Some("queue-test/third"));
         enqueue_batch(&session, vec![many]).await;
         until_held(&session, &["test:many-images"]).await;
-        let records = session.runtime.store.records().len();
+        let before = session.store().applied();
         let bare = bounded(continue_turn(&session)).await;
         assert_matches!(bare, Err(HarnessError::ImageLimit));
-        assert!(model_changes(&session).is_empty());
-        assert_eq!(session.runtime.store.records().len(), records);
+        assert!(model_changes(&session.store().records()).is_empty());
+        assert_eq!(session.store().applied(), before);
         assert!(withdraw(&session, "test:many-images").await);
         assert_eq!(turn(&session, &session.root), Turn::Idle);
         enqueue_batch(&session, vec![queued("test:next", vec![], None)]).await;
@@ -782,7 +791,10 @@ pub(super) mod tests {
         assert_eq!(texts(request.messages()), ["test:next"]);
         tracking.release(0);
         stop(&session).await;
-        assert_eq!(failures(&session), [HarnessError::ImageLimit.to_string()]);
+        assert_eq!(
+            failures(&session.store().records()),
+            [HarnessError::ImageLimit.to_string()]
+        );
         assert_eq!(count(&tracking), 1);
     }
 
@@ -793,7 +805,7 @@ pub(super) mod tests {
     async fn a_continue_while_another_prepares_leaves_its_batch_held() {
         let (_root, tracking, session, gate) = gated(false).await;
         held_image(&session, "test:image").await;
-        let records = session.runtime.store.records().len();
+        let before = session.store().applied();
         let preparing = retry(&session, "gate/gated");
         gate.opening().await;
         assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "");
@@ -805,7 +817,7 @@ pub(super) mod tests {
             "{refused:?}"
         );
         until_held(&session, &["test:image"]).await;
-        assert_eq!(session.runtime.store.records().len(), records);
+        assert_eq!(session.store().applied(), before);
         let continued = retry(&session, "queue-test/second");
         assert_eq!(tracking.request(0).await.model.as_str(), "second-model");
         tracking.release(0);
@@ -821,18 +833,18 @@ pub(super) mod tests {
     async fn an_interrupt_before_the_root_takes_a_continue_stops_it() {
         let (_root, tracking, session) = start(false).await;
         held_image(&session, "test:image").await;
-        let records = session.runtime.store.records().len();
+        let before = session.store().applied();
         let (runtime, root) = (session.runtime.clone(), session.root.clone());
         let (taken, refused) = oneshot::channel();
         let interrupt = move |state: &mut CoreState| {
-            agents::claim_root(state, &root, Selection::default(), taken);
+            agents::claim_root(state, &root, Selection::default(), taken, &mut None);
             runtime.stop_turns(state, &root)
         };
         assert_eq!(bounded(session.runtime.store.live(interrupt)).await, 1);
         let refused = bounded(refused).await.unwrap();
         assert_matches!(refused, Err(HarnessError::Interrupted));
         until_held(&session, &["test:image"]).await;
-        assert_eq!(session.runtime.store.records().len(), records);
+        assert_eq!(session.store().applied(), before);
         let continued = retry(&session, "queue-test/second");
         let request = tracking.request(0).await;
         assert_eq!(request.model.as_str(), "second-model");
@@ -867,7 +879,7 @@ pub(super) mod tests {
             "{failed:?}"
         );
         until_held(&session, &["test:image"]).await;
-        let records = session.runtime.store.records().len();
+        let before = session.store().applied();
 
         let stopped = retry(&session, "gate/gated");
         gate.opening().await;
@@ -890,7 +902,7 @@ pub(super) mod tests {
         })
         .await;
         assert_eq!(turn(&session, &session.root), Turn::Stopping);
-        assert_eq!(session.runtime.store.records().len(), records);
+        assert_eq!(session.store().applied(), before);
         gate.open(opens);
 
         let stopped = bounded(stopped).await.unwrap();
@@ -900,7 +912,10 @@ pub(super) mod tests {
         assert_eq!(texts(request.messages()), ["test:initial", "test:image"]);
         tracking.release(1);
         assert_eq!(bounded(next).await.unwrap().unwrap(), "answer-1");
-        assert_eq!(model_changes(&session), ["queue-test/second"]);
+        assert_eq!(
+            model_changes(&session.store().records()),
+            ["queue-test/second"]
+        );
         stop(&session).await;
     }
 
@@ -1052,10 +1067,10 @@ pub(super) mod tests {
         held_image(&session, "test:refused").await;
         let held = queued("test:held", vec![], None);
         enqueue_seen(&session, vec![held], 0).await;
-        let records = session.runtime.store.records().len();
+        let before = session.store().applied();
         let prompt = bounded(session.prompt("test:direct")).await;
         assert_matches!(prompt, Err(HarnessError::ImagesUnsupported(_)));
-        assert_eq!(session.runtime.store.records().len(), records);
+        assert_eq!(session.store().applied(), before);
         assert!(withdraw(&session, "test:refused").await);
         until_held(&session, &["test:held"]).await;
         let prompt = spawn_prompt(&session, "test:direct");
@@ -1092,13 +1107,13 @@ pub(super) mod tests {
         );
         let ordered = ["test:image", "test:direct", "test:later"];
         until_held(&session, &ordered).await;
-        assert!(committed(&session).is_empty());
+        assert!(committed(&session.store().records()).is_empty());
         let resumed = retry(&session, "queue-test/second");
         let request = tracking.pass(0).await;
         assert_eq!(texts(request.messages()), ordered);
         assert_eq!(request.images().count(), 1);
         assert_eq!(bounded(resumed).await.unwrap().unwrap(), "answer-0");
-        assert_eq!(texts(&committed(&session)), ordered);
+        assert_eq!(texts(&committed(&session.store().records())), ordered);
         stop(&session).await;
     }
 
@@ -1125,8 +1140,7 @@ pub(super) mod tests {
     }
 
     /// The failures journaled for the session's turns.
-    pub(in crate::agent) fn failures(session: &SessionHandle) -> Vec<String> {
-        let records = session.runtime.store.records();
+    pub(in crate::agent) fn failures(records: &[Arc<EventRecord>]) -> Vec<String> {
         events!(records, SessionEvent::AgentFailed { failure } => failure.to_string())
     }
 
@@ -1177,8 +1191,9 @@ pub(super) mod tests {
                 ..
             })
         );
-        assert!(committed(&session).is_empty());
-        assert!(model_changes(&session).is_empty());
+        let records = session.store().records();
+        assert!(committed(&records).is_empty());
+        assert!(model_changes(&records).is_empty());
         assert_eq!(count(&tracking), 0);
     }
 
@@ -1196,7 +1211,10 @@ pub(super) mod tests {
         // The refusal leaves the answer standing; closing drops the batch it holds.
         assert_eq!(bounded(turn).await.unwrap().unwrap(), "answer-0");
         stop(&session).await;
-        assert_eq!(texts(&committed(&session)), ["test:initial"]);
+        assert_eq!(
+            texts(&committed(&session.store().records())),
+            ["test:initial"]
+        );
     }
 
     /// An interrupt or shutdown that lands before a batch is claimed, or while the
@@ -1230,7 +1248,7 @@ pub(super) mod tests {
             }
             stop(&session).await;
             let _ = bounded(turn).await.unwrap();
-            let found = texts(&committed(&session));
+            let found = texts(&committed(&session.store().records()));
             match claimed {
                 true => assert!(found.len() == 1 || found[1..] == ["test:one", "test:two"]),
                 false => assert_eq!((&found[1..], count(&tracking)), (&[][..], 1)),
@@ -1258,10 +1276,10 @@ pub(super) mod tests {
         let observed = &session.store().observe().snapshot.activity[&session.root];
         let observed_texts = observed.queued.iter().map(|row| row.text.as_str());
         assert!(observed.held && observed_texts.eq(held));
-        let records = session.runtime.store.records().len();
+        let before = session.store().applied();
         let refused = bounded(retry(&session, "queue-test/blind")).await.unwrap();
         assert_matches!(refused, Err(HarnessError::ImagesUnsupported(_)));
-        assert_eq!(session.runtime.store.records().len(), records);
+        assert_eq!(session.store().applied(), before);
         until_held(&session, &held).await;
         let continued = spawn_continue(&session);
         let request = tracking.request(1).await;
@@ -1293,7 +1311,7 @@ pub(super) mod tests {
                 .unwrap();
             let preparing = tokio::spawn({
                 let session = session.clone();
-                async move { session.continuation(options).await }
+                async move { session.continuation(options, None).await }
             });
             gate.opening().await;
             assert!(bounded(session.withdraw(ids[0])).await.is_none());
@@ -1413,7 +1431,10 @@ pub(super) mod tests {
                 assert_eq!(turn(&session, &session.root), Turn::Idle);
             }
             stop(&session).await;
-            assert_eq!(texts(&committed(&session)), ["test:initial"]);
+            assert_eq!(
+                texts(&committed(&session.store().records())),
+                ["test:initial"]
+            );
         }
     }
 
@@ -1424,16 +1445,21 @@ pub(super) mod tests {
         let image = unsupported().await;
         let text = Some("test/test");
         let vision = Some("test/vision");
-        for (history, direct, held_model, held_image) in [
-            (false, text, vision, false),
-            (false, text, None, false),
-            (false, None, text, false),
-            (false, text, None, true),
-            (true, text, vision, false),
-            (true, None, text, false),
-            (true, vision, text, false),
-            (false, vision, text, true),
-            (false, None, vision, false),
+        #[derive(PartialEq)]
+        enum ImageIn {
+            History,
+            Held,
+            Direct,
+        }
+        // For each image position try (held, direct) choices on the same stop.
+        // Every refusal must leave the child held for the final, valid redirect.
+        let direct = [(vision, text), (None, text), (text, None), (vision, None)];
+        let held_row = [(None, text), (text, vision)];
+        let history = [(vision, text), (text, None), (text, vision)];
+        for (at, choices) in [
+            (ImageIn::Direct, direct.as_slice()),
+            (ImageIn::Held, held_row.as_slice()),
+            (ImageIn::History, history.as_slice()),
         ] {
             let root = tempfile::tempdir().unwrap();
             let child = json!({"prompt": "child task", "depth": 0});
@@ -1453,51 +1479,55 @@ pub(super) mod tests {
                 .insert(look.clone(), mode(&[Capability::Read], None));
             let harness = Harness::new(config).await.unwrap();
             let session = open_session(&harness).await;
-            let images = |include: bool| if include { vec![image.clone()] } else { vec![] };
-            enqueue_batch(&session, vec![queued("delegate", images(history), vision)]).await;
+            let images = |position| Vec::from_iter((at == position).then(|| image.clone()));
+            let delegate = queued("delegate", images(ImageIn::History), vision);
+            enqueue_batch(&session, vec![delegate]).await;
             provider.request(1).await;
             root_waiting(&session).await;
             assert_eq!(session.interrupt().await, 2);
-            let mut row = queued("test:held", images(held_image), held_model);
-            row.mode = Some(look.clone());
-            enqueue_seen(&session, vec![row], 0).await;
-            let before = session.store().applied();
-            let choice = direct.map(|name| name.parse::<ModelRef>().unwrap().into());
-            let override_mode = direct.is_none().then(crate::config::default_mode);
-            let selection = session
-                .selection(choice.as_ref(), override_mode.as_ref())
-                .unwrap();
-            let attachments = images(!history && !held_image);
-            let prompt = session.prompt_with_options("test:look", attachments, selection.clone());
-            if direct.or(held_model) == vision {
-                assert_eq!(bounded(prompt).await.unwrap(), "answer-2");
-                let request = provider.request(2).await;
-                assert_eq!(texts(request.messages()), ["test:held", "test:look"]);
-                assert_eq!(request.images().count(), 1);
-                assert_eq!(request.model.as_str(), "vision-model");
-                assert_eq!(session.changes_mode(&look), override_mode.is_some());
-                stop(&session).await;
-                continue;
-            }
-            assert_matches!(
-                bounded(prompt).await,
-                Err(HarnessError::ImagesUnsupported(_))
-            );
-            if history {
-                if direct == text {
-                    let row = queued("new row", vec![], text);
-                    let queued = bounded(enqueue_prompts(&session, vec![row])).await;
-                    assert_matches!(queued, Err(HarnessError::ImagesUnsupported(_)));
-                    let continued = bounded(session.continuation(selection)).await;
-                    assert_matches!(continued, Err(HarnessError::ImagesUnsupported(_)));
-                } else {
-                    let continued = bounded(continue_turn(&session)).await;
-                    assert_matches!(continued, Err(HarnessError::ImagesUnsupported(_)));
+            for &(held_model, direct) in choices {
+                let mut row = queued("test:held", images(ImageIn::Held), held_model);
+                row.mode = Some(look.clone());
+                enqueue_seen(&session, vec![row], 0).await;
+                let before = session.store().applied();
+                let choice = direct.map(|name| name.parse::<ModelRef>().unwrap().into());
+                let override_mode = direct.is_none().then(crate::config::default_mode);
+                let selection = session
+                    .selection(choice.as_ref(), override_mode.as_ref())
+                    .unwrap();
+                let attachments = images(ImageIn::Direct);
+                let prompt =
+                    session.prompt_with_options("test:look", attachments, selection.clone());
+                if direct.or(held_model) == vision {
+                    assert_eq!(bounded(prompt).await.unwrap(), "answer-2");
+                    let request = provider.request(2).await;
+                    assert_eq!(texts(request.messages()), ["test:held", "test:look"]);
+                    assert_eq!(request.images().count(), 1);
+                    assert_eq!(request.model.as_str(), "vision-model");
+                    assert_eq!(session.changes_mode(&look), override_mode.is_some());
+                    continue;
                 }
+                assert_matches!(
+                    bounded(prompt).await,
+                    Err(HarnessError::ImagesUnsupported(_))
+                );
+                if at == ImageIn::History {
+                    if direct == text {
+                        let row = queued("new row", vec![], text);
+                        let queued = bounded(enqueue_prompts(&session, vec![row])).await;
+                        assert_matches!(queued, Err(HarnessError::ImagesUnsupported(_)));
+                        let continued = bounded(session.continuation(selection, None)).await;
+                        assert_matches!(continued, Err(HarnessError::ImagesUnsupported(_)));
+                    } else {
+                        let continued = bounded(continue_turn(&session)).await;
+                        assert_matches!(continued, Err(HarnessError::ImagesUnsupported(_)));
+                    }
+                }
+                assert_eq!(session.store().applied(), before);
+                assert_eq!(turn(&session, &session.root), Turn::Held);
+                assert_eq!(held(&session).unwrap(), ["test:held"]);
+                assert!(withdraw(&session, "test:held").await);
             }
-            assert_eq!(session.store().applied(), before);
-            assert_eq!(turn(&session, &session.root), Turn::Held);
-            assert_eq!(held(&session).unwrap(), ["test:held"]);
             stop(&session).await;
         }
     }
@@ -1526,7 +1556,11 @@ pub(super) mod tests {
             let facts = state.agents.get_mut(&root).unwrap();
             facts.set_turn(crate::agent::agents::INTERRUPTED);
             let resting = Box::new(facts.set_turn(Turn::Busy));
-            let continuing = AgentCommand::Continue { resting, taken };
+            let continuing = AgentCommand::Continue {
+                resting,
+                taken,
+                accepted: None,
+            };
             state.agents.send(&root, continuing);
             state.agents.queue(&root, vec![input]);
         };

@@ -207,10 +207,7 @@ impl Completion {
                     AssistantItem::ToolCall { .. } => (&[][..], ItemKind::ToolCall),
                 };
                 blocks.iter().map(move |text| {
-                    let block = BlockRef {
-                        item: item.id().clone(),
-                        block: text.id.clone(),
-                    };
+                    let block = text.reference(item.id());
                     LiveBlock {
                         began: began(&block),
                         block,

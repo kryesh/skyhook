@@ -28,6 +28,84 @@ pub struct JobEnvelope {
     pub moved: Option<MoveTrigger>,
 }
 
+/// A live row's state and, separately, what the job is waiting for. Recorded
+/// notifications always say their own state, never what is being asked now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobStatus {
+    pub state: JobState,
+    pub waiting: Option<Waiting>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waiting {
+    Approval,
+    Answers(usize),
+    Input,
+}
+
+impl JobStatus {
+    /// A call with no admitted job, before or after its result arrives.
+    pub fn call(result: Option<&crate::provider::protocol::ToolResult>) -> Self {
+        let state = match result {
+            None => JobState::Queued,
+            Some(result) if result.is_error => JobState::Failed,
+            Some(_) => JobState::Completed,
+        };
+        Self {
+            state,
+            waiting: None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self.waiting {
+            Some(Waiting::Approval) => "Waiting for approval",
+            Some(Waiting::Answers(1)) => "Waiting for an answer",
+            Some(Waiting::Answers(_)) => "Waiting for answers",
+            Some(Waiting::Input) | None => self.state.word(),
+        }
+    }
+}
+
+impl JobEnvelope {
+    /// Whether this invocation has started and not yet ended, even through a
+    /// return to Pending for approval on restart.
+    pub fn running(&self) -> bool {
+        matches!(self.timing, RunTiming::Since(_))
+    }
+
+    /// Read work left open when the session stopped as interrupted at `at`.
+    pub fn stop(&mut self, at: i64) -> bool {
+        if self.state.is_terminal() {
+            return false;
+        }
+        self.state = JobState::Interrupted;
+        self.timing = self.timing.after(self.state, at);
+        true
+    }
+
+    pub fn status(&self, approving: bool) -> JobStatus {
+        let waiting = match self.state {
+            state if state.is_terminal() => None,
+            _ if approving => Some(Waiting::Approval),
+            JobState::Running | JobState::WaitingInput if self.spec.role == JobRole::Question => {
+                let questions = self
+                    .spec
+                    .arguments
+                    .get("questions")
+                    .and_then(Value::as_array);
+                Some(Waiting::Answers(questions.map_or(1, Vec::len)))
+            }
+            JobState::WaitingInput => Some(Waiting::Input),
+            _ => None,
+        };
+        JobStatus {
+            state: self.state,
+            waiting,
+        }
+    }
+}
+
 /// The single public wire contract for both model and JavaScript job responses.
 /// Payload JSON is opaque; only these owned presentation groups are constructed.
 ///
@@ -373,6 +451,24 @@ mod tests {
     use super::*;
     use crate::tool::policy::CapabilitySet;
     use skyhook_tools::output::FieldPointer;
+
+    #[test]
+    fn waiting_explains_the_job_without_changing_its_state() {
+        let mut job = envelope();
+        job.state = JobState::Pending;
+        let status = job.status(true);
+        assert_eq!(status.state, JobState::Pending);
+        assert_eq!(status.label(), "Waiting for approval");
+        assert_eq!(job.status(false).label(), "Pending");
+        job.state = JobState::Running;
+        let spec = Arc::make_mut(&mut job.spec);
+        spec.role = JobRole::Question;
+        spec.arguments = serde_json::json!({"questions": [{}, {}]});
+        assert_eq!(job.status(false).state, JobState::Running);
+        assert_eq!(job.status(false).label(), "Waiting for answers");
+        job.state = JobState::Completed;
+        assert_eq!(job.status(true).label(), "Completed");
+    }
 
     fn envelope() -> JobEnvelope {
         JobEnvelope {

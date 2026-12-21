@@ -170,7 +170,7 @@ impl AsRef<Local> for Local {
 }
 
 /// Start `operation` on `on`, in this process. Dropping what this returns stops it.
-pub fn perform<O: Operation>(operation: O, on: &O::On) -> Running<O, std::convert::Infallible> {
+pub fn perform<O: Operation>(operation: O, on: &O::On) -> Running<O, !> {
     let (sender, receiver) = tokio::sync::mpsc::channel(EVENTS);
     let on = on.clone();
     let task = tokio::spawn(async move { operation.perform(&on, Events::new(sender)).await });
@@ -181,12 +181,9 @@ pub fn perform<O: Operation>(operation: O, on: &O::On) -> Running<O, std::conver
 }
 
 impl Target for Local {
-    type Unreachable = std::convert::Infallible;
+    type Unreachable = !;
 
-    async fn run<O: crate::protocol::Wire>(
-        &self,
-        operation: O,
-    ) -> Result<Running<O, std::convert::Infallible>, std::convert::Infallible> {
+    async fn run<O: crate::protocol::Wire>(&self, operation: O) -> Result<Running<O, !>, !> {
         Ok(perform(operation, self))
     }
 }

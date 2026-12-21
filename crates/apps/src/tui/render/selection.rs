@@ -763,15 +763,16 @@ mod tests {
     /// motion, including after the entry is laid out again mid-drag.
     #[test]
     fn dragging_across_a_long_output_follows_relayout() {
-        let output: Vec<_> = (0..5000)
+        // Keep every number four digits wide so even the early lines wrap.
+        let output: Vec<_> = (1000..1500)
             .map(|line| format!("output line {line}"))
             .collect();
         let entry = card("Running", &output);
         let mut rows = transcript(std::slice::from_ref(&entry), 80);
         let unwrapped = rows.len();
-        let mut selection = select(&rows, "output line 10", "output line 10");
-        for line in [4000, 2500, 12] {
-            selection.extend(&rows, find(&rows, &format!("output line {line}"), true));
+        let mut selection = select(&rows, &output[10], &output[10]);
+        for line in [400, 250, 12] {
+            selection.extend(&rows, find(&rows, &output[line], true));
         }
         assert_eq!(selection.text(), output[10..=12].join("\n"));
         // Narrow enough to wrap every line onto two rows.
@@ -787,9 +788,9 @@ mod tests {
             }
         });
         assert!(rows.len() > unwrapped + output.len() / 2);
-        let end = find(&rows, "4000", true);
+        let end = find(&rows, "1400", true);
         selection.extend(&rows, end);
-        assert_eq!(selection.text(), output[10..=4000].join("\n"));
+        assert_eq!(selection.text(), output[10..=400].join("\n"));
         assert_eq!(selection.rows().1, end);
         assert_eq!(selected_text(&rows, selection.rows()), selection.text());
     }

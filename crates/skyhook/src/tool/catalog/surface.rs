@@ -8,9 +8,9 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Arguments, InvocationKind, RegisteredTool, ScriptBinding, ToolPlacement,
+    Arguments, InvocationKind, RegisteredTool, ResultDocs, ScriptBinding, ToolPlacement,
     envelope::{BACKGROUND, NAME, TARGET, background_schema, name_schema},
-    schema::{add_conditional, normalize_result_schema, prepare_input, sanitize_schema_inner},
+    schema::{add_conditional, prepare_input, sanitize_schema_inner},
 };
 use crate::tool::ToolError;
 use skyhook_display::config::delegation::Delegates;
@@ -32,6 +32,7 @@ pub struct ToolSpec {
     pub(crate) validator: Arc<ArgumentValidator>,
     /// Handler result, without the background job alternative.
     pub result_schema: Option<Arc<Value>>,
+    pub(super) result_docs: ResultDocs,
     pub script_binding: ScriptBinding,
 }
 
@@ -142,24 +143,14 @@ impl RegisteredTool {
             ArgumentValidator::Deferred(input_schema.clone(), Default::default())
         });
         sanitize_schema_inner(&mut input_schema, options.schema_origin);
-        // The stored native payload's schema; every presentation wraps it.
-        let result_schema = options.output_schema.clone().map(|mut schema| {
-            add_conditional(
-                &mut schema,
-                &options.conditional_outputs,
-                capabilities,
-                None,
-            );
-            normalize_result_schema(&mut schema);
-            Arc::new(schema)
-        });
         Ok(ToolSpec {
             supports_background: options.supports_background,
             name: self.name.clone(),
             description,
             input_schema,
             validator,
-            result_schema,
+            result_schema: options.output_for(capabilities),
+            result_docs: options.result_docs,
             script_binding: options.script_binding,
         })
     }

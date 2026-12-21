@@ -594,6 +594,13 @@ mod tests {
             list_page: 64,
             kept: 128,
         };
+
+        /// A short scrolling fixture, keeping two pages on either side of the view.
+        pub(crate) const FOUR_PAGES: Self = Self {
+            page: 8,
+            list_page: 8,
+            kept: 4 * 8,
+        };
     }
     use crate::tui::app::tests::{fixture, record_status, shutdown};
     use skyhook::display::Viewer;

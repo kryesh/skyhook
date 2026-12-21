@@ -1,39 +1,67 @@
-//! A list beside the pane of what it picks, the list no wider than its holder says, or, with
-//! a handle, as wide as its reader drags it; narrow, the pane follows the list.
+//! A list beside its details. A resizable list stacks above them or opens in a drawer
+//! when the panes no longer fit side by side.
 
-use leptos::prelude::*;
+use leptos::{either::Either, prelude::*};
 
 use super::SplitPane;
+
+#[derive(Default)]
+pub enum ListLayout {
+    #[default]
+    Fluid,
+    Stack(u32),
+    /// The list and detail can show their drawer buttons with `display: var(--list-beside-toggle)`.
+    Drawer {
+        width: u32,
+        open: RwSignal<bool>,
+        dismiss: &'static str,
+    },
+}
 
 #[component]
 pub fn ListBeside(
     #[prop(into)] list: ViewFn,
-    /// How wide the list is beside the pane, in pixels, at first where it has a handle.
-    #[prop(default = 280)]
-    width: u32,
-    /// A handle between the list and the pane, which drags the list's width.
-    #[prop(optional)]
-    handle: bool,
+    #[prop(optional)] layout: ListLayout,
     children: Children,
 ) -> impl IntoView {
-    let initial = f64::from(width);
-    let dragged = RwSignal::new(None::<f64>);
-    let width = move || format!("{}px", dragged.get().unwrap_or(initial));
-    let size = move |px: Option<f64>| dragged.set(px);
-    view! {
-        <div class="list-beside" class:list-beside-handled=handle data-split>
-            <div class="list-beside-list" style:--list-beside-width=width>{list.run()}</div>
-            {handle.then(|| view! {
-                <div class="list-beside-handle">
-                    <SplitPane
-                        min=160.0
-                        min_end=240.0
-                        default_size=initial
-                        on_size=size
-                    />
+    let list = list.run();
+    let pane = view! { <div class="list-beside-pane">{children()}</div> };
+    let (initial, drawer) = match layout {
+        ListLayout::Fluid => {
+            return Either::Left(view! {
+                <div class="list-beside list-beside-fluid">
+                    <div class="list-beside-list">{list}</div>
+                    {pane}
                 </div>
-            })}
-            <div class="list-beside-pane">{children()}</div>
+            });
+        }
+        ListLayout::Stack(width) => (width, None),
+        ListLayout::Drawer {
+            width,
+            open,
+            dismiss,
+        } => (width, Some((open, dismiss))),
+    };
+    let initial = f64::from(initial);
+    let width = RwSignal::new(initial);
+    let pixels = move || format!("{}px", width.get());
+    let on_size = move |px: Option<f64>| width.set(px.unwrap_or(initial));
+    let open = move || drawer.is_some_and(|(open, _)| open.get());
+    Either::Right(view! {
+        <div class="list-beside list-beside-handled">
+            <div class="list-beside-row" data-split
+                class:list-beside-stack=drawer.is_none()
+                class:list-beside-drawer=drawer.is_some()
+                class:list-beside-open=open>
+                <div class="list-beside-list" style:--list-beside-width=pixels>{list}</div>
+                <div class="list-beside-handle">
+                    <SplitPane default_size=initial on_size/>
+                </div>
+                {drawer.map(|(open, dismiss)| view! {
+                    <button type="button" class="list-beside-shade" aria-label=dismiss on:click=move |_| open.set(false)></button>
+                })}
+                {pane}
+            </div>
         </div>
-    }
+    })
 }

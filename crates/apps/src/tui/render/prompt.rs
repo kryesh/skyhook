@@ -389,12 +389,12 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &mut App, layout: &PromptLayou
     let (hint, color) = if app.multiple_pages() && app.page_index() < app.question_count() {
         let (index, count) = (app.page_index() + 1, app.question_count());
         let hint = format!(
-            "Question {index}/{count} · {checkbox_keys}{page_keys} · ↑↓ choose · Enter answer · Esc {escape}"
+            "Question {index}/{count} · {checkbox_keys}{page_keys} · ↑↓ focus · Enter answer · Esc {escape}"
         );
         (hint, theme().ui.warning)
     } else {
         let hint = format!(
-            "{checkbox_keys}↑↓ choose · PgUp/PgDn text · Ctrl+PgUp/PgDn choices · Enter submit · Esc {escape}"
+            "{checkbox_keys}↑↓ focus · PgUp/PgDn text · Ctrl+PgUp/PgDn choices · Enter submit · Esc {escape}"
         );
         (hint, theme().ui.muted)
     };

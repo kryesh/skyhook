@@ -58,8 +58,8 @@ An approval prompt names each permission it asks for on a line of its own, such 
 `Run commands: in /work on build-1`. A call on a target is asked first for the route to it,
 `Use remote targets: connect to build-1`, and once connected for what it does there that needs
 approval. Choose **Allow once** for this operation only. When offered,
-**Allow proposed scope until unload** saves the displayed
-scope until the session unloads or the target or its route changes. Switching back to Ask
+**Allow proposed scope until the session unloads** saves the displayed scope. Changing the
+target or its route ends the grant early. Switching back to Ask
 does not clear grants. Calls with overlapping proposals wait and recheck what is covered;
 neither **Allow once** nor a denial answers another call.
 Inspect **Details**, which says what the proposed scope covers, before granting it. Path grants apply only to the
@@ -149,8 +149,9 @@ modes it does not name are kept, in declaration order. A session a server hosts 
 workspace's modes by the same rule, over your account's ([a workspace file on a
 server](../configuration/overview.md#a-workspace-file-on-a-server)).
 
-For a new session `--mode NAME` takes priority. Otherwise the terminal uses the last mode
-submitted in that workspace, then `default_mode`; batch uses `default_mode` directly.
+For a new session `--mode NAME` takes priority. Otherwise a draft uses the mode you last
+submitted for this product in this workspace if available, then `default_mode`. Batch uses
+`default_mode` directly.
 With `--resume`, `--mode` applies to the next prompt, so it cannot be used with a resumed
 script.
 

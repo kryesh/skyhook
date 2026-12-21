@@ -1,6 +1,2 @@
 /* ChangeMark */
 .change-mark { flex: none; font-family: var(--sk-font-mono); font-size: var(--sk-text-caption); font-weight: 500; line-height: 1; }
-.change-mark-modified { color: var(--sk-warn); }
-.change-mark-added { color: var(--sk-good); }
-.change-mark-deleted { color: var(--sk-bad); }
-.change-mark-untracked { color: var(--sk-ink-muted); }

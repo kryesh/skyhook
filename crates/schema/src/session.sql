@@ -11,7 +11,7 @@
 -- schemas are JSON blobs, stored once per distinct schema.
 
 PRAGMA application_id = 0x53484A52; -- SHJR
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 -- ───────────────────────── Ledger, session, agents ─────────────────────────
 
@@ -376,7 +376,9 @@ CREATE TABLE message_state (
   time INTEGER NOT NULL,
   location_target INTEGER NOT NULL REFERENCES target(id),
   location_workspace TEXT NOT NULL,
-  host TEXT
+  host TEXT,
+  -- The replacement or checkpoint captured with this state; NULL for an empty list.
+  todos INTEGER REFERENCES entry(seq)
 ) STRICT;
 
 -- Jobs in pre-order; parent_position nests an agent job's active children.
@@ -398,14 +400,6 @@ CREATE TABLE message_state_job (
   CHECK ((turns IS NULL) = (tool_calls IS NULL)),
   CHECK ((tool IS NULL) = (turns IS NOT NULL)),
   FOREIGN KEY (message, parent_position) REFERENCES message_state_job(message, position)
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE message_state_todo (
-  message INTEGER NOT NULL REFERENCES message_state(message),
-  position INTEGER NOT NULL CHECK (position >= 0),
-  text TEXT NOT NULL,
-  status TEXT NOT NULL REFERENCES todo_status(name),
-  PRIMARY KEY (message, position)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE job_event_kind (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;

@@ -1,12 +1,13 @@
 //! The account section of the settings: the signed-in account, this browser's notification
-//! switches and the account's sign-ins, and, to an admin, every account.
+//! switches, session defaults and sign-ins, and, to an admin, every account.
 
 use chrono::{DateTime, Utc};
 use leptos::prelude::*;
+use skyhook_base::decode::Layer;
 use skyhook_display::accounts::{AccountRecord, Role};
 use skyhook_display::words::{self, Precision};
 
-use super::accounts::AllAccounts;
+use super::{accounts::AllAccounts, configuration::DefaultsForm};
 use crate::{
     api::{self, SignIn},
     components::{
@@ -43,24 +44,13 @@ pub fn Account() -> impl IntoView {
                 .map_or_else(|| signed.admin.get(), |me| me.role == Role::Admin)
         })
     });
-    // Read as the section for admins is shown: what the server tells an admin it tells no
-    // user, so an account made one while the page is open reads it then.
-    let server = RwSignal::new(None::<api::Server>);
-    let tasks = page::Tasks::here();
-    Effect::new(move |_| match admin.get() {
-        true => {
-            tasks.spawn(async move {
-                if let Ok(about) = api::server().await {
-                    server.try_set(Some(about));
-                }
-            });
-        }
-        false => server.set(None),
-    });
+    let administration = held.about.administration(admin);
     let name = signed.name.clone();
     let all = move || {
-        let server = server.get().filter(|_| admin.get())?;
-        Some(view! { <AllAccounts records server own=name.clone() hosts=held.hosts/> })
+        let (passwords, roles_follow_oidc) = administration.get()?;
+        Some(
+            view! { <AllAccounts records passwords roles_follow_oidc own=name.clone() hosts=held.hosts/> },
+        )
     };
     view! {
         <div class="settings-account">
@@ -73,6 +63,7 @@ pub fn Account() -> impl IntoView {
                         <Notifications/>
                     </div>
                     <div class="settings-account-column">
+                        <DefaultsForm layer=Layer::User/>
                         <SignIns now=held.now/>
                     </div>
                 </div>

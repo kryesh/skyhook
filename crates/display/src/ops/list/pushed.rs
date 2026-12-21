@@ -1,11 +1,10 @@
 //! A list kept current: what a subscription to one is sent after its first page, the rule
 //! the host serving it keeps it by, and what its subscriber holds of it.
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Cursor, Direction, FilterCounts, ListPage, ListQuery, Order, PageRows, Position, Start,
-    StateGroup,
+    Cursor, FilterCounts, ListPage, ListQuery, Order, PageRows, Position, Start, StateGroup,
 };
 use crate::identity::SessionId;
 use crate::product::Presentation;
@@ -349,10 +348,7 @@ impl SessionList {
         self.rows
             .extend(changes.into_values().flatten().map(|row| *row));
         if moved || self.rows.len() > kept {
-            match self.order.direction {
-                Direction::Ascending => self.rows.sort_by_cached_key(key),
-                Direction::Descending => self.rows.sort_by_cached_key(|row| Reverse(key(row))),
-            }
+            self.order.sort(&mut self.rows);
         }
     }
 
@@ -367,9 +363,9 @@ impl SessionList {
 #[cfg(test)]
 mod tests {
     use super::super::tests::rows;
-    use super::super::{Chats, Filter, Found, Groups, OnHost, SortKey};
+    use super::super::{Chats, Direction, Filter, Found, Groups, OnHost, SortKey};
     use super::*;
-    use crate::{HostId, MachineId};
+    use crate::{HostId, MachineId, WorkspaceScope};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Mode {
@@ -410,9 +406,13 @@ mod tests {
 
     /// Compare each push to a fresh read. Only the test's own reads advance its
     /// cursor, and only its requests grow the extent to read on lag.
-    fn compare(query: &ListQuery, mode: Mode, edits: [&(u8, Option<Found>); 2]) {
-        let mut truth = rows();
-        let page = query.page(truth.clone());
+    fn compare(
+        query: &ListQuery,
+        mut truth: Vec<Found>,
+        page: ListPage,
+        mode: Mode,
+        edits: [&(u8, Option<Found>); 2],
+    ) {
         let mut end = page.next.clone();
         let mut asked = u32::from(query.rows);
         let mut window = Window::of(query.clone(), &page);
@@ -505,14 +505,22 @@ mod tests {
     fn pushed_lists_match_fresh_reads_across_pairs_of_edits() {
         let two = PageRows::try_from(2).unwrap();
         let newest = ListQuery::first(Order::NEWEST, two);
+        let samples = rows();
         let mut queries = vec![
             newest.clone().uncounted(),
+            ListQuery {
+                filter: Filter {
+                    workspace: Some(WorkspaceScope::of(&samples[1].row.site)),
+                    ..Filter::default()
+                },
+                ..newest.clone()
+            },
             ListQuery {
                 search: Some("alp".parse().unwrap()),
                 ..newest.clone()
             },
             ListQuery {
-                start: Start::After(newest.page(rows()).next.unwrap()),
+                start: Start::After(newest.page(samples.clone()).next.unwrap()),
                 ..newest.clone()
             },
             ListQuery {
@@ -537,7 +545,6 @@ mod tests {
                 queries.push(ListQuery::first(Order { key, direction }, two));
             }
         }
-        let samples = rows();
         let set = |id, sample: usize, last| {
             let mut found = samples[sample].clone();
             found.row.id = SessionId::from_bytes([id; 16]);
@@ -559,10 +566,11 @@ mod tests {
             set(9, 1, 60),
         ];
         for query in &queries {
+            let page = query.page(samples.clone());
             for mode in [Mode::Newest, Mode::Range, Mode::Ahead, Mode::Batch] {
                 for first in &edits {
                     for second in &edits {
-                        compare(query, mode, [first, second]);
+                        compare(query, samples.clone(), page.clone(), mode, [first, second]);
                     }
                 }
             }

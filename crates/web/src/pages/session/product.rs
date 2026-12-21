@@ -14,7 +14,6 @@ use crate::components::{
     Cell, Column, DataTable, Detail, Frame, Glyph, KeyValue, Meter, More, Notice, NoticeTone, Pair,
     Readout, Row, SectionLabel, Sorted, Span, StateGlyph, Tab, TabAside, Tabs, Tone, Width,
 };
-use crate::table::SortKey;
 use crate::workbench::product::{self, Part};
 
 use super::Shown;
@@ -333,20 +332,20 @@ fn Sections(
                         page::Tone::Warning => TabAside::Warn,
                         _ => TabAside::Words(note.text.clone()),
                     }),
-                    ..Tab::new(section.key.0.to_string(), section.title.clone())
+                    ..Tab::new(section.key.clone(), section.title.clone())
                 })
                 .collect::<Vec<_>>()
         })
     });
-    let pick = move |key: String| {
+    let pick = move |key: SectionKey| {
         let current = active.get_untracked();
-        if current.as_ref().is_some_and(|current| current.0 == key) {
+        if current.as_ref() == Some(&key) {
             return;
         }
         if let Some(current) = current {
             toggle(Toggle::Section(current));
         }
-        toggle(Toggle::Section(SectionKey(key.into())));
+        toggle(Toggle::Section(key));
     };
     let current = Memo::new(move |_| {
         let key = active.get()?;
@@ -356,7 +355,7 @@ fn Sections(
         <section class="product-sections">
             <Tabs
                 tabs=tabs
-                active=Signal::derive(move || active.get().map(|key| key.0.to_string()).unwrap_or_default())
+                active=active
                 on_pick=pick
             />
             {move || active.get().map(|key| records(key, current, open, toggle))}
@@ -380,11 +379,10 @@ fn records(
         let widths = product::widths(section);
         (section.columns.iter().zip(widths).enumerate())
             .map(|(at, (column, width))| Column {
-                sorts: column.sort.is_some(),
+                sort: column.sort.map(|_| at),
                 right: product::right(column.align),
                 priority: u32::from(column.priority),
                 ..Column::new(
-                    at.to_string(),
                     column.title.clone(),
                     match width {
                         product::Width::Px(px) => Width::Px(px),
@@ -408,19 +406,12 @@ fn records(
         let key = key.clone();
         Signal::derive(move || {
             let (column, direction) = open.with(|open| open.sort(&key))?;
-            Some(Sorted {
-                column: column.to_string(),
-                direction,
-            })
+            Some(Sorted { column, direction })
         })
     };
     let on_sort = {
         let key = key.clone();
-        move |sorted: Sorted| {
-            if let Ok(column) = sorted.column.parse::<usize>() {
-                toggle(Toggle::Sort(key.clone(), column));
-            }
-        }
+        move |sorted: Sorted<usize>| toggle(Toggle::Sort(key.clone(), sorted.column))
     };
     let table = key.0.to_string();
     let more = Signal::derive(move || {
@@ -457,7 +448,7 @@ fn record_row(
     toggle: impl Fn(Toggle) + Copy + Send + Sync + 'static,
 ) -> Row {
     let cells = (record.cells.iter())
-        .map(|cell| Cell::text([span(cell)]).sorted(SortKey::Text(cell.text.clone())))
+        .map(|cell| Cell::text([span(cell)]))
         .collect();
     let detail = (record.detail.iter())
         .map(|detail| Detail::Facts {

@@ -413,9 +413,8 @@ impl Sink for SearchSink<'_> {
             return Err(SearchStop::Cancelled);
         }
         let number = matched.line_number().unwrap_or(1);
-        let bytes = matched.bytes();
-        let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-        let shown = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        let bytes = matched.bytes().trim_suffix(b"\n");
+        let shown = bytes.trim_suffix(b"\r");
         // Only a line cut to a window needs its match placed. The match is found in the
         // line as searched, before its `\r` is dropped for display, so a match on the
         // `\r` still places the window.

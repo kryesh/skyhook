@@ -1,6 +1,6 @@
 //! Blobs and messages: committed conversation content and the runtime parts within it.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use super::{decode::*, encode::*, *};
 use skyhook_base::path::TargetPath;
@@ -17,11 +17,16 @@ use skyhook_display::{
 use skyhook_media::{AttachmentRef, BlobDigest, BlobRef, ImageRef, TextRef};
 
 impl Encoder {
-    /// Insert a message committed by `agent`; a tool result binds to that agent's
+    /// Insert a message committed by the entry's agent; a tool result binds to that agent's
     /// latest committed call of the same id that has no result yet.
-    pub(super) fn message_for(&mut self, db: &Db, agent: i64, message: &Message) -> DbResult<i64> {
+    pub(super) fn message_for(
+        &mut self,
+        db: &Db,
+        entry: Entry,
+        message: &Message,
+    ) -> DbResult<i64> {
         let Message::Tool(result) = message else {
-            return self.message(db, message);
+            return self.message(db, message, entry.todos);
         };
         let (call, name) = db
             .query_row(
@@ -32,7 +37,7 @@ impl Encoder {
                  WHERE e.agent = ?1 AND c.call_id = ?2 \
                  AND NOT EXISTS (SELECT 1 FROM tool_result r WHERE r.call = c.item) \
                  ORDER BY m.entry DESC LIMIT 1",
-                params![agent, &result.call_id],
+                params![entry.agent, &result.call_id],
                 |row| Ok((row.get::<i64>(0)?, row.get::<String>(1)?)),
             )?
             .ok_or_else(|| rejected("tool result answers no open committed call"))?;
@@ -44,7 +49,12 @@ impl Encoder {
         Ok(message)
     }
 
-    pub(super) fn message(&mut self, db: &Db, message: &Message) -> DbResult<i64> {
+    pub(super) fn message(
+        &mut self,
+        db: &Db,
+        message: &Message,
+        todos: Option<RecordSeq>,
+    ) -> DbResult<i64> {
         if let Message::Tool(_) = message {
             return Err(rejected(
                 "tool results are only stored as committed agent messages",
@@ -86,17 +96,26 @@ impl Encoder {
                     assistant_item(db, id, item)?;
                 }
             }
-            Message::State(state) => self.state(db, id, state)?,
+            Message::State(state) => self.state(db, id, state, todos)?,
             Message::Tool(_) => {}
         }
         Ok(id)
     }
 
-    fn state(&mut self, db: &Db, message: i64, state: &RuntimeState) -> DbResult<()> {
+    fn state(
+        &mut self,
+        db: &Db,
+        message: i64,
+        state: &RuntimeState,
+        todos: Option<RecordSeq>,
+    ) -> DbResult<()> {
+        if state.todos.is_empty() != todos.is_none() {
+            return Err(rejected("state todos do not match their edition reference"));
+        }
         let target = self.target(db, &state.location.target)?;
         db.execute(
-            "INSERT INTO message_state (message, time, location_target, location_workspace, host) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO message_state (message, time, location_target, location_workspace, host, todos) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 message,
                 state.time.timestamp_millis(),
@@ -105,17 +124,11 @@ impl Encoder {
                 state
                     .host
                     .as_ref()
-                    .map(skyhook_base::newtype::Prose::as_str)
+                    .map(skyhook_base::newtype::Prose::as_str),
+                todos
             ],
         )?;
-        self.state_jobs(db, message, &state.jobs, None, &mut 0)?;
-        todos(
-            db,
-            "message_state_todo",
-            "message",
-            message as u64,
-            &state.todos,
-        )
+        self.state_jobs(db, message, &state.jobs, None, &mut 0)
     }
 
     /// Jobs in pre-order, each child naming its parent's position.
@@ -303,41 +316,28 @@ pub(super) fn image_row(
     Ok(())
 }
 
-/// Insert `items` as the `table` rows of `owner` `id`.
-pub(super) fn todos(
-    db: &Db,
-    table: &str,
-    owner: &str,
-    id: u64,
-    items: &[TodoItem],
-) -> DbResult<()> {
+pub(super) fn todos(db: &Db, entry: u64, items: &[TodoItem]) -> DbResult<()> {
     for (position, item) in items.iter().enumerate() {
         db.execute(
-            format!(
-                "INSERT INTO {table} ({owner}, position, text, status) VALUES (?1, ?2, ?3, ?4)"
-            ),
-            params![id, position, &item.text, item.status],
+            "INSERT INTO todo_item (entry, position, text, status) VALUES (?1, ?2, ?3, ?4)",
+            params![entry, position, &item.text, item.status],
         )?;
     }
     Ok(())
 }
 
-/// Every todo list an entry in scope journaled.
-pub(super) fn entry_todos(events: &Events) -> DbResult<HashMap<i64, Vec<TodoItem>>> {
-    grouped(
-        events.db,
-        events.scoped(
-            "SELECT entry, text, status FROM todo_item {scope} ORDER BY entry, position",
-            "entry",
-        ),
-        todo,
-    )
-}
+type Editions = HashMap<i64, Vec<TodoItem>>;
 
-fn todo(row: &Row) -> DbResult<TodoItem> {
-    Ok(TodoItem {
-        text: parsed(row.get(1)?)?,
-        status: enum_column(row, 2)?,
+pub(super) fn editions(db: &Db, scope: &Scope<String>, owner: Owner) -> DbResult<Editions> {
+    let query = scope.query(
+        "SELECT entry, text, status FROM todo_item {scope} ORDER BY entry, position",
+        owner,
+    );
+    grouped(db, query, |row| {
+        Ok(TodoItem {
+            text: parsed(row.get(1)?)?,
+            status: enum_column(row, 2)?,
+        })
     })
 }
 
@@ -454,7 +454,7 @@ pub(in crate::session) fn committed(
         |row| Ok((sequence(row.get(0)?).message(), row.get::<i64>(1)?)),
     )?;
     let ids: Vec<_> = rows.iter().map(|(_, id)| *id).collect();
-    let mut messages = Messages::load(db, Scope::Only(&ids))?;
+    let mut messages = Messages::load(db, &ids)?;
     rows.into_iter()
         .map(|(commit, id)| Ok((commit, messages.take(id)?)))
         .collect()
@@ -537,9 +537,9 @@ fn scoped(sql: &'static str, owner: Option<Owner>) -> &'static str {
 }
 
 impl Messages {
-    pub(super) fn referenced(events: &Events) -> DbResult<Self> {
+    pub(super) fn referenced(events: &Events, todos: &Editions) -> DbResult<Self> {
         if matches!(events.scope, Scope::All) {
-            return Self::load(events.db, Scope::All);
+            return Self::decode(events.db, Scope::All, Some(todos));
         }
         let query = events.scoped(
             "SELECT message FROM message_commit {scope} \
@@ -551,14 +551,17 @@ impl Messages {
         let ids = events
             .db
             .query(query.sql, query.params, |row| Ok(row.get(0)?))?;
-        Self::load(events.db, Scope::Only(&ids))
+        Self::load(events.db, &ids)
     }
 
-    pub(super) fn load(db: &Db, scope: Scope<&[i64]>) -> DbResult<Self> {
-        if let Scope::Only([]) = scope {
+    pub(super) fn load(db: &Db, ids: &[i64]) -> DbResult<Self> {
+        if ids.is_empty() {
             return Ok(Self::default());
         }
-        let scope = scope.bind()?;
+        Self::decode(db, Scope::Only(ids).bind()?, None)
+    }
+
+    fn decode(db: &Db, scope: Scope<String>, todos: Option<&Editions>) -> DbResult<Self> {
         let [users, states, assistants, results] = scope.present(
             db,
             "SELECT EXISTS(SELECT 1 FROM json_each(?1) WHERE value IN (SELECT message FROM user_part)), \
@@ -570,7 +573,7 @@ impl Messages {
             if present { load() } else { Ok(T::default()) }
         }
         let mut users = read(users, || self::users(db, &scope))?;
-        let mut states = read(states, || self::states(db, &scope))?;
+        let mut states = read(states, || self::states(db, &scope, todos))?;
         let mut assistants = read(assistants, || self::assistants(db, &scope))?;
         let mut results = read(results, || self::results(db, &scope))?;
         let roles = scope.query("SELECT id, role FROM message {scope}", Owner::Column("id"));
@@ -689,7 +692,11 @@ fn users(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec<UserPart>>
     )
 }
 
-fn states(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, RuntimeState>> {
+fn states(
+    db: &Db,
+    scope: &Scope<String>,
+    todos: Option<&Editions>,
+) -> DbResult<HashMap<i64, RuntimeState>> {
     let mut jobs = grouped(
         db,
         scope.query(
@@ -701,19 +708,21 @@ fn states(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, RuntimeState>
         ),
         state_job,
     )?;
-    let mut todos = grouped(
-        db,
-        scope.query(
-            "SELECT message, text, status FROM message_state_todo \
-                     {scope} ORDER BY message, position",
-            Owner::Column("message"),
-        ),
-        todo,
-    )?;
+    // An archive already has every edition. A page may refer to editions outside
+    // its entries; read each once even if many states share it.
+    let todos = match todos {
+        Some(all) => Cow::Borrowed(all),
+        None => {
+            let owner = Owner::Related(
+                "WHERE entry IN (SELECT todos FROM message_state WHERE message {keys})",
+            );
+            Cow::Owned(editions(db, scope, owner)?)
+        }
+    };
     keyed(
         db,
         scope.query(
-            "SELECT s.message, s.time, t.name, s.location_workspace, s.host \
+            "SELECT s.message, s.time, t.name, s.location_workspace, s.host, s.todos \
                      FROM message_state s JOIN target t ON t.id = s.location_target {scope}",
             Owner::Column("s.message"),
         ),
@@ -728,7 +737,13 @@ fn states(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, RuntimeState>
                 time: chrono::DateTime::from_timestamp_millis(row.get(1)?)
                     .ok_or_else(|| corrupt("state time is out of range"))?,
                 jobs: children,
-                todos: take(&mut todos, id),
+                todos: match row.get::<Option<i64>>(5)? {
+                    Some(entry) => todos
+                        .get(&entry)
+                        .ok_or_else(|| corrupt("state todo edition is missing"))?
+                        .clone(),
+                    None => Vec::new(),
+                },
                 location: location(row.get(2)?, row.get(3)?)?,
                 host: parsed_at(row, 4)?,
             })

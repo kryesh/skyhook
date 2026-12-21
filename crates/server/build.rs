@@ -12,7 +12,7 @@ fn main() {
     // A debug build finds the directory by the path it had as the build expanded, which
     // names nothing unless the directory was there: a client staged later would go unread.
     std::fs::create_dir_all(WEB).expect("the web client's directory is made");
-    // A debug build reads the directory as it starts.
+    // A debug build reads the directory at runtime.
     if std::env::var("PROFILE").as_deref() == Ok("release") {
         println!("cargo:rerun-if-changed={WEB}");
         let page = std::path::Path::new(WEB).join("index.html");

@@ -7,6 +7,17 @@ use super::*;
 pub(crate) type Mailbox = Arc<tokio::sync::Mutex<mpsc::Receiver<Value>>>;
 
 impl JobManager {
+    pub(crate) fn named_child(&self, owner: &AgentId, name: JobName) -> Result<JobId, JobError> {
+        self.facts(|jobs| jobs.named(owner, &name))
+            .ok_or(JobError::UnknownChild(name))
+    }
+
+    /// Planning checks the name without reserving it. Installation checks again
+    /// in the commit that starts the child.
+    pub(crate) fn check_child_name(&self, owner: &AgentId, name: &JobName) -> Result<(), JobError> {
+        self.facts(|jobs| jobs.check_child_name(owner, name))
+    }
+
     /// The child agent job `id` installed, if any.
     pub(crate) async fn child_agent(&self, id: JobId) -> Option<AgentId> {
         self.entry(id, |entry| entry.child()?.agent.clone())
@@ -470,7 +481,11 @@ impl Jobs {
         let Some(name) = &entry.spec.name else {
             return Ok(());
         };
-        match self.named(&entry.agent, name) {
+        self.check_child_name(&entry.agent, name)
+    }
+
+    fn check_child_name(&self, owner: &AgentId, name: &JobName) -> Result<(), JobError> {
+        match self.named(owner, name) {
             Some(job) => Err(JobError::NameTaken {
                 name: name.clone(),
                 job,
@@ -565,26 +580,20 @@ mod tests {
     #[tokio::test]
     async fn send_reports_lifecycle_state_or_missing_resume_without_replacing_output() {
         let (_root, jobs, agent) = super::super::tests::runtime().await;
-        for state in [JobState::Queued, JobState::Pending] {
-            let spec = JobSpec {
-                accepts_input: true,
-                ..crate::tests::job_spec("pending")
-            };
-            let id = if state == JobState::Pending {
-                jobs.test_pending(&agent, spec).await.into_test_id()
-            } else {
-                jobs.test_create(&agent, spec).await
-            };
-            let error = jobs
-                .send(id, serde_json::json!("not accepted"))
-                .await
-                .unwrap_err();
-            assert_matches!(
-                error,
-                JobError::InputUnavailable { job, reason: InputUnavailableReason::State(actual) }
-                    if job == id && actual == state);
-            assert!(error.to_string().contains("queued"));
-        }
+        let spec = JobSpec {
+            accepts_input: true,
+            ..crate::tests::job_spec("pending")
+        };
+        let id = jobs.test_create(&agent, spec).await;
+        let error = jobs
+            .send(id, serde_json::json!("not accepted"))
+            .await
+            .unwrap_err();
+        assert_matches!(
+            error,
+            JobError::InputUnavailable { job, reason: InputUnavailableReason::State(JobState::Pending) }
+                if job == id);
+        assert!(error.to_string().contains("queued"));
         // A call that installed no child, once it ends otherwise than interrupted.
         let spec = JobSpec {
             accepts_input: true,

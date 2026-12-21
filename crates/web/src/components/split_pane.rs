@@ -7,6 +7,8 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
 use web_sys::{Element, KeyboardEvent, PointerEvent};
 
+pub const SPLIT_WIDTH: f64 = 4.0;
+
 #[component]
 pub fn SplitPane(
     /// The start pane's width the caller draws, until the row can be measured.
@@ -76,6 +78,7 @@ pub fn SplitPane(
             title="Drag to resize. Double-click to reset"
             data-sk-hover="true"
             class="split-pane"
+            style:width=format!("{SPLIT_WIDTH}px")
             on:pointerdown=start
             on:pointermove=moved
             on:pointerup=end

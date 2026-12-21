@@ -14,35 +14,25 @@ pub fn OwnerChoice(
     #[prop(into)] value: Signal<Layer>,
     #[prop(into)] on_change: Callback<Layer>,
 ) -> impl IntoView {
-    let options: Vec<Segment> = (choices.iter())
-        .map(|layer| Segment::new(name(*layer), Owner::in_layer(*layer).words()))
-        .collect();
-    let picked = move |next: String| {
-        let layer = choices.iter().copied().find(|layer| name(*layer) == next);
-        if let Some(layer) = layer {
-            on_change.run(layer);
-        }
-    };
+    const LABEL: &str = "settings-owner-label";
+    let options = choices
+        .into_iter()
+        .map(|layer| Segment::new(layer, Owner::in_layer(layer).words()))
+        .collect::<Vec<_>>();
     view! {
-        <div role="group" class="setting-rows">
+        <div class="setting-rows">
             <div data-setting="owner" class="setting-rows-row">
-                <span class="setting-rows-label"><span class="setting-rows-words">"Owner"</span></span>
+                <span class="setting-rows-label"><span id=LABEL class="setting-rows-words">"Owner"</span></span>
                 <div class="setting-rows-control">
                     <Segmented
+                        attr:aria-labelledby=LABEL
                         options=options
-                        value=Signal::derive(move || name(value.get()).to_owned())
+                        value=value
                         size=Size::Toolbar
-                        on_change=picked
+                        on_change=on_change
                     />
                 </div>
             </div>
         </div>
-    }
-}
-
-fn name(layer: Layer) -> &'static str {
-    match layer {
-        Layer::System => "system",
-        Layer::User => "user",
     }
 }

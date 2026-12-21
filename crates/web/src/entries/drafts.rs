@@ -5,39 +5,69 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::Value;
-use skyhook_base::decode::{Layer, Record, Segment};
+use skyhook_base::decode::{Layer, Record};
 use skyhook_display::config::effective::{EffectiveEntry, Shown};
-use skyhook_display::config::row::{Name, Row};
+use skyhook_display::config::row::Row;
 
-use super::{Change, Changing, Edits, Expected, Key, Kind, Owner, Written, origin, shown};
-use crate::settings::{self, Edit, Form, Offered, Path, Unnamed};
+use super::{
+    Change, Changing, Edits, Expected, Feedback, Key, Kind, Owner, Refusal, Shows, Written, items,
+    origin,
+};
+use crate::settings::{self, Edit, Form, Offered, Unnamed};
 
-/// What the server refused of a save: what it said of each setting, at the setting's path,
-/// and what it said of the entry as a whole; and, where it refused it because a row it
-/// named changed since it was read, which it was, which the same naming nothing
-/// overwrites: a save, or a deletion.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Refused {
-    pub notes: Vec<(Path, String)>,
-    pub said: Option<String>,
-    pub stale: Option<Stale>,
-}
-
-/// What a refusal as stale refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stale {
-    Save,
+/// The destination submitted for a save, or a deletion of the saved row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Save(Row),
     Delete,
 }
 
-/// What a refusal says of one setting: the row it is of, where it is of one, and the
-/// setting's path from the document's root.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Diagnostic {
-    pub row: Option<Row>,
-    pub path: Vec<Segment>,
-    pub message: String,
+impl Key {
+    fn saved(&self) -> Option<&Row> {
+        match self {
+            Self::Saved(_, row) => Some(row),
+            Self::New(..) => None,
+        }
+    }
+
+    /// Deletion targets the saved row, not a pending rename.
+    pub fn saved_name(&self) -> Option<&str> {
+        self.saved().and_then(row_name)
+    }
+
+    pub fn writable(&self, admin: bool, held: &[EffectiveEntry]) -> bool {
+        match self {
+            Self::New(_, layer) => Owner::in_layer(*layer).writes(admin),
+            Self::Saved(owner, row) => {
+                owner.writes(admin)
+                    && held.iter().any(|entry| {
+                        entry.row == *row
+                            && Owner::of(&entry.layer) == *owner
+                            && matches!(entry.shown, Shown::Written(_))
+                    })
+            }
+        }
+    }
+
+    /// Check the entire destination layer: even targets with different origins
+    /// share a namespace. A built-in is not a row in the system layer.
+    pub fn destination(
+        &self,
+        raw: &str,
+        kind: &Kind,
+        held: &[EffectiveEntry],
+    ) -> Result<Row, Unnamed> {
+        let name = settings::entry_name(raw, self.saved_name(), |name| {
+            let row = kind.row(name.clone());
+            let layer = self.owner().layer().map(origin);
+            held.iter()
+                .any(|entry| Some(&entry.layer) == layer.as_ref() && entry.row == row)
+        })?;
+        Ok(match self.saved() {
+            Some(saved) => saved.renamed(name),
+            None => kind.row(name),
+        })
+    }
 }
 
 /// An entry as it is edited.
@@ -45,66 +75,44 @@ pub struct Diagnostic {
 pub struct Draft {
     /// Which draft it is: another is begun as an entry is reverted or picked anew.
     pub id: u64,
-    /// Whose the entry is, of which a save writes the layer, where the account writes one.
-    pub owner: Owner,
-    /// The row it was begun from and saves over; none until it is first saved.
-    pub saved: Option<Row>,
     pub name: String,
     pub entry: settings::Entry,
-    pub refused: Option<Refused>,
+    refused: Option<Feedback>,
     edits: Edits,
 }
 
 impl Draft {
-    /// The entry `entry` reads, as written.
-    fn of(owner: Owner, entry: &EffectiveEntry) -> Option<Self> {
-        let Row::Entry { name, .. } = &entry.row else {
-            return None;
-        };
-        let (value, expected) = match &entry.shown {
-            Shown::Written(written) => (
-                written.value.clone(),
-                Expected::Revision(written.revision.clone()),
-            ),
-            shown => (super::shown(shown)?, Expected::Absent),
-        };
-        Some(Self::begun(
-            owner,
-            Some(entry.row.clone()),
-            expected,
-            name.as_str(),
-            value,
-        ))
-    }
-
-    fn begun(
-        owner: Owner,
-        saved: Option<Row>,
-        expected: Expected,
-        name: &str,
-        value: Value,
-    ) -> Self {
-        Self {
-            id: 0,
-            owner,
-            saved,
-            name: name.to_owned(),
-            entry: settings::Entry::saved(value),
+    fn of(id: u64, entry: &EffectiveEntry, expected: Expected) -> Option<Self> {
+        Some(Self {
+            id,
+            name: row_name(&entry.row)?.to_owned(),
+            entry: settings::Entry::saved(super::shown(&entry.shown)?),
             refused: None,
             edits: Edits {
                 expected,
                 ..Edits::default()
             },
-        }
+        })
     }
 
     /// Whether a save of it is under way.
     pub fn saving(&self) -> bool {
-        self.edits.submitted.is_some()
+        self.edits.saving()
     }
 
-    fn unfinished(&self, held: &[EffectiveEntry]) -> bool {
-        self.saving() || (self.edits.typed != 0 && self.dirty(held))
+    fn unfinished(&self) -> bool {
+        self.saving() || self.edits.changed()
+    }
+
+    /// A rename can change while the save is in flight or after its refusal.
+    /// Only offer to overwrite the destination that save named.
+    pub fn refused(&self) -> Option<&Feedback> {
+        self.refused
+            .as_ref()
+            .filter(|refused| match &refused.stale {
+                Some(Action::Save(to)) => row_name(to) == Some(self.name.as_str()),
+                _ => true,
+            })
     }
 
     /// The rows of it, `record` describing it, each that names another entry offered those
@@ -113,26 +121,25 @@ impl Draft {
         self.entry.form(record, &self.name, offered)
     }
 
-    /// Whether it writes other than `held`, what is saved of its row, is named otherwise,
-    /// or is not saved yet.
-    pub fn dirty(&self, held: &[EffectiveEntry]) -> bool {
-        // The subscription still shows the row we replaced. Typing that
-        // returns to that row is nevertheless new, over the acknowledged one.
-        if !self.edits.past.is_empty() {
-            return self.edits.typed != 0;
-        }
-        let Some(row) = &self.saved else {
-            return true;
-        };
-        if row_name(row) != Some(self.name.as_str()) {
-            return true;
-        }
-        match reading(held, row, &self.owner).0.map(|entry| &entry.shown) {
-            Some(Shown::Written(written)) => !settings::alike(&written.value, self.entry.value()),
-            Some(other) => {
-                !shown(other).is_some_and(|value| settings::alike(&value, self.entry.value()))
-            }
-            None => true,
+    /// Like a value field, a draft returned to the current read follows that
+    /// revision. A rename still changes the row even with identical settings.
+    fn settle(&mut self, entry: Option<&EffectiveEntry>, read: &Expected) -> bool {
+        let unchanged = self.edits.changed()
+            && entry.is_some_and(|entry| {
+                row_name(&entry.row) == Some(self.name.as_str())
+                    && matches!(&entry.shown, Shown::Written(written)
+                    if settings::alike(&written.value, self.entry.value()))
+            });
+        self.edits.settle(read, unchanged)
+    }
+
+    fn edited(&mut self, key: &Key, held: &[EffectiveEntry]) {
+        // Until the push catches up, returning to the replaced value is still an edit.
+        if self.edits.past.is_empty()
+            && let Key::Saved(owner, row) = key
+        {
+            let (entry, read) = reading(held, row, owner);
+            self.settle(entry, &read);
         }
     }
 }
@@ -159,18 +166,18 @@ fn row_name(row: &Row) -> Option<&str> {
     }
 }
 
-/// The identity of the draft submitted and the row it saves to; none of a delete.
+/// The submitted draft and the action its answer belongs to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saving {
     key: Key,
     draft: u64,
-    to: Option<Row>,
+    action: Action,
 }
 
 impl Saving {
     /// Only the card of the submitted draft may show a deletion's answer.
     pub fn deletion_shown(&self, drafts: &Drafts) -> bool {
-        self.to.is_none()
+        self.action == Action::Delete
             && drafts
                 .open()
                 .is_some_and(|(_, draft)| draft.id == self.draft)
@@ -188,8 +195,13 @@ pub struct Drafts {
 
 impl Drafts {
     /// Including drafts put aside to work on another row.
-    pub fn unfinished(&self, held: &[EffectiveEntry]) -> bool {
-        self.drafts.values().any(|draft| draft.unfinished(held))
+    pub fn unfinished(&self) -> bool {
+        self.drafts.values().any(Draft::unfinished)
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.open()
+            .is_some_and(|(key, draft)| key.saved().is_none() || draft.edits.changed())
     }
 
     /// The draft shown, and which it is.
@@ -224,39 +236,29 @@ impl Drafts {
             let Key::Saved(owner, row) = &key else {
                 return;
             };
-            let (entry, _) = reading(held, row, owner);
-            let Some(draft) = entry.and_then(|entry| Draft::of(owner.clone(), entry)) else {
+            let (entry, expected) = reading(held, row, owner);
+            let Some(draft) = entry.and_then(|entry| Draft::of(self.begun + 1, entry, expected))
+            else {
                 return;
             };
-            self.begin(key.clone(), draft);
+            self.begun = draft.id;
+            self.drafts.insert(key.clone(), draft);
         }
-        self.show(key, held);
+        self.show(Some(key));
     }
 
-    fn begin(&mut self, key: Key, draft: Draft) {
+    pub fn add(&mut self, kind: &Kind, layer: Layer, record: &Record) {
         self.begun += 1;
+        let key = Key::New(self.begun, layer);
         let draft = Draft {
             id: self.begun,
-            ..draft
-        };
-        self.drafts.insert(key, draft);
-    }
-
-    /// Begin a new entry of `kind` in `layer`, which `record` describes.
-    pub fn add(&mut self, kind: &Kind, layer: Layer, record: &Record, held: &[EffectiveEntry]) {
-        let key = Key::New(self.begun + 1, layer);
-        let draft = Draft {
+            name: String::new(),
             entry: kind.fresh(record),
-            ..Draft::begun(
-                Owner::in_layer(layer),
-                None,
-                Expected::Absent,
-                "",
-                Value::Null,
-            )
+            edits: Edits::default(),
+            refused: None,
         };
-        self.begin(key.clone(), draft);
-        self.show(key, held);
+        self.drafts.insert(key.clone(), draft);
+        self.show(Some(key));
     }
 
     /// Make the new entry shown one of `layer`'s, as what was typed in it stands.
@@ -270,54 +272,43 @@ impl Drafts {
         // Moving the typing to another layer starts a new draft. A pending
         // answer no longer belongs to it, even if the person switches back.
         let mut draft = self.drafts.remove(&key).expect("the open draft");
-        draft.edits.submitted = None;
+        draft.edits.cancel();
         draft.refused = None;
-        draft.owner = Owner::in_layer(layer);
-        let key = Key::New(self.begun + 1, layer);
-        self.begin(key.clone(), draft);
+        self.begun += 1;
+        draft.id = self.begun;
+        let key = Key::New(self.begun, layer);
+        self.drafts.insert(key.clone(), draft);
         self.open = Some(key);
     }
 
-    fn show(&mut self, key: Key, held: &[EffectiveEntry]) {
-        self.open = Some(key);
-        self.drafts
-            .retain(|key, draft| Some(key) == self.open.as_ref() || kept(draft, held));
+    fn show(&mut self, open: Option<Key>) {
+        self.open = open;
+        self.drafts.retain(|key, draft| {
+            Some(key) == self.open.as_ref()
+                || draft.unfinished()
+                || draft.refused().is_some()
+                || !draft.edits.past.is_empty()
+        });
     }
 
-    /// Show none.
-    pub fn close(&mut self, held: &[EffectiveEntry]) {
-        self.open = None;
-        self.drafts.retain(|_, draft| kept(draft, held));
-    }
-
-    /// Make `edit` at `path` of the draft shown, `record` describing it; a name held by
-    /// another entry of `kind` its layer writes, or none, is not given: a built-in entry's
-    /// is, which one of the system's takes the place of.
+    /// Keep the name as typed, even while it cannot be used as a row key.
     pub fn edit(
         &mut self,
-        kind: &Kind,
         record: &Record,
-        path: &Path,
+        path: &[String],
         edit: Edit,
         held: &[EffectiveEntry],
     ) -> Result<(), Unnamed> {
-        let Some(draft) = self.open.as_ref().and_then(|key| self.drafts.get_mut(key)) else {
+        let Some(key) = &self.open else {
             return Ok(());
         };
+        let draft = self.drafts.get_mut(key).expect("the open draft");
         match (path.is_empty(), edit) {
-            (true, Edit::Rename(name)) => {
-                let layer = draft.owner.layer().map(origin);
-                let taken = held
-                    .iter()
-                    .filter(|entry| Some(&entry.layer) == layer.as_ref() && kind.holds(entry))
-                    .filter(|entry| Some(&entry.row) != draft.saved.as_ref())
-                    .filter_map(|entry| row_name(&entry.row));
-                settings::name(&name, taken)?;
-                draft.name = name;
-            }
+            (true, Edit::Rename(name)) => draft.name = name,
             (_, edit) => draft.entry.apply(record, path, edit)?,
         }
-        draft.edits.typed += 1;
+        draft.edits.edit();
+        draft.edited(key, held);
         Ok(())
     }
 
@@ -330,32 +321,34 @@ impl Drafts {
         }
     }
 
-    /// The changes that save the draft shown, which `record` describes, sent as the save it
-    /// is marked as under way: none where it has no name that may be a row's, or a save of
-    /// it is under way.
-    pub fn save(&mut self, kind: &Kind) -> Option<(Saving, Layer, Vec<Changing>)> {
-        self.sent(kind, None)
-    }
-
-    /// [The save](Self::save) of the draft shown naming nothing of its rows, which writes it
-    /// over whatever they hold as `held` reads them now: a rename of a row gone since moves
-    /// nothing, and one onto a row made since replaces that row. Of a deletion refused as
-    /// stale, [the deletion](Self::delete) naming nothing of its row.
-    pub fn overwrite(
+    /// Submit the draft only if its name is usable and there is no save in flight.
+    pub fn save(
         &mut self,
         kind: &Kind,
         held: &[EffectiveEntry],
     ) -> Option<(Saving, Layer, Vec<Changing>)> {
-        let refused = self.open().and_then(|(_, draft)| draft.refused.as_ref());
-        match refused.and_then(|refused| refused.stale) {
-            Some(Stale::Delete) => self.deletion(held, true),
-            _ => self.sent(kind, Some(held)),
-        }
+        let (key, draft) = self.open()?;
+        let to = key.destination(&draft.name, kind, held).ok()?;
+        self.submit(Action::Save(to), None)
     }
 
-    fn sent(
+    pub fn delete(&mut self) -> Option<(Saving, Layer, Vec<Changing>)> {
+        if let Some(key @ Key::New(..)) = &self.open {
+            self.drafts.remove(key);
+            self.show(None);
+            return None;
+        }
+        self.submit(Action::Delete, None)
+    }
+
+    pub fn overwrite(&mut self, held: &[EffectiveEntry]) -> Option<(Saving, Layer, Vec<Changing>)> {
+        let action = self.open()?.1.refused()?.stale.clone()?;
+        self.submit(action, Some(held))
+    }
+
+    fn submit(
         &mut self,
-        kind: &Kind,
+        action: Action,
         over: Option<&[EffectiveEntry]>,
     ) -> Option<(Saving, Layer, Vec<Changing>)> {
         let key = self.open.clone()?;
@@ -363,86 +356,54 @@ impl Drafts {
         if draft.saving() {
             return None;
         }
-        let name: Name = draft.name.parse().ok()?;
-        let layer = draft.owner.layer()?;
-        let to = match &draft.saved {
-            Some(saved) => saved.renamed(name.clone()),
-            None => kind.row(name.clone()),
-        };
-        let read = |row: &Row| over.map(|held| reading(held, row, &draft.owner).1);
-        let named = |expected: &Expected| over.is_none().then(|| expected.clone());
-        // Every change of a save names what it expects of its row as the save is read,
-        // before any of its changes: a rename's new row is none until the rename.
+        let owner = key.owner();
+        let layer = owner.layer()?;
+        let read = |row: &Row| over.map(|held| reading(held, row, &owner).1);
         let mut changes = Vec::new();
-        let mut expected = read(&to).unwrap_or_else(|| draft.edits.expected.clone());
-        let renamed = draft.saved.as_ref().filter(|saved| **saved != to);
-        if let Some(saved) = renamed.filter(|saved| read(saved) != Some(Expected::Absent)) {
-            if read(&to).is_some_and(|read| read != Expected::Absent) {
+        let (row, change) = match &action {
+            Action::Delete => (key.saved()?, Change::Delete),
+            Action::Save(to) => (to, Change::Put(draft.entry.value().clone())),
+        };
+        let rename = match (key.saved(), row) {
+            (Some(from), Row::Entry { name, .. }) if from != row => Some((from, name)),
+            _ => None,
+        };
+        let before = match read(row) {
+            Some(at) => at,
+            None if rename.is_some() => Expected::Absent,
+            None => draft.edits.expected.clone(),
+        };
+        let occupied = before != Expected::Absent;
+        let mut expected = draft.edits.submit(before, over.is_some());
+        // Conditions apply before the whole batch. Overwriting moves only
+        // a surviving source, first clearing an occupied destination.
+        if let Some((from, name)) = rename
+            && read(from) != Some(Expected::Absent)
+        {
+            if occupied {
                 changes.push(Changing {
-                    row: to.clone(),
+                    row: row.clone(),
                     change: Change::Delete,
                     expected: None,
                 });
             }
             changes.push(Changing {
-                row: saved.clone(),
-                change: Change::Rename(name),
-                expected: named(&draft.edits.expected),
+                row: from.clone(),
+                change: Change::Rename(name.clone()),
+                expected,
             });
-            if over.is_none() {
-                expected = Expected::Absent;
-            }
+            expected = over.is_none().then_some(Expected::Absent);
         }
         changes.push(Changing {
-            row: to.clone(),
-            change: Change::Put(draft.entry.value().clone()),
-            expected: named(&expected),
+            row: row.clone(),
+            change,
+            expected,
         });
-        draft.edits.submit(expected);
         draft.refused = None;
         let saving = Saving {
             key,
             draft: draft.id,
-            to: Some(to),
-        };
-        Some((saving, layer, changes))
-    }
-
-    /// The change that deletes the entry the draft shown saves over, sent as the save it is
-    /// marked as under way; a draft never saved is dropped instead.
-    pub fn delete(&mut self, held: &[EffectiveEntry]) -> Option<(Saving, Layer, Vec<Changing>)> {
-        self.deletion(held, false)
-    }
-
-    /// [The deletion](Self::delete), naming what it expects of its row unless it is `over`
-    /// whatever the row holds.
-    fn deletion(
-        &mut self,
-        held: &[EffectiveEntry],
-        over: bool,
-    ) -> Option<(Saving, Layer, Vec<Changing>)> {
-        let key = self.open.clone()?;
-        let draft = self.drafts.get_mut(&key)?;
-        let Some(saved) = draft.saved.clone() else {
-            self.drafts.remove(&key);
-            self.close(held);
-            return None;
-        };
-        let layer = draft.owner.layer()?;
-        if draft.saving() {
-            return None;
-        }
-        draft.edits.submit(draft.edits.expected.clone());
-        draft.refused = None;
-        let changes = vec![Changing {
-            row: saved,
-            change: Change::Delete,
-            expected: (!over).then(|| draft.edits.expected.clone()),
-        }];
-        let saving = Saving {
-            key,
-            draft: draft.id,
-            to: None,
+            action,
         };
         Some((saving, layer, changes))
     }
@@ -457,123 +418,105 @@ impl Drafts {
             .drafts
             .remove(&saving.key)
             .expect("the submitted draft");
-        let next = saving.to.map(|to| {
-            if draft.saved.as_ref() != Some(&to) {
-                draft.edits.past.clear();
+        let next = match saving.action {
+            Action::Delete => None,
+            Action::Save(to) => {
+                if saving.key.saved() != Some(&to) {
+                    draft.edits.past.clear();
+                }
+                let revision = written
+                    .iter()
+                    .find(|written| written.row == to)
+                    .map(|w| w.revision.clone());
+                draft.edits.saved(revision);
+                let key = Key::Saved(saving.key.owner(), to);
+                self.drafts.insert(key.clone(), draft);
+                Some(key)
             }
-            draft.saved = Some(to.clone());
-            let revision = written
-                .iter()
-                .find(|written| written.row == to)
-                .map_or(Expected::Absent, |written| {
-                    Expected::Revision(written.revision.clone())
-                });
-            draft.edits.saved(revision);
-            let key = Key::Saved(draft.owner.clone(), to);
-            self.drafts.insert(key.clone(), draft);
-            key
-        });
+        };
         if self.open.as_ref() == Some(&saving.key) {
             self.open = next;
         }
         self.follow(held);
     }
 
-    /// `saving` was refused, as `diagnostics` say, `said` of it as a whole: a save's refusal
-    /// is shown on its draft, at the settings they name of its form, which `record`
-    /// describes, as is a deletion's as stale. Any other deletion's is said where the
-    /// deletion was asked, not held by the draft, which follows what `held` reads as it did
-    /// before: answers its words.
+    /// Only a non-stale deletion error belongs on the confirmation card.
     pub fn refused(
         &mut self,
         saving: &Saving,
-        (said, diagnostics, stale): (String, Vec<Diagnostic>, bool),
+        refusal: Refusal,
         record: Option<&Record>,
         held: &[EffectiveEntry],
     ) -> Option<String> {
         let draft = self.submitted(saving)?;
-        draft.edits.submitted = None;
-        if saving.to.is_none() {
-            let whole = Vec::from_iter(diagnostics.into_iter().map(|said| said.message));
-            let said = match whole.is_empty() {
-                true => said,
-                false => whole.join(" "),
+        draft.edits.cancel();
+        draft.edited(&saving.key, held);
+        let form = record
+            .filter(|_| saving.action != Action::Delete && !refusal.diagnostics.is_empty())
+            .map(|record| draft.form(record, &Offered::default()));
+        let refused = refusal.feedback(saving.action.clone(), |row, path| {
+            let Action::Save(to) = &saving.action else {
+                return None;
             };
-            if stale {
-                draft.refused = Some(Refused {
-                    said: Some(said),
-                    stale: Some(Stale::Delete),
-                    ..Refused::default()
-                });
+            if row != to && Some(row) != saving.key.saved() {
                 return None;
             }
+            form.as_ref()?.place(path.get(row.path().len()..)?).cloned()
+        });
+        if saving.action == Action::Delete && refused.stale.is_none() {
             self.follow(held);
-            return Some(said);
+            return refused.said;
         }
-        let form = record
-            .filter(|_| !diagnostics.is_empty())
-            .map(|record| draft.form(record, &Offered::default()));
-        let ours = |row: &Option<Row>| match (row, &saving.to, &draft.saved) {
-            (Some(row), Some(to), _) if row == to => true,
-            (Some(row), _, Some(saved)) => row == saved,
-            _ => false,
-        };
-        let mut refused = Refused {
-            stale: stale.then_some(Stale::Save),
-            ..Refused::default()
-        };
-        let mut whole = Vec::new();
-        for diagnostic in diagnostics {
-            let within = diagnostic.row.as_ref().map_or(0, |row| row.path().len());
-            let path: Path = (diagnostic.path.iter().skip(within))
-                .map(|segment| match segment {
-                    Segment::Key(key) => key.clone(),
-                    Segment::Index(index) => index.to_string(),
-                })
-                .collect();
-            let place = (form.as_ref())
-                .filter(|_| ours(&diagnostic.row))
-                .and_then(|form| form.place(&path));
-            match place {
-                Some(place) => refused.notes.push((place.clone(), diagnostic.message)),
-                None => whole.push(diagnostic.message),
-            }
-        }
-        refused.said = match (whole.is_empty(), refused.notes.is_empty()) {
-            (false, _) => Some(whole.join(" ")),
-            (true, true) => Some(said),
-            (true, false) => None,
-        };
         draft.refused = Some(refused);
         None
     }
 
-    /// Hold what `held` reads now: a draft that writes nothing but what it was begun from
-    /// follows its row as it changes, its revision alone included, and goes with it; a
-    /// draft holding what was typed keeps it, and the revision it was begun from. A draft
-    /// that awaits its save's revision takes it once the row reads what it saved, and is as
-    /// read again where nothing was typed in it since.
+    /// Keep typing when a scope change hides the selected entry. Once the
+    /// schema is ready, prefer a writable row to a built-in or read-only one.
+    pub fn list(
+        &mut self,
+        kind: &Kind,
+        shows: &Shows,
+        admin: bool,
+        ready: bool,
+        held: &[EffectiveEntry],
+    ) {
+        if let Some(Key::Saved(owner, _)) = self.opened()
+            && !shows.holds(owner)
+        {
+            self.show(None);
+        }
+        self.follow(held);
+        if ready && self.opened().is_none() {
+            let rows = items(kind, shows, held);
+            let writable = rows.iter().find(|item| {
+                item.key.owner().writes(admin) && matches!(item.entry.shown, Shown::Written(_))
+            });
+            if let Some(first) = writable.or(rows.first()) {
+                self.pick(first.key.clone(), held);
+            }
+        }
+    }
+
+    /// Follow clean rows, even across revision-only changes and removals.
+    /// Acknowledged saves stand until the subscription passes the replaced revisions.
     pub fn follow(&mut self, held: &[EffectiveEntry]) {
-        self.drafts.retain(|_, draft| {
-            let Some(row) = &draft.saved else {
+        self.drafts.retain(|key, draft| {
+            let Key::Saved(owner, row) = key else {
                 return true;
             };
-            let (entry, read) = reading(held, row, &draft.owner);
+            let (entry, read) = reading(held, row, owner);
             if !draft.edits.follows(&read)
-                || draft.saving()
-                || draft.refused.is_some()
-                || draft.edits.typed != 0
+                || draft.refused().is_some()
+                || !draft.settle(entry, &read)
             {
                 return true;
             }
             let Some(entry) = entry else {
                 return false;
             };
-            if let Some(again) = Draft::of(draft.owner.clone(), entry) {
-                *draft = Draft {
-                    id: draft.id,
-                    ..again
-                };
+            if let Some(again) = Draft::of(draft.id, entry, read) {
+                *draft = again;
             }
             true
         });
@@ -583,19 +526,16 @@ impl Drafts {
     }
 }
 
-/// Whether `draft` is kept while another is shown: it holds what was typed, a save of it is
-/// under way, or the server refused one.
-fn kept(draft: &Draft, held: &[EffectiveEntry]) -> bool {
-    draft.refused.is_some() || !draft.edits.past.is_empty() || draft.unfinished(held)
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
     use skyhook_display::config::Revision;
     use skyhook_display::config::effective::Origin;
 
-    use super::super::{Shows, Tab, items, tests::written};
+    use super::super::{
+        Section, Tab,
+        tests::{refusal, written},
+    };
     use super::*;
 
     /// A server's address, and a secret of it.
@@ -631,13 +571,13 @@ mod tests {
     fn typed(drafts: &mut Drafts, url: &str, held: &[EffectiveEntry]) {
         let edit = Edit::Put(json!(url));
         drafts
-            .edit(
-                &Kind::of("mcp"),
-                &record(),
-                &vec!["url".to_owned()],
-                edit,
-                held,
-            )
+            .edit(&record(), &["url".to_owned()], edit, held)
+            .unwrap();
+    }
+
+    fn rename(drafts: &mut Drafts, name: &str, held: &[EffectiveEntry]) {
+        drafts
+            .edit(&record(), &[], Edit::Rename(name.into()), held)
             .unwrap();
     }
 
@@ -654,7 +594,7 @@ mod tests {
         let held = vec![top, machine];
         let of_machine = Kind {
             machine: Some("m1".parse().unwrap()),
-            ..Kind::of("mcp")
+            ..Kind::of(Section::Mcp)
         };
         let all = Shows {
             only: None,
@@ -666,9 +606,11 @@ mod tests {
             [&Key::Saved(Owner::Shared, row(Some("m1"), "db"))]
         );
         let mut drafts = Drafts::default();
+        assert!(items[0].key.writable(true, &held));
+        assert!(!items[0].key.writable(false, &held));
         drafts.pick(items[0].key.clone(), &held);
         assert_eq!(url(&drafts), json!("http://m1"));
-        let (_, _, changes) = drafts.save(&of_machine).unwrap();
+        let (_, _, changes) = drafts.save(&of_machine, &held).unwrap();
         assert_eq!(
             changes,
             [Changing {
@@ -683,7 +625,7 @@ mod tests {
     /// subscription arrives first. Later typing can even restore the original URL.
     #[test]
     fn a_save_belongs_to_its_draft() {
-        let kind = Kind::of("mcp");
+        let kind = Kind::of(Section::Mcp);
         let key = |name| Key::Saved(Owner::You, row(None, name));
         let beta = |url, at| entry(Origin::User, row(None, "beta"), url, at);
         let before = [alpha_at("1"), beta("http://b", "2")];
@@ -691,52 +633,33 @@ mod tests {
             entry(Origin::User, row(None, "alpha"), "http://saved", "3"),
             beta("http://new", "4"),
         ];
-        for later in [None, Some("http://a"), Some("http://typed")] {
-            for push_first in [false, true] {
-                let mut drafts = Drafts::default();
-                drafts.pick(key("alpha"), &before);
-                typed(&mut drafts, "http://saved", &before);
-                let (saving, _, _) = drafts.save(&kind).unwrap();
-                assert!(drafts.save(&kind).is_none());
-                if let Some(url) = later {
-                    typed(&mut drafts, url, &before);
-                }
-                drafts.pick(key("beta"), &before);
-                assert!(drafts.unfinished(&before));
-                if later.is_some() {
-                    typed(&mut drafts, "http://other", &before);
-                }
-                let held = if push_first { &after } else { &before };
-                drafts.follow(held);
-                drafts.saved(saving, &wrote("alpha", "3"), held);
-                assert_eq!(drafts.unfinished(held), later.is_some());
-                assert_eq!(drafts.opened(), Some(&key("beta")));
-                drafts.pick(key("alpha"), held);
-                assert_eq!(url(&drafts), later.unwrap_or("http://saved"));
-                drafts.follow(&after);
-                assert_eq!(url(&drafts), later.unwrap_or("http://saved"));
-                assert_eq!(drafts.open().unwrap().1.dirty(&after), later.is_some());
-                if later.is_some() {
-                    let (saving, _, changes) = drafts.save(&kind).unwrap();
-                    assert_eq!(
-                        changes[0].expected,
-                        Some(Expected::Revision(Revision::new("3".into())))
-                    );
-                    drafts.revert(&after);
-                    drafts.refused(&saving, ("late".into(), vec![], false), None, &after);
-                    assert!(drafts.open().unwrap().1.refused.is_none());
-                    assert_eq!(url(&drafts), "http://saved");
-                }
-                drafts.pick(key("beta"), &after);
-                assert_eq!(
-                    url(&drafts),
-                    if later.is_some() {
-                        "http://other"
-                    } else {
-                        "http://new"
-                    }
-                );
-            }
+        for held in [&before, &after] {
+            let mut drafts = Drafts::default();
+            drafts.pick(key("alpha"), &before);
+            typed(&mut drafts, "http://saved", &before);
+            let (saving, _, _) = drafts.save(&kind, &before).unwrap();
+            assert!(drafts.save(&kind, &before).is_none());
+            typed(&mut drafts, "http://a", &before);
+            drafts.pick(key("beta"), &before);
+            assert!(drafts.unfinished());
+            typed(&mut drafts, "http://other", &before);
+            drafts.follow(held);
+            drafts.saved(saving, &wrote("alpha", "3"), held);
+            assert_eq!(drafts.opened(), Some(&key("beta")));
+            assert_eq!(url(&drafts), "http://other");
+            drafts.pick(key("alpha"), held);
+            assert_eq!(url(&drafts), "http://a");
+            drafts.follow(&after);
+            assert!(drafts.dirty());
+            let (saving, _, changes) = drafts.save(&kind, &after).unwrap();
+            assert_eq!(
+                changes[0].expected,
+                Some(Expected::Revision(Revision::new("3".into())))
+            );
+            drafts.revert(&after);
+            drafts.refused(&saving, refusal("late", false), None, &after);
+            assert!(drafts.open().unwrap().1.refused.is_none());
+            assert_eq!(url(&drafts), "http://saved");
         }
     }
 
@@ -745,7 +668,7 @@ mod tests {
     /// holding nothing of it, follows its row as changed meanwhile.
     #[test]
     fn a_refusal_is_its_drafts() {
-        let kind = Kind::of("mcp");
+        let kind = Kind::of(Section::Mcp);
         let held = vec![
             entry(Origin::User, row(None, "alpha"), "http://a", "1"),
             entry(Origin::User, row(None, "beta"), "http://b", "2"),
@@ -754,32 +677,32 @@ mod tests {
         let mut drafts = Drafts::default();
         drafts.pick(alpha.clone(), &held);
         typed(&mut drafts, "nowhere", &held);
-        let (saving, _, _) = drafts.save(&kind).unwrap();
+        let (saving, _, _) = drafts.save(&kind, &held).unwrap();
         drafts.pick(Key::Saved(Owner::You, row(None, "beta")), &held);
-        let diagnostic = Diagnostic {
-            row: Some(row(None, "alpha")),
-            path: ["mcp", "alpha", "url"]
-                .map(|key| Segment::Key(key.to_owned()))
-                .to_vec(),
-            message: "not an address".to_owned(),
-        };
-        let said = ("refused".to_owned(), vec![diagnostic], false);
+        let mut said = refusal("refused", false);
+        said.diagnostics = serde_json::from_value(json!([
+            {"layer": "user", "section": "mcp", "name": "alpha",
+             "path": ["mcp", "alpha", "url"], "message": "not an address"},
+            {"layer": "user", "path": [], "message": "invalid configuration"}
+        ]))
+        .unwrap();
         assert_eq!(drafts.refused(&saving, said, Some(&record()), &held), None);
         assert_eq!(drafts.open().unwrap().1.refused, None);
         drafts.pick(alpha, &held);
         let (_, draft) = drafts.open().unwrap();
         assert_eq!(draft.entry.value()["url"], json!("nowhere"));
-        let refused = draft.refused.clone().unwrap();
+        let refused = draft.refused().unwrap();
+        assert_eq!(refused.said.as_deref(), Some("invalid configuration"));
         assert_eq!(
             refused.notes,
             [(vec!["url".to_owned()], "not an address".to_owned())]
         );
         drafts.revert(&held);
-        let (deleting, _, _) = drafts.delete(&held).unwrap();
+        let (deleting, _, _) = drafts.delete().unwrap();
         let mut changed = held.clone();
         changed[0] = entry(Origin::User, row(None, "alpha"), "http://elsewhere", "3");
         drafts.follow(&changed);
-        let said = ("in use".to_owned(), Vec::new(), false);
+        let said = refusal("in use", false);
         let answered = drafts.refused(&deleting, said, Some(&record()), &changed);
         assert_eq!(answered.as_deref(), Some("in use"));
         let (_, draft) = drafts.open().unwrap();
@@ -792,10 +715,12 @@ mod tests {
     /// begun from, which a save then names.
     #[test]
     fn a_draft_follows_its_row_until_typed_in() {
-        let kind = Kind::of("mcp");
+        let kind = Kind::of(Section::Mcp);
         let mut held = vec![entry(Origin::User, row(None, "alpha"), "http://a", "1")];
         let mut drafts = Drafts::default();
         drafts.pick(Key::Saved(Owner::You, row(None, "alpha")), &held);
+        typed(&mut drafts, "http://temporary", &held);
+        typed(&mut drafts, "http://a", &held);
         held[0] = entry(Origin::User, row(None, "alpha"), "http://elsewhere", "2");
         drafts.follow(&held);
         assert_eq!(url(&drafts), json!("http://elsewhere"));
@@ -805,7 +730,7 @@ mod tests {
         held[0] = entry(Origin::User, row(None, "alpha"), "http://again", "4");
         drafts.follow(&held);
         assert_eq!(url(&drafts), json!("http://mine"));
-        let (_, _, changes) = drafts.save(&kind).unwrap();
+        let (_, _, changes) = drafts.save(&kind, &held).unwrap();
         assert_eq!(
             changes[0].expected,
             Some(Expected::Revision(Revision::new("3".to_owned())))
@@ -816,20 +741,12 @@ mod tests {
     /// then writes the new one, which was none; a new entry expects its row absent.
     #[test]
     fn a_save_names_what_it_read() {
-        let kind = Kind::of("mcp");
+        let kind = Kind::of(Section::Mcp);
         let held = vec![entry(Origin::User, row(None, "alpha"), "http://a", "7")];
         let mut drafts = Drafts::default();
         drafts.pick(Key::Saved(Owner::You, row(None, "alpha")), &held);
-        drafts
-            .edit(
-                &kind,
-                &record(),
-                &Vec::new(),
-                Edit::Rename("gamma".to_owned()),
-                &held,
-            )
-            .unwrap();
-        let (_, _, changes) = drafts.save(&kind).unwrap();
+        rename(&mut drafts, "gamma", &held);
+        let (_, _, changes) = drafts.save(&kind, &held).unwrap();
         let seven = Expected::Revision(Revision::new("7".to_owned()));
         assert_eq!(
             changes,
@@ -846,25 +763,17 @@ mod tests {
                 },
             ]
         );
-        drafts.add(&kind, Layer::User, &record(), &held);
+        drafts.add(&kind, Layer::User, &record());
         assert!(
-            drafts.save(&kind).is_none(),
+            drafts.save(&kind, &held).is_none(),
             "an entry with no name is not saved"
         );
-        drafts
-            .edit(
-                &kind,
-                &record(),
-                &Vec::new(),
-                Edit::Rename("delta".to_owned()),
-                &held,
-            )
-            .unwrap();
-        let (saving, _, changes) = drafts.save(&kind).unwrap();
+        rename(&mut drafts, "delta", &held);
+        let (saving, _, changes) = drafts.save(&kind, &held).unwrap();
         assert_eq!(changes[0].expected, Some(Expected::Absent));
         drafts.reown(Layer::System);
         drafts.saved(saving, &wrote("delta", "8"), &held);
-        let (_, layer, changes) = drafts.save(&kind).unwrap();
+        let (_, layer, changes) = drafts.save(&kind, &held).unwrap();
         assert_eq!(layer, Layer::System);
         assert_eq!(changes[0].expected, Some(Expected::Absent));
     }
@@ -876,26 +785,25 @@ mod tests {
     fn token(drafts: &mut Drafts, secret: &str, held: &[EffectiveEntry]) {
         let edit = Edit::Put(json!(secret));
         let path = vec!["token".to_owned()];
-        drafts
-            .edit(&Kind::of("mcp"), &record(), &path, edit, held)
-            .unwrap();
+        drafts.edit(&record(), &path, edit, held).unwrap();
     }
 
     /// Once the subscription catches up the entry shows a kept secret, not
     /// the typing, and then follows subsequent changes to its row.
     #[test]
     fn a_saved_draft_is_as_read_again() {
-        let kind = Kind::of("mcp");
+        let kind = Kind::of(Section::Mcp);
         let mut drafts = Drafts::default();
         let held = [alpha_at("1")];
         drafts.pick(Key::Saved(Owner::You, row(None, "alpha")), &held);
         token(&mut drafts, "hunter2", &held);
-        let (saving, _, changes) = drafts.save(&kind).unwrap();
+        let (saving, _, changes) = drafts.save(&kind, &held).unwrap();
         assert_eq!(
             changes[0].change,
             Change::Put(json!({"url": "http://a", "token": "hunter2"}))
         );
         drafts.saved(saving, &wrote("alpha", "2"), &held);
+        assert!(!drafts.unfinished());
         let saved = json!({"url": "http://a", "token": {"set": true}});
         drafts.follow(&[written(
             Origin::User,
@@ -914,49 +822,72 @@ mod tests {
         assert_eq!(url(&drafts), json!("http://elsewhere"));
     }
 
-    /// A save refused as stale is kept as such, and saved again naming nothing of its rows
-    /// writes the draft over its row as it is now: a rename of a row gone since moves
-    /// nothing, and one onto a row made since replaces that row first. A deletion's likewise.
+    #[test]
+    fn an_overwrite_belongs_to_the_submitted_destination() {
+        let kind = Kind::of(Section::Mcp);
+        let beta = entry(Origin::User, row(None, "beta"), "http://b", "2");
+        let held = [alpha_at("1"), beta.clone()];
+        let changed = [
+            entry(Origin::User, row(None, "alpha"), "http://theirs", "3"),
+            beta,
+        ];
+        for rename_first in [false, true] {
+            let mut drafts = Drafts::default();
+            drafts.pick(Key::Saved(Owner::You, row(None, "alpha")), &held);
+            typed(&mut drafts, "http://mine", &held);
+            let (saving, _, _) = drafts.save(&kind, &held).unwrap();
+            drafts.follow(&changed);
+            if rename_first {
+                rename(&mut drafts, "beta", &changed);
+            }
+            let stale = refusal("alpha changed", true);
+            drafts.refused(&saving, stale, Some(&record()), &changed);
+            if !rename_first {
+                rename(&mut drafts, "beta", &changed);
+            }
+            let (key, draft) = drafts.open().unwrap();
+            assert_eq!(
+                key.destination(&draft.name, &kind, &changed),
+                Err(Unnamed::Taken)
+            );
+            assert!(draft.refused().is_none());
+            assert!(drafts.overwrite(&changed).is_none());
+            rename(&mut drafts, "alpha", &changed);
+            let (_, draft) = drafts.open().unwrap();
+            assert!(draft.refused().unwrap().stale.is_some());
+            let (_, _, changes) = drafts.overwrite(&changed).unwrap();
+            assert_eq!(
+                changes,
+                [Changing {
+                    row: row(None, "alpha"),
+                    change: Change::Put(json!({"url": "http://mine"})),
+                    expected: None,
+                }]
+            );
+        }
+    }
+
+    /// A rename of a row gone since moves nothing, and one onto a row made since replaces
+    /// that row first. An overwritten deletion also ignores the old revision.
     #[test]
     fn an_overwrite_names_nothing_of_its_rows() {
-        let kind = Kind::of("mcp");
+        let kind = Kind::of(Section::Mcp);
         let alpha = Key::Saved(Owner::You, row(None, "alpha"));
-        let mut drafts = Drafts::default();
-        let held = vec![alpha_at("1")];
-        drafts.pick(alpha.clone(), &held);
-        typed(&mut drafts, "http://mine", &held);
-        let (saving, _, _) = drafts.save(&kind).unwrap();
-        let changed = vec![entry(
-            Origin::User,
-            row(None, "alpha"),
-            "http://theirs",
-            "2",
-        )];
-        drafts.follow(&changed);
-        let stale = (
-            "alpha changed since it was read".to_owned(),
-            Vec::new(),
-            true,
-        );
-        drafts.refused(&saving, stale, Some(&record()), &changed);
-        let (_, draft) = drafts.open().unwrap();
-        let refused = draft.refused.as_ref();
-        assert_eq!(refused.and_then(|refused| refused.stale), Some(Stale::Save));
-        assert_eq!(url(&drafts), json!("http://mine"));
-        let (_, _, changes) = drafts.overwrite(&kind, &changed).unwrap();
+        let held = [alpha_at("1")];
         let put = |name: &str| Changing {
             row: row(None, name),
             change: Change::Put(json!({"url": "http://mine"})),
             expected: None,
         };
-        assert_eq!(changes, [put("alpha")]);
-        let renamed = |held: &[EffectiveEntry]| {
+        let renamed = |changed: &[EffectiveEntry]| {
             let mut drafts = Drafts::default();
-            drafts.pick(alpha.clone(), &[alpha_at("1")]);
-            typed(&mut drafts, "http://mine", held);
-            let rename = Edit::Rename("gamma".to_owned());
-            (drafts.edit(&kind, &record(), &Vec::new(), rename, &[alpha_at("1")])).unwrap();
-            drafts.overwrite(&kind, held).unwrap().2
+            drafts.pick(alpha.clone(), &held);
+            typed(&mut drafts, "http://mine", &held);
+            rename(&mut drafts, "gamma", &held);
+            let (saving, _, _) = drafts.save(&kind, &held).unwrap();
+            let stale = refusal("row changed", true);
+            drafts.refused(&saving, stale, None, changed);
+            drafts.overwrite(changed).unwrap().2
         };
         assert_eq!(renamed(&[]), [put("gamma")]);
         let gamma = entry(Origin::User, row(None, "gamma"), "http://g", "5");
@@ -980,16 +911,17 @@ mod tests {
         // once overwritten.
         let mut drafts = Drafts::default();
         drafts.pick(alpha, &held);
-        let (deleting, _, _) = drafts.delete(&held).unwrap();
-        let stale = ("alpha changed".to_owned(), Vec::new(), true);
+        rename(&mut drafts, "gamma", &held);
+        let (deleting, _, _) = drafts.delete().unwrap();
+        let changed = [alpha_at("2")];
+        let stale = refusal("alpha changed", true);
         assert_eq!(drafts.refused(&deleting, stale, None, &changed), None);
-        let refused = drafts.open().unwrap().1.refused.clone();
-        assert_eq!(
-            refused.and_then(|refused| refused.stale),
-            Some(Stale::Delete)
-        );
-        let (deleting, _, changes) = drafts.overwrite(&kind, &changed).unwrap();
+        let refused = drafts.open().unwrap().1.refused().unwrap();
+        assert_eq!(refused.stale, Some(Action::Delete));
+        let (deleting, _, changes) = drafts.overwrite(&changed).unwrap();
         assert!(deleting.deletion_shown(&drafts));
+        drafts.revert(&changed);
+        assert!(!deleting.deletion_shown(&drafts));
         assert_eq!(
             changes,
             [Changing {
@@ -1004,33 +936,66 @@ mod tests {
     /// the place of, and not that of one the system's layer writes.
     #[test]
     fn a_built_in_name_is_free_to_the_systems_layer() {
-        let kind = Kind::of("mcp");
+        let kind = Kind::of(Section::Mcp);
         let written = entry(Origin::System, row(None, "general"), "http://g", "1");
         let built_in = EffectiveEntry {
             layer: Origin::BuiltIn,
             shown: Shown::BuiltIn(json!({})),
             ..written.clone()
         };
-        let named = |held: &[EffectiveEntry]| {
-            let mut drafts = Drafts::default();
-            drafts.add(&kind, Layer::System, &record(), held);
-            let rename = Edit::Rename("general".to_owned());
-            drafts.edit(&kind, &record(), &Vec::new(), rename, held)
-        };
-        assert_eq!(named(&[built_in]), Ok(()));
-        assert_eq!(named(&[written]), Err(Unnamed::Taken));
+        let new = Key::New(1, Layer::System);
+        assert!(
+            !Key::Saved(Owner::Shared, built_in.row.clone())
+                .writable(true, std::slice::from_ref(&built_in))
+        );
+        assert!(new.destination("general", &kind, &[built_in]).is_ok());
+        assert_eq!(
+            new.destination("general", &kind, &[written]),
+            Err(Unnamed::Taken)
+        );
     }
 
-    /// A draft renamed writes other than what is saved, whatever its value.
     #[test]
-    fn a_renamed_draft_is_dirty() {
-        let held = vec![entry(Origin::User, row(None, "alpha"), "http://a", "1")];
+    fn names_stay_as_typed_until_corrected_or_reverted() {
+        use skyhook_display::config::row::InvalidName;
+
+        let kind = Kind::of(Section::Mcp);
+        let held = [
+            entry(Origin::System, row(None, "shared"), "http://s", "1"),
+            alpha_at("2"),
+            entry(Origin::User, row(None, "beta"), "http://b", "3"),
+        ];
         let mut drafts = Drafts::default();
-        drafts.pick(Key::Saved(Owner::You, row(None, "alpha")), &held);
-        let rename = Edit::Rename("gamma".to_owned());
-        drafts
-            .edit(&Kind::of("mcp"), &record(), &Vec::new(), rename, &held)
-            .unwrap();
-        assert!(drafts.open().unwrap().1.dirty(&held));
+        let shows = |tab| Shows { only: None, tab };
+        drafts.list(&kind, &shows(Tab::All), false, true, &held);
+        let alpha = Key::Saved(Owner::You, row(None, "alpha"));
+        assert_eq!(drafts.opened(), Some(&alpha));
+        let invalid = Unnamed::Invalid(InvalidName);
+        for (raw, error) in [
+            ("", Unnamed::Empty),
+            (" new", invalid),
+            ("new ", invalid),
+            ("ab\u{200b}c", invalid),
+            ("beta", Unnamed::Taken),
+        ] {
+            rename(&mut drafts, raw, &held);
+            drafts.pick(Key::Saved(Owner::Shared, row(None, "shared")), &held);
+            drafts.list(&kind, &shows(Tab::Mine), false, true, &held);
+            let (key, draft) = drafts.open().unwrap();
+            assert_eq!(draft.name, raw);
+            assert!(drafts.dirty());
+            assert_eq!(key.destination(&draft.name, &kind, &held), Err(error));
+            assert!(drafts.save(&kind, &held).is_none());
+        }
+        assert_eq!(drafts.opened().unwrap().saved_name(), Some("alpha"));
+        let (_, _, changes) = drafts.clone().delete().unwrap();
+        assert_eq!(changes[0].row, row(None, "alpha"));
+        assert_eq!(changes[0].change, Change::Delete);
+        drafts.revert(&held);
+        let (_, draft) = drafts.open().unwrap();
+        assert_eq!(draft.name, "alpha");
+        assert!(!drafts.dirty());
+        rename(&mut drafts, "shared", &held);
+        assert!(drafts.save(&kind, &held).is_some());
     }
 }

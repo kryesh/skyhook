@@ -3,6 +3,7 @@ use crate::identity::AgentId;
 use crate::provider::protocol::LiveBlock;
 use crate::session::{ObservedEvent, ObservedResponse, RequestSeq};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast::error::RecvError;
 
 /// What follows a snapshot, in the order the session published it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +99,15 @@ pub enum Missed {
     Closed(Closure),
     /// The connection to the process that serves the session ended.
     Disconnected,
+}
+
+impl From<RecvError> for Missed {
+    fn from(error: RecvError) -> Self {
+        match error {
+            RecvError::Lagged(_) => Self::Lagged,
+            RecvError::Closed => Self::Disconnected,
+        }
+    }
 }
 
 /// Why what a viewer viewed of its session closed under it: the viewer's stream ends

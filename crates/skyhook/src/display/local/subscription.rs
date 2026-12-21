@@ -27,6 +27,15 @@ pub struct ListSubscription {
 }
 
 impl Sessions {
+    pub async fn subscribe_selection(
+        &self,
+        request: skyhook_display::PreferencesFor,
+    ) -> Result<super::Following<Option<skyhook_display::Selection>>, Refusal> {
+        self.admit().await?;
+        self.offers(&request.product, request.place.kind())?;
+        self.host().subscribe_selection(request).await
+    }
+
     /// Subscribe to the list `query` asks for: its first page, and what keeps it.
     pub async fn subscribe_list(
         &self,
@@ -100,10 +109,7 @@ impl RowStream {
     /// afresh rather than replaying part of the backlog.
     pub(in crate::display) async fn activity(&mut self) -> Result<Vec<SessionActivity>, Missed> {
         loop {
-            let changes = self.changes.recv().await.map_err(|error| match error {
-                RecvError::Lagged(_) => Missed::Lagged,
-                RecvError::Closed => Missed::Disconnected,
-            })?;
+            let changes = self.changes.recv().await?;
             let activity: Vec<_> = changes
                 .iter()
                 .filter_map(|change| change.activity(&*self.presents))

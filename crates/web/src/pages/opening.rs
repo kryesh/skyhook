@@ -9,22 +9,30 @@
 //! message. One press opens one session at most: the form sends nothing more while it
 //! starts.
 
-use leptos::prelude::*;
-use leptos_router::{NavigateOptions, hooks::use_navigate};
-use skyhook_display::{Draft, DraftCatalog, Opening, Refusal};
+use leptos::{html, prelude::*};
+use skyhook_display::{DraftCatalog, Opening, PreferencesFor, Refusal};
 use skyhook_media::Attachment;
 
 use crate::{
-    components::ComposerAttach, draft::Chosen, listing::Detail, live::Followed, pages::shell::Held,
+    components::{ComposerAttach, SwitcherHandle, focus_message},
+    draft::{Chosen, Starter},
+    listing::Detail,
+    live::{self, Drafting, Followed},
+    pages::shell::{Compose, Held, Navigation},
 };
 
-/// Open a new session as `opening` says, keeping its viewer for its screen.
-async fn start(held: Held, opening: Opening) -> Result<Detail, Refusal> {
-    let sessions = held.link.0.get_untracked().ok_or(Refusal::Disconnected)?;
-    let viewer = sessions.open(opening).await?;
-    let detail = Detail::from(viewer.facts());
-    held.opened.set_value(Some((detail.id, viewer)));
-    Ok(detail)
+/// A draft can be written before its workspace catalog arrives.
+pub fn draft_field(starter: Starter) -> NodeRef<html::Textarea> {
+    let navigation = expect_context::<Navigation>();
+    let field = NodeRef::<html::Textarea>::new();
+    Effect::new(move |_| {
+        if let Some(field) = field.get()
+            && navigation.take_selection(Compose::Draft(starter))
+        {
+            focus_message(&field);
+        }
+    });
+    field
 }
 
 /// Opening and attachment refusals are separate so selecting a file doesn't
@@ -37,16 +45,48 @@ pub struct Sending {
     pub attach: ComposerAttach,
 }
 
+pub fn follow(
+    chosen: RwSignal<Chosen>,
+    request: impl Fn() -> Option<PreferencesFor> + Send + Sync + 'static,
+) -> (Followed<Drafting>, ComposerAttach) {
+    let held = expect_context::<Held>();
+    let attach = ComposerAttach::new();
+    let picking = SwitcherHandle::picking();
+    let follow_defaults = Signal::derive(move || {
+        chosen.with(|chosen| chosen.follows_defaults(picking.get(), attach.unfinished()))
+    });
+    let defaults = StoredValue::new(crate::draft::Defaults::default());
+    let draft = live::follow(held.link, move || {
+        Some(Drafting {
+            request: request()?,
+            defaults,
+            follow_defaults,
+        })
+    });
+    Effect::watch(
+        move || follow_defaults.get(),
+        move |follow, _, _| {
+            if *follow {
+                draft.held.maybe_update(|held| match held {
+                    Some(Ok(catalog)) => defaults.write_value().refresh(catalog),
+                    _ => false,
+                });
+            }
+        },
+        false,
+    );
+    (draft, attach)
+}
+
 /// Both the button and its callback need a complete opening, including every file.
 pub fn sender(
     chosen: RwSignal<Chosen>,
+    attach: ComposerAttach,
     opening: impl Fn(&[Attachment]) -> Option<Opening> + Send + Sync + 'static,
 ) -> Sending {
     let held = expect_context::<Held>();
-    let tasks = crate::page::Tasks::here();
-    let navigate = use_navigate();
+    let history = expect_context::<crate::page::History>();
     let (busy, refused) = (RwSignal::new(false), RwSignal::new(None::<String>));
-    let attach = ComposerAttach::new(RwSignal::new(None));
     crate::page::protect(move || {
         busy.get() || attach.unfinished() || chosen.with(|chosen| *chosen != Chosen::default())
     });
@@ -59,18 +99,38 @@ pub fn sender(
         let Some(opening) = started.get_untracked() else {
             return;
         };
+        let Some(sessions) = held.link.0.get_untracked() else {
+            refused.set(Some(Refusal::Disconnected.to_string()));
+            return;
+        };
         busy.set(true);
         refused.set(None);
-        attach.refused.set(None);
-        let navigate = navigate.clone();
-        tasks.spawn(async move {
-            match start(held, opening).await {
-                Ok(detail) => navigate(&format!("/{detail}"), NavigateOptions::default()),
-                Err(refusal) => {
-                    refused.try_set(Some(refusal.to_string()));
-                }
+        let draft = window().location().href();
+        let sent = chosen.get_untracked();
+        attach.submit();
+        held.submissions.spawn(async move {
+            let result = sessions.open(opening).await;
+            if busy.is_disposed() {
+                return;
             }
-            busy.try_set(false);
+            busy.set(false);
+            match result {
+                Ok(viewer) => {
+                    // Query-only navigation keeps this form mounted. A late
+                    // acceptance must not take over a different or edited draft.
+                    let unchanged = chosen.write().accepted(&sent);
+                    attach.accepted();
+                    if unchanged
+                        && window().location().href() == draft
+                        && !untrack(|| attach.unfinished())
+                    {
+                        let detail = Detail::from(viewer.facts());
+                        held.opened.set_value(Some((detail.id, viewer)));
+                        history.replace(&detail.to_string());
+                    }
+                }
+                Err(refusal) => refused.set(Some(refusal.to_string())),
+            }
         });
     });
     Sending {
@@ -81,11 +141,10 @@ pub fn sender(
     }
 }
 
-/// What a form says under its message: why the file chosen last could not be attached,
-/// else what its start was refused, else why its draft cannot be offered.
+/// Why opening was refused, else why the draft cannot be offered.
 pub fn note(
     sending: Sending,
-    draft: Followed<Draft>,
+    draft: Followed<Drafting>,
     chosen: RwSignal<Chosen>,
 ) -> Signal<Option<String>> {
     Signal::derive(move || {
@@ -95,22 +154,18 @@ pub fn note(
         let followed = draft
             .refused
             .with(|refused| refused.as_ref().map(Refusal::to_string));
-        (sending.attach.refused.get())
-            .or(sending.refused.get())
-            .or(offered)
-            .or(followed)
-            .or_else(|| {
-                current(draft, |catalog| {
-                    chosen.with(|chosen| chosen.unavailable(catalog))
-                })
-                .flatten()
+        sending.refused.get().or(offered).or(followed).or_else(|| {
+            current(draft, |catalog| {
+                chosen.with(|chosen| chosen.unavailable(catalog))
             })
+            .flatten()
+        })
     })
 }
 
 /// What `pick` reads of the draft's catalog, while it offers one: an earlier draft's, shown
 /// until the draft named now is answered.
-pub fn offered<T>(draft: Followed<Draft>, pick: impl FnOnce(&DraftCatalog) -> T) -> Option<T> {
+pub fn offered<T>(draft: Followed<Drafting>, pick: impl FnOnce(&DraftCatalog) -> T) -> Option<T> {
     draft
         .held
         .with(|held| held.as_ref()?.as_ref().ok().map(pick))
@@ -118,6 +173,6 @@ pub fn offered<T>(draft: Followed<Draft>, pick: impl FnOnce(&DraftCatalog) -> T)
 
 /// What `pick` reads of the catalog of the draft named now, while it offers one: what a form
 /// opens is never read from an earlier draft's catalog shown meanwhile.
-pub fn current<T>(draft: Followed<Draft>, pick: impl FnOnce(&DraftCatalog) -> T) -> Option<T> {
+pub fn current<T>(draft: Followed<Drafting>, pick: impl FnOnce(&DraftCatalog) -> T) -> Option<T> {
     draft.now(|held| held.as_ref().ok().map(pick)).flatten()
 }

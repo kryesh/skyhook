@@ -420,7 +420,7 @@ pub(crate) mod tests {
         use crate::tests::{CONFIG, Fixture};
         use crate::tui::app::tests::{draft_fixture, draw_sized};
         let (_root, mut app) = draft_fixture().await;
-        app.prefs.saved.borrow_mut().sidebar = true;
+        app.prefs.saved.send_modify(|prefs| prefs.sidebar = true);
         let mut product = Fixture::default();
         product.profile.capabilities =
             vec![skyhook_display::tool::policy::HostCapabilityDeclaration {

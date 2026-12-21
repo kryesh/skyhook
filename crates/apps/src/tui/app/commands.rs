@@ -38,7 +38,8 @@ impl App {
             Command::Model => {
                 let catalog = self.catalog();
                 // A delegation marked with the model it starts on.
-                let items: Vec<_> = (catalog.listed())
+                let items: Vec<_> = catalog.by_recency(&self.prefs.saved.borrow().recent)
+                    .into_iter()
                     .map(|listed| match listed {
                         Listed::Delegation(name, delegation) => {
                             let detail = format!("delegation · {}", delegation.model);
@@ -49,7 +50,7 @@ impl App {
                         }
                     })
                     .collect();
-                let selected = items.iter().position(|item| item.value == self.choice);
+                let selected = items.iter().position(|item| Some(&item.value) == self.choice.as_ref());
                 self.open("Model", MenuKind::Models(items));
                 self.menu.as_mut().unwrap().select(selected.unwrap_or(0));
             }
@@ -69,10 +70,9 @@ impl App {
                 self.menu.as_mut().unwrap().select(selected.unwrap_or(0));
             }
             Command::Approvals => {
-                let items = vec![
-                    Item::new(ApprovalMode::Ask, "Ask", "Prompt when approval is needed"),
-                    Item::new(ApprovalMode::Allow, "Allow", "Approve pending and future calls without asking"),
-                ];
+                let draft = matches!(self.phase, super::Phase::Draft { .. });
+                let items: Vec<_> = [ApprovalMode::Ask, ApprovalMode::Allow]
+                    .into_iter().map(|mode| Item::new(mode, mode.label(), mode.explanation(draft))).collect();
                 let current = self.approvals();
                 let selected = items.iter().position(|item| Some(item.value) == current);
                 self.open("Approvals · this live session · all viewers", MenuKind::Approvals(items));
@@ -99,7 +99,7 @@ impl App {
                 self.step_agent(command == Command::PreviousAgent);
             }
             Command::Details => {
-                self.details = !self.details;
+                self.details.toggle();
                 if self.details {
                     self.views.clear_collapsed();
                 }
@@ -160,11 +160,7 @@ impl App {
             Command::Sessions => self.open_sessions(),
             Command::Rename => self.rename_session(),
             Command::Files => self.open_files(None),
-            Command::Sidebar => {
-                let sidebar = !self.prefs.saved.borrow().sidebar;
-                self.prefs.saved.borrow_mut().sidebar = sidebar;
-                self.save_prefs("sidebar setting");
-            }
+            Command::Sidebar => self.prefs.toggle_sidebar(),
             Command::Export => self.export(),
             Command::Help => self.info(
                 &format!("{} help", self.catalog().profile.display_name),
@@ -227,10 +223,12 @@ impl App {
         // A pending model or mode choice is otherwise captured only by a submitted
         // message. Forward it here too: a refusal repeats deterministically
         // on the same model, so "swap then continue" must actually swap.
-        let (choice, mode) = self.draft_selection();
-        self.remember_selection(&choice, &mode);
+        let selection = self.draft_selection();
         self.toast("Continue requested");
-        let request = Continue { choice, mode };
+        let request = Continue {
+            choice: selection.choice,
+            mode: selection.mode,
+        };
         self.ask(Ask::Continue { request, operation });
     }
 
@@ -328,11 +326,12 @@ mod tests {
             .error("fixture credentials rejected")
     }
 
-    /// A burst of sidebar toggles leaves the file on the last, however its saves race;
+    /// A burst of sidebar toggles saves the last setting;
     /// an odd count ends hidden, unlike the default.
     #[tokio::test]
     async fn rapid_sidebar_toggles_leave_the_newest_saved() {
         let (_root, mut app) = draft_fixture().await;
+        app.persist_preferences();
         for _ in 0..15 {
             app.command(Command::Sidebar);
         }
@@ -342,6 +341,7 @@ mod tests {
     #[tokio::test]
     async fn retry_children_without_selection_preserves_the_waiting_root_operation() {
         let (_root, mut app, mut model, session) = played_fixture().await;
+        app.persist_preferences();
         // The root's foreground child has failed once the root's turn answers, so
         // retry finds it failed.
         let delegated = ask(app.viewer().unwrap(), "delegate");
@@ -413,6 +413,7 @@ mod tests {
         app.work(continued);
         assert!(app.owns_root());
         assert_eq!(app.snapshot.activity.get(&root), Some(&waiting));
+        assert_eq!(prefs_saved(&app).await.last, None);
         session.shutdown().await.unwrap();
     }
 
@@ -428,6 +429,7 @@ mod tests {
         let prepared = prepared(viewer).await;
         let (tx, mut work) = tokio::sync::mpsc::unbounded_channel();
         let mut app = app.sibling(Some(prepared), app.sessions.clone(), tx);
+        app.persist_preferences();
         assert_eq!(app.snapshot.phase, SessionPhase::Viewing);
         app.command(Command::Retry);
         bounded(async {
@@ -440,6 +442,7 @@ mod tests {
         })
         .await;
         let nothing = "Nothing to continue: no retained turn is failed or interrupted";
+        assert_eq!(prefs_saved(&app).await.last, None);
         let records = journal(&viewed).await;
         assert!(records.iter().any(|record| matches!(
             &record.event,

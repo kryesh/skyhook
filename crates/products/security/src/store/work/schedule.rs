@@ -3,7 +3,8 @@
 //! ready earlier-stage bundled entry holds back, a page at a time. A bundled entry comes with
 //! the ready entries of its bundle, which go to one agent.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::ops::ControlFlow;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -41,27 +42,20 @@ pub(crate) struct Startables {
     pub(crate) next: Option<Cursor>,
 }
 
-/// Work that holds other work back: what is running or about to start. Bundled work and the
-/// work sharing a node with it hold each other.
-struct Work {
-    node: NodeId,
-    bundled: bool,
-    about: Vec<NodeId>,
+/// What holds other work back: the nodes running or about to start work, and the nodes that
+/// work is about. Bundled work and the work sharing a node with it hold each other.
+#[derive(Default)]
+struct Busy {
+    nodes: BTreeSet<NodeId>,
+    /// Each node work is about, and whether bundled work is.
+    about: BTreeMap<NodeId, bool>,
 }
 
-impl Work {
-    fn of(phase: Phase, entry: &QueueEntry) -> Self {
-        Self {
-            node: entry.node,
-            bundled: phase.bundled(),
-            about: entry.about.clone(),
-        }
-    }
-
+impl Busy {
     /// Live tasks' subjects, and nodes the scheduler launched work on, each merged one as the
     /// node it was merged into, which count as bundled work when a bundled phase works their
     /// kind.
-    fn running(db: &Db, live: &[(Phase, NodeId)], launched: &[NodeId]) -> Result<Vec<Self>> {
+    fn running(db: &Db, live: &[(Phase, NodeId)], launched: &[NodeId]) -> Result<Self> {
         let launched = rows(
             db,
             "SELECT coalesce(n.merged_into,n.id) FROM json_each(?1) j JOIN node n ON n.id=j.value \
@@ -73,34 +67,109 @@ impl Work {
             .chain(launched.iter().copied())
             .collect();
         let about = queues::about(db, &nodes)?;
-        let work = |node: NodeId, phase: Option<Phase>| {
-            let (bundled, about) = match about.get(&node) {
+        let mut busy = Self::default();
+        let work = (live.iter().map(|(phase, node)| (*node, Some(*phase))))
+            .chain(launched.iter().map(|node| (*node, None)));
+        for (node, phase) in work {
+            match about.get(&node) {
                 Some((kind, about)) => {
                     let bundled = match phase {
                         Some(phase) => phase.bundled(),
                         None => (Phase::ALL.iter())
                             .any(|phase| phase.bundled() && phase.subject() == *kind),
                     };
-                    (bundled, about.clone())
+                    busy.hold(node, bundled, about);
                 }
-                None => (false, Vec::new()),
-            };
-            Self {
-                node,
-                bundled,
-                about,
+                None => busy.hold(node, false, &[]),
             }
-        };
-        Ok((live.iter())
-            .map(|(phase, node)| work(*node, Some(*phase)))
-            .chain(launched.iter().map(|node| work(*node, None)))
-            .collect())
+        }
+        Ok(busy)
+    }
+
+    fn start(&mut self, phase: Phase, entry: &QueueEntry) {
+        self.hold(entry.node, phase.bundled(), &entry.about);
+    }
+
+    fn hold(&mut self, node: NodeId, bundled: bool, about: &[NodeId]) {
+        self.nodes.insert(node);
+        for &about in about {
+            *self.about.entry(about).or_default() |= bundled;
+        }
     }
 
     fn holds(&self, phase: Phase, entry: &QueueEntry) -> bool {
-        self.node == entry.node
-            || ((self.bundled || phase.bundled())
-                && self.about.iter().any(|about| entry.about.contains(about)))
+        self.nodes.contains(&entry.node)
+            || (entry.about.iter()).any(|about| {
+                (self.about.get(about)).is_some_and(|&bundled| bundled || phase.bundled())
+            })
+    }
+}
+
+/// What one read learns while it schedules, each fact read once and only once something needs
+/// it.
+struct Reading<'a> {
+    db: &'a Db,
+    possible: Vec<Phase>,
+    ready: &'a queues::Ready<'a>,
+    /// Whether a ready entry of a bundled phase is about a node. An entry found for one
+    /// node answers for every other node it is about, too.
+    touched: BTreeMap<(Phase, NodeId), bool>,
+}
+
+impl Reading<'_> {
+    /// Learn which of the nodes `entries` of `phase` are about a ready entry of an earlier-stage
+    /// bundled phase is about too, asking each such phase once about each node.
+    fn touch(&mut self, phase: Phase, entries: &[QueueEntry]) -> Result<()> {
+        for &earlier in &self.possible {
+            if !earlier.bundled()
+                || earlier.stage() >= phase.stage()
+                || !queues::is_about(earlier.subject())
+            {
+                continue;
+            }
+            let mut asked = Vec::new();
+            for &node in entries.iter().flat_map(|entry| &entry.about) {
+                if let Entry::Vacant(slot) = self.touched.entry((earlier, node)) {
+                    slot.insert(false);
+                    asked.push(node);
+                }
+            }
+            if asked.is_empty() {
+                continue;
+            }
+            for entry in queues::naming(self.db, earlier, &asked, self.ready)? {
+                for node in entry.about {
+                    self.touched.insert((earlier, node), true);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `entry` of `phase` waits: running work holds it, or a ready earlier-stage bundled
+    /// entry is about a node it is about, as [`Self::touch`] learnt.
+    fn waits(&self, phase: Phase, entry: &QueueEntry, busy: &Busy) -> bool {
+        busy.holds(phase, entry)
+            || (entry.about.iter()).any(|node| {
+                (self.possible.iter()).any(|&earlier| {
+                    earlier.stage() < phase.stage()
+                        && self.touched.get(&(earlier, *node)) == Some(&true)
+                })
+            })
+    }
+
+    /// The other ready entries of `head`'s bundle that nothing holds back, in key order.
+    fn partners(
+        &mut self,
+        phase: Phase,
+        head: &QueueEntry,
+        busy: &Busy,
+    ) -> Result<Vec<QueueEntry>> {
+        let bundle = queues::partners(self.db, phase, head.node, self.ready)?;
+        self.touch(phase, &bundle)?;
+        Ok((bundle.into_iter())
+            .filter(|entry| !self.waits(phase, entry, busy))
+            .collect())
     }
 }
 
@@ -126,46 +195,47 @@ impl Store {
         let wanted = u64::from(limit) as usize;
         let spent = &queues::Spent::of(spent)?;
         self.read(|db| {
-            let mut owing = Vec::new();
-            for &phase in &phases {
-                if queues::owes(db, phase, spent)? {
-                    owing.push(phase);
-                }
-            }
-            if owing.is_empty() {
-                return Ok(Startables {
-                    items: Vec::new(),
-                    next: None,
-                });
-            }
-            let ready = &queues::Ready::read(db, spent)?;
-            let mut busy = Work::running(db, &queues::live_subjects(db)?, running)?;
+            let ready = &queues::Ready::new(spent);
+            let mut reading = Reading {
+                db,
+                possible: queues::possible(db)?,
+                ready,
+                touched: BTreeMap::new(),
+            };
+            let mut busy = None;
             let mut items = Vec::new();
-            let passed = &phases[..first.unwrap_or(phases.len())];
-            for &phase in owing.iter().filter(|phase| !passed.contains(phase)) {
-                let earlier: Vec<Phase> = (owing.iter().copied())
-                    .filter(|earlier| earlier.bundled() && earlier.stage() < phase.stage())
-                    .collect();
-                let mut page = Page::new(
+            let mut next = None;
+            for &phase in &phases[first.unwrap_or(phases.len())..] {
+                if !reading.possible.contains(&phase) {
+                    continue;
+                }
+                let page = Page::new(
                     after
                         .filter(|cursor| cursor.phase == phase)
                         .map_or(0, |cursor| cursor.after),
                     limit,
                 );
-                loop {
-                    let listing = queues::page(db, phase, page, ready)?;
-                    let touched = touched(db, &listing.items, &earlier, ready)?;
-                    for entry in listing.items {
-                        let key = entry.key();
-                        if waits(phase, &entry, &busy, &touched) {
+                queues::scan(db, phase, page, ready, |entries| {
+                    let busy = match &mut busy {
+                        Some(busy) => busy,
+                        None => {
+                            busy.insert(Busy::running(db, &queues::live_subjects(db)?, running)?)
+                        }
+                    };
+                    reading.touch(phase, &entries)?;
+                    for entry in entries {
+                        let key = entry.node.0;
+                        if reading.waits(phase, &entry, busy) {
                             continue;
                         }
                         let bundle = match phase.bundled() {
-                            true => partners(db, phase, &entry, &busy, &earlier, ready)?,
+                            true => reading.partners(phase, &entry, busy)?,
                             false => Vec::new(),
                         };
-                        busy.push(Work::of(phase, &entry));
-                        busy.extend(bundle.iter().map(|entry| Work::of(phase, entry)));
+                        busy.start(phase, &entry);
+                        for entry in &bundle {
+                            busy.start(phase, entry);
+                        }
                         items.push(Startable {
                             phase,
                             mode: phase.mode(),
@@ -173,72 +243,19 @@ impl Store {
                             bundle,
                         });
                         if items.len() == wanted {
-                            return Ok(Startables {
-                                items,
-                                next: Some(Cursor { phase, after: key }),
-                            });
+                            next = Some(Cursor { phase, after: key });
+                            return Ok(ControlFlow::Break(()));
                         }
                     }
-                    match listing.next_after {
-                        Some(after) => page.after = after,
-                        None => break,
-                    }
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                if next.is_some() {
+                    break;
                 }
             }
-            Ok(Startables { items, next: None })
+            Ok(Startables { items, next })
         })
     }
-}
-
-/// Whether `entry` of `phase` waits: running work holds it, or a ready earlier-stage bundled
-/// entry is about a node it is about, one of `touched`.
-fn waits(phase: Phase, entry: &QueueEntry, busy: &[Work], touched: &BTreeSet<NodeId>) -> bool {
-    busy.iter().any(|work| work.holds(phase, entry))
-        || entry.about.iter().any(|about| touched.contains(about))
-}
-
-/// The nodes of `entries` that a ready entry of the `earlier` bundled phases is about.
-fn touched(
-    db: &Db,
-    entries: &[QueueEntry],
-    earlier: &[Phase],
-    ready: &queues::Ready,
-) -> Result<BTreeSet<NodeId>> {
-    let nodes: BTreeSet<NodeId> = (entries.iter())
-        .flat_map(|entry| entry.about.iter().copied())
-        .collect();
-    let mut touched = BTreeSet::new();
-    if nodes.is_empty() {
-        return Ok(touched);
-    }
-    let named: Vec<NodeId> = nodes.iter().copied().collect();
-    for &phase in earlier {
-        for entry in queues::naming(db, phase, &named, ready)? {
-            touched.extend(
-                entry
-                    .about
-                    .into_iter()
-                    .filter(|about| nodes.contains(about)),
-            );
-        }
-    }
-    Ok(touched)
-}
-
-/// The other ready entries of `head`'s bundle that nothing holds back, in key order.
-fn partners(
-    db: &Db,
-    phase: Phase,
-    head: &QueueEntry,
-    busy: &[Work],
-    earlier: &[Phase],
-    ready: &queues::Ready,
-) -> Result<Vec<QueueEntry>> {
-    let bundle = queues::bundle(db, phase, head.node, ready)?;
-    let touched = touched(db, &bundle, earlier, ready)?;
-    Ok((bundle.into_iter())
-        .filter(|entry| entry.node != head.node && !waits(phase, entry, busy, &touched))
-        .collect())
 }
 
 #[cfg(test)]
@@ -246,7 +263,7 @@ mod tests {
     use super::*;
     use crate::store::tests::{
         HIGH, Scenario, access, assess, begun, candidate, check, component, decide, end_job,
-        fixture, flaw, location, path, premise, scenario, state, sweep, text, validated, verdict,
+        fixture, flaw, location, path, premise, review_at, scenario, state, sweep, text, validated,
     };
     use crate::store::work::queues::tests::{exhaust, queued};
 
@@ -543,8 +560,7 @@ mod tests {
         let (_session, store, actor) = fixture();
         let first = validated(&store, &actor, "decoder");
         let sibling = candidate(&store, &actor, first.path, &[first.flaw]);
-        assess(&store, sibling, HIGH);
-        verdict(&store, sibling, Verdict::Validated);
+        review_at(&store, sibling, HIGH, Verdict::Validated);
         let other = validated(&store, &actor, "parser");
         for path in [first.path, other.path] {
             sweep(&store, path);
@@ -569,6 +585,21 @@ mod tests {
             nodes(&[lead, beside]),
             [first.candidate, other.candidate].map(|test| (Phase::Test, test.into()))
         );
+        let next_after = |spent: &[SpentWork], phase, after: NodeId| {
+            let cursor = Cursor {
+                phase,
+                after: after.0,
+            };
+            let page = store
+                .startable(&[], spent, Some(cursor), Bounded::new::<1>())
+                .unwrap();
+            page.items.first().map(|item| (item.phase, item.entry.node))
+        };
+        assert_eq!(
+            next_after(&[], Phase::Test, lead.node),
+            Some((Phase::Test, beside.node)),
+            "the lead before the cursor still holds back its sibling"
+        );
         let [next, _] = started(&[lead])[..] else {
             panic!("the spent lead releases its group's next test")
         };
@@ -577,6 +608,10 @@ mod tests {
         assert_eq!(
             nodes(&started(&spent)),
             [first.flaw, other.flaw].map(|flaw| (Phase::Report, flaw.into()))
+        );
+        assert_eq!(
+            next_after(&spent, Phase::Report, first.flaw.into()),
+            Some((Phase::Report, other.flaw.into()))
         );
         let exhausted = store.synthesis(&spent).unwrap().exhausted;
         let mut exhausted: Vec<_> = (exhausted.iter())

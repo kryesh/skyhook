@@ -7,8 +7,9 @@
 
 use leptos::prelude::*;
 
+use super::tree_edits::RowEdits;
 use super::{
-    Action, ChangeMark, Edge, FieldNote, Glyph, Icon, IconName, Input, Mark, Size, StateGlyph, Tone,
+    ChangeMark, Edge, FieldNote, Glyph, Icon, IconName, Input, Mark, Size, StateGlyph, Tone,
 };
 
 /// The id of the note under a field being renamed: one field is renamed at a time.
@@ -47,50 +48,48 @@ pub fn TreeRow(
     /// Words after its note, such as whose it is.
     #[prop(optional, into)]
     aside: Signal<Option<String>>,
-    /// What changed of what it names and is not kept yet, marked before its state's mark.
+    /// What changed on disk compared with HEAD.
     #[prop(optional, into)]
     change: Signal<Option<Mark>>,
-    /// What the change's mark stands for, where its own word is not enough.
+    /// Unsaved text, independent of what is already changed on disk.
     #[prop(optional, into)]
-    change_title: Signal<Option<String>>,
+    unsaved: Signal<bool>,
     /// Its state's mark.
     #[prop(optional, into)]
     glyph: Signal<Option<Glyph>>,
-    #[prop(optional, into)] actions: Signal<Vec<Action>>,
-    /// One of its actions asks first, now: its actions stay shown, so the one that asked
-    /// takes focus back as the asking ends.
-    #[prop(optional, into)]
-    asking: Signal<bool>,
-    #[prop(optional, into)] renaming: Signal<bool>,
-    /// What is wrong with the name last given, while it is being renamed.
-    #[prop(optional, into)]
-    refused: Signal<Option<String>>,
+    #[prop(optional_no_strip)] edits: Option<RowEdits>,
     #[prop(optional_no_strip)] on_open: Option<Callback<()>>,
     #[prop(optional_no_strip)] on_toggle: Option<Callback<bool>>,
-    /// Told the name given, other than the one it had.
-    #[prop(optional_no_strip)]
-    on_rename: Option<Callback<String>>,
-    #[prop(optional_no_strip)] on_cancel: Option<Callback<()>>,
 ) -> impl IntoView {
+    let RowEdits {
+        actions,
+        asking,
+        renaming,
+        refused,
+        rename,
+        cancel,
+        below,
+    } = edits.unwrap_or_default();
+    // A search result shows its path, but only the final name is edited.
+    let original = move || {
+        title.try_with_untracked(|path| path.rsplit('/').next().unwrap_or_default().to_owned())
+    };
     let draft = RwSignal::new(String::new());
     Effect::new(move |_| {
         if renaming.get() {
-            draft.set(title.get_untracked());
+            draft.set(original().unwrap_or_default());
         }
     });
     // A field leaving with its row, as a rename lands, gives nothing more.
     let commit = move |typed: String| {
-        let Some(was) = title.try_get_untracked() else {
-            return;
-        };
+        let Some(was) = original() else { return };
         let typed = typed.trim().to_owned();
-        match (on_rename, typed.is_empty() || typed == was) {
-            (Some(rename), false) => drop(rename.try_run(typed)),
-            _ => {
-                if let Some(cancel) = on_cancel {
-                    cancel.try_run(());
-                }
+        if typed.is_empty() || typed == was {
+            if let Some(cancel) = cancel {
+                cancel.try_run(());
             }
+        } else if let Some(rename) = rename {
+            rename.try_run(typed);
         }
     };
     let disclosure = move || {
@@ -129,7 +128,7 @@ pub fn TreeRow(
                     autofocus=true
                     on_input=move |typed| draft.set(typed)
                     on_enter=Some(Callback::new(commit))
-                    on_escape=on_cancel
+                    on_escape=cancel
                     on_blur=Some(Callback::new(commit))
                 />
             </span>
@@ -207,7 +206,8 @@ pub fn TreeRow(
                     </span>
                 })
             })}
-            {move || change.get().map(|mark| view! { <span class="tree-row-glyph"><ChangeMark mark=mark title=change_title.get().unwrap_or_default()/></span> })}
+            {move || unsaved.get().then(|| view! { <span class="tree-row-glyph tree-row-unsaved" title="Unsaved" aria-label="Unsaved">"●"</span> })}
+            {move || change.get().map(|mark| view! { <span class="tree-row-glyph"><ChangeMark mark=mark/></span> })}
             {move || glyph.get().map(|glyph| view! {
                 <span class="tree-row-glyph"><StateGlyph glyph=glyph size=11/></span>
             })}
@@ -217,5 +217,6 @@ pub fn TreeRow(
                 <FieldNote id=REFUSED text error=true/>
             </div>
         })}
+        {below}
     }
 }

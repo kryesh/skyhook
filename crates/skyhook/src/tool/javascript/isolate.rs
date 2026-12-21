@@ -347,10 +347,11 @@ fn log(
     _: v8::ReturnValue<v8::Value>,
 ) {
     let text = arguments.get(0).to_rust_string_lossy(scope);
+    let stderr = arguments.get(1).is_true();
     let host = scope
         .get_slot_mut::<Host>()
         .expect("the isolate keeps its host");
-    if let Err(failure) = host.console.log(&text) {
+    if let Err(failure) = host.console.log(&text, stderr) {
         let exception = error(scope, &failure);
         scope.throw_exception(exception);
     }
@@ -496,7 +497,7 @@ mod tests {
 
     use crate::tests::bounded;
     use crate::tool::catalog::ToolOptions;
-    use crate::tool::javascript::tests::{echo_runtime, evaluate, plain, test_runtime};
+    use crate::tool::javascript::tests::TestScope;
     use crate::tool::{ToolOutput, ToolRegistryBuilder};
     use skyhook_tools::diagnostic::Cause;
 
@@ -529,10 +530,10 @@ mod tests {
                     }),
                 )
                 .unwrap();
-            let (_scope, executor, context) = test_runtime(builder).await;
-            let cancellation = context.cancellation_token();
+            let scope = TestScope::new(builder).await;
+            let cancellation = scope.context.cancellation_token();
             let (result, ()) = bounded(async {
-                tokio::join!(evaluate(source, executor, context), async {
+                tokio::join!(scope.evaluate(source), async {
                     bounded(entered.notified()).await;
                     cancellation.cancel();
                 })
@@ -541,7 +542,8 @@ mod tests {
             assert_eq!(result.unwrap_err().diagnostic().cause, Cause::Cancelled);
             assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "{source}");
         }
-        let unawaited = bounded(plain(
+        let scope = TestScope::plain().await;
+        let unawaited = bounded(scope.evaluate(
             "sleep(7200000); setTimeout(() => {}, 7200000); \
              setInterval(() => {}, 7200000); return 'finished';",
         ));
@@ -562,7 +564,8 @@ await new Promise(resolve => {
   queueMicrotask(() => order.push('micro'));
 });
 return order;";
-        let output = bounded(plain(source)).await.unwrap();
+        let scope = TestScope::plain().await;
+        let output = bounded(scope.evaluate(source)).await.unwrap();
         assert_eq!(
             output.value["value"],
             json!(["micro", "a", "b", "c", "later"])
@@ -572,7 +575,7 @@ return order;";
     /// Timers that are always due do not starve a tool call's response.
     #[tokio::test]
     async fn due_timers_and_tool_responses_take_turns() {
-        let (_scope, executor, context) = echo_runtime().await;
+        let scope = TestScope::echo().await;
         // Each tick outlasts the timer's resolution, so one interval is always
         // overdue when the other's tick ends.
         let source = "const tick = () => { const end = performance.now() + 2; while (performance.now() < end); };
@@ -580,7 +583,7 @@ const intervals = [setInterval(tick, 0), setInterval(tick, 0)];
 const response = await tool.echo({value: 'answered'});
 intervals.forEach(clearInterval);
 return response.result;";
-        let output = bounded(evaluate(source, executor, context)).await.unwrap();
+        let output = bounded(scope.evaluate(source)).await.unwrap();
         assert_eq!(output.value["value"], "answered");
     }
 }

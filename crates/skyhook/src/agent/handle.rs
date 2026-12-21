@@ -124,6 +124,12 @@ impl SessionHandle {
         self.runtime.router.root_files(&self.root)
     }
 
+    /// An edit, unlike a read, first activates a viewed session.
+    pub(crate) async fn editing(&self) -> Result<crate::tool::RootFiles, HarnessError> {
+        self.running().await?;
+        Ok(self.root_files())
+    }
+
     /// Save what `content` reads at `path` as
     /// [`RootFiles::save`](crate::tool::RootFiles::save) does, once the session runs: what
     /// it journals, its root agent's next request tells it of.
@@ -136,8 +142,7 @@ impl SessionHandle {
         skyhook_worker::op::Answer<(), skyhook_base::failure::Failure, crate::tool::Unviewed>,
         HarnessError,
     > {
-        self.running().await?;
-        Ok(self.root_files().save(path, content, expected).await?)
+        Ok(self.editing().await?.save(path, content, expected).await?)
     }
 
     /// The session's journal: its observation, and its history, read in pages after
@@ -277,13 +282,15 @@ impl SessionHandle {
     pub(crate) async fn continuation(
         &self,
         options: Selection,
+        accepted: Option<super::Accepted>,
     ) -> Result<ContinueOutcome<Answer>, HarnessError> {
-        self.outcome(self.continue_with(options).await)
+        self.outcome(self.continue_with(options, accepted).await)
     }
 
     async fn continue_with(
         &self,
         options: Selection,
+        accepted: Option<super::Accepted>,
     ) -> Result<ContinueOutcome<Answer>, HarnessError> {
         self.resume_work().await?;
         self.running().await?;
@@ -299,7 +306,9 @@ impl SessionHandle {
             Ok::<_, HarnessError>(Plan::new(running, move |state, _| {
                 state.agents.set_flow(Flow::Open);
                 let resumed = restart(state);
-                let (goes_on, applied) = super::agents::claim_root(state, &root, options, taken);
+                let mut accepted = accepted;
+                let (goes_on, applied) =
+                    super::agents::claim_root(state, &root, options, taken, &mut accepted);
                 let mut wait_resumed = false;
                 // A held wait resumes with its children: busy as they restart. One
                 // whose script has ended since it was held is settled instead.
@@ -311,6 +320,14 @@ impl SessionHandle {
                     let facts = state.agents.get_mut(&agent).expect("listed agents run");
                     facts.set_turn(Turn::Busy);
                     wait_resumed |= agent == root;
+                }
+                // A resting root still has to admit its input in the driver. A held
+                // root resumes in place; only a root continuation counts here.
+                if resumed == 0
+                    && (wait_resumed || applied)
+                    && let Some(accepted) = accepted
+                {
+                    state.defer(accepted);
                 }
                 (resumed, goes_on, applied, wait_resumed)
             }))
@@ -609,7 +626,7 @@ pub(super) mod tests {
         session: &SessionHandle,
         options: Selection,
     ) -> Result<ContinueOutcome<String>, HarnessError> {
-        let taken = session.continuation(options).await?;
+        let taken = session.continuation(options, None).await?;
         let answer = match taken.answer {
             Some(answer) => {
                 let answer = answer.await.unwrap_or(Err(HarnessError::AgentStopped));
@@ -1037,12 +1054,11 @@ pub(super) mod tests {
         let done = || Step::new(answer("done")).model("root");
         let tracking = Script::new(
             [
-                Step::new(call("launch", "agent", launch))
-                    .model("root")
-                    .gated(),
+                Step::new(call("launch", "agent", launch)).model("root"),
                 Step::new(call("child-write", "write", write("child.txt")))
                     .model("child")
                     .gated(),
+                done().gated(),
                 Step::new(call("root-write", "write", write("root.txt")))
                     .model("root")
                     .gated(),
@@ -1069,8 +1085,10 @@ pub(super) mod tests {
         let harness = harness.await.unwrap();
         let session = Arc::new(open_session(&harness).await);
         let turn = spawn_prompt(&session, "delegate, then write");
-        tracking.request(0).await;
-        // Queued while the root's first request is in flight; consumed at its next one.
+        // The background call can return before the child inherits the root's mode.
+        // Wait for the child's first request and the root's next one before switching.
+        tracking.request(1).await;
+        tracking.request(2).await;
         let queued = Queued {
             text: "only look from here".into(),
             mode: Some(mode_name("look")),
@@ -1079,9 +1097,8 @@ pub(super) mod tests {
         bounded(enqueue_prompts(&session, vec![queued]))
             .await
             .unwrap();
-        tracking.release(0);
-        tracking.request(1).await;
-        let narrowed = tracking.request(2).await;
+        tracking.release(2);
+        let narrowed = tracking.request(3).await;
         let offered: Vec<_> = narrowed
             .tools
             .iter()
@@ -1093,8 +1110,8 @@ pub(super) mod tests {
             "{offered:?}"
         );
         // The model calls `write` regardless: it is refused.
-        tracking.release(2);
-        tracking.request(4).await;
+        tracking.release(3);
+        tracking.request(5).await;
         assert!(!root.path().join("root.txt").exists());
         // The child started under `work` and still writes. Its reply and completion
         // are both pending before the root's answer, so they reach it together.
@@ -1104,7 +1121,7 @@ pub(super) mod tests {
             [0];
         terminal(&session, child).await;
         assert!(root.path().join("child.txt").exists());
-        tracking.release(4);
+        tracking.release(5);
         bounded(turn).await.unwrap().unwrap();
         let script =
             "return (await tool.write({path: 'script.txt', content: 'written'})).unwrap();";
@@ -1162,19 +1179,19 @@ pub(super) mod tests {
                 .selection(Some(&name.parse::<ModelRef>().unwrap().into()), None)
                 .unwrap()
         };
-        let before = session.runtime.store.records().len();
+        let before = session.store().applied();
         let oversized = crate::tests::over_limit_images().await;
         let rejected =
             session.prompt_with_options("Oversized image", oversized, model("test/vision"));
         assert_matches!(rejected.await, Err(HarnessError::ImageLimit));
-        assert_eq!(session.runtime.store.records().len(), before);
+        assert_eq!(session.store().applied(), before);
         let direct = session.prompt_with_options("Look", vec![image.clone()], Selection::default());
         let error = direct.await.unwrap_err();
         assert!(
             matches!(error, HarnessError::ImagesUnsupported(_)),
             "{error}"
         );
-        assert_eq!(session.runtime.store.records().len(), before);
+        assert_eq!(session.store().applied(), before);
         let with_image =
             session.prompt_with_options("Look at this", vec![image], model("test/vision"));
         with_image.await.unwrap();

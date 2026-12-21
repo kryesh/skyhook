@@ -23,7 +23,7 @@ pub fn SectionLabel(
         // Its line is as tall as a line of the words around it, as a heading's is not, so it
         // stands as far above the control it names as the canvas sets it.
         None => EitherOf3::C(view! {
-            <span class="section-label-line">
+            <span>
                 <span id=id class="section-label section-label-plain" style:color=tone.ink()>{text}</span>
             </span>
         }),

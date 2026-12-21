@@ -1,8 +1,40 @@
-//! The order of a table's rows by one column's typed sort keys, which a front end sorts a
-//! table holding every row by; a paged table hands its sort to its source instead.
+//! Which columns fit a table and how to order its rows by typed keys.
 
 pub use skyhook_display::Direction;
 use std::cmp::Ordering;
+
+/// Visible column indices and their minimum width, including gaps. A column of
+/// priority zero stays even if the table must scroll. Higher priorities give
+/// way first, rightmost first among equals.
+pub fn fit_columns(
+    columns: impl ExactSizeIterator<Item = (u32, u32)>,
+    gap: u32,
+    room: Option<u32>,
+) -> (Vec<usize>, u32) {
+    let mut shown: Vec<_> = (0..columns.len()).collect();
+    let mut width = gap * (columns.len() as u32).saturating_sub(1);
+    let mut optional = Vec::new();
+    for (index, (px, priority)) in columns.enumerate() {
+        width += px;
+        if priority > 0 {
+            optional.push((priority, index, px));
+        }
+    }
+    if let Some(room) = room.filter(|room| *room < width) {
+        optional.sort_unstable();
+        for (_, index, px) in optional.into_iter().rev() {
+            shown.retain(|&i| i != index);
+            width -= px;
+            if !shown.is_empty() {
+                width -= gap;
+            }
+            if width <= room {
+                break;
+            }
+        }
+    }
+    (shown, width)
+}
 
 /// What a row sorts by in one column.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +116,16 @@ fn natural(x: &str, y: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_give_way_by_priority_and_keep_their_order() {
+        let columns = [(40, 1), (20, 2), (60, 0), (10, 1)];
+        let fit = |room| fit_columns(columns.into_iter(), 5, Some(room));
+        assert_eq!(fit(145), (vec![0, 1, 2, 3], 145));
+        assert_eq!(fit(144), (vec![0, 2, 3], 120));
+        assert_eq!(fit(105), (vec![0, 2], 105));
+        assert_eq!(fit(40), (vec![2], 60));
+    }
 
     #[test]
     fn rows_order_by_their_keys_with_keyless_rows_last_either_way() {

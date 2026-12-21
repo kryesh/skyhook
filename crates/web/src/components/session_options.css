@@ -1,8 +1,0 @@
-/* SessionOptions */
-.session-options {
-  box-sizing: border-box; width: 100%; min-width: 0; display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 9px; font-family: var(--sk-font-body);
-  font-size: var(--sk-text-body); line-height: var(--sk-leading-body); color: var(--sk-ink); background: var(--sk-base);
-}
-.session-options-option { display: flex; flex-direction: column; gap: 5px; }
-.session-options-approvals { display: flex; }

@@ -14,7 +14,7 @@ use crate::session::{CoreState, Dirty, agent_state::Last};
 use skyhook_display::agent::{RowId, Seen};
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::identity::AgentId;
-use skyhook_display::session::{AgentActivity, ModelPurpose, ObservedActivity, RequestPhase};
+use skyhook_display::session::{AgentActivity, ModelPurpose, ObservedActivity, RequestStatus};
 use tokio::sync::oneshot;
 
 /// The agents whose loops run, and whether they take deliveries. Every change
@@ -365,7 +365,7 @@ pub(crate) fn activity(state: &CoreState, agent: &AgentId) -> Option<ObservedAct
             held,
         });
     };
-    let stopped = state.phase().stopped_at(state.last_activity());
+    let stopped = state.stopped_at();
     let (queued, held) = (
         facts.queue.iter().map(Row::observed).collect(),
         agents.holding(agent),
@@ -427,6 +427,7 @@ pub(super) fn claim_root(
     root: &AgentId,
     options: Selection,
     taken: oneshot::Sender<Result<Answer, HarnessError>>,
+    accepted: &mut Option<super::Accepted>,
 ) -> (bool, bool) {
     let ready = settle_held(state, root);
     let applied = ready || state.agents.holds(root);
@@ -450,6 +451,7 @@ pub(super) fn claim_root(
     facts.reserve();
     let command = AgentCommand::Continue {
         resting: Box::new(facts.set_turn(Turn::Busy)),
+        accepted: accepted.take(),
         taken,
     };
     (agents.send(root, command), true)
@@ -484,10 +486,10 @@ fn running(state: &CoreState, agent: &AgentId, facts: &AgentFacts) -> AgentActiv
         }
         Turn::Idle | Turn::Cancelled(Was::Idle) => AgentActivity::Idle,
         Turn::Busy => match (state.requests.open(agent)).and_then(|r| state.requests.get(r)) {
-            Some(request) => match (&request.phase, request.purpose) {
-                (RequestPhase::Retrying { attempt, .. }, _) => AgentActivity::Reconnecting {
-                    attempt: attempt.saturating_add(1),
-                },
+            Some(request) => match (request.phase.status(), request.purpose) {
+                (RequestStatus::Retrying { next }, _) => {
+                    AgentActivity::Reconnecting { attempt: next }
+                }
                 (_, ModelPurpose::Compaction) => AgentActivity::Compacting,
                 _ => AgentActivity::Working,
             },

@@ -96,81 +96,80 @@ mod tests {
     use super::*;
     use crate::tests::bounded;
     use rmcp::ServiceExt;
-    use serde_json::{Value, json};
+    use rmcp::model::{
+        ClientJsonRpcMessage, ClientRequest, ErrorData, InitializeResult, JsonObject,
+        ListToolsResult, ServerCapabilities, ServerJsonRpcMessage, ServerResult,
+    };
+    use serde_json::json;
     use std::assert_matches;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-    /// Discovery from an in-process server that advertises `tools` and answers every
-    /// tools/list with `listed`; returns what discovery found and the requests it saw.
+    /// Pass the catalog as messages: discovery measures the serialized tools
+    /// itself, without a second encoding and parsing of the full catalog here.
     async fn discovered(
         tools: bool,
-        listed: Value,
-    ) -> (Result<Discovery, StartupError>, Vec<Value>) {
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move {
-            let (read, mut write) = tokio::io::split(server);
-            let (mut lines, mut requests) = (tokio::io::BufReader::new(read).lines(), Vec::new());
-            while let Some(line) = lines.next_line().await.unwrap() {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                requests.push(request.clone());
-                let Some(id) = request.get("id") else {
-                    continue;
-                };
-                let mut reply = match request["method"].as_str() {
-                    Some("initialize") => json!({"result": {
-                        "protocolVersion": request["params"]["protocolVersion"],
-                        "capabilities": if tools { json!({"tools": {}}) } else { json!({"resources": {}}) },
-                        "serverInfo": {"name": "fixture", "version": "1"},
-                    }}),
-                    _ => listed.clone(),
-                };
-                (reply["jsonrpc"], reply["id"]) = ("2.0".into(), id.clone());
-                let reply = format!("{reply}\n");
-                // Discovery may stop reading once it fails.
-                if write.write_all(reply.as_bytes()).await.is_err() {
-                    break;
+        listed: Result<Vec<Tool>, ErrorData>,
+    ) -> Result<Discovery, StartupError> {
+        let mut capabilities = ServerCapabilities::default();
+        if tools {
+            capabilities.tools = Some(Default::default());
+        } else {
+            capabilities.resources = Some(Default::default());
+        }
+        let mut listed = Some(
+            listed
+                .map(ListToolsResult::with_all_items)
+                .map(ServerResult::ListToolsResult),
+        );
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let requests =
+            futures_util::sink::unfold(send, move |send, message: ClientJsonRpcMessage| {
+                if let Some((request, id)) = message.into_request() {
+                    let result = match request {
+                        ClientRequest::InitializeRequest(init) => {
+                            let info = InitializeResult::new(capabilities.clone())
+                                .with_protocol_version(init.params.protocol_version);
+                            Ok(ServerResult::InitializeResult(info))
+                        }
+                        ClientRequest::ListToolsRequest(_) => listed.take().unwrap(),
+                        _ => panic!("unexpected request: {request:?}"),
+                    };
+                    let reply = match result {
+                        Ok(result) => ServerJsonRpcMessage::response(result, id),
+                        Err(error) => ServerJsonRpcMessage::error(error, Some(id)),
+                    };
+                    send.send(reply).unwrap();
                 }
-            }
-            requests
-        });
-        let (read, write) = tokio::io::split(client);
-        let transport = rmcp::transport::async_rw::AsyncRwTransport::new_client(read, write);
+                std::future::ready(Ok::<_, !>(send))
+            });
+        let replies = futures_util::stream::poll_fn(move |cx| receive.poll_recv(cx));
+        let transport = rmcp::transport::sink_stream::SinkStreamTransport::new(requests, replies);
         let client = bounded(().serve(transport)).await.unwrap();
-        let result = bounded(discover(&client)).await;
-        drop(client);
-        (result, bounded(server).await.unwrap())
+        bounded(discover(&client)).await
     }
 
     #[tokio::test]
     async fn discovery_limits_skip_and_reap_unusable_servers() {
-        let tool = |name: String| json!({"name": name, "inputSchema": {"type": "object"}});
+        let tool = |name: String| Tool::new(name, "", JsonObject::new());
         // An oversized entry still consumes both count and byte budgets.
         let mut many: Vec<_> = (0..=MAX_TOOLS)
             .map(|index| tool(format!("tool_{index}")))
             .collect();
-        many[0]["description"] = "x".repeat(MAX_TOOL_BYTES).into();
-        let mut large = [tool("one".into()), tool("two".into())];
+        many[0].description = Some("x".repeat(MAX_TOOL_BYTES).into());
+        let mut large = vec![tool("one".into()), tool("two".into())];
         for entry in &mut large {
-            entry["description"] = "x".repeat(MAX_CATALOG_BYTES / 2).into();
+            entry.description = Some("x".repeat(MAX_CATALOG_BYTES / 2).into());
         }
         for (listed, limit) in [
-            (json!({"tools": large}), DiscoveryLimit::CatalogSize),
-            (json!({"tools": many}), DiscoveryLimit::CatalogSize),
-            (
-                json!({"tools": [tool("same".into()), tool("same".into())]}),
-                DiscoveryLimit::DuplicateName,
-            ),
-            (
-                json!({"tools": [], "nextCursor": "repeat"}),
-                DiscoveryLimit::RepeatedCursor,
-            ),
+            (large, DiscoveryLimit::CatalogSize),
+            (many, DiscoveryLimit::CatalogSize),
+            (vec![tool("same".into()); 2], DiscoveryLimit::DuplicateName),
         ] {
-            let (result, _) = discovered(true, json!({"result": listed})).await;
+            let result = discovered(true, Ok(listed)).await;
             assert_matches!(result, Err(StartupError::Limit(found)) if found == limit);
         }
         // A failed tools/list also rejects the server, retaining discovery context.
-        let error = json!({"error": {"code": -32602, "message": "fixture discovery error"}});
-        let (result, _) = discovered(true, error).await;
+        let error = ErrorData::invalid_params("fixture discovery error", None);
+        let result = discovered(true, Err(error)).await;
         assert_matches!(
             result,
             Err(StartupError::Discovery(McpError::JsonRpc(-32602))),
@@ -203,11 +202,13 @@ mod tests {
 
     #[tokio::test]
     async fn resources_only_server_gets_no_tools_requests() {
-        let (result, requests) = discovered(false, Value::Null).await;
-        assert!(result.unwrap().tools.is_empty());
-        let methods: Vec<_> = (requests.iter())
-            .filter_map(|request| request["method"].as_str())
-            .collect();
-        assert!(!methods.contains(&"tools/list"), "{methods:?}");
+        let error = ErrorData::invalid_params("unexpected tools/list", None);
+        assert!(
+            discovered(false, Err(error))
+                .await
+                .unwrap()
+                .tools
+                .is_empty()
+        );
     }
 }

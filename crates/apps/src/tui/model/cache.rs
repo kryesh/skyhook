@@ -148,7 +148,7 @@ mod tests {
             observe_next, observe_record, played_fixture, reached, recorded, results,
             sleeping_script, status, stopped, streamed, tool_error,
         },
-        tests::{fixture, fresh, journal, record_status, unsaved_at, viewing, whole_entries},
+        tests::{fixture, fresh, record_status, unsaved_at, viewing, whole_entries},
     };
     use crate::tui::format::{Clock, Timing};
     use serde_json::json;
@@ -399,6 +399,7 @@ mod tests {
             next_response(&mut fold.app).await;
             fold.refresh();
         }
+        let streaming = fold.app.snapshot.clone();
         turn.delta("text", ItemKind::Text, "answer");
         next_response(&mut fold.app).await;
         fold.refresh();
@@ -457,6 +458,14 @@ mod tests {
         observe_record(&mut fold.app, committed(assistant)).await;
         fold.refresh();
         assert_eq!(cached(&fold.app), keys);
+
+        // A viewer can observe the reasoning mid-stream but load its last page
+        // after the answer commits. Only the committed blocks should appear.
+        let mut overlap = viewing(&fold.app, Tab::Conversation).await;
+        overlap.snapshot = streaming;
+        overlap.refresh();
+        overlap.rebuild_content();
+        assert_eq!(cached(&overlap), keys);
     }
 
     #[tokio::test]
@@ -553,18 +562,20 @@ mod tests {
         let (_root, mut app, mut model, session) = played_fixture().await;
         let agent = app.root_agent().clone();
         let mut tabs = Fold::tabs(&app).await;
-        // Fold updates until `done`, checking every tab after each.
-        let mut records = seen(&app).await;
+        let asked = ask(app.viewer().unwrap(), "question");
+        // Fold updates until `done`, checking every tab after each. The same
+        // records identify the job to cancel and the expected card order.
+        let mut records = Vec::new();
         let mut advance =
-            async |app: &mut App, done: &dyn Fn(&App, &[Arc<EventRecord>]) -> bool| {
-                while !done(app, &records) {
-                    observe_seen_next(app, &mut records).await;
+            async |records: &mut Vec<Arc<EventRecord>>,
+                   done: &dyn Fn(&App, &[Arc<EventRecord>]) -> bool| {
+                while !done(&app, records) {
+                    observe_seen_next(&mut app, records).await;
                     for fold in &mut tabs {
                         fold.catch_up(app.snapshot.revision).await;
                     }
                 }
             };
-        let asked = ask(app.viewer().unwrap(), "question");
         let turn = model.turn().await;
         turn.delta("text", ItemKind::Text, "partial");
         let delay = Some(std::time::Duration::from_millis(10));
@@ -596,21 +607,25 @@ mod tests {
             .turn()
             .await
             .end(vec![call("wait", "wait", json!({}), 0)]);
-        let plain = job_of_call(&journal(app.viewer().unwrap()).await, "plain").unwrap();
+        advance(&mut records, &|_, seen| {
+            job_of_call(seen, "plain").is_some()
+        })
+        .await;
+        let plain = job_of_call(&records, "plain").unwrap();
         session.cancel_job(plain).await.unwrap();
         let turn = model.turn().await;
         let notified = |_: &App, seen: &[Arc<EventRecord>]| recorded(seen, committed(job_events));
-        advance(&mut app, &notified).await;
+        advance(&mut records, &notified).await;
         turn.delta("text", ItemKind::Text, "cut short");
-        advance(&mut app, &|app, _| streamed(&app.snapshot, "cut short")).await;
+        advance(&mut records, &|app, _| streamed(&app.snapshot, "cut short")).await;
         session.interrupt().await;
         let _ = bounded(asked).await.unwrap();
-        advance(&mut app, &|app, _| stopped(&app.snapshot, &agent)).await;
+        advance(&mut records, &|app, _| stopped(&app.snapshot, &agent)).await;
         session
             .record_status(agent.clone(), "done".into())
             .await
             .unwrap();
-        advance(&mut app, &|_, seen| recorded(seen, status)).await;
+        advance(&mut records, &|_, seen| recorded(seen, status)).await;
 
         // The scripts run in parallel, so their children may interleave in the
         // journal. Whatever order they landed in, each script's children sit

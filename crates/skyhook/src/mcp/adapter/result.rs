@@ -1,11 +1,10 @@
 //! Preserve MCP result envelopes and persist bounded image attachments.
 use crate::{
     session::SessionStore,
-    tool::{ToolError, ToolOutput},
+    tool::{ToolError, ToolOutput, catalog::ResultSchema},
 };
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
-use serde_json::Value;
 use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_media::{
     Base64Error, BlobDigest, Image, ImageFormat, ImageRef, MAX_IMAGE_BYTES, decode_base64_bounded,
@@ -35,7 +34,7 @@ impl McpImage {
 
 /// The stored result's shape, as far as presentation needs it: text blocks may
 /// hold the JSON they are read as.
-pub(super) fn schema() -> Value {
+pub(super) static SCHEMA: std::sync::LazyLock<ResultSchema> = std::sync::LazyLock::new(|| {
     let text = serde_json::json!({
         "type": "object",
         "properties": {"type": {"const": "text"}, "text": skyhook_tools::output::JsonText::schema()},
@@ -45,7 +44,8 @@ pub(super) fn schema() -> Value {
         "type": "object",
         "properties": {"content": {"type": "array", "items": {"anyOf": [text, {}]}}}
     })
-}
+    .into()
+});
 
 /// Serialize the upstream envelope without any image payloads. Only image
 /// blocks change: data gives way to a stored reference or an import error.
@@ -145,7 +145,7 @@ async fn import_image(
 mod tests {
     use super::*;
     use crate::{tests::TestRuntime, tool::ToolOutput};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use base64::Engine as _;
 

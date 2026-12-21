@@ -189,13 +189,18 @@ fn told_at(row: &Row) -> DbResult<(AccountId, Told)> {
 
 #[cfg(test)]
 mod tests {
-    use skyhook::display::Viewer;
+    use skyhook::db::Db;
+    use skyhook::display::{Sessions, Viewer};
     use skyhook_display::identity::SessionId;
-    use skyhook_display::{Held, SessionRow, Shutdown, Site, Uprooted};
+    use skyhook_display::{
+        Direction, Held, List, ListQuery, Order, PageRows, SessionRow, Shutdown, Site, SortKey,
+        Start, Uprooted,
+    };
 
     use crate::account::tests::{caller, name};
     use crate::link::{MachineSettings, Role};
     use crate::notices::tests::Followed;
+    use crate::sessions::index::{Rooted, insert};
     use crate::sessions::machine::tests::{on, system, workspace};
     use crate::sessions::tests::{Hosted, SPEAKS, directory, open, registered, tether};
     use crate::tests::bounded;
@@ -211,19 +216,55 @@ mod tests {
         session
     }
 
+    /// Read one row per page, sorted by place in both directions.
+    async fn ordered(alice: &Sessions, first: SessionId, then: SessionId) {
+        for (direction, order) in [
+            (Direction::Ascending, [first, then]),
+            (Direction::Descending, [then, first]),
+        ] {
+            let order_by = Order {
+                key: SortKey::Place,
+                direction,
+            };
+            let mut query = ListQuery::first(order_by, PageRows::try_from(1).unwrap());
+            let mut paged = Vec::new();
+            loop {
+                let page = bounded(alice.call(List {
+                    query: query.clone(),
+                }));
+                let page = page.await.unwrap();
+                paged.extend(page.rows.iter().map(|row| row.id));
+                match page.next {
+                    Some(next) => query.start = Start::After(next),
+                    None => break,
+                }
+            }
+            assert_eq!(paged, order, "{direction:?}");
+        }
+    }
+
     /// What changes of a peer reaches the rows of the sessions rooted on it, as their
     /// accounts' subscriptions hold them, of sessions that tell nothing more: a machine's
     /// new name; its name gone as the account may no longer use it, and back as it may
     /// again; and the deletion of a machine and of a command line, after which each is a
-    /// session whose root was deleted.
+    /// session whose root was deleted. Each change moves the machine's session past one
+    /// on the server in a list sorted by place.
     #[tokio::test]
     async fn a_peers_changes_reach_the_rows_of_its_sessions() {
         let hosted = Hosted::start().await;
         let mut daemon = system(&hosted, "box", &["alice"]).await;
         let alice = hosted.connect("alice").await;
+        let account = hosted.app.accounts.named("alice").await.id;
+        let server = SessionId::from_bytes([1; 16]);
+        let keep = move |db: &Db| {
+            let (product, rooted) = ("skyhook".parse().unwrap(), Rooted::Scratch);
+            insert(db, (account, server), &product, &rooted)
+        };
+        hosted.app.layers.system.write(keep).await.unwrap();
         let mut followed = Followed::new(&alice).await;
         let workspaces = tempfile::tempdir().unwrap();
-        let place = on(daemon.id, &workspace(workspaces.path()));
+        let path = workspace(workspaces.path());
+        let place = on(daemon.id, &path);
         let viewer = open(&alice, place, None).await.unwrap();
         let session = settled(&mut followed, viewer).await;
         let sited = |site: Site| move |row: Option<&SessionRow>| (row?.site == site).then_some(());
@@ -231,27 +272,31 @@ mod tests {
             sited(Site::Machine {
                 machine: daemon.id,
                 name: name.map(str::to_owned),
-                workspace: workspace(workspaces.path()),
+                workspace: path.clone(),
             })
         };
         followed.until(session, named(Some("box"))).await;
+        ordered(&alice, session, server).await;
         let admin = caller(&hosted.app.accounts, "root").await.admin().unwrap();
         let links = &hosted.app.links;
         let settings = MachineSettings {
-            name: Some("crate".parse().unwrap()),
+            name: Some("zeta".parse().unwrap()),
             ..MachineSettings::default()
         };
         bounded(links.set(admin, daemon.id.into(), settings))
             .await
             .unwrap();
-        followed.until(session, named(Some("crate"))).await;
+        followed.until(session, named(Some("zeta"))).await;
+        ordered(&alice, server, session).await;
         let withdrawn = bounded(links.withdraw(admin, daemon.id.into(), name("alice"))).await;
         bounded(withdrawn.unwrap()).await;
         followed.until(session, named(None)).await;
+        ordered(&alice, session, server).await;
         bounded(links.grant(admin, daemon.id.into(), name("alice")))
             .await
             .unwrap();
-        followed.until(session, named(Some("crate"))).await;
+        followed.until(session, named(Some("zeta"))).await;
+        ordered(&alice, server, session).await;
         daemon.stop(&alice).await;
         let revoked = bounded(links.revoke(admin, Role::Machine, daemon.id.into())).await;
         bounded(revoked.unwrap()).await;
@@ -260,6 +305,7 @@ mod tests {
         followed
             .until(session, sited(Site::Deleted(Uprooted::Machine)))
             .await;
+        ordered(&alice, session, server).await;
 
         let identity = registered(&hosted, "alice").await;
         let (_root, root) = directory();

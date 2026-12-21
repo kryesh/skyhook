@@ -6,7 +6,7 @@ use crate::mcp::McpServerStatus;
 use crate::tool::policy::ApprovalGrant;
 use crate::updates::{Change, Growth, Missed};
 use crate::{
-    job::{JobEnvelope, JobState},
+    job::JobEnvelope,
     provider::protocol::{LiveBlock, LiveResponse, ReasoningSpan, Step, UsageTotals},
     session::{
         EventRecord, Fact, MessageSeq, ModelPurpose, RecordSeq, RequestRecord, RequestSeq,
@@ -414,6 +414,21 @@ impl ObservationSnapshot {
         applied
     }
 
+    /// The requests changed by the record just applied, including a pending request
+    /// it interrupted and replaced in the resident ledger.
+    pub fn changed_requests<'a>(
+        &'a self,
+        applied: &'a Applied,
+    ) -> impl Iterator<Item = (RequestSeq, &'a RequestRecord)> {
+        applied.requests.iter().filter_map(|&seq| {
+            let request = match &applied.superseded {
+                Some((previous, request)) if *previous == seq => request,
+                _ => self.requests.get(seq)?,
+            };
+            Some((seq, request))
+        })
+    }
+
     /// Fold how `agent`'s response to `request` changed as it streamed. The read may
     /// run ahead of updates still to come, which fold after it. A growth that does not
     /// fit the copy held is a stream out of step, which the copy follows no more, as
@@ -477,12 +492,7 @@ impl ObservationSnapshot {
         let jobs = self
             .jobs
             .values_mut()
-            .filter(|job| !job.state.is_terminal())
-            .map(|job| {
-                job.state = JobState::Interrupted;
-                job.timing = job.timing.after(JobState::Interrupted, at);
-                job.id
-            });
+            .filter_map(|job| job.stop(at).then_some(job.id));
         StoppedReading {
             jobs: jobs.collect(),
             requests: self.requests.stop(at),
@@ -491,6 +501,13 @@ impl ObservationSnapshot {
 }
 
 impl Views {
+    /// The jobs a viewer is being asked to approve.
+    pub fn approval_jobs(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.prompts
+            .values()
+            .filter_map(|asked| asked.approval_job())
+    }
+
     /// Count committed `record` in its agent's transcript: the ordinal it takes.
     pub fn count(&mut self, record: &EventRecord) -> u64 {
         let length = self.entries.entry(record.agent.clone()).or_default();
@@ -1005,6 +1022,29 @@ mod tests {
     }
 
     #[test]
+    fn a_request_superseding_a_retry_changes_both_rows() {
+        use crate::session::RequestStatus;
+
+        let hub = Hub::default();
+        let agent = AgentId::root(SessionId::from_bytes([2; 16]));
+        request(&hub, &agent, 7, ModelPurpose::Agent);
+        record(&hub, &agent, 8, retried(7, 1));
+        let mut observer = hub.borrow().clone();
+        let applied = observer.apply(record(&hub, &agent, 9, requested(6.into())));
+        let rows: Vec<_> = observer
+            .changed_requests(&applied)
+            .map(|(seq, row)| (seq, row.phase.status(), row.took_millis()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (7.into(), RequestStatus::Interrupted, Some(2_000)),
+                (9.into(), RequestStatus::Pending, None),
+            ]
+        );
+    }
+
+    #[test]
     fn a_retry_keeps_the_failed_partial_output_until_its_next_attempt() {
         let hub = Hub::default();
         let agent = AgentId::root(SessionId::from_bytes([2; 16]));
@@ -1085,6 +1125,7 @@ mod tests {
     /// session left going reads interrupted at its last activity, as reopening reads it.
     #[test]
     fn a_closing_reads_what_was_going_as_interrupted() {
+        use crate::job::JobState;
         let agent = AgentId::root(SessionId::from_bytes([5; 16]));
         let mut snapshot = ObservationSnapshot {
             phase: SessionPhase::Running,

@@ -438,7 +438,7 @@ mod tests {
     async fn page_views_take_the_frame_and_the_conversation_keeps_the_chrome() {
         let (_root, mut app, ..) = installed().await;
         app.editor.set("saved draft".into());
-        app.prefs.saved.borrow_mut().sidebar = true;
+        app.prefs.saved.send_modify(|prefs| prefs.sidebar = true);
         draw_sized(&mut app, 120, 30);
         let conversation = (app.render.content_rect, app.render.composer_rect);
         assert!(conversation.0.width < 120 && conversation.1.height > 0);

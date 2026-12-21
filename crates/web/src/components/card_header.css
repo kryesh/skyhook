@@ -1,10 +1,10 @@
 /* CardHeader */
 .card-header {
   box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px;
-  padding: 7px 9px 3px; font-family: var(--sk-font-body); font-size: var(--sk-text-small); line-height: var(--sk-leading-body);
+  padding: 8px 14px 3px; font-family: var(--sk-font-body); font-size: var(--sk-text-small); line-height: var(--sk-leading-body);
   color: var(--sk-ink);
 }
-.card-header-ruled { padding: 7px 9px; border-bottom: 1px solid var(--sk-hairline); }
+.card-header-ruled { padding: 8px 14px; border-bottom: 1px solid var(--sk-hairline); }
 .card-header-paused { color: var(--sk-ink-muted); }
 .card-header-mark { flex: none; display: flex; }
 .card-header-title { margin: 0; min-width: 0; font-size: var(--sk-text-head); font-weight: 600; color: var(--sk-ink); }

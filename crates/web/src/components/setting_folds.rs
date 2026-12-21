@@ -4,10 +4,11 @@
 use crate::settings::Fold;
 use leptos::prelude::*;
 
-use super::{Disclosure, Notes, OnEdit, Placed, SettingRows, Size, Span, Tone};
+use super::{Disclosure, DisclosureStyle, Notes, OnEdit, Placed, SettingRows, Span, Tone};
 
 #[component]
 pub fn SettingFolds(
+    #[prop(optional, into)] key: String,
     #[prop(into)] folds: Signal<Vec<Fold>>,
     #[prop(optional, into)] notes: Signal<Notes>,
     #[prop(optional)] read_only: bool,
@@ -32,7 +33,8 @@ pub fn SettingFolds(
                     Signal::derive(move || folds.with(|folds| folds.iter().find(|fold| fold.label == label).cloned()))
                 };
                 let rows = Signal::derive(move || fold.with(|fold| fold.as_ref().map(|fold| fold.rows.clone()).unwrap_or_default()));
-                let id = format!("fold-{}", super::slug(&label));
+                let key = format!("{key} {label}");
+                let id = format!("fold-{}", super::slug(&key));
                 let is_open = {
                     let label = label.clone();
                     Signal::derive(move || open.with(|open| open.contains(&label)))
@@ -51,7 +53,7 @@ pub fn SettingFolds(
                                 meta=meta
                                 open=is_open
                                 controls=id.clone()
-                                size=Size::Toolbar
+                                style=DisclosureStyle::Toolbar
                                 on_toggle=move |next: bool| open.update(|open| match next {
                                     true => open.push(toggled.clone()),
                                     false => open.retain(|held| *held != toggled),
@@ -60,7 +62,7 @@ pub fn SettingFolds(
                         </div>
                         {move || is_open.get().then(|| view! {
                             <div id=id.clone() class="setting-folds-body">
-                                <SettingRows key=label.clone() rows=rows notes=notes read_only=read_only placed=placed.get_value() on_edit=on_edit/>
+                                <SettingRows key=key.clone() rows=rows notes=notes read_only=read_only placed=placed.get_value() on_edit=on_edit/>
                             </div>
                         })}
                     </div>

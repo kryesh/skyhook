@@ -1,7 +1,5 @@
-//! The session's workspace as its views hold it for the visit: how it differs from `HEAD`
-//! under the base its reader chose, followed by subscription from the first time the
-//! session's views are shown; what the tree has opened and read; and the files its reader
-//! opened in the editor.
+//! The session's workspace for the visit: its live diff against `HEAD`, what the tree
+//! has opened and read, and the files its reader opened in the editor.
 //! Its reads and saves run under the visit, not under a view, so leaving a view while one
 //! is under way loses nothing. What is read of the root is read again each time the root can
 //! be read again, and what was shown stands while it cannot.
@@ -16,17 +14,18 @@ use skyhook_base::files::{Expected, ReadFrom};
 use skyhook_base::hex::Sha256;
 use skyhook_base::path::TargetPath;
 use skyhook_display::remote::Viewer;
-use skyhook_display::session::SessionEvent;
 use skyhook_display::{
     Base, Diff, Differences, FileRead, FilesPush, Find, READ_BYTES, ReadFile, Refusal, Rest, Save,
-    SavePiece, Saved, Tree,
+    SavePiece, Saved, Tree, WorkspaceEdit,
 };
 use skyhook_root::{FileDiff, Listing, MAX_LINES};
 
 use super::Live;
-use crate::opens::{Read, Reading, Refused, Sent};
+use crate::opens::{Read, Reading, Refused, SaveMode, Sent};
 use crate::page::Tasks;
-use crate::workbench::files::{directory, failed, refused, relative};
+use crate::workbench::files::{
+    affected, changed_listings, directory, failed, hidden, holds, moved, refused, relative, relist,
+};
 
 /// Read the file at `path` on the session's root from `from` on, a page at a time, each
 /// page given to `each`, which answers where the next begins: until it answers none, or a
@@ -70,7 +69,6 @@ pub struct Found {
 pub struct Workspace {
     live: Live,
     tasks: Tasks,
-    pub base: RwSignal<Base>,
     /// The lines of hunks each file's diff was asked to show beyond what the diff shows of
     /// it at first.
     pub extra: RwSignal<BTreeMap<TargetPath, Bounded<0, MAX_LINES>>>,
@@ -86,11 +84,10 @@ pub struct Workspace {
     pub tops: RwSignal<Vec<String>>,
     /// Each directory's listing as it was last read, or why it could not be.
     pub listings: RwSignal<HashMap<String, Result<Listing, String>>, LocalStorage>,
-    /// The tree shows only what differs.
-    pub changed: RwSignal<bool>,
     /// The tree and find show names that begin with a dot.
     pub hidden: RwSignal<bool>,
     pub find: RwSignal<String>,
+    files_changed: Trigger,
     /// What the name typed found, as its search answered.
     pub found: RwSignal<Option<Found>>,
     pub opens: RwSignal<Opens, LocalStorage>,
@@ -125,16 +122,15 @@ impl Workspace {
         Self {
             live,
             tasks: Tasks::here(),
-            base: RwSignal::new(Base::Session),
             extra: RwSignal::new(BTreeMap::new()),
             differences: RwSignal::new_local(None),
             unanswered: RwSignal::new(None),
             open: RwSignal::new(HashSet::new()),
             tops: RwSignal::new(Vec::new()),
             listings: RwSignal::new_local(HashMap::new()),
-            changed: RwSignal::new(false),
             hidden: RwSignal::new(false),
             find: RwSignal::new(String::new()),
+            files_changed: Trigger::new(),
             found: RwSignal::new(None),
             opens,
             saved: RwSignal::new(HashMap::new()),
@@ -165,10 +161,9 @@ impl Workspace {
         self.live.readable.get().is_some()
     }
 
-    /// Follow how the workspace differs, under its reader's base, for the life of the
-    /// calling owner: followed again each time the root can be read again, what was held
-    /// standing meanwhile; each open file followed as its difference moves, and each
-    /// directory shown listed again.
+    /// Follow how the workspace differs from `HEAD` for the life of the calling owner.
+    /// Keep the last answer while the root is unreadable. Once it can be read again,
+    /// subscribe again and refresh open files and directory listings.
     pub fn follow(self) {
         let live = self.live;
         let tasks = Tasks::here();
@@ -179,7 +174,7 @@ impl Workspace {
                 return;
             };
             let diff = Diff {
-                base: self.base.get(),
+                base: Base::Head,
                 extra: self.extra.get(),
             };
             tasks.spawn(async move {
@@ -206,10 +201,14 @@ impl Workspace {
                 }
             });
         });
-        live.on_record(move |record| {
-            if let SessionEvent::FilesChanged { changes, .. } = &record.event {
-                let paths: HashSet<_> = changes.iter().map(|change| change.path.as_str()).collect();
-                self.refresh(|path| paths.contains(path));
+        live.on_record(move |record, _| {
+            if let Some(changes) = record.event.root_changes() {
+                self.refresh(|path| affected(changes, path));
+                let dirs = self
+                    .listings
+                    .with_untracked(|held| changed_listings(held, changes));
+                self.relist(dirs);
+                self.files_changed.notify();
             }
         });
     }
@@ -222,8 +221,7 @@ impl Workspace {
             return;
         }
         self.unanswered.try_set(None);
-        let listings = self.listings.read_untracked();
-        let mut dirs = HashSet::new();
+        let mut moved = Vec::new();
         let mut changed = HashSet::new();
         self.differences.update(|held| {
             let Some(held) = held else { return };
@@ -231,16 +229,14 @@ impl Workspace {
                 let path = path.as_str();
                 changed.insert(path.to_owned());
                 if came_or_went {
-                    let mut parents = path.rmatch_indices('/').map(|(at, _)| &path[..at]);
-                    if let Some(dir) = parents.find(|dir| listings.contains_key(*dir)) {
-                        dirs.insert(dir.to_owned());
-                    }
+                    moved.push(path.to_owned());
                 }
             });
         });
         self.refresh(|path| changed.contains(path));
-        for dir in dirs {
-            self.list(dir, Asked::Row);
+        if !moved.is_empty() {
+            let dirs = self.listings.try_update(|held| relist(held, &moved));
+            self.relist(dirs.unwrap_or_default());
         }
     }
 
@@ -250,7 +246,7 @@ impl Workspace {
             .opens
             .try_update_untracked(|opens| opens.changed_where(|path| changed(path)));
         for (path, reading) in again.unwrap_or_default() {
-            self.read_from(path, reading, ReadFrom::Start);
+            self.read_file(path, reading);
         }
     }
 
@@ -260,7 +256,13 @@ impl Workspace {
         let dirs: Vec<String> = self
             .listings
             .with_untracked(|held| held.keys().cloned().collect());
-        dirs.into_iter().for_each(|dir| self.list(dir, Asked::Row));
+        self.relist(dirs);
+    }
+
+    fn relist(self, dirs: impl IntoIterator<Item = String>) {
+        for dir in dirs {
+            self.list(dir, Asked::Row);
+        }
     }
 
     /// List the directory `dir`, as the tree shows it, in place of what was held of it once
@@ -269,11 +271,9 @@ impl Workspace {
         let Some(viewer) = self.live.viewer() else {
             return;
         };
-        let changed_only = self.changed.get_untracked();
         self.tasks.spawn(async move {
             let tree = Tree {
                 dir: directory(&dir),
-                changed_only,
             };
             let listed = match viewer.call(tree).await {
                 Ok(Ok(listing)) => Ok(listing),
@@ -290,7 +290,7 @@ impl Workspace {
                     match failure.fault {
                         // A link to a file, opened as a directory, is opened as the file it
                         // leads to.
-                        Fault::NotDirectory => self.read_from(dir, reading, ReadFrom::Start),
+                        Fault::NotDirectory => self.read_file(dir, reading),
                         _ => {
                             let failed = Read::Failed(failed(&failure));
                             self.opens.try_update(|opens| opens.read(reading, failed));
@@ -306,6 +306,104 @@ impl Workspace {
         });
     }
 
+    /// Edits belong to the visit, like saves. Even if the explorer closes before the
+    /// answer, a successful rename must move its open files and their drafts.
+    pub fn edit(
+        self,
+        root: String,
+        edit: WorkspaceEdit,
+        answered: impl FnOnce(Result<(), String>) + 'static,
+    ) {
+        let Some(viewer) = self.live.viewer() else {
+            return answered(Err("Not connected.".to_owned()));
+        };
+        self.tasks.spawn(async move {
+            match viewer.call(edit.clone()).await {
+                Ok(Ok(())) => self.edited(&root, edit),
+                Ok(Err(failure)) => return answered(Err(failed(&failure))),
+                Err(refusal) => return answered(Err(refusal.to_string())),
+            }
+            answered(Ok(()));
+        });
+    }
+
+    /// Refresh the containing directory even outside Git, for ignored entries, and for
+    /// empty folders. A name entered under a collapsed folder reveals what was made.
+    fn edited(self, root: &str, edit: WorkspaceEdit) {
+        let created = matches!(
+            edit,
+            WorkspaceEdit::CreateFile { .. } | WorkspaceEdit::CreateFolder { .. }
+        );
+        let path = match edit {
+            WorkspaceEdit::CreateFile { path } => {
+                self.open_file(None, path.as_str().to_owned());
+                path
+            }
+            WorkspaceEdit::CreateFolder { path } => path,
+            WorkspaceEdit::Rename { path, to } => {
+                self.relocate(path.as_str(), Some(to.as_str()));
+                to
+            }
+            WorkspaceEdit::Delete { path } => {
+                self.relocate(path.as_str(), None);
+                path
+            }
+        };
+        if let Some((dir, name)) = path.as_str().rsplit_once('/') {
+            if hidden(name) {
+                self.hidden.set(true);
+            }
+            if created && dir != root {
+                self.open.update(|open| {
+                    open.insert(dir.to_owned());
+                });
+            }
+            self.list(dir.to_owned(), Asked::Row);
+        }
+    }
+
+    /// A rename changes every path below it. A deletion forgets the same subtree.
+    fn relocate(self, from: &str, to: Option<&str>) {
+        let kept = |path: &str| !holds(from, path);
+        self.opens.update(|opens| match to {
+            Some(to) => opens.rename(|path| moved(path, from, to)),
+            None => opens.forget(|path| !kept(path)),
+        });
+        let relocate = |path: String| match to {
+            Some(to) if !kept(&path) => Some(moved(&path, from, to)),
+            None if !kept(&path) => None,
+            _ => Some(path),
+        };
+        self.saved.update(|saved| {
+            *saved = saved
+                .drain()
+                .filter_map(|(path, time)| Some((relocate(path)?, time)))
+                .collect();
+        });
+        self.at.update(|at| {
+            *at = at
+                .take()
+                .and_then(|(path, line)| Some((relocate(path)?, line)));
+        });
+        self.tops.update(|tops| {
+            *tops = tops.drain(..).filter_map(relocate).collect();
+        });
+        self.listings.update(|held| held.retain(|dir, _| kept(dir)));
+        let mut renamed = Vec::new();
+        self.open.update(|open| {
+            for dir in open.extract_if(|dir| !kept(dir)) {
+                if let Some(dir) = relocate(dir) {
+                    renamed.push(dir);
+                }
+            }
+        });
+        if let Some(to) = to {
+            self.expand(renamed, Asked::Row);
+            // Retire any reads still in flight against the old name.
+            self.refresh(|path| holds(to, path));
+        }
+    }
+
     /// Search below `root` for files whose names hold what was typed, as it now is.
     pub fn search(self, root: String) {
         let query = self.find.get_untracked();
@@ -313,7 +411,10 @@ impl Workspace {
         let (false, Some(viewer)) = (query.trim().is_empty(), self.live.viewer()) else {
             return;
         };
-        self.tasks.spawn(async move {
+        // Only an active search follows file changes. Its effect drops the previous
+        // read before asking again, even when the query hasn't changed.
+        self.files_changed.track();
+        Tasks::here().spawn(async move {
             let asked = Find {
                 dir: directory(&root),
                 pattern: format!("*{}*", query.trim()),
@@ -337,7 +438,7 @@ impl Workspace {
         self.open_above(root, &path);
         let reading = self.opens.try_update(|opens| opens.tab(path.clone()));
         if let Some(Some(reading)) = reading {
-            self.read_from(path, reading, ReadFrom::Start);
+            self.read_file(path, reading);
         }
     }
 
@@ -385,6 +486,10 @@ impl Workspace {
         unlisted.into_iter().for_each(|dir| self.list(dir, asked));
     }
 
+    pub fn read_file(self, path: String, reading: Reading) {
+        self.read_from(path, reading, ReadFrom::Start);
+    }
+
     /// Read the page of the file at `path` from `from` on, for the read `reading` asked;
     /// and each after it, where its reader chose to read it whole.
     fn read_from(self, path: String, reading: Reading, from: ReadFrom) {
@@ -416,70 +521,36 @@ impl Workspace {
         }
     }
 
-    /// Save the file shown as it is typed: expecting it to hold what was read, or, `over`
-    /// it, whatever it holds.
-    pub fn save(self, over: bool) {
-        let sent = self.opens.try_update(|opens| opens.save()).flatten();
-        let (Some(sent), Some(viewer)) = (sent, self.live.viewer()) else {
+    /// Save under the visit, so leaving the files view loses no answer.
+    pub fn save(self, sent: Sent<String, [u8; 32]>) {
+        let Some(viewer) = self.live.viewer() else {
             return;
         };
         self.tasks.spawn(async move {
-            let refusal = match save_pieces(&viewer, &sent, over).await {
-                Ok(Ok(())) => None,
-                Ok(Err(failure)) if failure.fault == Fault::Changed => Some(Refused::Changed),
-                Ok(Err(failure)) => Some(Refused::Said(failed(&failure))),
-                Err(refusal) => Some(Refused::Said(refusal.to_string())),
-            };
-            if refusal.is_none() {
-                let (path, at) = (sent.key.clone(), js_sys::Date::now() as i64);
-                self.saved.try_update(|saved| {
-                    saved.insert(path, at);
-                });
-            }
-            let again = self.opens.try_update(|opens| {
-                match refusal {
-                    None => {
-                        let digest = *Sha256::of(sent.text.as_bytes()).as_bytes();
-                        opens.saved(sent, digest);
-                    }
-                    Some(refusal) => opens.refused(&sent, refusal),
+            let answer = match save_pieces(&viewer, &sent).await {
+                Ok(Ok(())) => {
+                    self.saved.try_update(|saved| {
+                        saved.insert(sent.key.clone(), js_sys::Date::now() as i64);
+                    });
+                    Ok(*Sha256::of(sent.text.as_bytes()).as_bytes())
                 }
-                opens.again()
-            });
-            for (path, reading) in again.unwrap_or_default() {
-                self.read_from(path, reading, ReadFrom::Start);
+                Ok(Err(failure)) if failure.fault == Fault::Changed => Err(Refused::Changed),
+                Ok(Err(failure)) => Err(Refused::Said(failed(&failure))),
+                Err(refusal) => Err(Refused::Said(refusal.to_string())),
+            };
+            if let Some(Some((path, reading))) =
+                self.opens.try_update(|opens| opens.settle(sent, answer))
+            {
+                self.read_file(path, reading);
             }
         });
-    }
-
-    /// `text` typed in the file at `path`: a change made elsewhere is read where the text is
-    /// as read again.
-    pub fn typed(self, path: &str, text: String) {
-        let path = path.to_owned();
-        let reading = self.opens.try_update(|opens| opens.typed(&path, text));
-        if let Some(Some(reading)) = reading {
-            self.read_from(path, reading, ReadFrom::Start);
-        }
-    }
-
-    /// The file shown as it is saved: what was typed and refused goes, and it is read again.
-    pub fn revert(self) {
-        let reverted = self.opens.try_update(|opens| {
-            let path = opens.shown()?.key.clone();
-            Some((path, opens.revert()?))
-        });
-        if let Some(Some((path, reading))) = reverted {
-            self.read_from(path, reading, ReadFrom::Start);
-        }
     }
 }
 
-/// Save what `sent` writes, expecting what it was read as or, `over`, anything, in pieces
-/// of at most a page where it is longer: the file is replaced as the last arrives.
+/// Send at most a page per piece; the file is replaced as the last arrives.
 async fn save_pieces(
     viewer: &Viewer,
     sent: &Sent<String, [u8; 32]>,
-    over: bool,
 ) -> Result<Result<(), Failure>, Refusal> {
     let page = usize::try_from(READ_BYTES).unwrap_or(usize::MAX);
     let mut pieces = sent.text.as_bytes().chunks(page).peekable();
@@ -491,7 +562,11 @@ async fn save_pieces(
     let asked = Save {
         path: TargetPath::new(sent.key.clone()),
         content: serde_bytes::ByteBuf::from(first.to_vec()),
-        expected: (!over).then_some(Expected::Digest(sent.over)),
+        expected: match sent.mode {
+            SaveMode::Create => Some(Expected::Absent),
+            SaveMode::Update(digest) => Some(Expected::Digest(digest)),
+            SaveMode::Overwrite => None,
+        },
         rest: rest(&mut pieces),
     };
     let mut saved = viewer.call(asked).await?;

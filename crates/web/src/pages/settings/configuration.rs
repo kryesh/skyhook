@@ -3,39 +3,35 @@
 
 use leptos::prelude::*;
 use skyhook_base::decode::Layer;
+use skyhook_display::accounts::AccountName;
 use skyhook_display::code::Language;
 use skyhook_display::config::effective::{Access, LoginShown, Shown, Signed};
 use skyhook_display::config::row::{Named, Row};
 use skyhook_display::provider::model::ProviderName;
 use skyhook_display::{Account, Attempt};
 
-use serde_json::Value;
-
 use super::super::shell::Held;
 use crate::{
+    accounts::Grant,
     api,
     components::{
-        Button, CodeEditor, Control as FieldControl, DeviceSignIn, Field, Glyph, Level, ListBeside,
-        ListItem, Markdown, Notice, NoticeTone, OnEdit, Opt, PageHeader, Plus, SettingRows,
-        SettingsList, SettingsListPane, SettingsPane, SettingsPaneHeader, Size, Span, StateGlyph,
-        Variant,
+        Button, CodeEditor, DeviceSignIn, Glyph, Level, ListItem, Markdown, Notice, NoticeTone,
+        OnEdit, PageHeader, SettingField, SettingRows, SettingsListPane, SettingsPaneHeader, Size,
+        Span, StateGlyph, Variant,
     },
-    editor::{Configured, Editor, Readiness, ValueEditor},
-    entries::{self, Change, Changing, Grantee, Key, Kind, Owner, Shows, Tab},
+    editor::{Configured, Editor, ValueEditor},
+    entries::{self, Change, Changing, DefaultKey, Grantee, Key, Kind, Owner, Section, Shows, Tab},
     page::Tasks,
     settings::{self, Choice, Control, Edit, Setting, State},
 };
 
-/// An editor of the top level's entries of `section`, each called a `noun`, as the tab the
-/// settings share shows them.
-pub(super) fn editor(section: &str, noun: &'static str, readiness: Readiness) -> Editor {
-    let configured = expect_context::<Configured>();
-    Editor::new(configured, None, Kind::of(section), noun, readiness)
+pub(super) fn editor(section: Section) -> Editor {
+    Editor::new(expect_context::<Configured>(), None, Kind::of(section))
 }
 
 #[component]
 pub fn Providers() -> impl IntoView {
-    let editor = editor("providers", "provider", Readiness::Told);
+    let editor = editor(Section::Providers);
     // An entry that signs in shows its login, and the sign-in under way, beneath the
     // settings that connect it.
     let beneath = ViewFn::from(move || {
@@ -50,7 +46,7 @@ pub fn Providers() -> impl IntoView {
             Err(_) => ().into_any(),
         }
     });
-    view! { <SettingsListPane editor beneath=Some(beneath)/> }
+    view! { <SettingsListPane<()> editor beneath=Some(beneath)/> }
 }
 
 /// The login of `layer`'s provider entry `provider`, where it signs in: whether it is
@@ -153,9 +149,9 @@ pub fn McpServers() -> impl IntoView {
     let configured = expect_context::<Configured>();
     let kind = Kind {
         switched_by: MCP_DEFAULTS.parse().ok(),
-        ..Kind::of("mcp")
+        ..Kind::of(Section::Mcp)
     };
-    let editor = Editor::new(configured, None, kind, "server", Readiness::Attention);
+    let editor = Editor::new(configured, None, kind);
     let tasks = Tasks::here();
     // Whom each central server of the system's is granted to, as an admin reads it.
     let access = Memo::new(move |_| {
@@ -167,7 +163,7 @@ pub fn McpServers() -> impl IntoView {
             tab: Tab::All,
         };
         configured.entries.with(|held| {
-            let items = entries::items(&Kind::of("mcp"), &shared, held).into_iter();
+            let items = entries::items(&Kind::of(Section::Mcp), &shared, held).into_iter();
             let granted = items.filter_map(|item| match &item.entry.shown {
                 Shown::Written(written) => Some((item.entry.row.clone(), written.granted.clone()?)),
                 _ => None,
@@ -191,7 +187,7 @@ pub fn McpServers() -> impl IntoView {
         if !access.with_untracked(|access| access.iter().any(|(held, _)| *held == row)) {
             return ().into_any();
         }
-        let refused = RwSignal::new(None::<String>);
+        let notes = RwSignal::new(Vec::new());
         let held = Memo::new({
             let row = row.clone();
             move |_| {
@@ -209,60 +205,55 @@ pub fn McpServers() -> impl IntoView {
                 .unwrap_or_default()
         });
         let on_edit: OnEdit = Callback::new(move |(path, edit): (settings::Path, Edit)| {
-            let Some(was) = held.get_untracked() else {
-                return Ok(());
-            };
-            let row = row.clone();
-            let change = match (path.first().map(String::as_str), edit) {
-                (Some(WHO), Edit::Put(serde_json::Value::String(who))) => {
-                    Some((None, who == EVERY))
-                }
-                (Some(ACCOUNTS), Edit::Put(serde_json::Value::Array(items))) => {
-                    let named: Vec<String> = items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect();
-                    let was = Vec::from_iter(was.accounts.iter().map(|name| name.to_string()));
-                    let added = named.iter().find(|name| !was.contains(name)).cloned();
-                    let gone = was.iter().find(|name| !named.contains(name)).cloned();
-                    added
-                        .map(|added| (Some(added), true))
-                        .or(gone.map(|gone| (Some(gone), false)))
-                }
-                _ => None,
-            };
-            if let Some((account, granted)) = change {
-                let grantee = account.map_or(Grantee::Every, Grantee::Account);
-                let change = match granted {
-                    true => Change::Grant(grantee),
-                    false => Change::Withdraw(grantee),
-                };
-                // A grant moves no revision of its server, so it names none.
-                let changing = Changing {
-                    row: row.clone(),
-                    change,
-                    expected: None,
-                };
-                refused.set(None);
-                tasks.spawn(async move {
-                    if let Err(failure) =
-                        api::change(&Named::Config, Layer::System, &[changing]).await
-                    {
-                        refused.try_set(Some(failure.said()));
+            let change = held.with_untracked(|held| {
+                let Some(was) = held else { return Ok(None) };
+                match (path.first().map(String::as_str), edit) {
+                    (Some(WHO), Edit::Put(serde_json::Value::String(who))) => {
+                        Ok(Some(if who == EVERY {
+                            Change::Grant(Grantee::Every)
+                        } else {
+                            Change::Withdraw(Grantee::Every)
+                        }))
                     }
-                });
+                    (Some(ACCOUNTS), edit) => {
+                        let grants = was.accounts.iter().map(AccountName::as_str);
+                        Grant::change(grants, edit).map(|grant| {
+                            grant.map(|grant| match grant {
+                                Grant::Add(account) => Change::Grant(Grantee::Account(account)),
+                                Grant::Withdraw(account) => {
+                                    Change::Withdraw(Grantee::Account(account))
+                                }
+                            })
+                        })
+                    }
+                    _ => Ok(None),
+                }
+            });
+            match change {
+                Ok(Some(change)) => {
+                    // A grant moves no revision of its server, so it names none.
+                    let changing = Changing {
+                        row: row.clone(),
+                        change,
+                        expected: None,
+                    };
+                    notes.set(Vec::new());
+                    tasks.spawn(async move {
+                        if let Err(failure) =
+                            api::change(&Named::Config, Layer::System, &[changing]).await
+                        {
+                            notes.try_set(vec![(path, failure.said())]);
+                        }
+                    });
+                }
+                Err(error) => notes.set(vec![(path, error.to_string())]),
+                Ok(None) => {}
             }
             Ok(())
         });
-        let notes = Signal::derive(move || {
-            refused
-                .get()
-                .map(|said| vec![(vec![WHO.to_owned()], said)])
-                .unwrap_or_default()
-        });
         view! { <SettingRows key="Access" rows=rows notes=notes on_edit=on_edit/> }.into_any()
     });
-    view! { <SettingsListPane editor beneath=Some(beneath)/> }
+    view! { <SettingsListPane<()> editor beneath=Some(beneath)/> }
 }
 
 /// The settings of whom a central server is granted to.
@@ -333,29 +324,14 @@ fn access_rows(access: &Access) -> Vec<Setting> {
     rows
 }
 
-/// What the modes' list picks: an owner's instruction text every mode gives, or a mode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ModeKey {
-    All(Owner),
-    Mode(Key),
-}
-
 /// The modes: the instruction text for every mode of each owner the tab shows first, the
 /// system's, the account's own, then to an admin each other account's that has one; then
 /// the modes, the built-in one marked.
 #[component]
 pub fn Modes() -> impl IntoView {
     let configured = expect_context::<Configured>();
-    let editor = editor("modes", "mode", Readiness::Attention);
+    let editor = editor(Section::Modes);
     let all = RwSignal::new(None::<Owner>);
-    Effect::new(move |_| {
-        configured.tab.track();
-        all.set(None);
-    });
-    let picked = Memo::new(move |_| match all.get() {
-        Some(owner) => Some(ModeKey::All(owner)),
-        None => editor.picked().map(ModeKey::Mode),
-    });
     let rows = Signal::derive(move || {
         let shows = Shows {
             only: None,
@@ -372,48 +348,18 @@ pub fn Modes() -> impl IntoView {
             }
         });
         let owners = owners.into_iter().filter(|owner| shows.holds(owner));
-        let firsts = owners.map(|owner| ListItem {
-            owner: Some(owner.words()),
-            ..ListItem::new(ModeKey::All(owner), "All modes")
-        });
-        let modes = editor
-            .rows()
-            .into_iter()
-            .map(|row| row.keyed(ModeKey::Mode));
-        firsts.chain(modes).collect::<Vec<_>>()
+        owners
+            .map(|owner| ListItem {
+                owner: Some(owner.words()),
+                ..ListItem::new(owner, "All modes")
+            })
+            .collect::<Vec<_>>()
     });
-    let plus = Signal::derive(move || {
-        editor.plus().map(|label| Plus {
-            label,
-            on_add: Callback::new(move |()| {
-                all.set(None);
-                editor.add();
-            }),
-        })
-    });
-    let pick = move |key: ModeKey| match key {
-        ModeKey::All(owner) => all.set(Some(owner)),
-        ModeKey::Mode(key) => {
-            all.set(None);
-            editor.pick(key);
-        }
+    let pane = move || {
+        all.get_untracked()
+            .map(|owner| view! { <Instructions owner/> })
     };
-    let begun = Memo::new(move |_| editor.begun());
-    let list = move || {
-        view! { <SettingsList placeholder=editor.placeholder() rows=rows plus=plus selected=picked on_pick=pick/> }
-    };
-    view! {
-        <ListBeside list=list>
-            {move || {
-                begun.get();
-                match picked.get() {
-                    Some(ModeKey::All(owner)) => view! { <Instructions owner/> }.into_any(),
-                    Some(ModeKey::Mode(_)) => view! { <SettingsPane editor/> }.into_any(),
-                    None => ().into_any(),
-                }
-            }}
-        </ListBeside>
-    }
+    view! { <SettingsListPane editor before=rows extra=all pane/> }
 }
 
 /// An owner's instruction text, which every agent of every mode is given: written where the
@@ -503,119 +449,73 @@ fn Instructions(owner: Owner) -> impl IntoView {
     }
 }
 
-/// The values the defaults set, in the order the form shows them.
-const DEFAULTS: [&str; 4] = [
-    "default_model",
-    "default_delegation",
-    "default_approvals",
-    "max_child_depth",
-];
-
-/// What new sessions start with, as the layer the screen writes sets it: a model, a
-/// delegation, whether approvals are asked for, and how deep agents may delegate; saved
-/// in one turn, over what the form read of each.
+/// Only admins edit server-wide defaults. A direct link takes everyone else to their own.
 #[component]
 pub fn Defaults() -> impl IntoView {
+    let admin = expect_context::<Configured>().admin;
+    let account = || crate::page::redirect("settings/account");
+    view! {
+        <Show when=move || admin.get() fallback=account>
+            <DefaultsForm layer=Layer::System/>
+        </Show>
+    }
+}
+
+/// What new sessions start with, saved together over the layer's own revisions.
+#[component]
+pub(super) fn DefaultsForm(layer: Layer) -> impl IntoView {
     let configured = expect_context::<Configured>();
-    let layer = configured.values;
     let editor = ValueEditor::new(
         Named::Config,
-        layer.into(),
+        layer,
         configured.entries,
-        |row| matches!(row, Row::Value { machine: None, key } if DEFAULTS.contains(&key.as_str())),
+        DefaultKey::holds,
+        move |draft| {
+            configured
+                .document(layer, |record| {
+                    configured
+                        .entries
+                        .with(|held| Some(draft.defaults(record, held)))
+                })
+                .unwrap_or_default()
+        },
     );
-    let row = |key: &str| entries::top(&key.parse().expect("a default's key is a name"));
-    let set = move |key: &str, next| editor.draft.update(|draft| draft.set(row(key), next));
+    let notes = Memo::new(move |_| editor.notes());
     let dirty = editor.dirty();
-    let text = move |key: &'static str| {
-        Signal::derive(move || {
-            editor.draft.with(|draft| match draft.value(&row(key)) {
-                Some(Value::String(text)) => text.clone(),
-                Some(Value::Number(number)) => number.to_string(),
-                _ => String::new(),
-            })
-        })
-    };
-    // The models and delegations the account's sessions run with, as a choice names them.
-    let choices = |names: Vec<String>| {
-        let none = std::iter::once(Opt::new("", "None"));
-        none.chain(names.into_iter().map(|name| Opt::new(name.clone(), name)))
-            .collect::<Vec<_>>()
-    };
-    let models = Signal::derive(move || {
-        configured
-            .entries
-            .with(|held| choices(entries::offered(held, None).models))
-    });
-    let delegations = Signal::derive(move || {
-        configured.entries.with(|held| {
-            let items = entries::run_with(&Kind::of("delegations"), held).into_iter();
-            // A row of the account's own and the system's it takes the place of are one name.
-            let mut seen = std::collections::BTreeSet::new();
-            let names = items
-                .map(|item| item.name)
-                .filter(|name| seen.insert(name.clone()));
-            choices(names.collect())
-        })
-    });
-    let chosen = |next: String| (!next.is_empty()).then(|| Value::String(next));
-    let pick = move |key: &'static str| Callback::new(move |next: String| set(key, chosen(next)));
-    let depth = Callback::new(move |next: String| {
-        let next = next.trim();
-        set(
-            "max_child_depth",
-            (!next.is_empty()).then(|| {
-                next.parse::<u64>()
-                    .map_or_else(|_| Value::String(next.to_owned()), Value::from)
-            }),
-        )
-    });
-    // What a value left out takes, as the layer's schema says.
-    let left = move |key: &'static str| {
-        Signal::derive(move || match configured.left_out(key, layer.get()) {
-            Some(Value::String(text)) => text,
-            Some(Value::Number(number)) => number.to_string(),
-            _ => String::new(),
-        })
-    };
-    // Whether approvals are asked for, or left to what the layer beneath gives: the shared
-    // configuration's to an account's own, else the schema's default.
-    let approvals = Signal::derive(move || {
-        let chosen = [Opt::new("ask", "Ask"), Opt::new("allow", "Allow")];
-        let left = match layer.get() {
-            Layer::User => "Shared".to_owned(),
-            Layer::System => {
-                let default = left("default_approvals").get();
-                let default = chosen.iter().find(|option| option.value == default);
-                default.map_or_else(
-                    || "Default".to_owned(),
-                    |option| format!("Default · {}", option.label),
-                )
-            }
+    let fields = DefaultKey::ALL.map(|key| {
+        let id = match key {
+            DefaultKey::Model => "defaults-model",
+            DefaultKey::Delegation => "defaults-delegation",
+            DefaultKey::Approvals => "defaults-approvals",
+            DefaultKey::Depth => "defaults-depth",
         };
-        std::iter::once(Opt::new("", left))
-            .chain(chosen)
-            .collect::<Vec<_>>()
+        let current = Memo::new(move |_| {
+            editor.rows.with(|rows| rows.iter().find(|row| row.path == [key.key()]).cloned())
+        });
+        let on_edit: OnEdit = Callback::new(move |(_, edit)| {
+            editor.draft.update(|draft| draft.edit_default(key, edit));
+            Ok(())
+        });
+        view! { <SettingField id=id.to_owned() current notes=notes segmented=key == DefaultKey::Approvals on_edit/> }
     });
+    let heading = match layer {
+        Layer::User => view! { <h3 id="defaults-title" class="settings-account-heading">"Defaults"</h3> }.into_any(),
+        Layer::System => view! { <PageHeader level=Level::Section id="defaults-title" title="Server-wide defaults"/> }.into_any(),
+    };
     view! {
-        <section aria-labelledby="defaults-title" class="settings-defaults">
+        <section aria-labelledby="defaults-title" class="settings-defaults" class:settings-account-part=layer == Layer::User>
             <div class="settings-defaults-head">
-                <PageHeader level=Level::Section id="defaults-title" title="Defaults"/>
+                {heading}
                 {move || dirty.get().then(|| view! {
                     <span class="settings-defaults-save">
                         <Button label="Revert" variant=Variant::Neutral size=Size::Toolbar on_press=move |()| editor.revert()/>
-                        <Button label="Save" variant=Variant::Primary size=Size::Toolbar on_press=move |()| editor.save()/>
+                        <Button label="Save" variant=Variant::Primary size=Size::Toolbar disabled=editor.blocked() on_press=move |()| editor.save()/>
                     </span>
                 })}
             </div>
             {editor.stale()}
-            {move || editor.refused().map(|said| view! { <Notice tone=NoticeTone::Bad spans=vec![Span::new(said)]/> })}
-            <div class="settings-defaults-form">
-                <Field id="defaults-model" label="Model" control=FieldControl::Select options=models value=text("default_model") on_change=pick("default_model")/>
-                <Field id="defaults-delegation" label="Delegation" control=FieldControl::Select options=delegations value=text("default_delegation") on_change=pick("default_delegation")/>
-                <Field id="defaults-approvals" label="Approvals" control=FieldControl::Segmented options=approvals value=text("default_approvals") on_change=pick("default_approvals")/>
-                <Field id="defaults-depth" label="Delegation depth" value=text("max_child_depth") placeholder=left("max_child_depth") numeric=true on_change=depth/>
-            </div>
+            {move || editor.refused().or_else(|| configured.said()).map(|said| view! { <Notice tone=NoticeTone::Bad spans=vec![Span::new(said)]/> })}
+            <div class="settings-defaults-form">{fields.into_iter().collect_view()}</div>
         </section>
     }
 }

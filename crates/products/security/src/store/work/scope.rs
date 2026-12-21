@@ -1,10 +1,10 @@
-//! The run's scope: the components the mapping stage records, outside every scheduled task. A
-//! path is in scope while its entry step lies in one of them, by the step's component or by the
-//! component owning its file. What only paths entering elsewhere reach owes no work: such a
-//! path, a state only they access, a flaw only they step through and no candidate starting in
-//! scope holds, a premise only such work relies on, and a candidate starting on one. What
-//! later work records outside the scope stays recorded, counted apart. What no path reaches
-//! yet is not outside it.
+//! The run's scope: the components recorded in it. A path is in scope while its entry step lies
+//! in one of them, by the step's component or by the component owning its file, whatever it
+//! steps through ahead of its entry or after it. What only paths
+//! entering elsewhere reach owes no work: such a path, a state only they access, a flaw only
+//! they step through and no candidate starting in scope holds, a premise only such work relies
+//! on, and a candidate starting on one. What is recorded outside the scope stays recorded,
+//! counted apart. What no path reaches yet is not outside it.
 
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -12,36 +12,17 @@ use skyhook::db::{Db, enum_column};
 
 use crate::store::*;
 
-/// Component `$c` was recorded outside every scheduled task, by the mapping stage, or absorbs
-/// one that was: the event creating it, the first naming it, is within no task. A merge leaves
-/// the survivor holding the duplicate's files and steps, so it holds its place in the scope too.
-macro_rules! mapped {
-    ($c:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM node ma WHERE (ma.id=",
-            $c,
-            " OR ma.merged_into=",
-            $c,
-            ") AND NOT EXISTS (SELECT 1 FROM event_task mt WHERE mt.event=(SELECT min(mn.event) \
-             FROM event_node mn WHERE mn.node=ma.id)))"
-        )
-    };
-}
-pub(in crate::store) use mapped;
-
-/// Path `$p` enters outside the scope: its entry step lies in no mapped component, by its own
+/// Path `$p` enters outside the scope: its entry step lies in no component in scope, by its own
 /// component or by the one owning the file it is located in.
 macro_rules! unscoped {
     ($p:expr) => {
         concat!(
-            "EXISTS (SELECT 1 FROM path_step ue WHERE ue.path=",
+            "EXISTS (SELECT 1 FROM path_step ue JOIN component uc ON uc.node=ue.component WHERE \
+             ue.path=",
             $p,
-            " AND ue.position=0 AND NOT ",
-            $crate::store::work::scope::mapped!("ue.component"),
-            " AND NOT EXISTS (SELECT 1 FROM code_location ul JOIN component_file uf ON \
-             uf.file=ul.file WHERE ul.location=ue.location AND ",
-            $crate::store::work::scope::mapped!("uf.component"),
-            "))"
+            " AND ue.position=0 AND NOT uc.in_scope AND NOT EXISTS (SELECT 1 FROM code_location \
+             ul JOIN component_file uf ON uf.file=ul.file JOIN component uo ON \
+             uo.node=uf.component WHERE ul.location=ue.location AND uo.in_scope))"
         )
     };
 }
@@ -115,7 +96,7 @@ pub(crate) struct Outside {
     pub(crate) candidates: u64,
 }
 
-/// The run's scope as a task begins on it: the live mapped components and their interfaces,
+/// The run's scope as a task begins on it: the live components in it and their interfaces,
 /// and the deployment premises at their standing, those failing excluding what rests on them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub(crate) struct Scope {
@@ -146,16 +127,14 @@ pub(crate) struct Assumed {
     pub(crate) status: PremiseStatus,
 }
 
-/// The live recorded mapped components, as `c` and their node `n`.
-macro_rules! mapped_components {
+/// The live recorded components in scope, as `c` and their node `n`.
+macro_rules! scoped_components {
     () => {
-        concat!(
-            " FROM component c JOIN node n ON n.id=c.node WHERE n.merged_into IS NULL AND \
-             c.status='recorded' AND ",
-            mapped!("c.node")
-        )
+        " FROM component c JOIN node n ON n.id=c.node WHERE n.merged_into IS NULL AND \
+         c.status='recorded' AND c.in_scope"
     };
 }
+pub(in crate::store) use scoped_components;
 
 pub(in crate::store) fn scope(db: &Db) -> Result<Scope> {
     let mut scope = Scope {
@@ -163,7 +142,7 @@ pub(in crate::store) fn scope(db: &Db) -> Result<Scope> {
             db,
             concat!(
                 "SELECT n.id,n.title",
-                mapped_components!(),
+                scoped_components!(),
                 " ORDER BY n.id"
             ),
             Vec::new(),
@@ -179,7 +158,7 @@ pub(in crate::store) fn scope(db: &Db) -> Result<Scope> {
             concat!(
                 "SELECT interface,component FROM component_interface WHERE component IN (SELECT \
                  c.node",
-                mapped_components!(),
+                scoped_components!(),
                 ") ORDER BY component,interface"
             ),
             Vec::new(),
@@ -221,15 +200,8 @@ pub(in crate::store) fn scope(db: &Db) -> Result<Scope> {
 pub(in crate::store) fn outside(db: &Db) -> Result<Outside> {
     stored(
         db,
-        concat!(
-            "SELECT (SELECT count(*) FROM path p JOIN node n ON n.id=p.node WHERE n.merged_into IS \
-             NULL AND p.status!='retracted' AND ",
-            unscoped!("p.node"),
-            "),(SELECT count(*) FROM candidate c JOIN node n ON n.id=c.node WHERE n.merged_into IS \
-             NULL AND ",
-            candidate_outside!("c.node"),
-            ")"
-        ),
+        "SELECT (SELECT count(*) FROM node_fact WHERE fact='outside' AND kind='path'),\
+         (SELECT count(*) FROM node_fact WHERE fact='outside' AND kind='candidate')",
         Vec::new(),
         |row| {
             Ok(Outside {
@@ -242,25 +214,32 @@ pub(in crate::store) fn outside(db: &Db) -> Result<Outside> {
 
 #[cfg(test)]
 mod tests {
-    use skyhook_display::job::JobState;
+    use serde_json::json;
+    use skyhook_display::{identity::AgentId, job::JobState};
 
     use super::*;
     use crate::store::queues;
     use crate::store::tests::{
-        access, begun, candidate, child_agent, component, end_job, fixture, flaw, location, path,
-        premise, scenario, state, text, within,
+        access, begun, candidate, child_agent, component, edit, end_job, fixture, flaw, location,
+        path, premise, scenario, state, text,
     };
-    use crate::store::work::queues::Spent;
 
-    /// The mapping stage's components are the run's scope. A check may still record a
-    /// component, a path entering through it, a flaw there resting on a premise of its own and
-    /// a candidate starting on that path: they stay recorded, counted outside the scope, and owe
-    /// nothing, nor does a state only that path accesses. A path the check records entering a
-    /// mapped component is in scope, and a state an in-scope path shares with the outside one
-    /// is checked as before. A mapped component merged into one a later task recorded keeps its
-    /// paths in scope.
+    /// A component recorded outside the scope.
+    fn outside(store: &Store, actor: &AgentId, name: &str) -> ComponentId {
+        let id = component(store, actor, name);
+        edit(store, actor, id, json!({"in_scope": false})).unwrap();
+        id
+    }
+
+    /// A component outside the scope, a path entering through it, a flaw there resting on a
+    /// premise of its own and a candidate starting on that path stay recorded, counted outside
+    /// the scope, and owe nothing, nor does a state only that path accesses. A path entering a
+    /// component in scope is in scope whatever runs ahead of its entry, and a state an in-scope
+    /// path shares with the outside one is checked as before. A premise the outside path relies
+    /// on is owed a settle while a candidate starting in scope performs that path. A component
+    /// in scope merged into one outside it keeps its paths in scope.
     #[test]
-    fn work_reached_only_from_outside_the_mapped_components_owes_nothing() {
+    fn work_reached_only_from_outside_the_scope_owes_nothing() {
         let (_session, store, actor) = fixture();
         let decoder = scenario(&store, &actor, "decoder");
         let held = premise(&store, &actor, PremiseScope::Code);
@@ -280,11 +259,13 @@ mod tests {
         store.relink(&actor, &links, &[]).unwrap();
 
         let (checker, job, _) = begun(&store, &Begin::Check(Listed::of([shared])));
-        let binding = component(&store, &checker, "binding");
+        let [binding, router] = ["binding", "router"].map(|name| outside(&store, &checker, name));
         let entry = path(&store, &checker, "binding", &[binding, decoder.component]);
         let inner = path(&store, &checker, "inner", &[decoder.component]);
+        let ahead = json!({"ahead": [{"component": router, "note": "routes"}]});
+        edit(&store, &checker, inner, ahead).unwrap();
         let wrapper = flaw(&store, &checker, binding);
-        let assumed = premise(&store, &checker, PremiseScope::Code);
+        let [assumed, read] = [(); 2].map(|_| premise(&store, &checker, PremiseScope::Code));
         let at = location("binding/lib.c", 5);
         let links = [
             access(entry, shared, Access::Read, at.clone()),
@@ -293,16 +274,20 @@ mod tests {
                 flaw: wrapper,
                 premise: assumed,
             },
+            Edge::PathPremise {
+                path: entry,
+                premise: read,
+            },
         ];
         store.relink(&checker, &links, &[]).unwrap();
         candidate(&store, &checker, entry, &[decoder.flaw]);
         end_job(&store, job);
 
         let owed = |phase| {
-            (store.read(|db| queues::owed(db, phase, &Spent::default())))
+            (store.read(|db| queues::summary(db, phase)))
                 .unwrap()
                 .into_iter()
-                .map(|owed| owed.node)
+                .map(|(node, _)| node)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -313,41 +298,53 @@ mod tests {
         assert_eq!(owed(Phase::Settle), [NodeId::from(held)]);
         assert!(owed(Phase::Chain).is_empty());
         assert_eq!(owed(Phase::Review), [NodeId::from(decoder.candidate)]);
-        let outside = Outside {
+        let counted = Outside {
             paths: 1,
             candidates: 1,
         };
-        assert_eq!(store.synthesis(&[]).unwrap().outside, outside);
-        assert_eq!(store.coverage().unwrap().outside, outside);
+        assert_eq!(store.synthesis(&[]).unwrap().outside, counted);
+        assert_eq!(store.coverage().unwrap().outside, counted);
 
-        let copy = within(&store, &Begin::Sweep(Listed::of([inner])), |agent| {
-            component(&store, agent, "copy")
-        });
+        let performing = CandidateEdit {
+            id: decoder.candidate,
+            title: None,
+            body: None,
+            actions: Some(vec![decoder.path, entry].try_into().unwrap()),
+            chain: None,
+        };
+        let performing = Upsert::Edit(NodeEdit::Candidate(performing));
+        store.upsert(&actor, &performing).unwrap();
+        assert_eq!(owed(Phase::Settle), [NodeId::from(held), read.into()]);
+
+        let copy = outside(&store, &actor, "copy");
         let merge = Merge {
             node: decoder.component.into(),
             into: copy.into(),
             note: text("same"),
         };
         store.merge(&actor, &merge).unwrap();
-        assert_eq!(store.coverage().unwrap().outside, outside);
+        let coverage = store.coverage().unwrap();
+        assert_eq!(coverage.outside, counted);
+        assert_eq!(coverage.components, 1);
+        let NodeView::Component(survivor) = store.node(copy.into()).unwrap() else {
+            panic!("a component")
+        };
+        assert!(survivor.in_scope);
     }
 
-    /// A task begins with the run's scope: the mapped components with their interfaces, never
-    /// one a task recorded, and the deployment premises at their standing, a failing one
-    /// excluded and the rest assumed.
+    /// A task begins with the run's scope: the components in it with their interfaces, and the
+    /// deployment premises at their standing, a failing one excluded and the rest assumed.
     #[test]
-    fn begin_lists_the_mapped_components_and_the_deployment_premises() {
+    fn begin_lists_the_components_in_scope_and_the_deployment_premises() {
         let (_session, store, actor) = fixture();
         let decoder = component(&store, &actor, "decoder");
+        outside(&store, &actor, "binding");
         let [failing, open] = [(); 2].map(|_| premise(&store, &actor, PremiseScope::Deployment));
         let fails = StatusChange::Premise {
             id: failing,
             status: PremiseStatus::Fails,
         };
         store.set_status(&actor, fails, &text("excluded")).unwrap();
-        within(&store, &Begin::Settle(Listed::of([open])), |agent| {
-            component(&store, agent, "binding")
-        });
         let (settler, _) = child_agent(&store, JobState::Running);
         let begun = store
             .begin(&settler, &Begin::Settle(Listed::of([open])))

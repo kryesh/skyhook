@@ -8,6 +8,7 @@ use self::neighbours::*;
 use super::*;
 
 mod list;
+mod narrow;
 mod neighbours;
 mod page;
 mod reporting;

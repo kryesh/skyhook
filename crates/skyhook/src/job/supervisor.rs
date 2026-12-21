@@ -13,9 +13,9 @@ use skyhook_display::job::JobTransition;
 
 /// The stages a job lease passes through before its worker starts.
 pub mod stage {
-    /// Created and queued; pending comes next.
+    /// A new lease, before checking for cancellation inherited or since requested.
     pub struct Created;
-    /// Pending; running comes next.
+    /// Pending approval; running comes next.
     pub struct Pending;
     /// Approved and running; a worker may be attached.
     pub struct Running;
@@ -58,6 +58,20 @@ impl<S> JobLease<S> {
         self.worker.fail(outcome).await;
     }
 
+    pub(crate) async fn cancel_before_start(self) -> JobId {
+        let job = self.id();
+        self.fail(ToolError::cancelled_before_start().into()).await;
+        job
+    }
+
+    fn into_stage<N>(self) -> JobLease<N> {
+        JobLease {
+            input: self.input,
+            worker: self.worker,
+            stage: PhantomData,
+        }
+    }
+
     /// Journal the next startup transition, with what the invocation it starts may
     /// change; a job cancelled meanwhile is terminal.
     async fn advance<N>(
@@ -67,17 +81,18 @@ impl<S> JobLease<S> {
     ) -> Result<JobLease<N>, JobError> {
         let jobs = &self.worker.owned().0;
         jobs.advance(self.id(), transition, changes).await?;
-        Ok(JobLease {
-            input: self.input,
-            worker: self.worker,
-            stage: PhantomData,
-        })
+        Ok(self.into_stage())
     }
 }
 
 impl JobLease<stage::Created> {
+    /// Take the pending job for approval, or settle it if already cancelled.
+    /// Creation journaled the pending transition unless it inherited cancellation.
     pub async fn pending(self) -> Result<JobLease<stage::Pending>, JobError> {
-        self.advance(JobTransition::Pending, None).await
+        if self.worker.owned().1.is_cancelled() {
+            return Err(JobError::AlreadyTerminal(self.cancel_before_start().await));
+        }
+        Ok(self.into_stage())
     }
 }
 
@@ -352,8 +367,8 @@ mod tests {
     #[tokio::test]
     async fn startup_obligations_settle_through_the_drained_owner() {
         for (tool, expected, error) in [
+            ("cancelled", JobState::Cancelled, None),
             ("abandoned", JobState::Cancelled, None),
-            ("abandoned-pending", JobState::Cancelled, None),
             ("abandoned-running", JobState::Cancelled, None),
             ("rejected", JobState::Failed, Some("startup rejected")),
             ("panic", JobState::Failed, Some("tool handler panicked")),
@@ -364,8 +379,12 @@ mod tests {
             let (_root, jobs, lease, id) = leased(tool).await;
             let cancellation = lease.cancellation_token();
             match tool {
+                "cancelled" => {
+                    cancellation.cancel();
+                    let pending = lease.pending().await;
+                    assert!(matches!(pending, Err(JobError::AlreadyTerminal(job)) if job == id));
+                }
                 "abandoned" => drop(lease),
-                "abandoned-pending" => drop(lease.pending().await.unwrap()),
                 "abandoned-running" => drop(lease.test_run().await),
                 "rejected" => {
                     lease
@@ -380,10 +399,10 @@ mod tests {
                     );
                 }
                 "terminal" => {
-                    let pending = lease.pending().await.unwrap();
+                    let lease = lease.pending().await.unwrap();
                     jobs.test_finish(id, serde_json::json!(42)).await;
                     // A startup step never restarts what finished underneath it.
-                    let running = pending.run(None).await;
+                    let running = lease.run(None).await;
                     assert!(matches!(running, Err(JobError::AlreadyTerminal(_))));
                 }
                 "terminal-running" => {
@@ -411,6 +430,13 @@ mod tests {
                     result
                         .rendered_error(&CapabilitySet::default())
                         .is_some_and(|message| message.contains(error))
+                );
+            }
+            if tool == "cancelled" {
+                let diagnostic = result.diagnostic.as_ref().unwrap();
+                assert_eq!(
+                    diagnostic.context.effects,
+                    skyhook_base::failure::Effects::NotStarted
                 );
             }
             if tool == "rejected" {

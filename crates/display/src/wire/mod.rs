@@ -37,7 +37,7 @@ use std::fmt;
 
 /// The display protocol's version. It changes with anything that crosses, session
 /// records included, that an end of another version would read differently.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// A terminal sends its display version and product first. A server of another
 /// version answers with its own for that product and ends the connection.
@@ -122,8 +122,8 @@ pub struct ServedPage {
     pub build: Build,
 }
 
-/// One build of the page a server serves: a digest of the files it is made of, which the
-/// server takes as it starts. It reads and crosses as its 16 lowercase hex digits.
+/// One build of the page a server serves: a digest of the files it is made of.
+/// It reads and crosses as its 16 lowercase hex digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SerializeDisplay, DeserializeFromStr)]
 pub struct Build(Digest<8>);
 
@@ -301,6 +301,10 @@ pub enum Subscription {
     /// The hosts the connection's account lists ([`Hosts`](super::Hosts)), then
     /// [`HostsPush`](super::HostsPush)es that keep them as they are.
     Hosts,
+    /// The signed-in account's saved directories, then [`WorkspacePush`](super::WorkspacePush)es.
+    SavedWorkspaces,
+    Recent,
+    Selection(super::PreferencesFor),
     /// The configuration of the document the account's sessions run with
     /// ([`Configuration`](crate::config::effective::Configuration)), with or without every
     /// other account's skills, then
@@ -368,8 +372,11 @@ macro_rules! operations {
 operations!(
     SessionsRequest:
     List => super::ListPage,
-    Workspaces => super::WorkspacesPage,
+    SaveWorkspace => super::SavedWorkspace,
+    ForgetWorkspace => (),
     Draft => super::DraftCatalog,
+    Sidebar => bool,
+    SetSidebar => (),
     Stats => crate::session::stats::SessionStats,
     StatsList => Vec<crate::session::stats::SessionStats>,
     Survey => crate::product::page::Page,
@@ -383,7 +390,6 @@ operations!(
     Begin => Option<crate::product::form::ScopeForm>,
     Outline => super::Outlined,
     JobViews => Vec<crate::job::JobEnvelope>,
-    JobRows => (Vec<crate::job::JobEnvelope>, Option<super::JobAt>),
     Replies => Vec<(i64, crate::job::AgentMessage)>,
     Load => super::Loaded,
     Title => Option<crate::session::SessionTitle>,
@@ -412,6 +418,7 @@ operations!(
     Find => Result<skyhook_root::Found, skyhook_root::Refusal>,
     Diff => Result<skyhook_root::Diffed, skyhook_root::Refusal>,
     Edits => Vec<super::Edit>,
+    WorkspaceEdit => Result<(), skyhook_base::failure::Failure>,
     Save => Result<super::Saved, skyhook_base::failure::Failure>,
     SavePiece => Result<super::Saved, skyhook_base::failure::Failure>,
 );

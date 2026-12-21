@@ -1,5 +1,5 @@
-//! Facts the queues and views share: standings, demonstrations, settling tests, the premises a
-//! chain rests on, and the inputs no path reads.
+//! Facts the queues and views share: settling tests, the premises a chain rests on, and
+//! the inputs no path reads.
 
 /// Path `$p`'s reads of recorded states its caller supplies, input or handed back, as `$a` rows
 /// of `path_state`, to follow a `FROM`; a `JOIN` may follow.
@@ -63,10 +63,19 @@ macro_rules! action_premises {
 pub(in crate::store) use action_premises;
 
 /// The premises candidate `$c`'s chain rests on: its flaws' and those of every path it performs;
-/// with `in`, those the chains of the candidates statement `$c` selects rest on.
+/// with `in`, those the chains of the candidates statement `$c` selects rest on; with `each`,
+/// every candidate bound as `?1` with each premise its chain rests on.
 macro_rules! chain_premises {
     (in $c:expr) => {
         $crate::store::ledger::facts::chain_premises!(@ concat!(" IN (", $c, ")"))
+    };
+    (each) => {
+        concat!(
+            "SELECT cf.candidate,fp.premise FROM json_each(?1) j CROSS JOIN candidate_flaw cf ON \
+             cf.candidate=j.value CROSS JOIN flaw_premise fp ON fp.flaw=cf.flaw UNION SELECT \
+             pa.candidate,pp.premise FROM json_each(?1) j CROSS JOIN ",
+            $crate::store::ledger::facts::action_premises!("pa.candidate=j.value")
+        )
     };
     (@ $is:expr) => {
         concat!(
@@ -141,85 +150,3 @@ macro_rules! premise_candidates {
     };
 }
 pub(in crate::store) use premise_candidates;
-
-/// The standing of candidate `s`, a row of `candidate_core`, where `$noted` holds while another
-/// live member of its root group stands validated or conditional and demonstrated at its
-/// severity or above.
-macro_rules! state {
-    ($noted:expr) => {
-        concat!(
-            "CASE WHEN s.merged_into IS NOT NULL THEN 'merged' WHEN NOT s.assessed_current THEN \
-             'identified' WHEN NOT s.shortlisted THEN 'below_threshold' WHEN NOT \
-             s.reviewed_current THEN 'shortlisted' WHEN s.conditional THEN 'conditional' WHEN \
-             s.verdict!='validated' THEN s.verdict WHEN NOT s.demonstrated AND ",
-            $noted,
-            " THEN 'noted' ELSE 'validated' END"
-        )
-    };
-}
-pub(in crate::store) use state;
-
-/// A candidate's standing as its results last left it, current or not, for display: unscored
-/// only when never assessed. `$noted` is as in [`state`].
-macro_rules! standing_state {
-    ($noted:expr) => {
-        concat!(
-            "CASE WHEN s.merged_into IS NOT NULL THEN 'merged' WHEN s.severity IS NULL THEN \
-             'identified' WHEN NOT s.shortlisted THEN 'below_threshold' WHEN s.verdict IS NULL \
-             THEN 'shortlisted' WHEN s.conditional THEN 'conditional' WHEN s.verdict!='validated' \
-             THEN s.verdict WHEN NOT s.demonstrated AND ",
-            $noted,
-            " THEN 'noted' ELSE 'validated' END"
-        )
-    };
-}
-pub(in crate::store) use standing_state;
-
-/// Whether another live member of a candidate's root group stands validated or conditional and
-/// demonstrated at its severity or above, which notes a validated candidate. `members` selects
-/// them, as `o`, the candidate being `s`, to follow a `SELECT`'s columns. Its verdict is read
-/// before its currency, which costs far more and which most candidates never reach.
-macro_rules! noted {
-    () => {
-        concat!(
-            "EXISTS (SELECT 1 ",
-            $crate::store::ledger::facts::noted!(members),
-            ")"
-        )
-    };
-    (members) => {
-        "FROM candidate_root o JOIN candidate_core d ON d.candidate=o.candidate WHERE \
-         o.root=s.root AND o.candidate!=s.candidate AND d.verdict IN ('validated','unproven') AND \
-         d.merged_into IS NULL AND (d.upheld OR d.conditional) AND d.demonstrated AND \
-         d.rank>=s.rank"
-    };
-}
-pub(in crate::store) use noted;
-
-/// The facts of the root groups `$roots` selects, every group without it, read once per
-/// statement: their live candidates whose positive verdict and assessment stand, or that stand
-/// conditional, each verdict read before its currency as in [`noted`], and the highest severity
-/// each group demonstrated.
-macro_rules! demonstrations {
-    () => {
-        $crate::store::ledger::facts::demonstrations!(@ "candidate_core u")
-    };
-    ($roots:expr) => {
-        $crate::store::ledger::facts::demonstrations!(@ concat!(
-            "(", $roots, ") ur JOIN candidate_flaw uf ON uf.flaw=ur.root AND uf.position=0 JOIN \
-             candidate_core u ON u.candidate=uf.candidate"
-        ))
-    };
-    (@ $upheld:expr) => {
-        concat!(
-            "upheld AS MATERIALIZED (SELECT u.candidate,u.root,u.rank,u.shortlisted,\
-             u.demonstrated FROM ",
-            $upheld,
-            " WHERE u.verdict IN ('validated','unproven') AND u.merged_into IS NULL AND \
-             (u.upheld OR u.conditional)),\
-             demonstration(root,rank) AS MATERIALIZED (SELECT root,max(rank) FROM upheld WHERE \
-             demonstrated GROUP BY root)"
-        )
-    };
-}
-pub(in crate::store) use demonstrations;

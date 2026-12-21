@@ -6,10 +6,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use skyhook::db::{Db, optional_enum_column, params};
 use skyhook_base::bounded::Bounded;
+use skyhook_display::Direction;
 
 use super::{
     super::*,
-    neighbours::{files, interfaces, states, steps},
+    neighbours::{FILES, INTERFACES, STATES, STEPS},
 };
 
 // Records of one kind, filtered: live nodes, environments or tasks.
@@ -135,6 +136,8 @@ pub(crate) struct ListedNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) interfaces: Option<Vec<InterfaceName>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ahead: Option<Vec<Step>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) steps: Option<Vec<Step>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) states: Option<Vec<AccessRef>>,
@@ -165,265 +168,341 @@ pub(super) fn summary(row: &libsql::Row, kind: NodeKind) -> Result<NodeSummary> 
     })
 }
 
-/// Live nodes read as `n` after key `?1`, of kind `?2`, with `$status` and from `$from` where
-/// `$filter` holds.
+/// Live nodes after `?1`, by kind `?2` or by the ids a filter selects.
 macro_rules! list_sql {
-    ($status:literal, $from:literal, $filter:expr) => {
+    ($status:literal, $joins:literal) => {
+        list_sql!($status, $joins, "n.kind=?2")
+    };
+    ($status:literal, $joins:literal, $filter:expr) => {
         concat!(
             "SELECT n.id,n.title,",
             $status,
             " FROM node n ",
-            $from,
-            " WHERE n.kind=?2 AND n.merged_into IS NULL AND n.id>?1 AND ",
+            $joins,
+            " WHERE n.merged_into IS NULL AND n.id>?1 AND ",
             $filter,
             " ORDER BY n.id"
         )
     };
 }
 
-/// A kind's listing where each of its filters from `?3` holds or is unset; given `$key`, the
-/// nodes one set filter finds by its index, so that the listing reads only those.
-macro_rules! keyed_sql {
-    ($status:literal, $from:literal, $filters:expr $(,)?) => {
-        list_sql!($status, $from, $filters)
-    };
-    ($status:literal, $from:literal, $filters:expr, $key:literal) => {
-        list_sql!(
+/// Live nodes read as `n` after key `?1` from `$driver`, whose `$key` is each one's id, in that
+/// key's order, with `$status` through `$joins` and where `$filter` holds. An index on `$driver`
+/// ending in `$key`, whose leading columns `$filter` fixes, reads such a listing as one range
+/// from the cursor. Group repeated keys in that order to list each node only once.
+macro_rules! driven_sql {
+    ($status:literal, $driver:literal, $key:literal, $joins:literal, $filter:expr) => {
+        concat!(
+            "SELECT n.id,n.title,",
             $status,
-            $from,
-            concat!("n.id IN (", $key, ") AND ", $filters)
+            " FROM ",
+            $driver,
+            " CROSS JOIN node n ON n.id=",
+            $key,
+            " ",
+            $joins,
+            " WHERE ",
+            $key,
+            ">?1 AND n.merged_into IS NULL AND ",
+            $filter,
+            " ORDER BY ",
+            $key
         )
     };
 }
 
-macro_rules! components {
-    ($($key:literal)?) => {
-        keyed_sql!(
-            "c.status",
-            "JOIN component c ON c.node=n.id",
-            "(?3 IS NULL OR EXISTS (SELECT 1 FROM path_step s WHERE s.path=?3 AND \
-             s.component=n.id))",
-            $($key)?
-        )
-    };
+/// Live nodes of kind `?2` after `?1`, by id. The shelf shows a candidate's standing as
+/// its results last left it, even if stale.
+pub(super) fn shelved(kind: NodeKind, direction: Direction) -> &'static str {
+    macro_rules! by_id {
+        ($status:literal, $joins:literal) => {
+            match direction {
+                Direction::Ascending => list_sql!($status, $joins),
+                Direction::Descending => concat!(list_sql!($status, $joins), " DESC"),
+            }
+        };
+    }
+    match kind {
+        NodeKind::Component => by_id!("c.status", "JOIN component c ON c.node=n.id"),
+        NodeKind::Path => by_id!("p.status", "JOIN path p ON p.node=n.id"),
+        NodeKind::State => by_id!("s.status", "JOIN state s ON s.node=n.id"),
+        NodeKind::Premise => by_id!("h.status", "JOIN premise_held h ON h.premise=n.id"),
+        NodeKind::Flaw => by_id!("h.status", "JOIN flaw_held h ON h.flaw=n.id"),
+        NodeKind::Candidate => by_id!("h.standing", "JOIN candidate_held h ON h.candidate=n.id"),
+        NodeKind::Finding => by_id!("NULL", ""),
+    }
 }
 
-macro_rules! paths {
-    ($($key:literal)?) => {
-        keyed_sql!(
-            "p.status",
-            "JOIN path p ON p.node=n.id",
-            "(?3 IS NULL OR EXISTS (SELECT 1 FROM path_step s WHERE s.component=?3 AND \
-             s.path=n.id)) AND (?4 IS NULL OR EXISTS (SELECT 1 FROM path_step s JOIN \
-             code_location l ON l.location=s.location WHERE s.path=n.id AND l.file=?4) OR \
-             EXISTS (SELECT 1 FROM path_state x JOIN code_location l ON l.location=x.location \
-             WHERE x.path=n.id AND l.file=?4)) AND (?5 IS NULL OR p.status=?5)",
-            $($key)?
-        )
-    };
-}
+type Select = (NodeKind, &'static str, Vec<libsql::Value>);
 
-macro_rules! states {
-    ($($key:literal)?) => {
-        keyed_sql!(
-            "s.status",
-            "JOIN state s ON s.node=n.id",
-            concat!(
-                "(?3 IS NULL OR s.scope=?3) AND (?4 IS NULL OR EXISTS (SELECT 1 FROM path_state \
-                 x WHERE x.path=?4 AND x.state=n.id)) AND (NOT ?5 OR ",
-                $crate::store::ledger::facts::unread_input!("s"),
-                ")"
-            ),
-            $($key)?
-        )
+/// An unfiltered listing shows the same rows as the shelf, but with current states.
+fn every(kind: NodeKind, after: i64) -> Select {
+    let sql = match kind {
+        NodeKind::Candidate => list_sql!("h.state", "JOIN candidate_held h ON h.candidate=n.id"),
+        _ => shelved(kind, Direction::Ascending),
     };
-}
-
-/// What a listing of live nodes reads: their kind, its statement, and the filters it binds
-/// from `?3`.
-pub(super) type Select = (NodeKind, &'static str, Vec<libsql::Value>);
-
-fn components(path: Option<PathId>) -> Select {
-    let sql = match path {
-        Some(_) => components!("SELECT component FROM path_step WHERE path=?3"),
-        None => components!(),
-    };
-    (NodeKind::Component, sql, params![path])
+    (kind, sql, params![after, kind])
 }
 
 fn paths(
+    after: i64,
     component: Option<ComponentId>,
     file: Option<&Text>,
     status: Option<PathStatus>,
 ) -> Select {
-    let sql = match (component, file, status) {
-        (Some(_), ..) => paths!("SELECT path FROM path_step WHERE component=?3"),
-        (None, Some(_), _) => paths!(
-            "SELECT s.path FROM code_location l JOIN path_step s ON s.location=l.location WHERE \
-             l.file=?4 UNION SELECT x.path FROM code_location l JOIN path_state x ON \
-             x.location=l.location WHERE l.file=?4"
+    let kind = NodeKind::Path;
+    let (sql, bound) = match (component, file.map(Text::as_str), status) {
+        (Some(component), file, status) => (
+            driven_sql!(
+                "p.status",
+                "path_step k",
+                "k.path",
+                "JOIN path p ON p.node=n.id",
+                "k.component=?2 GROUP BY k.path HAVING \
+                 (?3 IS NULL OR EXISTS (SELECT 1 FROM path_step s JOIN code_location l ON \
+                 l.location=s.location WHERE s.path=n.id AND l.file=?3) OR EXISTS (SELECT 1 FROM \
+                 path_state x JOIN code_location l ON l.location=x.location WHERE x.path=n.id AND \
+                 l.file=?3)) AND (?4 IS NULL OR p.status=?4)"
+            ),
+            params![after, component, file, status],
         ),
-        (None, None, Some(_)) => paths!("SELECT node FROM path WHERE status=?5"),
-        (None, None, None) => paths!(),
-    };
-    let file = file.map(Text::as_str);
-    (NodeKind::Path, sql, params![component, file, status])
-}
-
-fn states_of(scope: Option<StateScope>, path: Option<PathId>, unlinked: bool) -> Select {
-    let sql = match (path, unlinked, scope) {
-        (Some(_), ..) => states!("SELECT state FROM path_state WHERE path=?4"),
-        (None, true, _) => states!("SELECT state FROM input_state"),
-        (None, false, Some(_)) => states!("SELECT node FROM state WHERE scope=?3"),
-        (None, false, None) => states!(),
-    };
-    (NodeKind::State, sql, params![scope, path, unlinked])
-}
-
-fn premises(scope: Option<PremiseScope>, status: Option<PremiseStatus>) -> Select {
-    let sql = list_sql!(
-        "p.status",
-        "JOIN premise_standing p ON p.node=n.id",
-        "(?3 IS NULL OR p.scope=?3) AND (?4 IS NULL OR p.status=?4)"
-    );
-    (NodeKind::Premise, sql, params![scope, status])
-}
-
-fn flaws(status: Option<FlawStatus>, component: Option<ComponentId>) -> Select {
-    let sql = match component {
-        Some(_) => {
-            "SELECT n.id,n.title,f.status FROM flaw x CROSS JOIN node n ON n.id=x.node \
-             JOIN flaw_standing f ON f.node=n.id WHERE x.component=?4 AND x.node>?1 AND \
-             n.merged_into IS NULL AND (?3 IS NULL OR f.status=?3) ORDER BY x.node"
-        }
-        None => list_sql!(
-            "f.status",
-            "JOIN flaw_standing f ON f.node=n.id",
-            "(?3 IS NULL OR f.status=?3)"
+        (None, Some(file), status) => (
+            list_sql!(
+                "p.status",
+                "JOIN path p ON p.node=n.id",
+                "n.id IN (SELECT s.path FROM code_location l JOIN path_step s ON \
+                 s.location=l.location WHERE l.file=?2 AND s.path>?1 UNION SELECT x.path FROM \
+                 code_location l JOIN path_state x ON x.location=l.location WHERE l.file=?2 AND \
+                 x.path>?1) AND (?3 IS NULL OR p.status=?3)"
+            ),
+            params![after, file, status],
         ),
-    };
-    (NodeKind::Flaw, sql, params![status, component])
-}
-
-fn candidates(root: Option<FlawId>, state: Option<Status>) -> Select {
-    let sql = match root {
-        Some(_) => {
-            "SELECT n.id,n.title,s.state FROM candidate_flaw r CROSS JOIN node n ON \
-             n.id=r.candidate JOIN candidate_state s ON s.candidate=n.id WHERE \
-             r.flaw=?3 AND r.position=0 AND r.candidate>?1 AND n.merged_into IS NULL \
-             AND (?4 IS NULL OR s.state=?4) ORDER BY r.candidate"
-        }
-        None => list_sql!(
-            "s.state",
-            "JOIN candidate_state s ON s.candidate=n.id",
-            "(?4 IS NULL OR s.state=?4)"
+        (None, None, Some(status)) => (
+            driven_sql!("p.status", "path p", "p.node", "", "p.status=?2"),
+            params![after, status],
         ),
+        (None, None, None) => return every(kind, after),
     };
-    (NodeKind::Candidate, sql, params![root, state])
+    (kind, sql, bound)
 }
 
-fn scenarios(root: FlawId) -> Select {
-    let sql = list_sql!(
-        "s.state",
-        "JOIN finding_scenario s ON s.candidate=n.id",
-        "s.root=?3"
-    );
-    (NodeKind::Candidate, sql, params![root])
+fn states_of(
+    after: i64,
+    scope: Option<StateScope>,
+    path: Option<PathId>,
+    unlinked: bool,
+) -> Select {
+    let kind = NodeKind::State;
+    let (sql, bound) = match (path, unlinked, scope) {
+        (Some(path), unlinked, scope) => (
+            driven_sql!(
+                "s.status",
+                "path_state k",
+                "k.state",
+                "JOIN state s ON s.node=n.id",
+                concat!(
+                    "k.path=?2 GROUP BY k.state HAVING \
+                     (?3 IS NULL OR s.scope=?3) AND (NOT ?4 OR ",
+                    crate::store::ledger::facts::unread_input!("s"),
+                    ")"
+                )
+            ),
+            params![after, path, scope, unlinked],
+        ),
+        (None, true, scope) => (
+            driven_sql!(
+                "s.status",
+                "input_state i",
+                "i.state",
+                "JOIN state s ON s.node=n.id",
+                concat!(
+                    "(?2 IS NULL OR s.scope=?2) AND ",
+                    crate::store::ledger::facts::unread_input!("s")
+                )
+            ),
+            params![after, scope],
+        ),
+        (None, false, Some(scope)) => (
+            driven_sql!("s.status", "state s", "s.node", "", "s.scope=?2"),
+            params![after, scope],
+        ),
+        (None, false, None) => return every(kind, after),
+    };
+    (kind, sql, bound)
 }
 
-fn findings() -> Select {
-    (NodeKind::Finding, list_sql!("NULL", "", "1"), params![])
+fn premises(after: i64, scope: Option<PremiseScope>, status: Option<PremiseStatus>) -> Select {
+    let kind = NodeKind::Premise;
+    let (sql, bound) = match (status, scope) {
+        (Some(status), scope) => (
+            driven_sql!(
+                "h.status",
+                "premise_held h",
+                "h.premise",
+                "JOIN premise p ON p.node=n.id",
+                "h.status=?2 AND (?3 IS NULL OR p.scope=?3)"
+            ),
+            params![after, status, scope],
+        ),
+        (None, Some(scope)) => (
+            driven_sql!(
+                "h.status",
+                "premise p",
+                "p.node",
+                "JOIN premise_held h ON h.premise=n.id",
+                "p.scope=?2"
+            ),
+            params![after, scope],
+        ),
+        (None, None) => return every(kind, after),
+    };
+    (kind, sql, bound)
 }
 
-/// Every live node of `kind`, as its unfiltered listing reads them.
-pub(super) fn every(kind: NodeKind) -> Select {
-    match kind {
-        NodeKind::Component => components(None),
-        NodeKind::Path => paths(None, None, None),
-        NodeKind::State => states_of(None, None, false),
-        NodeKind::Premise => premises(None, None),
-        NodeKind::Flaw => flaws(None, None),
-        NodeKind::Candidate => candidates(None, None),
-        NodeKind::Finding => findings(),
-    }
+fn flaws(after: i64, status: Option<FlawStatus>, component: Option<ComponentId>) -> Select {
+    let kind = NodeKind::Flaw;
+    let (sql, bound) = match (component, status) {
+        (Some(component), status) => (
+            driven_sql!(
+                "h.status",
+                "flaw f",
+                "f.node",
+                "JOIN flaw_held h ON h.flaw=n.id",
+                "f.component=?2 AND (?3 IS NULL OR h.status=?3)"
+            ),
+            params![after, component, status],
+        ),
+        (None, Some(status)) => (
+            driven_sql!("h.status", "flaw_held h", "h.flaw", "", "h.status=?2"),
+            params![after, status],
+        ),
+        (None, None) => return every(kind, after),
+    };
+    (kind, sql, bound)
+}
+
+fn candidates(after: i64, root: Option<FlawId>, state: Option<Status>) -> Select {
+    let kind = NodeKind::Candidate;
+    let (sql, bound) = match (root, state) {
+        (Some(root), state) => (
+            driven_sql!(
+                "h.state",
+                "candidate_root r",
+                "r.candidate",
+                "JOIN candidate_held h ON h.candidate=n.id",
+                "r.root=?2 AND (?3 IS NULL OR h.state=?3)"
+            ),
+            params![after, root, state],
+        ),
+        (None, Some(state)) => (
+            driven_sql!(
+                "h.state",
+                "candidate_held h",
+                "h.candidate",
+                "",
+                "h.state=?2"
+            ),
+            params![after, state],
+        ),
+        (None, None) => return every(kind, after),
+    };
+    (kind, sql, bound)
 }
 
 impl ListQuery {
-    /// `node` with the members of its view this listing asks for.
-    fn listed(&self, db: &Db, node: NodeSummary) -> Result<ListedNode> {
-        let id = node.id;
-        let mut listed = ListedNode {
-            node,
-            files: None,
-            interfaces: None,
-            steps: None,
-            states: None,
-        };
+    fn fill(&self, db: &Db, nodes: &mut [ListedNode]) -> Result<()> {
+        let ids = || json_list(&nodes.iter().map(|node| node.node.id).collect::<Vec<_>>());
         match self {
-            Self::Component { fields, .. } => {
+            Self::Component { fields, .. } if !fields.is_empty() => {
+                let ids = ids()?;
                 for field in fields {
                     match field {
-                        ComponentField::Files => listed.files = Some(files(db, id)?),
-                        ComponentField::Interfaces => {
-                            listed.interfaces = Some(interfaces(db, id)?);
+                        ComponentField::Files => FILES.fill(db, &ids, nodes)?,
+                        ComponentField::Interfaces => INTERFACES.fill(db, &ids, nodes)?,
+                    }
+                }
+            }
+            Self::Path { fields, .. } if !fields.is_empty() => {
+                let ids = ids()?;
+                for field in fields {
+                    match field {
+                        PathField::Steps => {
+                            STEPS.fill(db, &ids, nodes)?;
+                            for node in nodes.iter_mut() {
+                                node.ahead = node.steps.as_mut().map(Step::take_ahead);
+                            }
                         }
+                        PathField::States => STATES.fill(db, &ids, nodes)?,
                     }
                 }
             }
-            Self::Path { fields, .. } => {
-                for field in fields {
-                    match field {
-                        PathField::Steps => listed.steps = Some(steps(db, id)?),
-                        PathField::States => listed.states = Some(states(db, id)?),
-                    }
-                }
-            }
-            Self::State { .. }
-            | Self::Premise { .. }
-            | Self::Flaw { .. }
-            | Self::Candidate { .. }
-            | Self::Scenario { .. }
-            | Self::Finding {}
-            | Self::Environment {}
-            | Self::Task {} => {}
+            _ => {}
         }
-        Ok(listed)
+        Ok(())
     }
 }
 
 impl Store {
     /// A page of records of one kind, oldest first.
     pub(crate) fn list(&self, query: &ListQuery, page: Page) -> Result<Listing<ListItem>> {
-        let (kind, sql, filters) = match query {
+        let after = page.after;
+        let (kind, sql, bound) = match query {
             ListQuery::Environment {} => {
                 return Ok(self.environments(page)?.map(ListItem::Environment));
             }
             ListQuery::Task {} => return Ok(self.task_page(page)?.map(ListItem::Task)),
-            ListQuery::Component { path, .. } => components(*path),
+            ListQuery::Component {
+                path: Some(path), ..
+            } => (
+                NodeKind::Component,
+                list_sql!(
+                    "c.status",
+                    "JOIN component c ON c.node=n.id",
+                    "n.id IN (SELECT component FROM path_step WHERE path=?2)"
+                ),
+                params![after, *path],
+            ),
+            ListQuery::Component { path: None, .. } => every(NodeKind::Component, after),
             ListQuery::Path {
                 component,
                 file,
                 status,
                 ..
-            } => paths(*component, file.as_ref(), *status),
+            } => paths(after, *component, file.as_ref(), *status),
             ListQuery::State {
                 scope,
                 path,
                 unlinked,
-            } => states_of(*scope, *path, *unlinked),
-            ListQuery::Premise { scope, status } => premises(*scope, *status),
-            ListQuery::Flaw { status, component } => flaws(*status, *component),
-            ListQuery::Candidate { root, state } => candidates(*root, *state),
-            ListQuery::Scenario { root } => scenarios(*root),
-            ListQuery::Finding {} => findings(),
+            } => states_of(after, *scope, *path, *unlinked),
+            ListQuery::Premise { scope, status } => premises(after, *scope, *status),
+            ListQuery::Flaw { status, component } => flaws(after, *status, *component),
+            ListQuery::Candidate { root, state } => candidates(after, *root, *state),
+            ListQuery::Scenario { root } => (
+                NodeKind::Candidate,
+                driven_sql!(
+                    "s.state",
+                    "candidate_root r",
+                    "r.candidate",
+                    "JOIN finding_scenario s ON s.candidate=n.id",
+                    "r.root=?2"
+                ),
+                params![after, *root],
+            ),
+            ListQuery::Finding {} => every(NodeKind::Finding, after),
         };
-        let bound = [params![page.after, kind], filters].concat();
         self.read(|db| {
-            let nodes = first_rows(db, sql, bound, page.limit(), |row| summary(row, kind))?;
-            let nodes = (nodes.into_iter())
-                .map(|node| query.listed(db, node))
-                .collect::<Result<_>>()?;
-            Ok(Listing::keyset(nodes, page).map(ListItem::Node))
+            let mut items = first_rows(db, sql, bound, page.limit(), |row| {
+                Ok(ListedNode {
+                    node: summary(row, kind)?,
+                    files: None,
+                    interfaces: None,
+                    ahead: None,
+                    steps: None,
+                    states: None,
+                })
+            })?;
+            query.fill(db, &mut items)?;
+            Ok(Listing::keyset(items, page).map(ListItem::Node))
         })
     }
 }
@@ -497,7 +576,8 @@ mod tests {
 
     use super::*;
     use crate::store::tests::{
-        access, component, drain, fixture, location, path, state, sweep, text,
+        HIGH, access, component, decide, drain, edit, fixture, judge, location, path, premise,
+        review_at, scenario, state, sweep, text,
     };
 
     /// The ids `record` lists, every page of them.
@@ -514,7 +594,7 @@ mod tests {
     fn paths_and_components_list_by_what_links_them() {
         let (_session, store, actor) = fixture();
         let [decoder, parser] = ["decoder", "parser"].map(|name| component(&store, &actor, name));
-        let read = path(&store, &actor, "read", &[decoder]);
+        let read = path(&store, &actor, "read", &[decoder, decoder]);
         let parse = path(&store, &actor, "parse", &[parser]);
         let edit = PathEdit {
             id: parse,
@@ -525,6 +605,7 @@ mod tests {
                 location: Some(location("parser/lib.c", 3)),
                 note: text("parses"),
             }])),
+            ahead: None,
         };
         store
             .upsert(&actor, &Upsert::Edit(NodeEdit::Path(edit)))
@@ -576,8 +657,9 @@ mod tests {
         let kept = state(&store, &actor, NewState::Instance);
         // A write of an input reads none of it.
         let written = StateId(input(dropped));
-        let writes = [kept, written]
-            .map(|state| access(read, state, Access::Write, location("decoder/lib.c", 9)));
+        let writes = [(kept, 8), (kept, 9), (written, 9)].map(|(state, line)| {
+            access(read, state, Access::Write, location("decoder/lib.c", line))
+        });
         store.relink(&actor, &writes, &[]).unwrap();
         for (record, ids) in [
             (
@@ -596,31 +678,87 @@ mod tests {
         }
     }
 
+    /// A standing can narrow a listing on its own or together with a scope, component or root.
+    #[test]
+    fn listings_narrow_by_current_standing() {
+        let (_session, store, actor) = fixture();
+        let code = premise(&store, &actor, PremiseScope::Code);
+        let deployment = premise(&store, &actor, PremiseScope::Deployment);
+        decide(&store, code, PremiseStatus::Holds);
+        let [a, b] = ["a", "b"].map(|name| scenario(&store, &actor, name));
+        judge(&store, a.flaw, FlawStatus::Confirmed);
+        review_at(&store, a.candidate, HIGH, Verdict::Validated);
+        for (record, ids) in [
+            (json!({"kind": "premise"}), vec![code.0, deployment.0]),
+            (
+                json!({"kind": "premise", "scope": "deployment"}),
+                vec![deployment.0],
+            ),
+            (json!({"kind": "premise", "status": "holds"}), vec![code.0]),
+            (
+                json!({"kind": "premise", "status": "holds", "scope": "deployment"}),
+                vec![],
+            ),
+            (json!({"kind": "flaw"}), vec![a.flaw.0, b.flaw.0]),
+            (
+                json!({"kind": "flaw", "status": "confirmed"}),
+                vec![a.flaw.0],
+            ),
+            (
+                json!({"kind": "flaw", "status": "confirmed", "component": b.component}),
+                vec![],
+            ),
+            (
+                json!({"kind": "candidate", "state": "validated"}),
+                vec![a.candidate.0],
+            ),
+            (
+                json!({"kind": "candidate", "state": "validated", "root": b.flaw}),
+                vec![],
+            ),
+            (
+                json!({"kind": "scenario", "root": a.flaw}),
+                vec![a.candidate.0],
+            ),
+        ] {
+            assert_eq!(listed(&store, record.clone()), ids, "{record}");
+        }
+    }
+
     /// Each field a listing asks for is that member of the node's own view, and a kind takes
     /// only its own fields.
     #[test]
     fn a_listing_carries_the_view_members_it_asks_for() {
         let (_session, store, actor) = fixture();
-        let decoder = component(&store, &actor, "decoder");
-        let read = path(&store, &actor, "read", &[decoder]);
-        let row = |record| {
-            let query: ListQuery = serde_json::from_value(record).unwrap();
+        let [decoder, parser] = ["decoder", "parser"].map(|name| component(&store, &actor, name));
+        let read = path(&store, &actor, "read", &[decoder, parser]);
+        path(&store, &actor, "parse", &[parser]);
+        let ahead = json!({"ahead": [{"component": parser, "note": "first"}]});
+        edit(&store, &actor, read, ahead).unwrap();
+        for (mut record, fields) in [
+            (json!({"kind":"path"}), ["steps", "states"]),
+            (
+                json!({"kind":"component","path": read}),
+                ["files", "interfaces"],
+            ),
+        ] {
+            record["fields"] = json!(fields);
+            let query = serde_json::from_value(record).unwrap();
             let listing = store.list(&query, Page::default()).unwrap();
-            serde_json::to_value(&listing[0]).unwrap()
-        };
-        let view = |id: NodeId| serde_json::to_value(store.node(id).unwrap()).unwrap();
-        let (path, component) = (view(read.into()), view(decoder.into()));
-        let asked = row(json!({"kind": "path", "fields": ["steps", "states"]}));
-        assert_eq!(
-            (&asked["steps"], &asked["states"]),
-            (&path["steps"], &path["states"])
-        );
-        let asked =
-            row(json!({"kind": "component", "path": read, "fields": ["files", "interfaces"]}));
-        assert_eq!(
-            (&asked["files"], &asked["interfaces"]),
-            (&component["files"], &component["interfaces"])
-        );
+            assert_eq!(listing.len(), 2);
+            for item in listing {
+                let id = NodeId(item.key());
+                let view = serde_json::to_value(store.node(id).unwrap()).unwrap();
+                let asked = serde_json::to_value(item).unwrap();
+                if id == read.into() {
+                    assert_eq!(asked["ahead"], view["ahead"]);
+                    assert_eq!(asked["ahead"][0]["position"], -1);
+                }
+                for field in fields {
+                    assert_eq!(asked[field], view[field]);
+                }
+            }
+        }
         for foreign in [
             json!({"kind": "path", "fields": ["files"]}),
             json!({"kind": "state", "fields": ["steps"]}),

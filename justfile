@@ -122,7 +122,7 @@ build: build-cli build-server build-shims build-daemons build-web
 build-cli:
     cargo build --locked -p skyhook-apps
 
-# Debug server; reads whatever is in target/web as it starts.
+# Debug server; reads target/web on each page load.
 build-server:
     cargo build --locked -p skyhook-server
 
@@ -136,7 +136,7 @@ build-daemons: (_debug-daemons "refresh")
 
 _debug-daemons mode: (_workers "skyhook-daemon" "skyhook-daemon" "daemons" "dev" "debug" "" mode)
 
-# Debug build of the web client by this machine's Trunk and npm, staged into target/web, which a debug server reads as it starts.
+# Debug build of just the web client with Trunk and npm, staged into target/web. Refresh the page to use it.
 build-web:
     npm ci --prefix crates/web/editor --no-audit --no-fund
     cd crates/web && trunk build

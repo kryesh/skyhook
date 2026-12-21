@@ -1,4 +1,4 @@
-//! Inventory work: mapped components receiving external input owing a look at their entries,
+//! Inventory work: components in scope receiving external input owing a look at their entries,
 //! which the sweeps and probes of the paths stepping through them wait on.
 
 use super::*;
@@ -76,7 +76,7 @@ macro_rules! lone_step {
     };
 }
 
-/// Component `$c` owes an inventory look: a mapped, recorded component receiving external input
+/// Component `$c` owes an inventory look: a recorded component in scope receiving external input
 /// with no look recorded, or whose look is stale, or that holds a leftover no look settled, an
 /// unlinked input state at its locations or a lone step newer than its look. A look recorded
 /// outside one of its own stands on nothing. The leftovers move no basis, so two looks that
@@ -87,9 +87,7 @@ macro_rules! inventory_owed {
             "EXISTS (SELECT 1 FROM component co LEFT JOIN component_inventory ci ON \
              ci.component=co.node WHERE co.node=",
             $c,
-            " AND co.status='recorded' AND co.input AND ",
-            $crate::store::work::scope::mapped!("co.node"),
-            " AND (ifnull(",
+            " AND co.status='recorded' AND co.input AND co.in_scope AND (ifnull(",
             $crate::store::ledger::bearing::basis!("inventory", "co.node"),
             ">",
             $crate::store::ledger::standing::stamp!("inventory", "ci.event", "co.node"),
@@ -99,13 +97,6 @@ macro_rules! inventory_owed {
             lone_step!("co.node"),
             "))"
         )
-    };
-}
-
-/// Component `$c`'s look is owed and not exhausted.
-macro_rules! inventory_pending {
-    ($c:expr) => {
-        pending!("inventory", $c, inventory_owed!($c))
     };
 }
 
@@ -125,8 +116,10 @@ pub(super) use inventoried;
 /// The components owing a pending look, each live: those [`Ready`] binds as `held`.
 pub(super) const HELD: &str = concat!(
     relations!(),
-    "SELECT hn.id FROM node hn WHERE hn.kind='component' AND hn.merged_into IS NULL AND ",
-    inventory_pending!("hn.id")
+    "SELECT json_group_array(w.node) FROM work_owed w WHERE w.phase='inventory' AND ",
+    workable!("inventory"),
+    " AND ",
+    unexhausted!("inventory", "w.node")
 );
 
 /// How many live unswept paths step through component `$c`: the sweeps its look holds back.
@@ -247,23 +240,25 @@ pub(in crate::store) fn owned(db: &Db, node: NodeId) -> Result<Option<SubjectOwn
 
 #[cfg(test)]
 pub(super) mod tests {
+    use serde_json::json;
     use skyhook_base::bounded::Bounded;
     use skyhook_display::job::JobState;
 
     use super::*;
     use crate::store::tests::{
-        access, begun, child_agent, end_job, fixture, location, path, premise, serve, sweep, text,
+        access, begun, child_agent, edit, end_job, fixture, location, path, serve, sweep, text,
         upserted, within,
     };
     use crate::store::work::queues::tests::queued;
 
-    /// A mapped component owning `<name>/lib.c` and the interface `<name>-api` that receives
+    /// A component in scope owning `<name>/lib.c` and the interface `<name>-api` that receives
     /// external input.
     pub(in crate::store) fn entered(store: &Store, actor: &AgentId, name: &str) -> ComponentId {
         let new = NewComponent {
             title: text(name),
             body: text("fixture"),
             input: true,
+            in_scope: true,
             files: Listed::of([text(&format!("{name}/lib.c"))]),
             interfaces: Listed::of([format!("{name}-api").parse().unwrap()]),
         };
@@ -282,26 +277,6 @@ pub(super) mod tests {
         });
     }
 
-    /// Edit `component` by `actor`.
-    fn edit(
-        store: &Store,
-        actor: &AgentId,
-        component: ComponentId,
-        edit: impl FnOnce(&mut ComponentEdit),
-    ) {
-        let mut change = ComponentEdit {
-            id: component,
-            title: None,
-            body: None,
-            input: None,
-            files: Listed::default(),
-            interfaces: Listed::default(),
-        };
-        edit(&mut change);
-        let change = Upsert::Edit(NodeEdit::Component(change));
-        store.upsert(actor, &change).unwrap();
-    }
-
     /// An input state read at `at`, on no path.
     fn input_at(store: &Store, actor: &AgentId, at: Location) -> StateId {
         let new = NewState::Input(NewInput {
@@ -314,11 +289,11 @@ pub(super) mod tests {
         upserted(created.unwrap())
     }
 
-    /// A mapped component receiving external input owes a look, and one that receives none, is
-    /// retracted, or was recorded within a task does not. A look recorded outside one of its own
-    /// leaves it owed, and one recorded within it settles it: a restated status, an edit of its
-    /// title or body and a file it loses, even to a new component, owe nothing; setting a
-    /// component's input owes it a look and clearing it owes none; a file another agent gives it
+    /// A component in scope receiving external input owes a look, and one that receives none or
+    /// is retracted does not. A look recorded outside one of its own leaves it owed, and one
+    /// recorded within it settles it: a restated status, an edit of its title or body and a file
+    /// it loses, even to a new component, owe nothing; setting a component's input owes it a look
+    /// and putting it outside the scope owes none; a file another agent gives it
     /// owes the look again, the next look beginning with what it was given since the look that
     /// stands, past one that marked nothing, a file the look takes itself does not, and an
     /// environment serving one of its interfaces owes it again, the next look told of that and
@@ -329,8 +304,6 @@ pub(super) mod tests {
         let [gateway, retracted] =
             ["gateway", "retracted"].map(|name| entered(&store, &actor, name));
         let internal = crate::store::tests::component(&store, &actor, "internal");
-        let settling = Begin::Settle(Listed::of([premise(&store, &actor, PremiseScope::Code)]));
-        within(&store, &settling, |agent| entered(&store, agent, "split"));
         let retract = StatusChange::Component {
             id: retracted,
             status: ComponentMark::Retracted,
@@ -359,15 +332,14 @@ pub(super) mod tests {
             .set_status(&actor, restated, &text("as it was"))
             .unwrap();
         assert!(owed().is_empty(), "a restated status");
-        edit(&store, &actor, gateway, |edit| {
-            edit.title = Some(text("edge gateway"));
-            edit.body = Some(text("terminates TLS"));
-        });
+        let renamed = json!({"title": "edge gateway", "body": "terminates TLS"});
+        edit(&store, &actor, gateway, renamed).unwrap();
         assert!(owed().is_empty(), "a title and body edit");
         let taker = NewComponent {
             title: text("listener"),
             body: text("fixture"),
             input: false,
+            in_scope: true,
             files: Listed::of([text("gateway/lib.c")]),
             interfaces: Listed::default(),
         };
@@ -375,14 +347,12 @@ pub(super) mod tests {
             .upsert(&actor, &Upsert::Create(NewNode::Component(taker)))
             .unwrap();
         assert!(owed().is_empty(), "a file lost to a new component");
-        edit(&store, &actor, internal, |edit| edit.input = Some(true));
+        edit(&store, &actor, internal, json!({"input": true})).unwrap();
         assert_eq!(owed(), [NodeId::from(internal)], "input set");
-        edit(&store, &actor, internal, |edit| edit.input = Some(false));
-        assert!(owed().is_empty(), "input cleared");
+        edit(&store, &actor, internal, json!({"in_scope": false})).unwrap();
+        assert!(owed().is_empty(), "outside the scope");
 
-        edit(&store, &actor, gateway, |edit| {
-            edit.files = Listed::of([text("gateway/tls.c")]);
-        });
+        edit(&store, &actor, gateway, json!({"files": ["gateway/tls.c"]})).unwrap();
         assert_eq!(owed(), [NodeId::from(gateway)], "a file given");
         let looking = Begin::Inventory(Listed::of([gateway]));
         end_job(&store, crate::store::tests::begun(&store, &looking).1);
@@ -397,9 +367,13 @@ pub(super) mod tests {
             }],
             "past a look that marked nothing"
         );
-        edit(&store, &agent, gateway, |edit| {
-            edit.files = Listed::of([text("retracted/lib.c")]);
-        });
+        edit(
+            &store,
+            &agent,
+            gateway,
+            json!({"files": ["retracted/lib.c"]}),
+        )
+        .unwrap();
         store.set_status(&agent, marked, &text("looked")).unwrap();
         end_job(&store, job);
         assert!(owed().is_empty(), "a file the look takes");
@@ -447,13 +421,7 @@ pub(super) mod tests {
         let owed = || queued(&store, Phase::Inventory);
         assert!(owed().is_empty(), "a path of one step its look left");
         within(&store, &Begin::Sweep(Listed::of([lone])), |sweeper| {
-            let edit = Upsert::Edit(NodeEdit::Path(PathEdit {
-                id: lone,
-                title: None,
-                body: Some(text("one call")),
-                steps: None,
-            }));
-            store.upsert(sweeper, &edit).unwrap();
+            edit(&store, sweeper, lone, json!({"body": "one call"})).unwrap();
             assert!(owed().is_empty(), "its own sweep's edit");
         });
 
@@ -500,18 +468,16 @@ pub(super) mod tests {
             [(Phase::Inventory, gateway.into(), 2)]
         );
         assert_eq!(exhausted[0].tasks.last(), Some(&second));
-        edit(&store, &actor, gateway, |edit| {
-            edit.files = Listed::of([text("gateway/route.c")]);
-        });
+        edit(
+            &store,
+            &actor,
+            gateway,
+            json!({"files": ["gateway/route.c"]}),
+        )
+        .unwrap();
         assert_eq!(owed(), [NodeId::from(gateway)], "a new file");
 
-        let restep = Upsert::Edit(NodeEdit::Path(PathEdit {
-            id: lone,
-            title: None,
-            body: Some(text("still one call")),
-            steps: None,
-        }));
-        store.upsert(&actor, &restep).unwrap();
+        edit(&store, &actor, lone, json!({"body": "still one call"})).unwrap();
         assert_eq!(
             owed(),
             [NodeId::from(backend), gateway.into()],
@@ -528,8 +494,8 @@ pub(super) mod tests {
     }
 
     /// Looks are offered most waited-on first, by the unswept paths stepping through each
-    /// component, then in map order. A page holds every entry past its cursor, however small it
-    /// is asked to be, and continues past one no longer offered in the same order.
+    /// component, then in map order. The next page continues in that order even when the
+    /// component at the cursor is no longer offered.
     #[test]
     fn looks_go_to_the_most_waited_on_component_first() {
         let (_session, store, actor) = fixture();
@@ -539,21 +505,24 @@ pub(super) mod tests {
         path(&store, &actor, "read", &[parser, store_]);
         path(&store, &actor, "keep", &[store_]);
         let [gateway, parser, store_] = [gateway, parser, store_].map(NodeId::from);
-        let spent = &Spent::default();
-        let page = |after: NodeId| {
-            let page = Page::new(after.0, Bounded::new::<1>());
-            let listing = store.read(|db| {
-                super::super::page(db, Phase::Inventory, page, &Ready::read(db, spent)?)
-            });
-            let listing = listing.unwrap();
-            let listed: Vec<NodeId> = listing.items.iter().map(|entry| entry.node).collect();
-            (listed, listing.next_after)
+        assert_eq!(queued(&store, Phase::Inventory), [store_, gateway, parser]);
+        let page = |after| {
+            let page = store
+                .startable(&[], &[], after, Bounded::new::<1>())
+                .unwrap();
+            let [item] = &page.items[..] else {
+                panic!("one look")
+            };
+            (item.entry.node, page.next)
         };
-        assert_eq!(page(NodeId(0)), (vec![store_, gateway, parser], None));
+        let (first, next) = page(None);
+        assert_eq!(first, store_);
         begun(
             &store,
             &Begin::Inventory(Listed::of([ComponentId::of(store_)])),
         );
-        assert_eq!(page(store_), (vec![gateway, parser], None));
+        let (second, next) = page(next);
+        assert_eq!(second, gateway);
+        assert_eq!(page(next).0, parser);
     }
 }

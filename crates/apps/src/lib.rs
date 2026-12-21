@@ -231,12 +231,19 @@ mod tests {
         let drafted = crate::catalog(sessions, own, Attended, unblocked)
             .await
             .unwrap();
+        opening(&drafted, None)
+    }
+
+    pub(crate) fn opening(
+        drafted: &skyhook_display::DraftCatalog,
+        mode: Option<skyhook_display::config::mode::ModeName>,
+    ) -> skyhook_display::Opening {
         skyhook_display::Opening::New {
             product: drafted.catalog.profile.host.clone(),
             place: skyhook_display::Place::Own,
             scope: None,
             choice: drafted.choice.clone(),
-            mode: None,
+            mode,
             approvals: None,
             mcp: drafted.catalog.default_mcp(),
             attendance: Attended,

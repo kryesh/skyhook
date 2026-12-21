@@ -23,8 +23,9 @@ Record what an actor can drive in the code you were given and the state its code
 
 - each **entry** defined there (each route, operation, event, message or signal handler, timer,
   background job, exported function, callback, hook, configuration load or CI job) as a path of
-  its own, its `steps` from the target's first code that reaches it through each component the
-  input is handed to, in order, each with its location and how. A function reached only through
+  its own, its `ahead` steps through the target's code that reaches the entry and its `steps`
+  from the entry through each component the input is handed to, in order, each with its location
+  and how. A function reached only through
   another entry, such as an auth check, a validator or a helper, is a stage of that entry's path,
   not an entry, unless an actor reaches it directly too.
 - each **input** a stage there takes in from an actor as an `input` state: the location where it
@@ -41,6 +42,9 @@ Record what an actor can drive in the code you were given and the state its code
   {kind: "path", component}}` lists those stepping through a component) whose flow reads or
   writes one of these states here, an entry here or one recorded elsewhere, with `read` or
   `write` at the access's location.
+
+{% include "security/scope.md" %} An entry that a failing deployment premise excludes is not
+recorded.
 
 Reuse an existing path or state (`research_list` `{record: {kind: "path", file}}`, and
 `{record: {kind: "state", path}}` for a path's states) rather than recording a duplicate, and

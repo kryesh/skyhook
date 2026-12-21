@@ -6,6 +6,7 @@
 .new-chat-end { flex: 1 1 0; }
 /* On a phone the chat starts under the wordmark, with nothing above it. */
 @container sk-screen (max-width: 600px) {
-  .new-chat { padding: 0 8px 12px; }
+  .new-chat { padding: 0 0 12px; }
+  .new-chat .composer, .new-chat .session-section { padding-inline: 8px; }
   .new-chat-mark, .new-chat-end { display: none; }
 }

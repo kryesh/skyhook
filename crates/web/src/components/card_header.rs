@@ -1,6 +1,4 @@
-//! The heading a conversation's card starts with: its state's mark and title, what it is
-//! about, where it stands among others and what can be done from it. The state is carried
-//! by the mark and the title's ink alone; the card around it stays neutral.
+//! A conversation card's heading and actions.
 
 use leptos::prelude::*;
 

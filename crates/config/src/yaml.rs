@@ -16,6 +16,7 @@ use skyhook_base::decode::{Context, Decode, Diagnostics, Entry, Map, Node, Numbe
 fn options() -> Options {
     serde_saphyr::options! {
         strict_booleans: true,
+        lowercase_radix_prefixes_only: true,
         duplicate_keys: DuplicateKeyPolicy::Error,
         merge_keys: MergeKeyPolicy::Error,
         reject_unsupported_tags: true,
@@ -238,7 +239,7 @@ mod tests {
     fn json_values_keep_types_order_and_literal_strings() {
         let value = from_str(
             "z: [true, False, 3, -4, 1.25, null]\na: {first: yes, second: no, third: on, fourth: off}\n\
-             strings: ['42', 'true', '${HOME}', '$HOME']\n",
+             strings: ['42', 'true', '${HOME}', '$HOME', 0XFF]\n",
         )
         .unwrap();
         assert_eq!(
@@ -246,7 +247,7 @@ mod tests {
             json!({
                 "z": [true, false, 3, -4, 1.25, null],
                 "a": {"first": "yes", "second": "no", "third": "on", "fourth": "off"},
-                "strings": ["42", "true", "${HOME}", "$HOME"]
+                "strings": ["42", "true", "${HOME}", "$HOME", "0XFF"]
             })
         );
         assert_eq!(

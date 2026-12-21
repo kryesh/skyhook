@@ -170,7 +170,6 @@ fn position(json: &JsonField) -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io::Read;
 
     fn filter(value: &Value, filter: Filter, first: usize, limit: usize) -> MatchPage {
         let bytes = serde_json::to_vec(value).unwrap();
@@ -228,49 +227,46 @@ mod tests {
 
     #[test]
     fn match_pages_count_their_framing() {
-        let items: Vec<_> = (0..3000).collect();
-        let page = run(
-            &json!(items),
-            "$[*]",
-            0,
-            skyhook_display::job::output::MAX_LIMIT,
-        );
+        // The values alone fit, but not with their match pointers.
+        let items = json!(vec!["x".repeat(320); 100]);
+        let page = run(&items, "$[*]", 0, 100);
         assert!(json_bytes(&page.matches) <= Accounting::Page.budget());
         assert_eq!(page.next_start, Some(page.matches.len() + 1));
     }
 
     #[test]
     fn an_oversized_match_is_sampled_at_its_own_pointer() {
-        let rows: Vec<_> = (0..5000).map(|index| json!({"n": index})).collect();
+        let rows = vec![json!({"note": "x".repeat(150)}); 256];
         let page = run(&json!({"rows": rows}), "$.rows", 0, 100);
         assert_eq!(at(&page), ["/result/items/rows"]);
-        assert_eq!(page.shape, Some(json!([5000, {"n": "integer"}])));
+        assert_eq!(page.shape, Some(json!([256, {"note": "string"}])));
         let cut = &page.truncated.unwrap()[0];
         assert_eq!(cut.field().as_str(), "/result/items/rows");
     }
 
     #[test]
     fn input_is_capped_exactly_including_bytes_read_before_the_query() {
-        const CAP: usize = 1 << 20;
-        let string = |bytes: usize| format!("\"{}\"", "s".repeat(bytes - 2));
-        let within = |text: String| {
-            let mut json = JsonField::new(Box::new(std::io::Cursor::new(text)), Default::default());
-            read(&mut json, CAP).is_ok()
-        };
-        assert!(within(string(CAP)));
-        assert!(!within(string(CAP + 1)));
-        // Positioned inside a document, the reader already holds part of the value.
-        let text = format!("[{}]", string(CAP + 1));
-        let mut json = JsonField::new(Box::new(std::io::Cursor::new(text)), Default::default());
-        json.reader.begin_array().unwrap();
-        assert!(read(&mut json, CAP).is_err());
-        // One name far longer than the cap, streamed rather than built.
-        let input = std::io::Cursor::new("{\"")
-            .chain(std::io::repeat(b'k').take(1 << 40))
-            .chain(std::io::Cursor::new("\":1}"));
-        let mut json = JsonField::new(Box::new(input), Default::default());
-        let error = read(&mut json, CAP).unwrap_err();
-        assert!(error.to_string().contains("1 MiB"), "{error}");
+        const CAP: usize = 64;
+        let field =
+            |text: String| JsonField::new(Box::new(std::io::Cursor::new(text)), Default::default());
+        let limit = too_large(CAP).diagnostic();
+        for bytes in [CAP, CAP + 1] {
+            let value = "s".repeat(bytes - 2);
+            let mut nested = field(format!("[\"{value}\"]"));
+            nested.reader.begin_array().unwrap();
+            nested.reader.peek().unwrap();
+            for mut json in [field(format!("\"{value}\"")), nested] {
+                let result = read(&mut json, CAP);
+                if bytes == CAP {
+                    assert_eq!(result.unwrap(), value);
+                } else {
+                    assert_eq!(result.unwrap_err().diagnostic(), limit);
+                }
+            }
+        }
+        // The limit takes precedence over a missing closing quote far beyond it.
+        let mut name = field(format!(r#"{{"{}"#, "k".repeat(2 * CAP)));
+        assert_eq!(read(&mut name, CAP).unwrap_err().diagnostic(), limit);
     }
 
     #[test]

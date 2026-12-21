@@ -1,12 +1,16 @@
 /* StatTile */
 .stat-tile {
-  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 5px; padding: 8px 0 0;
-  border-top: 1px solid var(--sk-hairline); font-family: var(--sk-font-body); font-size: var(--sk-text-body);
-  line-height: var(--sk-leading-body); color: var(--sk-ink);
+  display: grid; grid-template-columns: 82px 43px minmax(0, 1fr); align-items: center;
+  min-height: var(--sk-h-toolbar); font-size: var(--sk-text-small); color: var(--sk-ink-2);
 }
-.stat-tile-head { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; }
-.stat-tile-aside { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
-.stat-tile-mono { font-family: var(--sk-font-mono); }
-.stat-tile-figure { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
-.stat-tile-percent { font-family: var(--sk-font-display); font-size: var(--sk-text-display); font-weight: 600; line-height: 1.1; }
-.stat-tile-foot { font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
+.stat-tile-label { display: flex; align-items: center; gap: 6px; font-weight: 500; }
+.stat-tile-label .meter { width: 23px; --meter-h: 4px; --sk-meter-track: var(--sk-edge); }
+.stat-tile-label .meter-track { min-width: 0; }
+.stat-tile-aside { min-width: 0; font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
+.stat-tile-aside > span { display: block; }
+.stat-tile-percent { font-family: var(--sk-font-mono); font-size: var(--sk-text-lead); font-weight: 600; color: var(--sk-ink-strong); }
+@container machines (max-width: 620px) {
+  .stat-tile { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 2px 6px; }
+  .stat-tile-aside { width: 100%; }
+  .stat-tile-percent { font-size: var(--sk-text-small); }
+}

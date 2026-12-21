@@ -57,14 +57,19 @@ macro_rules! paged_sql {
     };
     // A tuple bound seeks only to the start of the ties: the key is the index's
     // implicit rowid. Seek directly into the ties, then past the tied value.
-    (@ $select:expr, $key:literal, $bound:literal, $column:literal) => {
+    // A second source without that index can use a tuple bound and merge in order.
+    (@ $select:expr, $key:literal, $bound:literal, $column:literal $(, $merge:literal, $position:literal)?) => {
         [
-            concat!($select, " ORDER BY ", $column, ", ", $key),
+            concat!($select, $($merge,)? " ORDER BY ", $column, ", ", $key),
             concat!($select, " AND ", $column, " = ?3 AND ", $key, " > ", $bound,
-                " UNION ALL ", $select, " AND ", $column, " > ?3 ORDER BY ", $column, ", ", $key),
+                " UNION ALL ", $select, " AND ", $column, " > ?3",
+                $($merge, " AND ", $position, " > (?3, ", $bound, ")",)?
+                " ORDER BY ", $column, ", ", $key),
             concat!($select, " AND ", $column, " = ?3 AND ", $key, " < ", $bound,
-                " UNION ALL ", $select, " AND ", $column, " < ?3 ORDER BY ", $column, " DESC, ", $key, " DESC"),
-            concat!($select, " ORDER BY ", $column, " DESC, ", $key, " DESC"),
+                " UNION ALL ", $select, " AND ", $column, " < ?3",
+                $($merge, " AND ", $position, " < (?3, ", $bound, ")",)?
+                " ORDER BY ", $column, " DESC, ", $key, " DESC"),
+            concat!($select, $($merge,)? " ORDER BY ", $column, " DESC, ", $key, " DESC"),
         ]
     };
 }
@@ -101,7 +106,11 @@ pub(super) trait Bound: Sized {
     type Key: Copy;
     type Column: Copy;
 
-    fn queries(column: Self::Column) -> [&'static str; 4];
+    fn queries(
+        column: Self::Column,
+        stopped: Option<i64>,
+        params: &mut Vec<Value>,
+    ) -> [&'static str; 4];
     fn bind(self, agent: i64) -> (Self::Column, Vec<Value>);
     fn key(row: &Row) -> DbResult<Self::Key>;
     fn at(column: Self::Column, key: Self::Key, row: &Row) -> DbResult<Self>;
@@ -114,23 +123,21 @@ pub(super) fn sorted_keys<B: Bound>(
     agent: i64,
     sorted: SortedPage<B::Column, B>,
     limit: usize,
+    stopped: Option<i64>,
 ) -> DbResult<(Vec<B::Key>, Option<B>)> {
     let reverse = matches!(sorted.start, SortedStart::Before(_) | SortedStart::Last(_));
     let descending = (sorted.direction == Direction::Descending) != reverse;
-    let (column, sql, params) = match sorted.start {
-        SortedStart::First(column) | SortedStart::Last(column) => {
-            let [first, _, _, last] = B::queries(column);
-            (
-                column,
-                if descending { last } else { first },
-                params![agent],
-            )
-        }
-        SortedStart::Before(at) | SortedStart::After(at) => {
-            let (column, params) = at.bind(agent);
-            let [_, after, before, _] = B::queries(column);
-            (column, if descending { before } else { after }, params)
-        }
+    let bounded = matches!(sorted.start, SortedStart::Before(_) | SortedStart::After(_));
+    let (column, mut params) = match sorted.start {
+        SortedStart::First(column) | SortedStart::Last(column) => (column, params![agent]),
+        SortedStart::Before(at) | SortedStart::After(at) => at.bind(agent),
+    };
+    let [first, after, before, last] = B::queries(column, stopped, &mut params);
+    let sql = match (bounded, descending) {
+        (false, false) => first,
+        (true, false) => after,
+        (true, true) => before,
+        (false, true) => last,
     };
     let mut keys = Vec::new();
     let mut boundary = None;
@@ -163,14 +170,35 @@ impl Bound for RequestAt {
     type Key = RequestSeq;
     type Column = RequestColumn;
 
-    fn queries(column: RequestColumn) -> [&'static str; 4] {
+    fn queries(
+        column: RequestColumn,
+        stopped: Option<i64>,
+        params: &mut Vec<Value>,
+    ) -> [&'static str; 4] {
         match column {
             RequestColumn::Number => paged_sql!(request),
+            // Only the agent's pending request moves when the session stops.
+            // Its missing duration locates it directly in request_state_took.
+            RequestColumn::State if stopped.is_some() => paged_sql!(@
+                "SELECT request, phase FROM request_state WHERE agent = ?1 AND took_millis IS NOT NULL",
+                "request", "?2", "phase",
+                " UNION ALL SELECT request, 'interrupted' AS stopped FROM request_state \
+                 WHERE agent = ?1 AND took = -1", "(stopped, request)"),
             RequestColumn::State => paged_sql!(request, "phase"),
             RequestColumn::Attempts => paged_sql!(request, "attempts"),
             RequestColumn::Input => paged_sql!(request, "input"),
             RequestColumn::Output => paged_sql!(request, "output"),
-            RequestColumn::Took => paged_sql!(request, "took"),
+            RequestColumn::Took => {
+                let Some(at) = stopped else {
+                    return paged_sql!(request, "took");
+                };
+                params.push(at.sql());
+                paged_sql!(@ "SELECT request, took FROM request_state WHERE agent = ?1 AND took >= 0",
+                    "request", "?2", "took",
+                    " UNION ALL SELECT request, CAST(max(0, ? - e.created_millis) AS INTEGER) AS elapsed \
+                     FROM request_state s JOIN entry e ON e.seq = s.request \
+                     WHERE s.agent = ?1 AND s.took = -1", "(elapsed, request)")
+            }
         }
     }
 
@@ -253,7 +281,7 @@ fn transcript_page(
     };
     let seqs: Vec<_> = entries.into_iter().map(|(seq, _)| seq).collect();
     let records = decode_records(db, session, Scope::Only(&seqs))?;
-    let facts = facts(db, agent, &records)?;
+    let facts = facts(db, agent, row, &records)?;
     Ok(TranscriptPage {
         first,
         records,
@@ -288,22 +316,29 @@ pub(in crate::session) fn transcript_at(
 }
 
 /// What presenting `records`, entries of `agent`, reads beyond them.
-fn facts(db: &Db, agent: &AgentId, records: &[Arc<EventRecord>]) -> DbResult<PageFacts> {
-    let named = |kind: fn(&SessionEvent) -> bool| {
-        let seqs: Vec<_> = (records.iter())
-            .filter(|record| kind(&record.event))
-            .map(|record| record.sequence)
-            .collect();
-        json(&seqs)
+fn facts(db: &Db, agent: &AgentId, row: i64, records: &[Arc<EventRecord>]) -> DbResult<PageFacts> {
+    let (Some(first), Some(last)) = (records.first(), records.last()) else {
+        return Ok(PageFacts::default());
     };
-    let assistant = named(|event| {
-        matches!(
-            event,
+    let mut assistant = Vec::new();
+    let mut tools = Vec::new();
+    let mut requests = Vec::new();
+    let mut failed = Vec::new();
+    for record in records {
+        let entries = match record.event {
             SessionEvent::MessageCommitted {
-                message: Message::Assistant(_)
-            }
-        )
-    })?;
+                message: Message::Assistant(_),
+            } => &mut assistant,
+            SessionEvent::MessageCommitted {
+                message: Message::Tool(_),
+            } => &mut tools,
+            SessionEvent::ModelRequested { .. } => &mut requests,
+            SessionEvent::AgentFailed { .. } => &mut failed,
+            _ => continue,
+        };
+        entries.push(record.sequence);
+    }
+    let assistant = json(&assistant)?;
     let mut facts = PageFacts::default();
     let answers = db.query(
         "SELECT a.answer, a.request, t.created_millis FROM answer_turn a \
@@ -318,10 +353,16 @@ fn facts(db: &Db, agent: &AgentId, records: &[Arc<EventRecord>]) -> DbResult<Pag
             Ok((entry(row)?.message(), answer))
         },
     )?;
-    let mut requests: Vec<_> = (records.iter())
-        .filter(|record| matches!(record.event, SessionEvent::ModelRequested { .. }))
-        .map(|record| record.sequence)
-        .collect();
+    // Only the last request before this page can still change. Include it if this
+    // page moved it to its phase or superseded it, even without an assistant reply.
+    let previous = db.query_row(
+        "SELECT request FROM request_state WHERE request = (\
+           SELECT request FROM request_state WHERE agent = ?1 AND request < ?2 \
+           ORDER BY request DESC LIMIT 1) AND (?4 OR phased BETWEEN ?2 AND ?3)",
+        params![row, first.sequence, last.sequence, !requests.is_empty()],
+        entry,
+    )?;
+    requests.extend(previous);
     requests.extend(
         answers
             .iter()
@@ -339,13 +380,22 @@ fn facts(db: &Db, agent: &AgentId, records: &[Arc<EventRecord>]) -> DbResult<Pag
             )
         };
     }
+    // Also follow results back to earlier calls without jobs. During catch-up
+    // they settle retained calls, whose provider ids can since have been reused.
     let results = db.query(
-        calls!(
-            "rc.entry FROM message_commit mc JOIN assistant_item i ON i.message = mc.message \
-             JOIN tool_call c ON c.item = i.id JOIN tool_result r ON r.call = c.item \
-             JOIN message_commit rc ON rc.message = r.message"
+        concat!(
+            calls!(
+                "rc.entry FROM message_commit mc JOIN assistant_item i ON i.message = mc.message \
+                 JOIN tool_call c ON c.item = i.id JOIN tool_result r ON r.call = c.item \
+                 JOIN message_commit rc ON rc.message = r.message"
+            ),
+            " UNION ALL SELECT mc.entry, c.call_id, rc.entry FROM message_commit rc \
+             JOIN tool_result r ON r.message = rc.message JOIN tool_call c ON c.item = r.call \
+             JOIN assistant_item i ON i.id = c.item JOIN message_commit mc ON mc.message = i.message \
+             WHERE rc.entry IN (SELECT value FROM json_each(?2)) AND mc.entry < ?3 \
+             AND NOT EXISTS (SELECT 1 FROM job WHERE origin_call = c.item)"
         ),
-        params![assistant.clone()],
+        params![assistant.clone(), json(&tools)?, first.sequence],
         |row| {
             Ok((
                 (entry(row)?.message(), row.get::<String>(1)?),
@@ -387,10 +437,9 @@ fn facts(db: &Db, agent: &AgentId, records: &[Arc<EventRecord>]) -> DbResult<Pag
     )?)
     .into_iter()
     .collect();
-    let failed = named(|event| matches!(event, SessionEvent::AgentFailed { .. }))?;
     facts.reported = (db.query(
         "SELECT entry FROM failed_turn WHERE entry IN (SELECT value FROM json_each(?1))",
-        params![failed],
+        params![json(&failed)?],
         entry,
     )?)
     .into_iter()
@@ -402,24 +451,44 @@ impl Bound for JobAt {
     type Key = JobId;
     type Column = JobColumn;
 
-    fn queries(column: JobColumn) -> [&'static str; 4] {
+    fn queries(
+        column: JobColumn,
+        stopped: Option<i64>,
+        params: &mut Vec<Value>,
+    ) -> [&'static str; 4] {
         match column {
             JobColumn::Number => paged_sql!(job),
             JobColumn::Tool => paged_sql!(sorted "id", "job WHERE agent = ?1 AND root", "tool"),
+            JobColumn::State if stopped.is_some() => paged_sql!(@
+                "SELECT job, state FROM job_status WHERE agent = ?1 AND root AND terminal",
+                "job", "?2", "state",
+                " UNION ALL SELECT job, 'interrupted' AS stopped FROM job_status \
+                 INDEXED BY job_status_live WHERE NOT terminal AND agent = ?1 AND root",
+                "(stopped, job)"),
             JobColumn::State => paged_sql!(job, "state"),
             JobColumn::Started => paged_sql!(job, "started"),
-            JobColumn::Took => paged_sql!(job, "took"),
+            JobColumn::Took(now) => {
+                // Unstarted roots keep their indexed -1. Merge only the live timers,
+                // measured at the same instant as RunTiming::duration on the client.
+                params.push(stopped.unwrap_or(now).sql());
+                paged_sql!(@ "SELECT job, took FROM job_status WHERE agent = ?1 AND root \
+                              AND (took >= 0 OR first_run_millis IS NULL)", "job", "?2", "took",
+                    " UNION ALL SELECT job, CAST(max(0, ? - first_run_millis) AS INTEGER) AS elapsed \
+                     FROM job_status INDEXED BY job_status_live WHERE NOT terminal AND agent = ?1 \
+                     AND root AND first_run_millis IS NOT NULL AND ended_millis IS NULL",
+                    "(elapsed, job)")
+            }
         }
     }
 
     fn bind(self, agent: i64) -> (JobColumn, Vec<Value>) {
-        let column = self.value.kind();
+        let column = self.value.column();
         let job = self.job;
         let params = match self.value {
             JobValue::Number => params![agent, job],
             JobValue::State(state) => params![agent, job, state],
             JobValue::Tool(tool) => params![agent, job, tool],
-            JobValue::Started(millis) | JobValue::Took(millis) => {
+            JobValue::Started(millis) | JobValue::Took { millis, .. } => {
                 params![agent, job, millis.unwrap_or(-1)]
             }
         };
@@ -436,7 +505,10 @@ impl Bound for JobAt {
             JobColumn::Tool => JobValue::Tool(row.get(1)?),
             JobColumn::State => JobValue::State(enum_column(row, 1)?),
             JobColumn::Started => JobValue::Started(time(row)?),
-            JobColumn::Took => JobValue::Took(time(row)?),
+            JobColumn::Took(now) => JobValue::Took {
+                now,
+                millis: time(row)?,
+            },
         };
         Ok(Self { job, value })
     }
@@ -448,11 +520,12 @@ pub(in crate::session) fn root_jobs(
     owner: &AgentId,
     sorted: SortedPage<JobColumn, JobAt>,
     limit: usize,
+    stopped: Option<i64>,
 ) -> DbResult<(Vec<JobId>, Option<JobAt>)> {
     let Some(row) = agent_row(db, owner)? else {
         return Ok((Vec::new(), None));
     };
-    sorted_keys(db, row, sorted, limit)
+    sorted_keys(db, row, sorted, limit, stopped)
 }
 
 /// Up to `limit` of `parent`'s children at `page`, in id order.
@@ -581,21 +654,68 @@ mod tests {
     use crate::session::{db::tests::Fixture, tests::job_created};
     use skyhook_display::job::{JobRole, JobState};
 
-    /// Write `job`'s status row as it stands: running from 100, or ended at `ended`.
-    fn status(fixture: &Fixture, job: u64, ended: Option<i64>) {
-        let status = "INSERT INTO job_status (job, agent, root, state, terminal, invocation, \
-            background, cancel_recorded, first_run_millis, ended_millis, resident) \
-          SELECT id, agent, root, ?2, ?3, 0, 0, 0, 100, ?4, 0 FROM job WHERE id = ?1 \
-          ON CONFLICT (job) DO UPDATE SET state = ?2, terminal = ?3, ended_millis = ?4";
-        let (state, terminal) = match ended {
-            Some(_) => (JobState::Completed, true),
-            None => (JobState::Running, false),
+    #[test]
+    fn a_page_settles_an_earlier_request_even_after_the_next_request_replaces_it() {
+        use crate::session::tests::{attempt, context, requested};
+        use skyhook_display::session::{
+            AttemptFailure, AttemptRef, Failure, ModelPurpose, RequestPhase,
         };
-        let job = JobId::new(job).unwrap();
-        (fixture
-            .db
-            .execute(status, params![job, state, terminal, ended]))
-        .unwrap();
+
+        let mut fixture = Fixture::new();
+        let root = fixture.start("/w");
+        let context = fixture.one(
+            root.clone(),
+            context(ModelPurpose::Agent, "test", "test", "go"),
+        );
+        let request = fixture.one(root.clone(), requested(context)).request();
+        fixture.one(root.clone(), attempt(request, 1));
+        let failure = Failure::Other("unavailable".into());
+        let failed = SessionEvent::ModelFailed {
+            attempt: AttemptRef {
+                request,
+                attempt: 1,
+            },
+            failure: AttemptFailure::Final(failure.clone()),
+        };
+        let ended = SessionEvent::AgentFailed { failure };
+        let seqs = fixture
+            .commit(vec![(root.clone(), failed), (root.clone(), ended)])
+            .unwrap();
+        let next = fixture.one(root.clone(), requested(context));
+
+        // Catch-up can start at the failure, or just after it if the old live
+        // request was still the only copy of its final phase.
+        let read = |first, size| {
+            transcript_at(&fixture.db, root.session(), &root, first, size)
+                .unwrap()
+                .1
+                .facts
+        };
+        let missed = read(seqs[0], 2);
+        assert!(missed.reported.contains(&seqs[1]));
+        let row = &missed.requests[&request];
+        assert!(matches!(
+            row.phase,
+            RequestPhase::Failed {
+                attempt: Some(1),
+                ..
+            }
+        ));
+        assert_eq!(row, &read(next, 1).requests[&request]);
+    }
+
+    #[test]
+    fn a_result_without_a_job_settles_a_call_on_an_earlier_page() {
+        use crate::session::db::tests::{call, result};
+        use crate::session::tests::committed;
+
+        let mut fixture = Fixture::new();
+        let root = fixture.start("/w");
+        let calls = Message::Assistant(vec![call("a", "read")]);
+        let message = fixture.one(root.clone(), committed(calls)).message();
+        fixture.one(root.clone(), result("a", "read", Vec::new()));
+        let page = transcript(&fixture.db, root.session(), &root, Page::Last, 1).unwrap();
+        assert_eq!(page.facts.results[&(message, "a".into())].name, "read");
     }
 
     /// An agent's brief is the text of the first message it was given with any: one of
@@ -673,26 +793,50 @@ mod tests {
     /// either end. An exact last page needs no further read.
     #[test]
     fn job_pages_partition_each_order_from_either_end() {
+        use JobState::{Completed, Queued, Running};
         use SortedStart::{After, Before, First, Last};
         let mut fixture = Fixture::new();
         let root = fixture.start("/w");
-        // A clock step back gives job 5 the same zero duration as job 3.
-        let ended = [None, None, Some(100), Some(120), Some(98)];
-        for (job, ended) in (1..).zip(ended) {
-            let role = if job == 2 {
+        // Job 2 ties the running jobs 1 and 6 at the page's instant. A clock
+        // step back gives job 5 the same zero duration as job 3.
+        let jobs = [
+            (Running, None),
+            (Completed, Some(110_i64)),
+            (Completed, Some(100)),
+            (Completed, Some(120)),
+            (Completed, Some(98)),
+            (Running, None),
+            (Queued, None),
+            (Queued, None),
+        ];
+        for (id, (state, ended)) in (1..).zip(jobs) {
+            let job = JobId::new(id).unwrap();
+            let role = if id == 2 {
                 JobRole::Script
             } else {
                 JobRole::Tool
             };
-            fixture.one(root.clone(), job_created(JobId::new(job).unwrap(), role));
-            status(&fixture, job, ended);
+            fixture.one(root.clone(), job_created(job, role));
+            let started = (state != Queued).then_some(100_i64);
+            let status = "INSERT INTO job_status (job, agent, root, state, terminal, invocation, \
+                background, cancel_recorded, first_run_millis, ended_millis, resident) \
+              SELECT id, agent, root, ?2, ?3, 0, 0, 0, ?4, ?5, 0 FROM job WHERE id = ?1";
+            let values = params![job, state, state.is_terminal(), started, ended];
+            fixture.db.execute(status, values).unwrap();
         }
-        for column in JobColumn::ALL {
+        let live = skyhook_display::JobHeading::ALL
+            .iter()
+            .map(|heading| (heading.at(110), None));
+        let stopped = [JobColumn::State, JobColumn::Took(110)].map(|column| (column, Some(130)));
+        for (column, stopped) in live.chain(stopped) {
             let ascending = match column {
-                JobColumn::Number | JobColumn::Started => [1, 2, 3, 4, 5],
-                JobColumn::Tool => [2, 1, 3, 4, 5],
-                JobColumn::State => [3, 4, 5, 1, 2],
-                JobColumn::Took => [1, 2, 3, 5, 4],
+                JobColumn::Number => [1, 2, 3, 4, 5, 6, 7, 8],
+                JobColumn::Started => [7, 8, 1, 2, 3, 4, 5, 6],
+                JobColumn::Tool => [2, 1, 3, 4, 5, 6, 7, 8],
+                JobColumn::State if stopped.is_some() => [2, 3, 4, 5, 1, 6, 7, 8],
+                JobColumn::Took(_) if stopped.is_some() => [7, 8, 3, 5, 2, 4, 1, 6],
+                JobColumn::State => [2, 3, 4, 5, 7, 8, 1, 6],
+                JobColumn::Took(_) => [7, 8, 3, 5, 1, 2, 6, 4],
             };
             for direction in [Direction::Ascending, Direction::Descending] {
                 let mut order = ascending.map(|id| JobId::new(id).unwrap());
@@ -702,7 +846,7 @@ mod tests {
                 for limit in 1..=order.len() + 1 {
                     let read = |start| {
                         let sorted = SortedPage { direction, start };
-                        root_jobs(&fixture.db, &root, sorted, limit).unwrap()
+                        root_jobs(&fixture.db, &root, sorted, limit, stopped).unwrap()
                     };
                     let mut page = Some(First(column));
                     for chunk in order.chunks(limit) {

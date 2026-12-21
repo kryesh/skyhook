@@ -1,7 +1,13 @@
 /* MachineHealth */
 .machine-health {
-  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 13px;
-  font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body);
-  color: var(--sk-ink); background: var(--sk-base);
+  display: grid; grid-template-columns: minmax(250px, 24%) minmax(0, 1fr); gap: 24px; align-items: center;
+  padding: 2px 4px 12px 0; border-bottom: 1px solid var(--sk-hairline);
 }
-.machine-health-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 12px 24px; }
+.machine-health-tiles { display: grid; gap: 5px; }
+.machine-health-tiles > :first-child { --sk-meter: var(--sk-link); }
+.machine-health-tiles > :nth-child(2) { --sk-meter: var(--sk-info); }
+.machine-health-tiles > :nth-child(3) { --sk-meter: var(--sk-ink-muted); }
+@container machines (max-width: 620px) {
+  .machine-health { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .machine-health-tiles { grid-template-columns: repeat(auto-fit, minmax(min(28%, 116px), 1fr)); }
+}

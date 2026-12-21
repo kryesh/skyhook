@@ -138,7 +138,7 @@ pub struct DraftCatalog {
     /// The configured default delegation or model for a new session's root.
     pub choice: ModelChoice,
     /// What a form preselects for a new session to start on: the launch's choice where the
-    /// catalog [lists](Catalog::lists) it, else the default model, else the first model
+    /// catalog [lists](Catalog::lists) it, else the default model, else the first choice
     /// it lists; none where it lists none.
     pub preselected: Option<ModelChoice>,
     pub default_mode: ModeName,
@@ -177,6 +177,15 @@ pub struct ModeEntry {
     pub description: Option<Prose>,
 }
 
+/// Whether a message can name the displayed mode. Only a recorded mode can
+/// require reselection: an explicit pick accepts the current grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeStatus {
+    Ready,
+    Unavailable,
+    Reselect,
+}
+
 /// One entry of the list a picker offers what a session may run on from: a delegation, or
 /// a model, each as the catalog offers it.
 #[derive(Clone, Copy, Debug)]
@@ -207,9 +216,17 @@ pub struct Picked {
 }
 
 impl DraftCatalog {
-    /// The draft retains a selection even while unavailable; only an absent one defaults.
-    pub fn choice_of<'a>(&'a self, chosen: Option<&'a ModelChoice>) -> &'a ModelChoice {
-        chosen.unwrap_or(&self.choice)
+    /// The defaults for a new interactive draft, never a resume or a batch job.
+    /// A saved mode can still apply when its model is unavailable, and vice versa.
+    pub fn defaults(&self, last: Option<&crate::Selection>) -> (Option<ModelChoice>, ModeName) {
+        let choice = last
+            .map(|last| &last.choice)
+            .filter(|choice| self.catalog.lists(choice))
+            .or(self.preselected.as_ref());
+        let mode = last
+            .and_then(|last| self.catalog.held_mode(&last.mode))
+            .unwrap_or(&self.default_mode);
+        (choice.cloned(), mode.clone())
     }
 
     /// The opening of a new session of the catalog's product in `place`, attended as
@@ -304,6 +321,23 @@ impl Catalog {
             .chain((self.listed_models()).map(|(model, offered)| Listed::Model(model, offered)))
     }
 
+    /// The [listed](Self::listed) entries, those in `recent` first in that order, then
+    /// the rest in catalog order. Each entry appears once, even if repeated in `recent`.
+    pub fn by_recency(&self, recent: &[ModelChoice]) -> Vec<Listed<'_>> {
+        if recent.is_empty() {
+            return self.listed().collect();
+        }
+        let mut first: IndexMap<_, _> = recent.iter().map(|choice| (choice, None)).collect();
+        let mut rest = Vec::new();
+        for listed in self.listed() {
+            match first.get_mut(&listed.choice()) {
+                Some(entry) => *entry = Some(listed),
+                None => rest.push(listed),
+            }
+        }
+        first.into_values().flatten().chain(rest).collect()
+    }
+
     /// The delegations a picker lists, in declaration order: each offered one that runs on
     /// a model it lists.
     pub fn listed_delegations(&self) -> impl Iterator<Item = (&DelegationName, &Delegation)> {
@@ -346,10 +380,21 @@ impl Catalog {
         }
     }
 
+    pub fn mode_status(&self, mode: &ModeName, recorded: Option<&CapabilitySet>) -> ModeStatus {
+        let Some(entry) = self.modes.get(mode) else {
+            return ModeStatus::Unavailable;
+        };
+        if recorded.is_some_and(|grants| entry.root_grants.mode_additions(grants).is_some()) {
+            ModeStatus::Reselect
+        } else {
+            ModeStatus::Ready
+        }
+    }
+
     /// What a draft picked to start in, `picked`, as the catalog now leaves it: held while
     /// the catalog offers it; none once it does not.
     pub fn held_mode<'a>(&self, picked: &'a ModeName) -> Option<&'a ModeName> {
-        Some(picked).filter(|picked| self.modes.contains_key(*picked))
+        (self.mode_status(picked, None) == ModeStatus::Ready).then_some(picked)
     }
 
     /// Whether a picker lists `choice`: one the catalog offers, whose model's provider is
@@ -452,6 +497,63 @@ mod tests {
         assert_eq!(names(&signed_out), ["deep-work", "anthropic/deep"]);
     }
 
+    #[test]
+    fn a_picker_moves_only_listed_recent_choices_ahead_of_catalog_order() {
+        let recent = [
+            ModelChoice::Model("local/qwen".parse().unwrap()),
+            ModelChoice::Delegation("gone".parse().unwrap()),
+            ModelChoice::Delegation("deep-work".parse().unwrap()),
+            ModelChoice::Model("local/qwen".parse().unwrap()),
+        ];
+        let names = |catalog: &Catalog| {
+            catalog
+                .by_recency(&recent)
+                .into_iter()
+                .map(|listed| listed.choice().to_string())
+                .collect::<Vec<_>>()
+        };
+        let catalog = catalog();
+        assert_eq!(
+            names(&catalog),
+            ["local/qwen", "deep-work", "on-qwen", "anthropic/deep"]
+        );
+        let signed_out = catalog.signing_out(BTreeSet::from(["local".parse().unwrap()]));
+        assert_eq!(names(&signed_out), ["deep-work", "anthropic/deep"]);
+    }
+
+    #[test]
+    fn a_draft_checks_the_last_choice_and_mode_independently() {
+        use crate::{RecentPush, Selection};
+
+        let catalog = catalog().signing_out(BTreeSet::from(["local".parse().unwrap()]));
+        let signed_out = Selection {
+            choice: ModelChoice::Delegation("on-qwen".parse().unwrap()),
+            mode: "readonly".parse().unwrap(),
+        };
+        let missing_mode = Selection {
+            choice: ModelChoice::Model("anthropic/deep".parse().unwrap()),
+            mode: "gone".parse().unwrap(),
+        };
+        let draft = DraftCatalog {
+            catalog: Arc::new(catalog),
+            choice: signed_out.choice.clone(),
+            preselected: None,
+            default_mode: "default".parse().unwrap(),
+            form: None,
+        };
+        assert_eq!(
+            draft.defaults(Some(&missing_mode)),
+            (
+                Some(missing_mode.choice.clone()),
+                draft.default_mode.clone()
+            )
+        );
+        assert_eq!(draft.defaults(Some(&signed_out)), (None, signed_out.mode));
+        let mut recent = vec![signed_out.choice.clone(), missing_mode.choice.clone()];
+        RecentPush::apply(&mut recent, RecentPush::Used(missing_mode.choice.clone()));
+        assert_eq!(recent, [missing_mode.choice, signed_out.choice]);
+    }
+
     /// A delegation, model or mode a draft picked is held while the catalog offers it,
     /// whether or not a picker lists it, and none once the catalog does not.
     #[test]
@@ -471,7 +573,16 @@ mod tests {
         }
         let (readonly, gone): (ModeName, ModeName) =
             ("readonly".parse().unwrap(), "gone".parse().unwrap());
+        let recorded = CapabilitySet::empty();
+        assert_eq!(
+            catalog.mode_status(&readonly, Some(&recorded)),
+            ModeStatus::Reselect
+        );
         assert_eq!(catalog.held_mode(&readonly), Some(&readonly));
+        assert_eq!(
+            catalog.mode_status(&gone, Some(&recorded)),
+            ModeStatus::Unavailable
+        );
         assert_eq!(catalog.held_mode(&gone), None);
     }
 }

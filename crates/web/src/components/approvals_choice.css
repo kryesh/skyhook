@@ -1,0 +1,6 @@
+/* ApprovalsChoice */
+.switcher-label .approvals-choice-detail { white-space: normal; }
+.approvals-choice-label { display: none; color: var(--sk-ink-muted); font-weight: 400; }
+@container (min-width: 1050px) {
+  .approvals-choice-label { display: inline; }
+}

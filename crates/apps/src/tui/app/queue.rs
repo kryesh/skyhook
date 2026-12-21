@@ -10,7 +10,7 @@ use skyhook_display::agent::{RowId, Seen};
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::session::{QueueState, QueuedRow};
-use skyhook_display::{Enqueue, Enqueued, Queued, Refusal};
+use skyhook_display::{Enqueue, Enqueued, Queued, Refusal, Selection};
 
 /// A row of the queue: one waiting here, one on its way to the session, each by the
 /// place it was queued at here, or one the session holds or has queued.
@@ -35,13 +35,18 @@ pub struct QueuedInput {
 }
 
 impl QueuedInput {
-    fn prompt(&self) -> Queued {
-        Queued {
-            text: self.submission.text.clone(),
-            attachments: self.submission.attachments.clone(),
-            choice: Some(self.choice.clone()),
-            mode: Some(self.mode.clone()),
+    fn selection(&self) -> Selection {
+        Selection {
+            choice: self.choice.clone(),
+            mode: self.mode.clone(),
         }
+    }
+
+    fn prompt(&self) -> Queued {
+        self.selection().prompt(
+            self.submission.text.clone(),
+            self.submission.attachments.clone(),
+        )
     }
 }
 
@@ -69,7 +74,7 @@ pub(super) struct Editing {
     pub(super) draft: Composer,
     pub(super) reads: super::AttachmentReads,
     browsing: Option<super::HistoryBrowse>,
-    choice: ModelChoice,
+    choice: Option<ModelChoice>,
     mode: ModeName,
     // A viewer can queue a message without either override. Merely showing
     // the current selection in the bottom bar must not introduce one.
@@ -85,33 +90,46 @@ enum Target {
 
 impl App {
     /// Continue uses the draft's selection even when the bottom bar shows an edit.
-    pub(super) fn draft_selection(&self) -> (ModelChoice, ModeName) {
-        match &self.edit {
-            Edit::Open(edit) => (edit.choice.clone(), edit.mode.clone()),
-            Edit::Idle | Edit::Pending => (self.choice.clone(), self.mode.clone()),
+    pub(super) fn draft_selection(&self) -> Selection {
+        let (choice, mode) = match &self.edit {
+            Edit::Open(edit) => (&edit.choice, &edit.mode),
+            Edit::Idle | Edit::Pending => (&self.choice, &self.mode),
+        };
+        Selection {
+            choice: choice.clone().expect("a session has a root model"),
+            mode: mode.clone(),
         }
     }
 
-    /// Update the draft behind an edit, not the captured selection of the row.
+    pub(super) fn follows_defaults(&self) -> bool {
+        matches!(
+            self.phase,
+            super::Phase::Draft {
+                approvals: None,
+                ..
+            }
+        ) && !self.choice_picked
+            && !self.mode_picked
+            && self.reads.pending == 0
+            && self.menu.is_none()
+            && self.untouched()
+    }
+
     pub fn redrafted(&mut self) {
-        if self.viewer().is_some() {
+        if !self.follows_defaults() {
             return;
         }
         let catalog = self.drafts.catalog();
-        let (choice, mode) = match &mut self.edit {
-            Edit::Open(edit) => (&mut edit.choice, &mut edit.mode),
-            Edit::Idle | Edit::Pending => (&mut self.choice, &mut self.mode),
-        };
-        if !self.choice_picked {
-            choice.clone_from(&catalog.choice);
-        }
-        if !self.mode_picked {
-            mode.clone_from(&catalog.default_mode);
-        }
+        let saved = self.prefs.saved.borrow();
+        (self.choice, self.mode) = catalog.defaults(saved.last.as_ref());
         self.dirty = true;
     }
 
     pub fn submit(&mut self, mut submission: Submission) {
+        if self.choice.is_none() {
+            self.toast("No model or delegation is available");
+            return self.replace_draft(submission);
+        }
         if !self.editing() && self.needs_mode() {
             return self.replace_draft(submission);
         }
@@ -197,7 +215,7 @@ impl App {
             explicit_mode: row.mode.is_some(),
         }));
         if let Some(choice) = row.choice {
-            self.choice = choice;
+            self.choice = Some(choice);
         }
         if let Some(mode) = row.mode {
             self.mode = mode;
@@ -231,7 +249,7 @@ impl App {
                     && let Some(row) = self.queue.iter_mut().find(|row| row.id == id)
                 {
                     row.submission = submission;
-                    row.choice = choice;
+                    row.choice = choice.expect("a local row has a model");
                     row.mode = mode;
                 }
             }
@@ -239,7 +257,7 @@ impl App {
                 let replacement = replacement.map(|submission| Queued {
                     text: submission.text,
                     attachments: submission.attachments,
-                    choice: edit.explicit_choice.then_some(choice),
+                    choice: choice.filter(|_| edit.explicit_choice),
                     mode: edit.explicit_mode.then_some(mode),
                 });
                 self.edit = Edit::Pending;
@@ -289,15 +307,6 @@ impl App {
         }
     }
 
-    pub(super) fn remember_selection(&mut self, choice: &ModelChoice, mode: &ModeName) {
-        let mut saved = self.prefs.saved.borrow_mut();
-        if (saved.choice.as_ref(), saved.mode.as_ref()) != (Some(choice), Some(mode)) {
-            (saved.choice, saved.mode) = (Some(choice.clone()), Some(mode.clone()));
-            drop(saved);
-            self.save_prefs("model and mode selection");
-        }
-    }
-
     /// Send the rows waiting here, on the bottom bar's model and mode, as `/retry`
     /// does; whether any.
     pub(super) fn resume_stopped_queue(&mut self) -> bool {
@@ -307,7 +316,9 @@ impl App {
         self.queue_stopped = false;
         let resumed = !self.queue.is_empty();
         for input in &mut self.queue {
-            input.choice.clone_from(&self.choice);
+            input
+                .choice
+                .clone_from(self.choice.as_ref().expect("a queued row has a model"));
             input.mode.clone_from(&self.mode);
         }
         self.deliver_queue();
@@ -334,11 +345,9 @@ impl App {
         }
         // An edit always pauses delivery, so every row here is waiting.
         let rows = Vec::from(std::mem::take(&mut self.queue));
-        let Some(last) = rows.last() else {
+        if rows.is_empty() {
             return;
-        };
-        // Remember the selection now: the answer can arrive after a newer choice.
-        self.remember_selection(&last.choice, &last.mode);
+        }
         // The batch is as new as its newest row.
         let mut prompts = Vec::with_capacity(rows.len());
         let mut seen = Seen::Held;
@@ -428,7 +437,7 @@ impl App {
         let gone = root.is_some_and(|root| {
             catalog.model(&root.model).is_none() || !catalog.offers(&root.choice())
         });
-        self.choice.clone_from(&choice);
+        self.choice = Some(choice.clone());
         if let Edit::Open(edit) = &mut self.edit {
             edit.explicit_choice = true;
             return;
@@ -453,7 +462,7 @@ impl App {
         QueuedInput {
             id: self.next_id(),
             submission,
-            choice: self.choice.clone(),
+            choice: self.choice.clone().expect("only queue with a model"),
             mode: self.mode.clone(),
             seen: Seen::At(self.snapshot.revision),
         }
@@ -702,7 +711,7 @@ mod tests {
         assert_eq!((seen, later), (Seen::At(revision), Seen::At(revision + 1)));
         assert_eq!(texts(&first), ["image"]);
         assert_eq!(first[0].attachments, image.attachments);
-        assert_eq!(first[0].choice, Some(app.choice.clone()));
+        assert_eq!(first[0].choice, app.choice);
         assert_eq!(texts(&second), ["second"]);
 
         let root = app.root_agent().clone();
@@ -820,10 +829,12 @@ mod tests {
         let first_mode = app.mode.clone();
         app.submit(image_row().await);
         app.submit("second".into());
-        app.choice = "test/seeing"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/seeing"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         app.mode = "other".parse().unwrap();
         app.submit("third".into());
         app.editor.set("draft".into());
@@ -841,21 +852,21 @@ mod tests {
         app.command(Command::Resume);
         let resumed = sent(&mut requests);
         assert_eq!(texts(&resumed), ["image", "third"]);
-        assert_eq!(resumed[0].choice, Some(first));
+        assert_eq!(resumed[0].choice, first);
         assert_eq!(resumed[0].mode, Some(first_mode));
         assert_eq!(resumed[0].attachments, image_row().await.attachments);
-        assert_eq!(resumed[1].choice, Some(app.choice.clone()));
+        assert_eq!(resumed[1].choice, app.choice);
         assert_eq!(resumed[1].mode, Some(app.mode.clone()));
 
         let refusal = Refusal::UnknownMode(app.mode.clone());
         app.work(Work::QueueRefused { refusal });
-        app.choice = ModelChoice::Model("test/third".parse().unwrap());
+        app.choice = Some(ModelChoice::Model("test/third".parse().unwrap()));
         app.mode = "review".parse().unwrap();
         app.command(Command::Retry);
         let retried = sent(&mut requests);
         assert_eq!(texts(&retried), ["image", "third"]);
         for (before, after) in resumed.iter().zip(&retried) {
-            assert_eq!(after.choice.as_ref(), Some(&app.choice));
+            assert_eq!(after.choice, app.choice);
             assert_eq!(after.mode.as_ref(), Some(&app.mode));
             assert_eq!(after.attachments, before.attachments);
         }
@@ -997,7 +1008,7 @@ mod tests {
             row,
             result: Ok(message.clone()),
         });
-        assert_eq!(app.choice, message.choice.clone().unwrap());
+        assert_eq!(app.choice, message.choice);
         assert_eq!(app.mode, message.mode.clone().unwrap());
         // Continue can restart an interrupted root without the row being edited.
         use skyhook_display::session::{AgentActivity, ObservedActivity, TurnFailure};
@@ -1014,7 +1025,10 @@ mod tests {
         let Ok(Ask::Continue { request, .. }) = requests.try_recv() else {
             panic!("continue")
         };
-        assert_eq!((&request.choice, &request.mode), (&choice, &mode));
+        assert_eq!(
+            (&request.choice, &request.mode),
+            (choice.as_ref().unwrap(), &mode)
+        );
         let mut submitted = app.editor.take();
         submitted.text = "edited".into();
         app.submit(submitted);
@@ -1087,10 +1101,12 @@ mod tests {
         let (_root, mut app, mut model, session) = played_fixture().await;
         let mut rx = capture_work(&mut app);
         let root = app.root_agent().clone();
-        app.choice = "test/seeing"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/seeing"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         app.submit(Submission {
             text: "first".into(),
             attachments: vec![png_attachment("first.png").await],
@@ -1120,10 +1136,12 @@ mod tests {
         assert_eq!(shown(&app, REJECTED).await, 2);
 
         // Swapping to a model without image support refuses the continue.
-        app.choice = "test/first"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/first"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         app.command(Command::Retry);
         let work = continued(&mut app, &mut rx).await;
         let Work::Continued {
@@ -1200,12 +1218,15 @@ mod tests {
     #[tokio::test]
     async fn retry_tries_held_rows_on_the_bottom_bar_model() {
         let (_root, mut app, mut model, session) = played_fixture().await;
+        app.persist_preferences();
         let mut rx = capture_work(&mut app);
         let root = app.root_agent().clone();
-        app.choice = "test/seeing"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/seeing"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         app.submit("warmup".into());
         model.turn().await.answer("ok");
         observe_seen_until(&mut app, |_, seen| count(seen, answered) == 1).await;
@@ -1213,17 +1234,21 @@ mod tests {
         app.projection.reconcile(&app.snapshot);
         let active = app.projection.outline(&root).unwrap();
         assert_eq!(active.model.to_string(), "test/seeing");
-        app.choice = "test/first"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/first"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         app.submit(image_row().await);
         // Fold the stop, leaving the send's answer on the work channel until after /retry.
         observe_until(&mut app, |app| holds(app, 1)).await;
-        app.choice = "test/seeing"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/seeing"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         app.command(Command::Retry);
         model.turn().await.answer("seen");
         let work = continued(&mut app, &mut rx).await;
@@ -1241,13 +1266,9 @@ mod tests {
             .parse::<skyhook_display::provider::model::ModelRef>()
             .unwrap()
             .into();
-        assert_eq!(app.prefs.saved.borrow().choice, Some(seeing.clone()));
         let saved = prefs_saved(&app).await;
-        let remembered = app.prefs.saved.borrow().clone();
-        assert_eq!(
-            (saved.choice, saved.mode),
-            (remembered.choice, remembered.mode)
-        );
+        assert_eq!(saved, *app.prefs.saved.borrow());
+        assert_eq!(saved.last.unwrap().choice, seeing);
         session.shutdown().await.unwrap();
     }
 
@@ -1294,10 +1315,12 @@ mod tests {
             app.editor.attachments(),
             [png_attachment("draft.png").await.into()]
         );
-        app.choice = "test/seeing"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/seeing"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         app.command(Command::Retry);
         model.turn().await.answer("seen");
         driven(&mut app, &mut rx, |app| app.queue.is_empty() && !app.busy()).await;
@@ -1323,6 +1346,7 @@ mod tests {
         let viewer = app.resume(session.id()).await;
         attach(&mut app, viewer).await;
         let mut rx = capture_work(&mut app);
+        app.persist_preferences();
         let recalled = app.history.clone();
         app.submit("second".into());
         bounded(async {
@@ -1332,6 +1356,7 @@ mod tests {
         })
         .await;
         assert_eq!(waiting(&app), ["second"]);
+        assert_eq!(prefs_saved(&app).await.last, None);
         assert_eq!(app.history, recalled);
         let notices = unsaved(&app, app.root_agent());
         assert!(

@@ -6,18 +6,18 @@
 use crate::settings::{self, Choice, Control as Kind, Edit, Path, Read, Secret, Unnamed};
 use leptos::prelude::*;
 use serde_json::Value;
-use skyhook_base::{decode::SecretSource, enums::NamedEnum as _};
+use skyhook_base::decode::SecretSource;
 
 use super::{
-    Button, Cell, Column, Content, Control, DataTable, Disclosure, Field, FieldNote, Frame,
-    IconName, ItemList, Opt, Row, Select, SettingFolds, SettingRows, Size, Source, Span, Variant,
-    Width, by_place,
+    Button, Cell, ChoiceField, Column, Content, Control, DataTable, Disclosure, DisclosureStyle,
+    Field, FieldNote, Frame, IconName, ItemList, Opt, Row, Select, SettingFolds, SettingRows, Size,
+    Span, Variant, Width, by_place,
     setting_rows::{Held, Look},
 };
 
 /// A choice's options, after the one that leaves it out, in `left`'s words.
-pub(super) fn with_left(left: &str, options: &[Choice]) -> Vec<Opt> {
-    std::iter::once(Opt::new("", left))
+pub(super) fn with_left(left: &str, options: &[Choice]) -> Vec<Opt<String>> {
+    std::iter::once(Opt::left(String::new(), left))
         .chain(options.iter().map(|option| Opt {
             group: option.group.clone(),
             ..Opt::new(option.name.clone(), option.label.clone())
@@ -92,9 +92,8 @@ pub(super) fn pick_name(
             .or_else(|| note.get())
     });
     view! {
-        <Field
+        <ChoiceField
             id=id
-            control=Control::Select
             options=options
             value=value
             mono=true
@@ -163,20 +162,22 @@ pub(super) fn secret_field(
     note: Signal<Option<String>>,
     put: impl Fn(Edit) + Clone + Send + Sync + 'static,
 ) -> impl IntoView {
-    let sources = Signal::derive(move || {
+    let sources = Memo::new(move |_| {
         secret.with(|secret| {
-            (secret.sources.iter())
-                .map(|source| Source {
-                    name: source.kind.as_str().to_owned(),
-                    label: source.label.clone(),
-                    asks: Secret::asks(Some(source.kind)).to_owned(),
-                })
-                .collect::<Vec<_>>()
+            if secret.sources.is_empty() && !matches!(secret.read, Read::Words(_)) {
+                return Vec::new();
+            }
+            std::iter::once(Opt::left(None, "Entered here"))
+                .chain(
+                    secret
+                        .sources
+                        .iter()
+                        .map(|source| Opt::new(Some(source.kind), source.label.clone())),
+                )
+                .collect()
         })
     });
-    let source = Signal::derive(move || {
-        secret.with(|secret| secret.source.map(|kind| kind.as_str().to_owned()))
-    });
+    let source = Signal::derive(move || secret.with(|secret| secret.source));
     let words = Memo::new(move |_| secret.with(|secret| matches!(secret.read, Read::Words(_))));
     let text = Signal::derive(move || {
         secret.with(|secret| match &secret.read {
@@ -185,7 +186,13 @@ pub(super) fn secret_field(
         })
     });
     let placeholder = Signal::derive(move || {
-        secret.with(|secret| (secret.kept && secret.source.is_none()).then(|| "Set".to_owned()))
+        secret.with(|secret| {
+            if secret.kept && secret.source.is_none() {
+                "Set".to_owned()
+            } else {
+                Secret::asks(secret.source).to_owned()
+            }
+        })
     });
     let typed = {
         let put = put.clone();
@@ -196,9 +203,8 @@ pub(super) fn secret_field(
     };
     let picked = {
         let put = put.clone();
-        move |next: Option<String>| {
+        move |kind: Option<SecretSource>| {
             let secret = secret.get_untracked();
-            let kind = next.as_deref().and_then(SecretSource::parse);
             put(secret.written(kind, secret.blank(kind)));
         }
     };
@@ -225,7 +231,6 @@ pub(super) fn secret_field(
                         id=id.clone()
                         control=Control::Secret
                         sources=sources
-                        asks=Secret::asks(None).to_owned()
                         value=text
                         source=source
                         placeholder=placeholder
@@ -256,10 +261,10 @@ pub(super) fn secret_field(
                     view! {
                         <span class="setting-rows-source">
                             <Select
-                                options=Signal::derive(move || sources.with(|sources| super::field::sourced(sources)))
-                                value=Signal::derive(move || source.get().unwrap_or_default())
+                                options=sources
+                                value=source
                                 size=Size::Toolbar
-                                on_change=move |next: String| picked((!next.is_empty()).then_some(next))
+                                on_change=picked
                             />
                         </span>
                         <ItemList id=id.clone() items=listed mono=true on_add=add on_remove=remove/>
@@ -433,7 +438,7 @@ pub(super) fn pairs(held: &Held, path: Path, look: &Look) -> AnyView {
                             }
                         });
                         view! {
-                            <span class="setting-rows-remove">
+                            <span>
                                 {attention}
                                 {moves}
                                 <Button
@@ -492,14 +497,14 @@ pub(super) fn pairs(held: &Held, path: Path, look: &Look) -> AnyView {
                 // An ordered row's entries keep their own widths, its marks and moves taking the rest.
                 columns=match ordered {
                     true => vec![
-                        Column::new("name", "", Width::Px(200)),
-                        Column::new("value", "", Width::Px(320)),
-                        Column { right: true, ..Column::new("remove", "", Width::Fr(1.0)) },
+                        Column::headless(Width::Px(200)),
+                        Column::headless(Width::Px(320)),
+                        Column { right: true, ..Column::headless(Width::Fr(1.0)) },
                     ],
                     false => vec![
-                        Column::new("name", "", Width::Fr(1.0)),
-                        Column::new("value", "", Width::Fr(2.0)),
-                        Column { right: true, ..Column::new("remove", "", Width::Px(32)) },
+                        Column::headless(Width::Fr(1.0)),
+                        Column::headless(Width::Fr(2.0)),
+                        Column { right: true, ..Column::headless(Width::Px(32)) },
                     ],
                 }
                 rows=rows
@@ -552,7 +557,7 @@ pub(super) fn listed_pairs(held: &Held) -> AnyView {
                 head=false
                 dense=true
                 frame=Frame::List
-                columns=vec![Column::new("name", "", Width::Px(200)), Column::new("value", "", Width::Fr(1.0))]
+                columns=vec![Column::headless(Width::Px(200)), Column::headless(Width::Fr(1.0))]
                 rows=rows
             />
         </div>
@@ -629,7 +634,7 @@ pub(super) fn entries(held: &Held, path: Path, look: &Look) -> impl IntoView + u
                                 <Disclosure
                                     summary=Signal::derive(move || vec![Span::new(name.get()).mono().strong()])
                                     open=is_open
-                                    size=Size::Toolbar
+                                    style=DisclosureStyle::Toolbar
                                     on_toggle=move |next: bool| open.update(|open| match next {
                                         true => open.push(at),
                                         false => open.retain(|held| *held != at),

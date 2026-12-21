@@ -120,6 +120,13 @@ it, with the server's values for the rest.
 
 A product's settings file (such as `skyhook-security`'s `--security-config`), whose settings
 the server keeps, is not available while tethered, and stops the command line naming the file.
+
+Both tethered and [attached](#attached-to-a-daemons-server) terminals use only your
+[server preferences](server.md#personal-preferences), never a local copy. New drafts use
+your last accepted choices for this product and directory on this client or machine if
+still available. Recent choices in the model picker span your account, including the web
+client. The sidebar setting is shared across your connected terminals.
+
 A draft starts with the server's [approval mode](server.md#approval-modes) unless you choose
 another. Joining an open session keeps its live policy.
 
@@ -253,7 +260,10 @@ every other command first says on standard error `<command line>: attached to ma
 What it can do: open its product's sessions on that machine, list and resume them, the
 `/sessions` switcher showing those of its directory, view and drive them (prompts, answers to
 what they ask, interrupts), and read what opening one needs: the models, modes and
-delegations offered. `stats` and `skyhook-security runs` read the product's sessions on the
+delegations offered. It can also read your account's recent choices and change the
+terminal sidebar setting. Accepted messages and root continuations update your preferences.
+
+`stats` and `skyhook-security runs` read the product's sessions on the
 machine. `dump config` and `dump skills` print what a [tethered](#reports-and-inspection) one
 prints, `dump config` for the machine its sessions launch on, with that machine's rows of
 your account's configuration: the configuration a new session there launches with,
@@ -262,8 +272,8 @@ credentials and each MCP server's `env` value as `{set: true}`, and the skills i
 
 What it cannot do: reach a session rooted anywhere else, on your account's other machines,
 in the scratch place or in a terminal's directory, which is answered as one that is not your
-account's; open a session on another machine; change anything of your account, or read its
-accounts, machines, tokens or logins. `auth` is not available attached: sign providers in from
+account's; open a session on another machine; change your configuration, or read lists of
+accounts or machines, tokens or logins. `auth` is not available attached: sign providers in from
 the server's web client or a registered command line. `register` takes no `--attach`, and
 needs a `server` in the configuration, as without a daemon. A product's settings file stops
 it, as tethered.

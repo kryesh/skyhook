@@ -86,8 +86,17 @@ pub fn Input(
         Some(completes) => (Some(completes.on_key), Some(completes.on_focus)),
         None => (None, None),
     };
+    // A newly opened inline field takes focus from the button that opened it. The
+    // browser's autofocus attribute only applies once when the document loads.
+    let field = NodeRef::<leptos::html::Input>::new();
+    if autofocus {
+        field.on_load(|input| {
+            let _ = input.focus();
+        });
+    }
     view! {
         <input
+            node_ref=field
             id=id
             type=kind
             inputmode=numeric.then_some("numeric")
@@ -96,7 +105,6 @@ pub fn Input(
             aria-invalid=move || (edge.get() != Edge::Plain).then_some("true")
             aria-describedby=described
             disabled=disabled
-            autofocus=autofocus
             autocomplete=autocomplete
             spellcheck="false"
             data-sk-field="true"

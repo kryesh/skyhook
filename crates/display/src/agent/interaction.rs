@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use indexmap::IndexSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -124,6 +125,48 @@ pub enum QuestionAnswer {
     },
 }
 
+/// Options a person has explicitly picked, in the order picked. Neither a
+/// recommendation nor moving focus picks an option.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionPicks(IndexSet<usize>);
+
+impl QuestionPicks {
+    pub fn only(at: usize) -> Self {
+        Self(IndexSet::from([at]))
+    }
+
+    pub fn contains(&self, at: usize) -> bool {
+        self.0.contains(&at)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn first(&self) -> Option<usize> {
+        self.0.first().copied()
+    }
+
+    /// Pressing a picked option again takes it back, leaving any written answer.
+    pub fn toggle(&mut self, at: usize, multiple: bool) {
+        if !self.0.shift_remove(&at) {
+            if !multiple {
+                self.0.clear();
+            }
+            self.0.insert(at);
+        }
+    }
+
+    /// Whether there is an answer to confirm, without constructing the reply.
+    pub fn answered(&self, written: &str) -> bool {
+        !self.is_empty() || words(written).is_some()
+    }
+}
+
+fn words(written: &str) -> Option<&str> {
+    (!written.trim().is_empty()).then_some(written)
+}
+
 /// What a person's own words beside the options they picked are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Written {
@@ -142,14 +185,14 @@ impl QuestionAnswer {
     /// space are none. None where nothing is picked or written.
     pub fn chosen(
         question: &Question,
-        picked: &[usize],
+        picked: &QuestionPicks,
         written: &str,
         as_: Written,
     ) -> Option<Self> {
         let mut labels = (question.options.iter().enumerate())
-            .filter(|(at, _)| picked.contains(at))
+            .filter(|(at, _)| picked.contains(*at))
             .map(|(_, option)| option.label.to_string());
-        let written = (!written.trim().is_empty()).then(|| written.to_owned());
+        let written = words(written).map(str::to_owned);
         if !question.multiple {
             return match (labels.next(), written, as_) {
                 (None, None, _) => None,
@@ -235,7 +278,7 @@ mod tests {
     /// words written as an answer join the picks where the question takes several.
     #[test]
     fn what_a_person_chose_answers_in_the_questions_order() {
-        let options = vec![option("a", false), option("b", false)];
+        let options = vec![option("a", false), option("b", true)];
         let one = Question {
             options: options.clone(),
             ..question("one")
@@ -256,7 +299,8 @@ mod tests {
                 Written::Comment,
                 text("  later  "),
             ),
-            (&one, vec![1], "", Written::Comment, text("b")),
+            (&one, vec![0, 1], "", Written::Comment, text("b")),
+            (&one, vec![1, 1], "mine", Written::Comment, text("mine")),
             (
                 &one,
                 vec![1],
@@ -269,6 +313,7 @@ mod tests {
             ),
             (&one, vec![1], "mine", Written::Answer, text("mine")),
             (&several, vec![], "", Written::Answer, None),
+            (&several, vec![0, 0], "", Written::Comment, None),
             (
                 &several,
                 vec![1, 0],
@@ -301,7 +346,12 @@ mod tests {
                 Some(QuestionAnswer::Selected(listed(&["mine"]))),
             ),
         ];
-        for (question, picked, written, as_, answer) in cases {
+        for (question, presses, written, as_, answer) in cases {
+            let mut picked = QuestionPicks::default();
+            for at in presses {
+                picked.toggle(at, question.multiple);
+            }
+            assert_eq!(picked.answered(written), answer.is_some());
             assert_eq!(
                 QuestionAnswer::chosen(question, &picked, written, as_),
                 answer,

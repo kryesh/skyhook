@@ -343,7 +343,6 @@ async fn turn_ended(viewer: &Viewer, observation: Observation) -> Result<(), Ope
 mod tests {
     use super::*;
     use crate::args::{Invocation, tests::invocation};
-    use crate::state;
     use crate::tests::{CONFIG, Fixture, models};
     use skyhook::session::{Schema, SessionStore};
     use skyhook_display::identity::SessionId;
@@ -373,16 +372,6 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, text).unwrap();
             path.to_str().unwrap().to_owned()
-        }
-
-        fn remember(&self, choice: ModelChoice) -> String {
-            let saved = state::SavedState {
-                choice: Some(choice),
-                ..Default::default()
-            };
-            let saved = serde_json::to_string(&saved).unwrap();
-            self.write(".skyhook/state.json", &saved);
-            saved
         }
 
         /// Run `batch` with `args`: its outcome and the session it announced.
@@ -429,7 +418,7 @@ mod tests {
 
     /// A job journals its own selection, its tools' work, which nobody is asked to approve
     /// whatever the configuration's approval mode, and its status. A resume appends to the
-    /// same session. Neither explicit choices nor defaults share the terminal's selection.
+    /// same session. New jobs use explicit choices or configured defaults.
     #[tokio::test]
     async fn a_batch_job_journals_its_run_and_a_resume_appends() {
         let delegations = "delegations:\n  deep:\n    model: test/second\n    children: \
@@ -439,8 +428,6 @@ mod tests {
             models(&["second"])
         );
         let workspace = Workspace::new(&config);
-        let state = workspace.path(".skyhook/state.json");
-        let saved = workspace.remember(ModelChoice::Delegation("deep".parse().unwrap()));
         let script = workspace.write(
             "run.js",
             "return (await tool.exec({command:['sh','-c','echo approved-output']})).unwrap();",
@@ -456,7 +443,6 @@ mod tests {
         ] {
             assert!(journal.contains(expected), "{expected}: {journal}");
         }
-        assert_eq!(std::fs::read_to_string(&state).unwrap(), saved);
 
         let resumed = workspace.write("resumed.js", "return 'resumed-result';");
         let (result, again) = workspace
@@ -477,9 +463,7 @@ mod tests {
             journal.contains(r#""profile":{"name":"test/second""#),
             "{journal}"
         );
-        assert_eq!(std::fs::read_to_string(&state).unwrap(), saved);
 
-        let saved = workspace.remember(ModelChoice::Model("test/first".parse().unwrap()));
         let (result, delegated) = workspace
             .batch(&["--delegation", "deep", "-s", &resumed])
             .await;
@@ -487,25 +471,21 @@ mod tests {
         let journal = workspace.journal(delegated.unwrap()).await;
         let started = r#""delegation":{"name":"deep","definition":{"test/first":"Quick"}}"#;
         assert!(journal.contains(started), "{journal}");
-        assert_eq!(std::fs::read_to_string(&state).unwrap(), saved);
 
         workspace.configure(&format!("default_delegation: deep\n{config}"));
         let (result, defaulted) = workspace.batch(&["-s", &resumed]).await;
         result.unwrap();
         let journal = workspace.journal(defaulted.unwrap()).await;
         assert!(journal.contains(started), "{journal}");
-        assert_eq!(std::fs::read_to_string(&state).unwrap(), saved);
     }
 
     /// A failed opening, including an unreadable image on a new prompt, announces
-    /// nothing. A script that runs and fails journals why without changing the
-    /// terminal's remembered model. Unreadable input on resume
+    /// nothing. A script that runs and fails journals why. Unreadable input on resume
     /// announces the session but journals nothing, not even a requested model switch.
     /// A resumed session whose model the configuration dropped points to `--model`.
     #[tokio::test]
     async fn failures_are_journaled_once_a_job_runs() {
         let workspace = Workspace::new(&models(&["second"]));
-        let saved = workspace.remember(ModelChoice::Model("test/first".parse().unwrap()));
         let missing = "00000000000000000000000000000001";
         for args in [
             &["-p", "x", "--mode", "missing"][..],
@@ -528,10 +508,6 @@ mod tests {
         let id = id.unwrap();
         let journal = workspace.journal(id).await;
         assert!(journal.contains("Failed:") && journal.contains("deliberate-failure"));
-        assert_eq!(
-            std::fs::read_to_string(workspace.path(".skyhook/state.json")).unwrap(),
-            saved
-        );
         let kept = || {
             std::fs::read_dir(workspace.path(".skyhook/sessions"))
                 .unwrap()

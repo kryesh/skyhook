@@ -39,7 +39,7 @@ pub enum Part {
 }
 
 /// How a path differs from `HEAD`.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub enum Mark {
     /// `HEAD` holds other content there, or another kind of entry.
     Modified,
@@ -49,6 +49,13 @@ pub enum Mark {
     Deleted,
     /// Named by neither `HEAD` nor the index, and not ignored.
     Untracked,
+}
+
+impl Mark {
+    /// A directory shows the change its entries share, or a modification for a mix.
+    pub fn combine(self, other: Self) -> Self {
+        if self == other { self } else { Self::Modified }
+    }
 }
 
 /// Why one side of a change could not be read, so its content is not shown.

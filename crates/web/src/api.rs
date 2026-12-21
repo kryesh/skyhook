@@ -3,12 +3,11 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use skyhook_base::decode::{Layer, Segment, Shape};
+use skyhook_base::decode::{Layer, Shape};
 use skyhook_base::host::Platform;
-use skyhook_config::target::MachineName;
 use skyhook_display::accounts::{AccountRecord, Role};
 use skyhook_display::config::Revision;
-use skyhook_display::config::row::{Name, Named, Row};
+use skyhook_display::config::row::Named;
 use skyhook_display::identity::SessionId;
 use skyhook_display::{HostId, MachineId};
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -17,6 +16,7 @@ use web_sys::{Headers, Request, RequestCredentials, RequestInit, Response};
 
 use crate::entries::{self, Changing, Owner, Written};
 use crate::hosts::Changed;
+use crate::opens::SaveMode;
 use skyhook_display::accounts::AccountName;
 
 /// Why a request did not answer what it asked.
@@ -32,6 +32,19 @@ impl Failure {
     /// since it was read.
     pub fn stale(&self) -> bool {
         matches!(self, Self::Refused(refusal) if refusal.error == Kind::Stale)
+    }
+
+    pub fn configuration(self) -> entries::Refusal {
+        let stale = self.stale();
+        let (message, diagnostics) = match self {
+            Self::Refused(refusal) => (refusal.message, refusal.diagnostics),
+            Self::Unreached => (self.said(), Vec::new()),
+        };
+        entries::Refusal {
+            message,
+            diagnostics,
+            stale,
+        }
     }
 
     /// What a person is told of it: the server's own words of a refusal.
@@ -63,38 +76,7 @@ pub struct Refusal {
     #[serde(default)]
     pub message: String,
     #[serde(default)]
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-/// What a refusal says of one setting: the row it is of, where it is of one, and the
-/// setting's path from the document's root.
-#[derive(Deserialize)]
-pub struct Diagnostic {
-    machine: Option<MachineName>,
-    section: Option<Name>,
-    name: Option<Name>,
-    key: Option<Name>,
-    #[serde(default)]
-    path: Vec<Segment>,
-    message: String,
-}
-
-impl From<Diagnostic> for entries::Diagnostic {
-    fn from(diagnostic: Diagnostic) -> Self {
-        let Diagnostic {
-            machine,
-            section,
-            name,
-            key,
-            path,
-            message,
-        } = diagnostic;
-        Self {
-            row: spelled(machine, section, name, key),
-            path,
-            message,
-        }
-    }
+    pub diagnostics: Vec<entries::Diagnostic>,
 }
 
 /// How the server signs browsers in.
@@ -153,8 +135,7 @@ pub struct Server {
 pub struct Held {
     public_url: Option<String>,
     pub daemons: Vec<Platform>,
-    #[serde(default)]
-    pub roles_follow_oidc: bool,
+    pub roles_follow_oidc: Option<bool>,
 }
 
 impl Held {
@@ -177,15 +158,14 @@ struct Token {
     token: String,
 }
 
-/// The token that enrols a machine of this account's own.
-pub async fn enrolment_token() -> Result<String, Failure> {
-    let Token { token } = request("GET", "api/v1/account/enrolment-token", None).await?;
-    Ok(token)
-}
-
-/// Replace this account's enrolment token: the one it held enrols nothing more.
-pub async fn rotate_enrolment_token() -> Result<String, Failure> {
-    let Token { token } = request("POST", "api/v1/account/enrolment-token", None).await?;
+/// Read the chosen owner's token or rotate it, invalidating the previous one.
+pub async fn enrolment_token(layer: Layer, rotate: bool) -> Result<String, Failure> {
+    let path = match layer {
+        Layer::User => "api/v1/account/enrolment-token",
+        Layer::System => "api/v1/machines/enrolment-token",
+    };
+    let method = if rotate { "POST" } else { "GET" };
+    let Token { token } = request(method, path, None).await?;
     Ok(token)
 }
 
@@ -321,24 +301,6 @@ pub async fn schema(named: &Named, of: Layer) -> Result<Shape, Failure> {
     Ok(shape)
 }
 
-/// The row a refusal names by its parts.
-fn spelled(
-    machine: Option<MachineName>,
-    section: Option<Name>,
-    name: Option<Name>,
-    key: Option<Name>,
-) -> Option<Row> {
-    match (section, name, key) {
-        (Some(section), Some(name), None) => Some(Row::Entry {
-            machine,
-            section,
-            name,
-        }),
-        (None, None, Some(key)) => Some(Row::Value { machine, key }),
-        _ => None,
-    }
-}
-
 /// Make `changes` to `layer`'s rows of `named`, in order, all or none, each only where its
 /// row is as it expects: answers each row written, at the revision it is left at.
 pub async fn change(
@@ -365,18 +327,6 @@ pub async fn set_instructions(of: Layer, body: &str) -> Result<(), Failure> {
     }
     let body = serde_json::to_string(&Body { body }).map_err(|_| Failure::Unreached)?;
     send("PUT", &path, Some(body)).await.map(|_| ())
-}
-
-/// The token that enrols a system machine, which an admin reads.
-pub async fn machines_enrolment_token() -> Result<String, Failure> {
-    let Token { token } = request("GET", "api/v1/machines/enrolment-token", None).await?;
-    Ok(token)
-}
-
-/// Replace the token that enrols a system machine: the one it was enrols nothing more.
-pub async fn rotate_machines_enrolment_token() -> Result<String, Failure> {
-    let Token { token } = request("POST", "api/v1/machines/enrolment-token", None).await?;
-    Ok(token)
 }
 
 /// Give the machine `machine` the settings `settings` changes.
@@ -527,20 +477,18 @@ fn etag(response: &Response) -> Option<Revision> {
     Some(Revision::new(tag.trim_matches('"').to_owned()))
 }
 
-/// Write `text` as `layer`'s skill `skill`'s file `path`, over the revision it was read at
-/// where it was read; one new is written where none is. Answers the revision it wrote.
+/// Write a skill file and return its new revision.
 pub async fn put_skill_file(
     of: Layer,
     skill: &str,
     path: &str,
     text: String,
-    read: Option<&Revision>,
+    mode: &SaveMode<Revision>,
 ) -> Result<Revision, Failure> {
-    let expected = read.map(|read| ("If-Match", format!("\"{}\"", read.as_str())));
-    let headers: Vec<_> = expected.into_iter().collect();
+    let header = mode.header();
     let body = Some(("application/octet-stream", text));
     let at = skill_path(&Owner::in_layer(of), skill, path)?;
-    let response = exchange("PUT", &at, body, &headers).await?;
+    let response = exchange("PUT", &at, body, header.as_slice()).await?;
     etag(&response).ok_or(Failure::Unreached)
 }
 
@@ -573,12 +521,11 @@ pub async fn rename_skill(
     };
     let body = serde_json::to_string(&renamed).map_err(|_| Failure::Unreached)?;
     let at = skill_path(&Owner::in_layer(of), skill, path)?;
-    let headers: Vec<_> = read
-        .into_iter()
-        .map(|read| ("If-Match", format!("\"{}\"", read.as_str())))
-        .collect();
+    let header = read.map(crate::skills::if_match);
     let body = Some(("application/json", body));
-    exchange("PATCH", &at, body, &headers).await.map(|_| ())
+    exchange("PATCH", &at, body, header.as_slice())
+        .await
+        .map(|_| ())
 }
 
 /// Delete `layer`'s skill directory `skill`, or the file or folder `path` within it.

@@ -11,7 +11,7 @@ mod surface;
 pub(crate) use docs::{definitions, job_view_type};
 pub use envelope::{BACKGROUND, split_envelope};
 pub use envelope::{ExecutionEnvelope, JobLaunch, TARGET};
-pub use options::ToolOptions;
+pub use options::{ResultDocs, ResultSchema, ToolOptions};
 pub use registration::ToolRegistryBuilder;
 pub use schema::{MAX_TOOL_NAME_BYTES, is_tool_name_char, is_valid_tool_name};
 pub use surface::AgentLevel;
@@ -195,7 +195,7 @@ pub struct Admitted {
     pub(crate) source: Option<TargetedPath>,
     /// The schema the call's stored result follows, chosen from its input: it describes
     /// the result to detection, presentation and scripts, but tool descriptions leave
-    /// it out, documenting only a declared output schema.
+    /// it out. Fixed schemas belong to the registration regardless of documentation.
     pub(crate) result_schema: Option<Value>,
 }
 

@@ -29,7 +29,7 @@ fn workspace_files(root: &std::path::Path) -> Vec<Item<PathBuf>> {
     files
         .take(MAX_FILE_MENU_ITEMS)
         .map(|entry| {
-            let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+            let relative = entry.path().trim_prefix(root);
             Item::new(relative.to_path_buf(), relative.display().to_string(), "")
         })
         .collect()
@@ -125,7 +125,7 @@ mod tests {
         let (_root, app) = draft_fixture().await;
         let workspace = app.workspace.clone();
         for (path, text) in [
-            (".skyhook/state.json", "{}"),
+            (".skyhook/config.yaml", "{}"),
             (".gitignore", "build/\n"),
             ("build/out.txt", "ignored"),
             ("node_modules/left-pad/index.js", "dependency"),

@@ -1,9 +1,12 @@
 /* CodeBlock */
 .code-block { position: relative; box-sizing: border-box; width: 100%; min-width: 0; }
+.code-block:has(> .code-block-box:not(.code-block-plain)) {
+  border: 1px solid var(--sk-hairline); border-radius: var(--sk-radius-card); background: var(--sk-panel);
+}
 .code-block-box {
-  box-sizing: border-box; width: 100%; min-width: 0; overflow-x: auto; padding: 7px 0; border-radius: var(--sk-radius-control);
-  background: var(--sk-code); font-family: var(--sk-font-mono); font-size: var(--sk-text-code); line-height: var(--sk-leading-code);
-  color: var(--sk-ink); --code-inner: 9px;
+  box-sizing: border-box; width: 100%; min-width: 0; overflow-x: auto; padding: 10px 0; border-radius: inherit;
+  font-family: var(--sk-font-mono); font-size: var(--sk-text-code); line-height: var(--sk-leading-code);
+  color: var(--sk-ink-reader); --code-inner: 14px;
 }
 .code-block-plain { padding: 0; border-radius: 0; background: transparent; --code-inner: 0; }
 .code-block-lines { width: max-content; min-width: 100%; }
@@ -15,7 +18,6 @@
 /* A selection over code is the editor's (`grounds` in the highlighter), on which every token colour keeps its contrast. */
 .code-block-lines ::selection { background-color: var(--sk-accent-dim); }
 .code-block:has(> .code-block-copy) {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; background: var(--sk-code); border-radius: var(--sk-radius-control);
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
 }
-.code-block:has(> .code-block-plain) { background: transparent; }
 .code-block-copy { display: flex; align-items: flex-start; padding: 3px; }

@@ -25,6 +25,15 @@ pub enum Asked {
     },
 }
 
+impl Asked {
+    pub fn approval_job(&self) -> Option<skyhook_base::job::JobId> {
+        match self {
+            Self::Approval(approval) => Some(approval.job),
+            Self::Questions { .. } => None,
+        }
+    }
+}
+
 /// Whether a session asks whoever attends it to approve what needs a person's approval,
 /// or runs it unasked. A session holds one while it is loaded, in memory only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, NamedEnum)]
@@ -33,6 +42,24 @@ pub enum ApprovalMode {
     #[default]
     Ask,
     Allow,
+}
+
+impl ApprovalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Allow => "Allow",
+        }
+    }
+
+    pub fn explanation(self, draft: bool) -> String {
+        use crate::words::APPROVAL_LIFETIME;
+        match self {
+            Self::Ask => "Ask for approval".into(),
+            Self::Allow if draft => format!("Skip approval prompts {APPROVAL_LIFETIME}"),
+            Self::Allow => format!("Approve pending and future requests {APPROVAL_LIFETIME}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

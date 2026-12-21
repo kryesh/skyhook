@@ -1,0 +1,2 @@
+/* ModePicker */
+@container composer (max-width: 408px) { .picker-icon.mode-picker-icon { display: none; } }

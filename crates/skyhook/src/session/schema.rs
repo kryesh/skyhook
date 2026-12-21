@@ -8,7 +8,15 @@ use crate::db::{Db, DbError, DbResult, OpenMode, Seeding};
 use skyhook_display::identity::{HostName, SessionId};
 use skyhook_display::product::Presentation;
 
-const IMAGE: &[u8] = ::schema::image!();
+// The in-memory database serializes in rollback mode. Set SQLite's write and read
+// versions to WAL in the image, so enabling WAL need not journal and sync a change
+// to page one of every new database. Db::create still checks the mode on disk.
+const IMAGE: &[u8] = &{
+    let mut image = *::schema::image!();
+    image[18] = 2;
+    image[19] = 2;
+    image
+};
 
 /// SQLite stores both header fields as big-endian words.
 const fn field(i: usize) -> i64 {
@@ -16,7 +24,7 @@ const fn field(i: usize) -> i64 {
 }
 
 const APPLICATION: i64 = field(68);
-const BASELINE: i64 = 1;
+pub(super) const BASELINE: i64 = 2;
 const VERSION: i64 = field(60);
 
 type Migration = fn(&Db) -> DbResult<()>;
@@ -55,7 +63,7 @@ pub struct ProductImage {
 impl ProductImage {
     /// `family` identifies these tables for this host across all formats. Keep it
     /// stable and distinct from other extensions, even when `ddl` changes.
-    /// `ddl` creates the current tables. For each format that changes them, supply
+    /// `ddl` creates the current tables. For each supported upgrade that changes them, supply
     /// its destination version and the conversion to run after that step's journal
     /// changes, inside the same transaction. Omit unaffected versions.
     ///
@@ -216,7 +224,10 @@ impl Schema {
         host: &HostName,
     ) -> Result<Db, SessionError> {
         let db = Db::connect(path, OpenMode::Open)?;
+        // Take one snapshot for admission and all dictionaries, not one per table.
+        db.execute("BEGIN", Vec::new())?;
         let format = self.inspect(&db, id, host)?;
+        db.commit()?;
         db.wal()?;
         if let Format::Earlier(_) = format {
             db.migrate(|| self.upgrade(&db, id, host))?;
@@ -259,10 +270,9 @@ mod tests {
     use crate::tests::new_id;
     use std::assert_matches;
 
-    // A synthetic history from format 1 to 4. The first product conversion needs
-    // the intermediate journal column, and the second is product-only.
-    const DESTINATION: i64 = 4;
-    const STEPS: [Option<Migration>; (DESTINATION - BASELINE) as usize] = [
+    // In this synthetic history the first product conversion needs the intermediate
+    // journal column, and the second step is product-only.
+    const STEPS: &[Option<Migration>] = &[
         Some(|db| {
             db.batch(
                 "ALTER TABLE agent_state RENAME COLUMN old_mode TO grant_entry;
@@ -273,6 +283,8 @@ mod tests {
         Some(|db| db.batch("ALTER TABLE agent_state RENAME COLUMN grant_entry TO granted")),
     ];
 
+    const DESTINATION: i64 = BASELINE + STEPS.len() as i64;
+
     const PRODUCT: Schema = Schema::extended(
         ProductImage {
             family: "fixture\0notes",
@@ -280,7 +292,7 @@ mod tests {
              CREATE TABLE note(entry INTEGER REFERENCES entry(seq), text TEXT) STRICT;
              CREATE VIEW annotated AS SELECT entry, text FROM note;",
             migrations: &[
-                (2, |db| {
+                (BASELINE + 1, |db| {
                     db.batch(
                         "DROP VIEW annotated;
                          CREATE TABLE note(entry INTEGER REFERENCES entry(seq), text TEXT) STRICT;
@@ -289,7 +301,7 @@ mod tests {
                          DROP TABLE old_note;",
                     )
                 }),
-                (3, |db| {
+                (BASELINE + 2, |db| {
                     db.batch("CREATE VIEW annotated AS SELECT entry, text FROM note")
                 }),
             ],
@@ -304,7 +316,11 @@ mod tests {
         ProductImage {
             family: "notes",
             ddl: "",
-            migrations: &[(4, |_| Ok(())), (3, |_| Ok(())), (4, |_| Ok(()))],
+            migrations: &[
+                (DESTINATION, |_| Ok(())),
+                (BASELINE + 2, |_| Ok(())),
+                (DESTINATION, |_| Ok(())),
+            ],
         }
         .checked(DESTINATION);
     }
@@ -399,7 +415,7 @@ mod tests {
             drop(store);
 
             let schema = Schema {
-                journal: &STEPS,
+                journal: STEPS,
                 ..current
             };
             let path = sessions.join(id.to_string()).join(DATABASE_FILE);
@@ -414,7 +430,7 @@ mod tests {
                 };
                 for &plan in wrong {
                     let plan = Schema {
-                        journal: &STEPS,
+                        journal: STEPS,
                         ..plan
                     };
                     assert!(matches!(
@@ -426,21 +442,20 @@ mod tests {
             };
             let db = raw();
             // Chat starts partway through: replaying the first step would fail.
-            if schema.presentation() == Presentation::Chat {
-                db.batch(
-                    "ALTER TABLE agent_state RENAME COLUMN granted TO grant_entry;
-                     PRAGMA user_version = 2;",
-                )
-                .unwrap();
+            let source = if schema.presentation() == Presentation::Chat {
+                db.batch("ALTER TABLE agent_state RENAME COLUMN granted TO grant_entry")
+                    .unwrap();
+                BASELINE + 1
             } else {
                 db.batch(
                     "ALTER TABLE agent_state RENAME COLUMN granted TO old_mode;
-                     INSERT INTO todo_status VALUES ('obsolete');
-                     PRAGMA user_version = 1;",
+                     INSERT INTO todo_status VALUES ('obsolete');",
                 )
                 .unwrap();
-            }
-            let source = db.version().unwrap();
+                BASELINE
+            };
+            db.batch(&format!("PRAGMA user_version = {source}"))
+                .unwrap();
             if schema.extension().is_some() {
                 db.batch(
                     "DROP VIEW annotated;
@@ -457,6 +472,7 @@ mod tests {
             // In particular, applying only the common steps would leave the
             // product at the old layout but stamp the file current.
             reject_wrong_plans(source).await;
+
             let (row, prompt) = SessionStore::discover(sessions, id, &host, schema, true)
                 .await
                 .unwrap();

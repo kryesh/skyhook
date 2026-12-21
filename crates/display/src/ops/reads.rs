@@ -1,8 +1,9 @@
 //! What a viewer reads of its session beside observing it.
+use crate::Direction;
 use crate::config::mode::ModeName;
 use crate::identity::AgentId;
 use crate::job::output::{PageLimit, PageUnit};
-use crate::job::{FieldFile, JobEnvelope, JobState, JobView};
+use crate::job::{FieldFile, JobEnvelope, JobState, JobView, RunTiming};
 use crate::session::requests::PhaseKind;
 use crate::session::{
     AgentsPage, EventRecord, JobEvent, Message, Page, RecordSeq, RequestRow, RequestSeq,
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use skyhook_base::enums::Kinds;
 use skyhook_base::job::JobId;
 use skyhook_tools::output::FieldPointer;
+use std::cmp::Ordering;
 
 /// Every agent the session started, as a front end shows each, with the jobs that own
 /// them.
@@ -29,14 +31,6 @@ pub struct Outlined {
 /// The jobs a viewer needs to refresh, without reading their transcript pages.
 #[derive(Serialize, Deserialize)]
 pub struct JobViews(pub Vec<JobId>);
-
-/// Root jobs in source order, without fetching a page of each script's calls.
-#[derive(Serialize, Deserialize)]
-pub struct JobRows {
-    pub agent: AgentId,
-    pub sorted: SortedPage<JobColumn, JobAt>,
-    pub count: usize,
-}
 
 /// What the child a job runs told its owner, in delivery order.
 #[derive(Serialize, Deserialize)]
@@ -66,6 +60,43 @@ pub enum Want {
     Children(Vec<(JobId, Option<JobId>)>),
 }
 
+/// A row and the boundary it would leave on a sorted page. Live changes and
+/// index scans use the same order, including the key that resolves ties.
+pub trait SortedRow: Clone + PartialEq + 'static {
+    type Key: Copy + std::hash::Hash + Eq;
+    type Column: Copy + Eq + Send + Sync + 'static;
+    type Cursor: Clone + 'static;
+    const NUMBER: Self::Column;
+    fn want(page: SortedPage<Self::Column, Self::Cursor>) -> Want;
+    fn rows(loaded: Loaded) -> (Vec<Self>, Option<Self::Cursor>);
+    fn key(&self) -> Self::Key;
+    fn position(&self, column: Self::Column) -> Self::Cursor;
+    fn compare(a: &Self::Cursor, b: &Self::Cursor, direction: Direction) -> Ordering;
+}
+
+/// Time is measured once for the whole order, including continuations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Kinds, Serialize, Deserialize)]
+#[kinds(name = JobHeading)]
+pub enum JobColumn {
+    Number,
+    Tool,
+    State,
+    Started,
+    Took(i64),
+}
+
+impl JobHeading {
+    pub fn at(self, now: i64) -> JobColumn {
+        match self {
+            Self::Number => JobColumn::Number,
+            Self::Tool => JobColumn::Tool,
+            Self::State => JobColumn::State,
+            Self::Started => JobColumn::Started,
+            Self::Took => JobColumn::Took(now),
+        }
+    }
+}
+
 /// A job's place in a list of its agent's jobs, as the index read it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobAt {
@@ -73,16 +104,80 @@ pub struct JobAt {
     pub job: JobId,
 }
 
-/// A job's sort key in a [column](JobColumn). Missing times sort first ascending.
-#[derive(Clone, Debug, PartialEq, Eq, Kinds, Serialize, Deserialize)]
-#[kinds(name = JobColumn)]
+/// In ascending order, unstarted jobs precede even zero-duration jobs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobValue {
-    /// The job's id itself.
     Number,
     Tool(String),
     State(JobState),
     Started(Option<i64>),
-    Took(Option<i64>),
+    Took { now: i64, millis: Option<i64> },
+}
+
+impl JobValue {
+    pub fn column(&self) -> JobColumn {
+        match self {
+            Self::Number => JobColumn::Number,
+            Self::Tool(_) => JobColumn::Tool,
+            Self::State(_) => JobColumn::State,
+            Self::Started(_) => JobColumn::Started,
+            Self::Took { now, .. } => JobColumn::Took(*now),
+        }
+    }
+}
+
+impl SortedRow for JobEnvelope {
+    type Key = JobId;
+    type Column = JobColumn;
+    type Cursor = JobAt;
+    const NUMBER: JobColumn = JobColumn::Number;
+
+    fn want(page: SortedPage<JobColumn, JobAt>) -> Want {
+        Want::Roots(page)
+    }
+
+    fn rows(loaded: Loaded) -> (Vec<Self>, Option<JobAt>) {
+        let Read::Roots(_, next) = loaded.read else {
+            return (Vec::new(), None);
+        };
+        (loaded.jobs, next)
+    }
+
+    fn key(&self) -> JobId {
+        self.id
+    }
+
+    fn position(&self, column: JobColumn) -> JobAt {
+        let value = match column {
+            JobColumn::Number => JobValue::Number,
+            JobColumn::Tool => JobValue::Tool(self.spec.tool.clone()),
+            JobColumn::State => JobValue::State(self.state),
+            JobColumn::Started => JobValue::Started(match self.timing {
+                RunTiming::Unstarted => None,
+                RunTiming::Since(since) | RunTiming::Took { since, .. } => Some(since),
+            }),
+            JobColumn::Took(now) => JobValue::Took {
+                now,
+                millis: self.timing.duration(now),
+            },
+        };
+        JobAt {
+            job: self.id,
+            value,
+        }
+    }
+
+    fn compare(a: &JobAt, b: &JobAt, direction: Direction) -> Ordering {
+        use JobValue::*;
+        let order = match (&a.value, &b.value) {
+            (Number, Number) => Ordering::Equal,
+            (Tool(a), Tool(b)) => a.cmp(b),
+            (State(a), State(b)) => a.as_str().cmp(b.as_str()),
+            (Started(a), Started(b)) | (Took { millis: a, .. }, Took { millis: b, .. }) => a.cmp(b),
+            _ => unreachable!("one column per order"),
+        };
+        direction.applied(order.then_with(|| a.job.cmp(&b.job)))
+    }
 }
 
 impl From<Page<JobId>> for SortedPage<JobColumn, JobAt> {
@@ -113,6 +208,58 @@ pub enum RequestValue {
     Input(u64),
     Output(u64),
     Took(Option<i64>),
+}
+
+impl SortedRow for RequestRow {
+    type Key = RequestSeq;
+    type Column = RequestColumn;
+    type Cursor = RequestAt;
+    const NUMBER: RequestColumn = RequestColumn::Number;
+
+    fn want(page: SortedPage<RequestColumn, RequestAt>) -> Want {
+        Want::Requests(page)
+    }
+
+    fn rows(loaded: Loaded) -> (Vec<Self>, Option<RequestAt>) {
+        match loaded.read {
+            Read::Requests(_, rows, next) => (rows, next),
+            _ => (Vec::new(), None),
+        }
+    }
+
+    fn key(&self) -> RequestSeq {
+        self.0
+    }
+
+    fn position(&self, column: RequestColumn) -> RequestAt {
+        let (request, row) = self;
+        let value = match column {
+            RequestColumn::Number => RequestValue::Number,
+            RequestColumn::State => RequestValue::State(row.phase.kind()),
+            RequestColumn::Attempts => RequestValue::Attempts(row.attempts),
+            RequestColumn::Input => RequestValue::Input(row.usage.input_tokens.unwrap_or_default()),
+            RequestColumn::Output => {
+                RequestValue::Output(row.usage.output_tokens.unwrap_or_default())
+            }
+            RequestColumn::Took => RequestValue::Took(row.took_millis()),
+        };
+        RequestAt {
+            request: *request,
+            value,
+        }
+    }
+
+    fn compare(a: &RequestAt, b: &RequestAt, direction: Direction) -> Ordering {
+        use RequestValue::*;
+        let order = match (&a.value, &b.value) {
+            (Number, Number) => Ordering::Equal,
+            (State(a), State(b)) => a.as_str().cmp(b.as_str()),
+            (Attempts(a), Attempts(b)) | (Input(a), Input(b)) | (Output(a), Output(b)) => a.cmp(b),
+            (Took(a), Took(b)) => a.cmp(b),
+            _ => unreachable!("one column per order"),
+        };
+        direction.applied(order.then_with(|| a.request.cmp(&b.request)))
+    }
 }
 
 impl From<Page<RequestSeq>> for SortedPage<RequestColumn, RequestAt> {

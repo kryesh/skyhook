@@ -14,7 +14,9 @@ use libsql::Row;
 use serde::Deserialize;
 use skyhook::db::{Db, DbResult, bytes, corrupt, enum_column, params};
 use skyhook_base::{enums::Kinds, hex::Digest, host::Platform, path::TargetPath};
-use skyhook_display::{Closure, MachineId, OutOfDate, PeerVersion};
+use skyhook_display::{
+    ClientId, Closure, HostId, MachineId, OutOfDate, PeerVersion, WorkspacePush,
+};
 use skyhook_link::{PublicKey, Purpose};
 
 use super::{Error, Links, Notices, Online, VERSION, hosts::Watched, online::Scope};
@@ -91,6 +93,15 @@ impl Class {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct PeerId(pub(crate) i64);
+
+impl PeerId {
+    pub(crate) fn host(self, kind: Role) -> HostId {
+        match kind {
+            Role::Machine => HostId::Machine(self.into()),
+            Role::Client => HostId::Client(ClientId(self.0)),
+        }
+    }
+}
 
 impl fmt::Display for PeerId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -696,17 +707,23 @@ impl Links {
             // A revoked peer is in no route, so its deletion alters nothing of the
             // configuration.
             let hosts = Watched::online(db, watched, online, [(kind, peer)])?;
+            // A withdrawn grant may already have removed the host from a subscriber's
+            // listing. Its own saved paths are lost only by this cascade.
+            let saved = crate::sessions::saved_on(db, peer)?;
             crate::sessions::uproot(db, kind, peer)?;
             db.execute("DELETE FROM peer WHERE id = ?1", params![peer.0])?;
             let closure = match kind {
                 Role::Machine => Closure::MachineDeleted,
                 Role::Client => Closure::ClientDeleted,
             };
-            let changes = (name, watching.uprooted(), hosts.after(db, online)?);
+            let changes = (name, watching.uprooted(), hosts.after(db, online)?, saved);
             Ok((Scope::Peer(peer), closure, changes))
         };
         let (name, closing) = self
-            .ending(write, |notices, (name, uprooted, hosts)| {
+            .ending(write, move |notices, (name, uprooted, hosts, saved)| {
+                for account in saved {
+                    notices.push_workspace(account, WorkspacePush::Deleted(peer.host(kind)));
+                }
                 notices.push(uprooted);
                 notices.push_hosts(hosts);
                 name

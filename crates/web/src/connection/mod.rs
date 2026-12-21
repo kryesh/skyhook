@@ -6,7 +6,7 @@ mod socket;
 pub use socket::Page;
 
 use skyhook_display::Refusal;
-use skyhook_display::accounts::{AccountRecord, Role};
+use skyhook_display::accounts::AccountRecord;
 use skyhook_display::remote::{ConnectError, Sessions};
 use skyhook_display::wire::{BrowserHello, Build, ServedPage};
 
@@ -24,7 +24,7 @@ pub enum Ended {
 pub async fn hold(
     page: Page,
     account: AccountRecord,
-    role: impl Fn(Role),
+    refresh: impl Fn(AccountRecord),
     link: impl Fn(Option<Sessions>),
 ) -> Ended {
     let build = page::build();
@@ -53,7 +53,7 @@ pub async fn hold(
                     if !crate::accounts::same_account(&account, &current) {
                         return Ended::Changed(current);
                     }
-                    role(current.role);
+                    refresh(current);
                     break;
                 }
                 Err(api::Failure::Refused(refusal)) if refusal.error == api::Kind::SignedOut => {

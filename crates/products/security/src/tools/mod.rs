@@ -10,22 +10,14 @@ use std::{fmt::Display, future::Future, sync::Arc};
 use schemars::JsonSchema;
 use serde::{Serialize, de::DeserializeOwned};
 use skyhook::tool::catalog::{
-    Admitted, Invocation, RegistryError, ToolOptions, ToolPlacement, serialized,
+    Admitted, Invocation, RegistryError, ResultDocs as Documented, ToolOptions, ToolPlacement,
+    serialized,
 };
 use skyhook::tool::{ToolContext, ToolError, ToolRegistry, ToolRegistryBuilder};
 use skyhook_display::tool::policy::{Capability, ResourceId};
-use skyhook_tools::schema::result_schema;
 
 use crate::store::Store;
 use skyhook_display::identity::AgentId;
-
-/// Where a tool's description gives its result.
-enum Documented {
-    /// In the `Result:` line generated from its type.
-    Generated,
-    /// In its own words, where the generated type would outrun them.
-    Described,
-}
 
 /// One research tool, offered to agents holding `requires`.
 struct Tool<'a> {
@@ -50,16 +42,14 @@ impl Tool<'_> {
         W: Future<Output = Result<O, ToolError>> + Send + 'static,
     {
         let mut options = ToolOptions::new(vec![Capability::Read])
+            .result::<O>()
+            .result_docs(self.documented)
             .placement(ToolPlacement::Host)
             .permission_resource(ResourceId::Session {
                 name: "security.run".to_owned(),
             });
         for capability in self.requires {
             options = options.requires(capability.clone());
-        }
-        let described = matches!(self.documented, Documented::Described);
-        if !described {
-            options = options.result::<O>();
         }
         let work = Arc::new(work);
         builder.register(self.name, self.description, options, move |input: I| {
@@ -69,11 +59,7 @@ impl Tool<'_> {
                     Store::of_session(context.extension()).map(|store| work(store, context, input));
                 serialized(work.map_err(ToolError::failed)?.await?)
             });
-            let admitted = Admitted::host(invocation);
-            Ok(match described {
-                true => admitted.with_result_schema(result_schema::<O>()),
-                false => admitted,
-            })
+            Ok(Admitted::host(invocation))
         })?;
         Ok(())
     }
@@ -257,28 +243,27 @@ pub(crate) mod tests {
     #[serde(deny_unknown_fields)]
     struct NoInput {}
 
-    /// A tool that keeps the files of its session's root for the fixture, as every tool of
-    /// the session is handed them.
-    const ROOT_FILES: &str = "fixture_root_files";
-
     pub(crate) struct Fixture {
         /// Where the harness keeps its sessions, and works unless its root is served
         /// elsewhere.
         pub(crate) root: tempfile::TempDir,
         pub(crate) session: SessionHandle,
-        files: Arc<std::sync::OnceLock<skyhook::tool::RootFiles>>,
     }
     impl Fixture {
         pub(crate) async fn new(capabilities: CapabilitySet) -> Self {
-            Self::built(capabilities, crate::store::tests::harness).await
+            Self::built(
+                capabilities,
+                registry().unwrap(),
+                crate::store::tests::harness,
+            )
+            .await
         }
 
         /// A session whose root a connector serves from `directory`, through `tap`.
         pub(crate) async fn served(
-            capabilities: CapabilitySet,
             directory: &std::path::Path,
             tap: Arc<Tap>,
-        ) -> Self {
+        ) -> (Self, skyhook::tool::RootFiles) {
             let served = Served {
                 directory: directory.to_owned(),
                 cache: tempfile::tempdir().unwrap(),
@@ -289,17 +274,18 @@ pub(crate) mod tests {
                 let provider = Arc::new(crate::store::tests::NoRequests);
                 crate::store::tests::harness_rooted(root, sessions, provider)
             };
-            Self::built(capabilities, harness).await
+            Self::with_files(capabilities([]), harness).await
         }
 
-        pub(crate) async fn built(
+        /// Get the root's files as a tool of the session is handed them, before any records
+        /// the fixture writes in the journal's place.
+        pub(crate) async fn with_files(
             capabilities: CapabilitySet,
             harness: impl FnOnce(&std::path::Path) -> skyhook::agent::HarnessConfig,
-        ) -> Self {
-            let root = tempfile::tempdir().unwrap();
+        ) -> (Self, skyhook::tool::RootFiles) {
+            const ROOT_FILES: &str = "fixture_root_files";
             let files = Arc::new(std::sync::OnceLock::new());
             let mut tools = ToolRegistryBuilder::default();
-            tools.extend(&registry().unwrap()).unwrap();
             let kept = files.clone();
             let options = ToolOptions::new(vec![Capability::Read]).placement(ToolPlacement::Host);
             let keep = move |NoInput {}| {
@@ -311,10 +297,23 @@ pub(crate) mod tests {
             };
             let options = options.result::<()>();
             (tools.register(ROOT_FILES, "Keep the root's files", options, keep)).unwrap();
+            let fixture = Self::built(capabilities, tools.build(), harness).await;
+            fixture
+                .script(format!("await tool.{ROOT_FILES}({{}});"))
+                .await;
+            (fixture, files.get().expect("the tool ran").clone())
+        }
+
+        pub(crate) async fn built(
+            capabilities: CapabilitySet,
+            tools: ToolRegistry,
+            harness: impl FnOnce(&std::path::Path) -> skyhook::agent::HarnessConfig,
+        ) -> Self {
+            let root = tempfile::tempdir().unwrap();
             let mut config = harness(root.path());
             crate::store::tests::rooted(&mut config, capabilities);
             config.policy = Arc::new(skyhook::tool::policy::AllowAll);
-            config.tools = tools.build();
+            config.tools = tools;
             let harness = skyhook::agent::Harness::new(config).await.unwrap();
             let session = harness
                 .new_session(SessionId::generate().unwrap())
@@ -328,19 +327,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-            Self {
-                root,
-                session,
-                files,
-            }
-        }
-
-        /// The files of the session's root, as one of its tools is handed them. The call
-        /// is journaled, so it comes before any record a fixture writes in the journal's
-        /// place.
-        pub(crate) async fn files(&self) -> skyhook::tool::RootFiles {
-            self.script(format!("await tool.{ROOT_FILES}({{}});")).await;
-            self.files.get().expect("the tool ran").clone()
+            Self { root, session }
         }
 
         pub(crate) async fn script(&self, source: impl Into<String>) -> Value {
@@ -433,7 +420,8 @@ pub(crate) mod tests {
         // the scheduler launches, whose instructions begin its work, can begin work.
         for (mode, preset) in crate::modes::tests::editions() {
             let granted: CapabilitySet = preset.capabilities.into();
-            let offers = |tool: &str| offered(&granted).iter().any(|name| name == tool);
+            let tools = offered(&granted);
+            let offers = |tool: &str| tools.iter().any(|name| name == tool);
             let root = mode == crate::modes::root();
             assert_eq!(offers("startable"), root, "{mode}");
             assert_eq!(offers("generate"), root, "{mode}");
@@ -467,11 +455,10 @@ pub(crate) mod tests {
             );
         }
 
-        let fixture = Fixture::new(researcher).await;
+        let fixture = Fixture::built(researcher, registry, crate::store::tests::harness).await;
         let history = || fixture.success("research_history", json!({}));
         let before = history().await["items"].clone();
-        let component =
-            json!({"record":{"kind":"component","title":"parser","body":"parses","input":false}});
+        let component = json!({"record":{"kind":"component","title":"parser","body":"parses","input":false,"in_scope":true}});
         let mut unknown = component.clone();
         unknown["priority"] = json!("high");
         for (tool, call) in [

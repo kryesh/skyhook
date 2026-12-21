@@ -71,10 +71,10 @@ tab, while reading positions and expanded rows remain separate for each agent an
 long a conversation grows, its whole history scrolls and the scrollbar spans all of it: what is
 far from view is read as the view nears it, with **Loading…** at its edge until it arrives, and
 it arrives without moving what you are reading. Drag the scrollbar to move through the history
-quickly. Requests
-include compaction requests, numbered from 1 for each agent, with when each was sent, token
-summaries, and how long each took; transient retries appear under the same request and number,
-which reads **Retrying** while the next attempt is pending.
+quickly. Requests shows both **Agent** and **Compaction** requests, numbered from 1 for each
+agent, with when each was sent, token summaries, and how long each took. A request is
+**Pending** until the first attempt starts, then **Receiving**. Retries keep the same
+request number. During the wait, **Retrying** names the next attempt.
 Full request bodies are available in the session log, not rendered in the UI. Status messages,
 such as interruptions and errors, appear in the conversation and are saved with the session, but
 are not sent to the model. Startup warnings (skills, configuration, connections and MCP servers)
@@ -89,10 +89,14 @@ it left out, and the [file](../reference/job-output.md#spill-files) each field p
 kept in, to open there. Reading it does not acknowledge the agent's pending
 notifications. Select a job and press `c` to confirm, then request cancellation (useful for
 background jobs, since interrupting already cancels the foreground tool).
-Intermediate child-agent messages and terminal job notifications appear as expandable **Job event**
-cards. Earlier progress messages remain readable after the job completes or resumes. Child-agent
-messages and answers, and question prompts and option descriptions, render as Markdown, both in
-cards and in the question prompt. Remote
+
+Expandable **Job event** cards keep child-agent messages, questions and results as the
+agent received them, even after a job completes or resumes. **Input requested** marks a
+question even after it has been answered. For changes made in the web client's **Files**
+tab, the card lists affected paths, including both paths of a rename.
+
+Child-agent messages and answers, and question prompts and option descriptions, render
+as Markdown, both in cards and in the question prompt. Remote
 output becomes available as it is transferred to the host. An expanded job card loads its output
 while it is on screen and follows what a running job writes.
 
@@ -112,16 +116,21 @@ exported text includes finished durations but not running counters.
 
 ## Model selection and UI state
 
-The `/model` picker (`/models` or `Ctrl+X M`) lists [delegations](../configuration/delegations.md)
-first, marked `delegation · provider/model`, then models in configuration order. Choosing a
-model alone leaves agents no choice of model for their children.
+The `/model` picker (`/models` or `Ctrl+X M`) lists your recent choices from newest to oldest,
+then the remaining [delegations](../configuration/delegations.md) and models in configuration
+order. Each choice appears once, and only if the catalog lists it. Delegations are marked
+`delegation · provider/model`. Choosing a model alone leaves agents no choice of model for
+their children.
 
-For a new session, `--delegation` or `--model` takes priority, then the last selection submitted
-in this workspace, then `default_delegation`, `default_model` and the first model of the first
-provider. The starting [mode](permissions.md#modes) comes from `--mode`, then the last
-submitted mode, then `default_mode`. Batch jobs neither use nor update these preferences.
-If a selection becomes unavailable, restore it or choose a replacement with `/model` or
-`/mode`. Catalog changes don't rewrite queued messages.
+A new draft starts with the model or delegation and [mode](permissions.md#modes) last
+accepted for this product in this workspace. Skyhook checks them independently: if the
+model or delegation isn't listed, it tries the configured choice, the default model,
+then the first choice in catalog order, skipping unlisted choices. If none is listed,
+there is no preselection. If the mode isn't available, it uses `default_mode`. Your explicit choices, including `--model` or `--delegation` and
+`--mode` at startup, take priority. Batch jobs neither read nor update preferences.
+
+If your selection becomes unavailable in a session, restore it or choose a replacement
+with `/model` or `/mode`. Catalog changes don't rewrite queued messages.
 
 Normally a choice applies when you send. During a root retry countdown, switching models or
 delegations starts a new request without waiting for a message. A choice made while editing
@@ -143,9 +152,10 @@ session accepts the batch. An immediate refusal leaves the new message in the lo
 Behind an edit, admission waits for the edit to end. A refusal then leaves the messages in
 the shared queue.
 
-Resuming keeps the last applied model and delegation unless `--model` or `--delegation`
-names another. The switch precedes any startup prompt or script. If you join a turn in
-progress, the switch applies to the next work the root takes, not at the end of the turn.
+Resuming uses the session's recorded choices, not your preferences. `--mode` switches the
+mode with the next prompt. `--model` or `--delegation` switches the model or delegation
+before any startup prompt or script. If you join a turn in progress, the switch applies
+to the next work the root takes, not at the end of the turn.
 A prompt naming its own model takes precedence; a startup script is refused during the turn.
 Incompatible work, such as sending a history containing images to a text-only model, is
 refused.
@@ -159,12 +169,20 @@ accept its new grants.
 The footer shows the draft's starting [approval mode](permissions.md#approval-policy) or
 the live session's mode. A draft starts with `default_approvals` (the server's when tethered
 or attached) unless you choose another. Any viewer can switch a live interactive session for
-all viewers. **Allow approves pending operations too.** The switch lasts until unload and
+all viewers. **Allow approves pending operations too.** The switch lasts until the session unloads and
 does not change the default or other drafts.
 
-The interface stores the last submitted delegation or model and mode and the sidebar setting in the workspace's
-`.skyhook/state.json` (`skyhook-security` in `.skyhook/security-state.json`), beside its sessions,
-without changing the model configuration. Session titles are saved with their history.
+The terminal reads your preferences at startup. Recent choices and the sidebar setting
+apply across workspaces and products. A standalone terminal uses a private SQLite database at
+`$XDG_STATE_HOME/skyhook/state.db` (by default `~/.local/state/skyhook/state.db`), or
+`%LOCALAPPDATA%\skyhook\state.db` on Windows. [Tethered or attached](tethering.md), it
+uses only your [server account's preferences](server.md#personal-preferences) and follows
+recent choices and defaults as they change. Only untouched drafts take new defaults.
+A refused message or a retry that doesn't continue the root doesn't change preferences.
+Saving preferences doesn't change your configuration. Session titles stay with their history.
+
+After an upgrade, Skyhook ignores any `.skyhook/state.json` or `.skyhook/security-state.json`
+files left in workspaces. It neither imports nor deletes them.
 
 A sidebar beside the conversation shows the application's name, then the session's title; click
 the title to rename the session. Below, it lists the MCP servers the viewed agent can use, with their startup status,
@@ -299,7 +317,7 @@ set ready to edit, or empty while the title is automatic; the composer and its d
 alone. `Enter` saves the title, and saving it empty returns the session to its automatic title.
 `Esc` cancels the rename. A draft has nothing to rename until its first message is sent.
 
-Within questions and permissions, `↑`/`↓` selects an answer, `PageUp`/`PageDown` scrolls
+Within questions and permissions, `↑`/`↓` moves focus, `PageUp`/`PageDown` scrolls
 the prompt text, and `Ctrl+PageUp`/`Ctrl+PageDown` scrolls long answer descriptions.
 A question batch heads its prompt with each question's header as a tab: the one in view
 highlighted, `✓` answered, `○` still open, then Review, which `→` reaches from the last question
@@ -314,8 +332,10 @@ each question's selected option and unfinished text. Typing enters text-editing 
 confirms an answer and advances to an unanswered question; switching alone never submits.
 The mouse wheel scrolls the text or choices beneath the pointer. Drafts remain intact while
 answering questions or inspecting details.
-Question choices are suggestions: you can select one, optionally add a comment, or provide
-a free-form answer. A question taking several answers shows a box beside each option.
+For a single choice, `Enter` accepts the focused suggestion, with any text you typed as
+a comment. Focus **Write an answer…** to send your own text instead. Moving focus alone
+doesn't change an answer you already confirmed.
+A question taking several answers shows a box beside each option.
 Use `↑`/`↓` to move between options and `Space` to tick or untick one. Typing or pasting
 starts editing, where `Space` inserts a space. Press `Tab` to return to the options without
 losing your comment or selections, then `Tab` again to continue editing.

@@ -1,0 +1,14 @@
+/* PickerButton */
+.picker-button {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0; box-sizing: border-box; height: var(--sk-h-toolbar);
+  padding: 0 6px; background: transparent; border: 1px solid transparent; border-radius: var(--sk-radius-control);
+  font-family: var(--sk-font-body); font-size: var(--sk-text-toolbar); font-weight: 480; color: var(--sk-ink-2); cursor: pointer;
+}
+.picker-button > .icon:last-child { margin-left: auto; color: var(--sk-ink-muted); }
+.picker-icon { display: flex; color: var(--sk-ink-muted); }
+.picker-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-button[aria-expanded="true"] { color: var(--sk-accent); }
+.picker-changed { color: var(--sk-accent); border-color: var(--sk-accent); }
+@container composer (max-width: 540px) {
+  .picker-button { min-width: var(--sk-h-touch); padding: 0 4px; gap: 3px; }
+}

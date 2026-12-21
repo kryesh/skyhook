@@ -1,8 +1,6 @@
-//! An agent's questions, every batch it asks in one card: a pill each, marked once
-//! answered; the question shown, its options and an answer or comment of a person's own,
-//! beside the preview of the option chosen; confirmed one at a time, then reviewed together,
-//! each answer leading back to its question, and sent, each batch on its own. On a narrow
-//! screen a bar says how far through they are.
+//! One card for all of an agent's question batches. On narrow screens a progress bar
+//! replaces the question tabs. Either way, review is available from any question:
+//! each row leads back to its question and each complete batch can be sent.
 //! Its holder owns the answers, the question shown and whether they are reviewed.
 
 use leptos::prelude::*;
@@ -45,22 +43,16 @@ pub fn QuestionCard(
     });
     let key = move || {
         shown.with(|shown| {
-            shown
-                .as_ref()
-                .map(|(prompt, q)| (*prompt, q.header.to_string()))
+            let (prompt, question) = shown.as_ref()?;
+            Some((*prompt, question.header.to_string()))
         })
     };
     let chosen = Memo::new(move |_| {
-        shown.with(|shown| {
-            let (prompt, question) = shown.as_ref()?;
-            let held = answers.with(|answers| {
-                answers
-                    .get(&(*prompt, question.header.to_string()))
-                    .cloned()
-            });
-            Some(held.unwrap_or_else(|| Chosen::preset(question)))
-        })
+        let key = key()?;
+        answers.with(|answers| answers.get(&key).cloned())
     });
+    let unanswered =
+        Signal::derive(move || chosen.with(|held| !held.as_ref().is_some_and(Chosen::answered)));
     let title = Signal::derive(move || {
         let count = count.get();
         let noun = if count == 1 { "question" } else { "questions" };
@@ -71,7 +63,9 @@ pub fn QuestionCard(
             answers.with(|answers| {
                 (card.each().enumerate())
                     .map(|(index, (prompt, question))| {
-                        let answered = answers.contains_key(&(prompt, question.header.to_string()));
+                        let answered = answers
+                            .get(&(prompt, question.header.to_string()))
+                            .is_some_and(Chosen::answered);
                         Segment {
                             glyph: Some(if answered {
                                 Glyph::Done
@@ -79,7 +73,7 @@ pub fn QuestionCard(
                                 Glyph::Pending
                             }),
                             warn: true,
-                            ..Segment::new(index.to_string(), question.header.to_string())
+                            ..Segment::new(index, question.header.to_string())
                         }
                     })
                     .collect::<Vec<_>>()
@@ -87,11 +81,9 @@ pub fn QuestionCard(
         })
     });
     let set = move |change: &dyn Fn(&mut Chosen)| {
-        let (Some(key), Some(mut held)) = (key(), chosen.get_untracked()) else {
-            return;
-        };
-        change(&mut held);
-        answers.update(|answers| drop(answers.insert(key, held)));
+        if let Some(key) = key() {
+            answers.update(|answers| change(answers.entry(key).or_default()));
+        }
     };
     let following = Memo::new(move |_| {
         let next = at.get() + 1;
@@ -105,15 +97,11 @@ pub fn QuestionCard(
         Some(next) => format!("Confirm and go to {next}"),
         None => "Confirm and review".to_owned(),
     });
-    let confirm = move |()| {
-        set(&|_| {});
-        match following.get_untracked() {
-            Some(_) => at.update(|at| *at += 1),
-            None => reviewing.set(true),
-        }
+    let confirm = move |()| match following.get_untracked() {
+        Some(_) => at.update(|at| *at += 1),
+        None => reviewing.set(true),
     };
     let dismiss = vec![Action {
-        wide: true,
         on_press: Some(on_dismiss),
         ..Action::new("Dismiss", Variant::Ghost)
     }];
@@ -121,31 +109,35 @@ pub fn QuestionCard(
     view! {
         <CardFrame labelled="question-title">
             <CardHeader glyph=Glyph::Needs id="question-title" title=title meta=position meta_narrow=true actions=dismiss actions_wide=true ruled=false/>
-            <div class="question-card-tabs">
-                <Segmented
-                    options=tabs
-                    value=Signal::derive(move || at.get().to_string())
-                    pills=true
-                    size=Size::Toolbar
-                    on_change=move |value: String| {
-                        at.set(value.parse().unwrap_or(0));
-                        reviewing.set(false);
-                    }
-                />
-                <span class="question-card-gap"></span>
+            <div class="question-card-nav">
+                <div class="question-card-tabs">
+                    <Segmented
+                        options=tabs
+                        value=at
+                        pills=true
+                        size=Size::Toolbar
+                        on_change=move |value| {
+                            at.set(value);
+                            reviewing.set(false);
+                        }
+                    />
+                    <span class="question-card-gap"></span>
+                </div>
+                <div class="question-card-progress">
+                    <span class="question-card-meter">
+                        {move || view! {
+                            <Meter value=(at.get() + 1) as f64 total=count.get().max(1) as f64 size=MeterSize::Thin readout=Readout::None/>
+                        }}
+                    </span>
+                    <span class="question-card-step">{move || shown.with(|shown| shown.as_ref().map(|(_, q)| q.header.to_string()))}</span>
+                </div>
                 <Button
                     label=Signal::derive(move || format!("Review all {}", count.get()))
                     variant=Variant::Neutral
                     size=Size::Toolbar
                     pressed=Signal::derive(move || Some(reviewing.get()))
-                    on_press=move |()| reviewing.update(|on| *on = !*on)
+                    on_press=move |()| reviewing.update(bool::toggle)
                 />
-            </div>
-            <div class="question-card-progress">
-                {move || view! {
-                    <Meter value=(at.get() + 1) as f64 total=count.get().max(1) as f64 size=MeterSize::Thin readout=Readout::None/>
-                }}
-                <span class="question-card-step">{move || shown.with(|shown| shown.as_ref().map(|(_, q)| q.header.to_string()))}</span>
             </div>
             {move || match reviewing.get() {
                 true => review(questions, answers, at, reviewing, refused, busy, on_send).into_any(),
@@ -156,9 +148,9 @@ pub fn QuestionCard(
                                 let group = format!("q-{}-{}", prompt.0, super::slug(question.header.as_str()));
                                 let options = (question.options.iter().enumerate())
                                     .map(|(index, option)| {
-                                        let picked = Signal::derive(move || chosen.with(|chosen| chosen.as_ref().is_some_and(|c| c.picked.contains(&index))));
+                                        let picked = Signal::derive(move || chosen.with(|chosen| chosen.as_ref().is_some_and(|c| c.picked.contains(index))));
                                         let multiple = question.multiple;
-                                        let pick = move |()| set(&|held: &mut Chosen| held.press(index, multiple));
+                                        let pick = move |()| set(&|held: &mut Chosen| held.picked.toggle(index, multiple));
                                         view! {
                                             <OptionCard
                                                 title=option.label.to_string()
@@ -192,7 +184,7 @@ pub fn QuestionCard(
                             {move || preview(shown, chosen)}
                         </div>
                         <div class="question-card-confirm">
-                            <Button label=confirm_label variant=Variant::Primary size=Size::Form on_press=confirm/>
+                            <Button label=confirm_label variant=Variant::Primary size=Size::Form disabled=unanswered on_press=confirm/>
                         </div>
                         <div class="question-card-dismiss">
                             <Button label="Dismiss" variant=Variant::Ghost size=Size::Form on_press=on_dismiss/>
@@ -216,7 +208,7 @@ fn preview(
     chosen: Memo<Option<Chosen>>,
 ) -> Option<impl IntoView> {
     let (_, question) = shown.get()?;
-    let at = *chosen.get()?.picked.first()?;
+    let at = chosen.with(|held| held.as_ref()?.picked.first())?;
     let option = question.options.get(at)?;
     let preview = option.preview.as_ref()?.to_string();
     // Markdown by its field's contract: the snippet it fences is drawn as a code block.
@@ -239,6 +231,9 @@ fn review(
     busy: Signal<bool>,
     on_send: Callback<()>,
 ) -> impl IntoView {
+    let disabled = Signal::derive(move || {
+        busy.get() || questions.with(|card| answers.with(|answers| !card.ready(answers)))
+    });
     let rows = move || {
         questions.with(|card| {
             answers.with(|answers| {
@@ -268,7 +263,7 @@ fn review(
         <div class="question-card-body">
             <ol class="question-card-answers">{rows}</ol>
             <div class="question-card-confirm">
-                <Button label="Send answers" variant=Variant::Primary size=Size::Form disabled=busy on_press=on_send/>
+                <Button label="Send answers" variant=Variant::Primary size=Size::Form disabled=disabled on_press=on_send/>
             </div>
             {move || refused.get().map(|text| view! { <FieldNote text error=true/> })}
         </div>

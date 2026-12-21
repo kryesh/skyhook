@@ -1,16 +1,22 @@
 /* SignInCard */
 .sign-in-card {
-  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 19px;
-  border: 1px solid var(--sk-hairline); border-radius: var(--sk-radius-card); background: var(--sk-panel);
+  box-sizing: border-box; width: 100%; max-width: 352px; min-width: 0; justify-self: center;
+  display: flex; flex-direction: column; gap: 12px; padding: 24px;
+  border: 1px solid var(--sk-hairline); border-radius: var(--sk-radius-dialog); background: var(--sk-panel);
   font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body); color: var(--sk-ink);
 }
 .sign-in-card-mark { display: flex; justify-content: center; }
+.sign-in-card-mark svg { width: var(--sk-h-touch); height: var(--sk-h-touch); }
+.sign-in-card .input { background: var(--sk-base); padding-inline: var(--sk-pad-toolbar); }
+.sign-in-card .button-secondary { color: var(--sk-ink); border-color: var(--sk-edge); font-weight: 500; }
+@container sk-screen (width > 600px) {
+  .sign-in-card :is(.button-touch, .control-touch) { height: 40px; font-size: var(--sk-text-body); }
+}
 .sign-in-card-title {
-  margin: 0 0 4px; text-align: center; font-family: var(--sk-font-body); font-size: var(--sk-text-display);
+  margin: 0; text-align: center; font-family: var(--sk-font-display); font-size: var(--sk-text-display);
   font-weight: 600; line-height: var(--sk-leading-title); color: var(--sk-ink-strong);
 }
 .sign-in-card-sso { display: flex; flex-direction: column; gap: 4px; }
-.sign-in-card-line { margin: 0; text-align: center; color: var(--sk-ink); }
 .sign-in-card-docs { display: flex; justify-content: center; }
 .divider {
   box-sizing: border-box; width: 100%; min-width: 0; display: flex; align-items: center; gap: 8px;

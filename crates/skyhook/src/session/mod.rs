@@ -44,6 +44,7 @@ pub(crate) mod tests {
     //! started agent, so tests start the agents they write for.
 
     pub(crate) use super::extension::tests::TABLES;
+    use super::schema::BASELINE;
     use super::store::DATABASE_FILE;
     use super::*;
     use crate::tests::TestRuntime;
@@ -147,30 +148,6 @@ pub(crate) mod tests {
             self.test_reads().read(read).unwrap()
         }
 
-        /// [`until`](Self::until) the wait `wait` builds from what `read` reads of the
-        /// journal on the core, in the command that registers it: a wait reads no journal
-        /// under the state's lock, and no change lands between the read and its first
-        /// decision.
-        pub(crate) async fn until_read<R: Send + 'static, T: Send + 'static>(
-            &self,
-            read: impl FnOnce(&Journal) -> R + Send + 'static,
-            wait: impl FnOnce(R) -> Wait<T> + Send + 'static,
-        ) -> Result<T, SessionError> {
-            let (journal, (reply, outcome)) =
-                (self.test_journal(), tokio::sync::oneshot::channel());
-            let register = move |writer: &mut core::Writer| {
-                let wait = wait(read(&journal));
-                writer.hold(wait.jobs())?;
-                writer.change(|state| state.wait(wait, reply));
-                Ok::<_, SessionError>(())
-            };
-            self.inner.core.call(register).await??;
-            match outcome.await {
-                Ok(outcome) => Ok(outcome),
-                Err(_) => Err(self.behind(|state| state.refusal()).await),
-            }
-        }
-
         /// The committed journal, for a test reading it on any thread.
         pub(crate) fn test_journal(&self) -> Journal {
             Journal {
@@ -251,9 +228,14 @@ pub(crate) mod tests {
         Folded { requests, facts }
     }
 
-    /// [`fold`] of `store`'s whole journal.
-    pub(crate) fn ledger(store: &SessionStore) -> Folded {
-        fold(&store.records())
+    impl Folded {
+        pub(crate) fn usage(&self) -> Usage {
+            let mut usage = Usage::default();
+            for request in self.requests.values() {
+                usage.accumulate(request.usage);
+            }
+            usage
+        }
     }
 
     /// The record journaled at `sequence`. Records must be in sequence order.
@@ -682,7 +664,7 @@ pub(crate) mod tests {
         let status = || SessionEvent::Status {
             message: "a note".to_owned(),
         };
-        let journaled = store.records().len();
+        let journaled = store.applied();
         for stranger in [
             AgentId::root(SessionId::from_bytes([9; 16])),
             agent.child(77),
@@ -690,7 +672,7 @@ pub(crate) mod tests {
             let refused = store.append(stranger.clone(), status()).await;
             assert_matches!(refused, Err(SessionError::NoAgent(named)) if named == stranger);
         }
-        assert_eq!(store.records().len(), journaled);
+        assert_eq!(store.applied(), journaled);
         assert!(store.read(|state| state.phase().runs()));
         store.append(agent, status()).await.unwrap();
     }
@@ -1221,21 +1203,30 @@ pub(crate) mod tests {
                 Err(SessionError::Database(crate::db::DbError::Corrupt(_)))
             );
         }
-        for version in [0, i64::from(Schema::JOURNAL.version()) + 1] {
+        for version in [BASELINE - 1, Schema::JOURNAL.latest() + 1] {
             raw.batch(&format!("PRAGMA user_version = {version}"))
                 .unwrap();
-            assert!(matches!(
-                SessionStore::open(&sessions, id, &host(), Schema::JOURNAL).await,
-                Err(SessionError::Unsupported(Foreign::Version(v))) if v == version
-            ));
-            assert_matches!(
-                SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL).await,
-                Err(SessionError::Unsupported(Foreign::Version(v))) if v == version
-            );
+            for result in [
+                SessionStore::discover(&sessions, id, &host(), Schema::JOURNAL, true)
+                    .await
+                    .map(drop),
+                SessionStore::open(&sessions, id, &host(), Schema::JOURNAL)
+                    .await
+                    .map(drop),
+                SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL)
+                    .await
+                    .map(drop),
+            ] {
+                assert_matches!(
+                    result,
+                    Err(SessionError::Unsupported(Foreign::Version(v))) if v == version
+                );
+            }
         }
-        // Development journals could carry the very same version as the baseline.
-        raw.batch("PRAGMA application_id = 0x534B5948; PRAGMA user_version = 1")
-            .unwrap();
+        raw.batch(&format!(
+            "PRAGMA application_id = 0x534B5948; PRAGMA user_version = {BASELINE}"
+        ))
+        .unwrap();
         assert!(matches!(
             SessionStore::open(&sessions, id, &host(), Schema::JOURNAL).await,
             Err(SessionError::Unsupported(Foreign::Application(0x534B5948)))

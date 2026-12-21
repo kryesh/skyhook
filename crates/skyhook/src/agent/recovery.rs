@@ -394,7 +394,7 @@ mod tests {
         let started = events!(&records, SessionEvent::ModelAttemptStarted(attempt) => *attempt);
         assert_eq!(reported, [(started[0].request, observed); 3]);
         assert_eq!(
-            journaled_usage(&fixture.session).await,
+            crate::session::tests::fold(&records).usage(),
             usage(3 * 71, 3 * 13, 3 * 5)
         );
 
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(bounded(turn).await.unwrap().unwrap(), "corrected");
         let records = fixture.records();
         assert_eq!(count!(&records, SessionEvent::JobCreated { .. }), 1);
-        assert_eq!(journaled_usage(&fixture.session).await, observed);
+        assert_eq!(crate::session::tests::fold(&records).usage(), observed);
         let started = events!(&records, SessionEvent::ModelAttemptStarted(attempt) => *attempt);
         assert_eq!(started.len(), 3);
         assert_ne!(started[1].request, started[2].request);
@@ -640,6 +640,7 @@ mod tests {
         let fixture = Fixture::new([
             overflow(false),
             Step::fail(unavailable()),
+            answer("invalid summary").gated(),
             answer(&summary_json().to_string()),
             answer("done"),
         ])
@@ -655,10 +656,20 @@ mod tests {
         let next = fixture.script.request(2).await;
         assert!(next.response_schema.is_some());
         assert!(rendered(&next).contains("new direction"));
+        // Validation would retry with a fresh request. Steering displaces that
+        // entire request, not just its first attempt.
+        enqueue_batch(&fixture.session, vec![queued("revision", vec![], None)]).await;
+        until_queued(&fixture.session, &fixture.session.root).await;
+        fixture.script.release(2);
+        let next = fixture.script.request(3).await;
+        assert!(next.response_schema.is_some());
+        assert!(rendered(&next).contains("revision"));
         assert_eq!(bounded(turn).await.unwrap().unwrap(), "done");
+        let records = fixture.records();
+        assert_eq!(count!(&records, SessionEvent::Compaction { .. }), 1);
         assert_eq!(
-            count!(&fixture.records(), SessionEvent::Compaction { .. }),
-            1
+            count!(&records, SessionEvent::ModelRequested { .. }),
+            fixture.requests().len()
         );
         fixture.session.shutdown().await.unwrap();
     }

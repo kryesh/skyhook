@@ -1,13 +1,12 @@
 //! What a person chooses of a new session before opening it: what it runs on, from the one
 //! list of delegations and models a catalog offers, its mode, approvals, MCP servers and
-//! scope, the directory it works in and its first message, kept as the catalog changes
-//! under it. An unavailable choice waits for replacement or restoration.
+//! scope, and its first message, kept as the workspace and catalog change. An unavailable
+//! choice waits for replacement or restoration.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use skyhook_base::hex::Sha256;
-use skyhook_base::path::TargetPath;
-use skyhook_display::agent::RowId;
+use skyhook_display::agent::{RowId, Seen};
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::HostName;
@@ -19,10 +18,10 @@ use skyhook_display::session::AgentOutline;
 use skyhook_display::tool::policy::ModeCapabilities;
 use skyhook_display::words::count;
 use skyhook_display::{
-    Attendance, Catalog, DraftCatalog, FirstMessage, Listed, MachineId, Offered, Opening, Picked,
-    Place, PlaceKind,
+    Attendance, Catalog, DraftCatalog, FirstMessage, Listed, ModeStatus, Offered, Opening, Picked,
+    Place, PlaceKind, PreferencesFor, Selection,
 };
-use skyhook_display::{Continue, FinishEdit, Queued};
+use skyhook_display::{Enqueue, FinishEdit, Queued};
 use skyhook_media::Attachment;
 
 /// The selection for one message. Only an absent choice follows the root.
@@ -31,8 +30,9 @@ pub struct Next {
     pub choice: Option<ModelChoice>,
     pub changed: bool,
     pub gone: Option<ModelChoice>,
+    pub root_gone: bool,
     pub mode: Option<ModeName>,
-    pub mode_ready: bool,
+    mode_status: ModeStatus,
 }
 
 impl Next {
@@ -43,27 +43,42 @@ impl Next {
         mode: Option<ModeName>,
     ) -> Self {
         let running = root.choice();
-        let offered = catalog.offers(&running) && catalog.model(&root.model).is_some();
-        let mode_ready = match &mode {
-            Some(name) => catalog.modes.contains_key(name),
-            None => root.keeps_mode(catalog),
+        let root_gone = !catalog.offers(&running) || catalog.model(&root.model).is_none();
+        let available = choice
+            .as_ref()
+            .map_or(!root_gone, |picked| catalog.lists(picked));
+        let mode_status = match &mode {
+            Some(name) => catalog.mode_status(name, None),
+            None => root.mode_status(catalog),
         };
         Self {
             changed: choice.as_ref().is_some_and(|chosen| *chosen != running),
-            choice: choice.or_else(|| offered.then(|| running.clone())),
-            gone: (!offered).then_some(running),
+            gone: (!available).then(|| choice.clone().unwrap_or_else(|| running.clone())),
+            choice: choice.or_else(|| (!root_gone).then_some(running)),
+            root_gone,
             mode: mode.or_else(|| root.mode.clone()),
-            mode_ready,
+            mode_status,
         }
+    }
+
+    pub fn mode_label(&self) -> String {
+        self.mode
+            .as_ref()
+            .map(|name| mode_label(name, self.mode_status))
+            .unwrap_or_default()
+    }
+
+    pub fn unavailable_mode(&self) -> Option<String> {
+        mode_note(self.mode.as_ref()?, self.mode_status)
     }
 
     /// Even a chat's single mode needs a picker when its grants have widened.
     pub fn pick_mode(&self, chat: bool) -> bool {
-        !chat || !self.mode_ready
+        !chat || self.mode_status != ModeStatus::Ready
     }
 
-    pub fn continuing(self) -> Option<Continue> {
-        self.mode_ready.then_some(Continue {
+    pub fn selection(self) -> Option<Selection> {
+        (self.mode_status == ModeStatus::Ready && self.gone.is_none()).then_some(Selection {
             choice: self.choice?,
             mode: self.mode?,
         })
@@ -96,7 +111,7 @@ impl Choice {
 /// [lists](Catalog::listed): a delegation by the model it runs on, a product's own with
 /// its badge; a model by what it is served as where that is another name, its context and
 /// whether it takes images.
-pub fn choices(catalog: &Catalog) -> Vec<Choice> {
+pub fn choices(catalog: &Catalog, recent: &[ModelChoice]) -> Vec<Choice> {
     let choice = |listed: Listed| match listed {
         Listed::Delegation(name, delegation) => Choice {
             choice: listed.choice(),
@@ -123,7 +138,21 @@ pub fn choices(catalog: &Catalog) -> Vec<Choice> {
             }
         }
     };
-    catalog.listed().map(choice).collect()
+    catalog.by_recency(recent).into_iter().map(choice).collect()
+}
+
+fn mode_label(name: &ModeName, status: ModeStatus) -> String {
+    match status {
+        ModeStatus::Ready => name.to_string(),
+        ModeStatus::Unavailable => format!("{name} · unavailable"),
+        ModeStatus::Reselect => "Choose mode".to_owned(),
+    }
+}
+
+fn mode_note(name: &ModeName, status: ModeStatus) -> Option<String> {
+    (status == ModeStatus::Unavailable).then(|| {
+        format!("Mode {name} is unavailable. Choose another mode or wait for it to return.")
+    })
 }
 
 /// Each offered mode and its description, as both composers list them.
@@ -174,15 +203,70 @@ impl Starter {
             }
         })
     }
+
+    /// The requested product if still offered here, otherwise the first available one.
+    pub fn product<'a>(
+        self,
+        offered: &'a [Offered],
+        requested: Option<&HostName>,
+    ) -> Option<&'a Offered> {
+        let picked = requested.and_then(|name| {
+            self.products(offered)
+                .find(|item| &item.profile.host == name)
+        });
+        picked.or_else(|| self.products(offered).next())
+    }
+}
+
+/// Keep what the person saw, not just the saved preference. Even if that
+/// choice disappears, the new catalog must validate it rather than replace it.
+#[derive(Default)]
+pub struct Defaults {
+    pub last: Option<Selection>,
+    shown: Option<Shown>,
+}
+
+struct Shown {
+    key: PreferencesFor,
+    configured: (Option<ModelChoice>, ModeName),
+    current: (Option<ModelChoice>, ModeName),
+}
+
+impl Defaults {
+    /// A new catalog always changes what's available, even while the displayed
+    /// defaults are held for a picker or a message already being written.
+    pub fn apply(&mut self, key: &PreferencesFor, catalog: &mut DraftCatalog, follow: bool) {
+        let configured = catalog.defaults(None);
+        let current = match self.shown.take() {
+            Some(shown) if !follow && &shown.key == key => shown.current,
+            _ => catalog.defaults(self.last.as_ref()),
+        };
+        (catalog.preselected, catalog.default_mode) = current.clone();
+        self.shown = Some(Shown {
+            key: key.clone(),
+            configured,
+            current,
+        });
+    }
+
+    /// A selection push and the end of a transient hold both use the latest
+    /// configured defaults, not an earlier preference applied on top of them.
+    pub fn refresh(&mut self, catalog: &mut DraftCatalog) -> bool {
+        let Some(shown) = &mut self.shown else {
+            return false;
+        };
+        (catalog.preselected, catalog.default_mode) = shown.configured.clone();
+        let next = catalog.defaults(self.last.as_ref());
+        let changed = next != shown.current;
+        (catalog.preselected, catalog.default_mode) = next.clone();
+        shown.current = next;
+        changed
+    }
 }
 
 /// What a person chose of a new session's options; anything not chosen is the catalog's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chosen {
-    /// The product picked, by its name.
-    pub product: Option<HostName>,
-    /// Typing a directory picks its machine too, even when it was the default.
-    pub destination: Option<(MachineId, Option<String>)>,
     pub choice: Option<ModelChoice>,
     pub mode: Option<ModeName>,
     pub approvals: Option<ApprovalMode>,
@@ -222,36 +306,26 @@ impl ScopeValue {
 }
 
 impl Chosen {
-    /// The product the session is of: the one picked while `starter` may start it, else
-    /// the first it may; none where it may start none.
-    pub fn product<'a>(&self, starter: Starter, offered: &'a [Offered]) -> Option<&'a Offered> {
-        let picked = (starter.products(offered))
-            .find(|offered| Some(&offered.profile.host) == self.product.as_ref());
-        picked.or_else(|| starter.products(offered).next())
+    pub fn follows_defaults(&self, picking: bool, attachments: bool) -> bool {
+        !picking && !attachments && *self == Self::default()
     }
 
-    /// A picked machine or one named by the link stays selected even offline.
-    pub fn machine(
-        &self,
-        asked: Option<MachineId>,
-        default: Option<MachineId>,
-    ) -> Option<MachineId> {
-        self.destination
-            .as_ref()
-            .map(|(machine, _)| *machine)
-            .or(asked)
-            .or(default)
-    }
-
-    /// The same choices for another product: what was typed and where it starts, kept;
-    /// what the product offers, the product's own again.
-    pub fn of_product(&self, product: HostName) -> Self {
-        Self {
-            product: Some(product),
-            destination: self.destination.clone(),
-            message: self.message.clone(),
-            ..Self::default()
+    /// The same composer can be editing another draft by the time a new
+    /// session opens. Consume only the text that was accepted.
+    pub fn accepted(&mut self, sent: &Self) -> bool {
+        let unchanged = self == sent;
+        if self.message == sent.message {
+            self.message.clear();
         }
+        unchanged
+    }
+
+    /// A different product keeps the message but offers its own choices.
+    pub fn switch_product(&mut self) {
+        *self = Self {
+            message: std::mem::take(&mut self.message),
+            ..Self::default()
+        };
     }
 
     /// Keep the choice visible even when the catalog stops listing it.
@@ -263,21 +337,22 @@ impl Chosen {
         self.mode.as_ref().unwrap_or(&catalog.default_mode)
     }
 
+    pub fn mode_label(&self, catalog: &DraftCatalog) -> String {
+        let name = self.mode(catalog);
+        mode_label(name, catalog.catalog.mode_status(name, None))
+    }
+
     /// Unlike a named command-line choice, a web choice needs a signed-in provider.
     pub fn unavailable(&self, catalog: &DraftCatalog) -> Option<String> {
-        let choice = self.choice(catalog)?;
-        if !catalog.catalog.lists(choice) {
+        if let Some(choice) = self.choice(catalog)
+            && !catalog.catalog.lists(choice)
+        {
             return Some(format!(
                 "{choice} is unavailable. Choose another model or delegation, or wait for it to return."
             ));
         }
         let mode = self.mode(catalog);
-        if !catalog.catalog.modes.contains_key(mode) {
-            return Some(format!(
-                "Mode {mode} is unavailable. Choose another mode or wait for it to return."
-            ));
-        }
-        None
+        mode_note(mode, catalog.catalog.mode_status(mode, None))
     }
 
     /// The approval mode the session starts in, where approvals are a choice: the one
@@ -333,26 +408,6 @@ impl Chosen {
             .collect()
     }
 
-    /// The directory the session works in: the one typed, else the one `asked` for, else
-    /// the newest `used` there before, else the machine's own, else none.
-    pub fn workspace(
-        &self,
-        asked: Option<&str>,
-        used: &[TargetPath],
-        machine: Option<&TargetPath>,
-    ) -> String {
-        let used = || {
-            used.first()
-                .or(machine)
-                .map(|path| path.as_str().to_owned())
-        };
-        let typed = match &self.destination {
-            Some((_, workspace)) => workspace.as_deref(),
-            None => asked,
-        };
-        typed.map(str::to_owned).or_else(used).unwrap_or_default()
-    }
-
     /// The session's first message, carrying `attached`: what was typed, else what the
     /// scope form sends when nothing is, else nothing but what is attached; none where
     /// there is nothing to send.
@@ -373,7 +428,7 @@ impl Chosen {
     /// The opening of a new session of `product`, the one the form shows, in `place` from
     /// `catalog`, with its first message carrying `attached`: none while the catalog is
     /// another product's (the form's own not yet arrived), there is nothing to send or to
-    /// run on, a scope number is refused, or a machine's directory is empty.
+    /// run on, or a scope number is refused.
     pub fn start(
         &self,
         catalog: &DraftCatalog,
@@ -394,11 +449,6 @@ impl Chosen {
         fields: &[ScopeValue],
     ) -> Option<Opening> {
         if catalog.catalog.profile.host != *product || self.unavailable(catalog).is_some() {
-            return None;
-        }
-        if let Place::Machine { workspace, .. } = &place
-            && workspace.as_str().trim().is_empty()
-        {
             return None;
         }
         let scope = match &catalog.form {
@@ -423,9 +473,19 @@ impl Chosen {
     }
 }
 
+/// Keep the original draft, including any local file names and implicit choices,
+/// for a refusal. Only the resolved selection goes to the queue.
+pub fn enqueue(message: &Queued, selection: Selection, seen: Seen) -> Enqueue {
+    let attachments = message.attachments.iter().cloned().map(unnamed).collect();
+    Enqueue {
+        prompts: vec![selection.prompt(message.text.clone(), attachments)],
+        seen,
+    }
+}
+
 /// `attachment` sent as its contents alone, as a paste is: a browser's file names no place
 /// the session can read, so its name is the box's alone.
-pub fn unnamed(attachment: Attachment) -> Attachment {
+fn unnamed(attachment: Attachment) -> Attachment {
     match attachment {
         Attachment::Text { content, .. } => Attachment::Text {
             file: None,
@@ -701,9 +761,7 @@ mod tests {
             model: "anthropic/deep".parse().unwrap(),
             delegation: None,
             mode: Some(mode),
-            capabilities: CapabilitySet::from_iter([
-                skyhook_display::tool::policy::Capability::Read,
-            ]),
+            capabilities: CapabilitySet::default(),
             location: skyhook_tools::target::ExecutionLocation::root("/w".into()),
             owner_job: None,
             brief: None,
@@ -728,10 +786,59 @@ mod tests {
             row: RowId(1),
             original: edited.clone(),
         });
-        let request = draft.continuing().unwrap();
+        let request = draft.selection().unwrap();
         assert_eq!((request.choice, request.mode), (choice, mode));
         let saved = editing.finish(Some(edited.clone())).replacement.unwrap();
         assert_eq!((saved.choice, saved.mode), (edited.choice, edited.mode));
+    }
+
+    #[test]
+    fn two_sends_before_one_boundary_each_name_their_selection() {
+        let catalog = Catalog::new(offering());
+        let root = running("general".parse().unwrap());
+        let first = Selection {
+            choice: ModelChoice::Model("openai/fast".parse().unwrap()),
+            mode: "readonly".parse().unwrap(),
+        };
+        // The first row is accepted but the root hasn't taken either row yet.
+        let second = Selection {
+            choice: root.choice(),
+            mode: root.mode.clone().unwrap(),
+        };
+        for (row, expected) in [(1, first), (2, second)] {
+            let choice = (row == 1).then(|| expected.choice.clone());
+            let mode = (row == 1).then(|| expected.mode.clone());
+            let next = Next::of(&root, &catalog, choice.clone(), mode.clone());
+            let message = Queued {
+                text: format!("message {row}"),
+                choice,
+                mode,
+                attachments: vec![],
+            };
+            let selection = next.selection().unwrap();
+            let request = enqueue(&message, selection, Seen::At(row - 1));
+            let prompt = &request.prompts[0];
+            assert_eq!(prompt.choice.as_ref(), Some(&expected.choice));
+            assert_eq!(prompt.mode.as_ref(), Some(&expected.mode));
+        }
+    }
+
+    #[test]
+    fn a_retained_pick_waits_for_its_model_even_when_the_root_can_run() {
+        let root = running("general".parse().unwrap());
+        let choice = ModelChoice::Model("local/qwen".parse().unwrap());
+        let next = |catalog: &Catalog| Next::of(&root, catalog, Some(choice.clone()), None);
+        let catalog = Catalog::new(offering());
+        let mut without = offering();
+        without
+            .models
+            .shift_remove(&"local/qwen".parse::<ModelRef>().unwrap());
+        let without = Catalog::new(without);
+        assert!(Next::of(&root, &without, None, None).selection().is_some());
+        let unavailable = next(&without);
+        assert_eq!(unavailable.choice.as_ref(), Some(&choice));
+        assert!(unavailable.selection().is_none());
+        assert_eq!(next(&catalog).selection().unwrap().choice, choice);
     }
 
     #[test]
@@ -753,19 +860,22 @@ mod tests {
         )]);
         let catalog = Catalog::new(offered);
         let mut root = running(chat.clone());
+        root.capabilities = CapabilitySet::from_iter([Read]);
         let implicit = Next::of(&root, &catalog, None, None);
         assert!(implicit.pick_mode(true));
-        assert!(implicit.continuing().is_none());
+        assert_eq!(implicit.mode_label(), "Choose mode");
+        assert!(implicit.unavailable_mode().is_none());
+        assert!(implicit.selection().is_none());
 
         let picked = Next::of(&root, &catalog, None, Some(chat.clone()));
         assert!(!picked.pick_mode(true));
-        let request = picked.continuing().unwrap();
+        let request = picked.selection().unwrap();
         assert_eq!((request.choice, request.mode), (root.choice(), chat));
 
         root.capabilities = grants;
         let accepted = Next::of(&root, &catalog, None, None);
         assert!(!accepted.pick_mode(true));
-        assert!(accepted.continuing().is_some());
+        assert!(accepted.selection().is_some());
     }
 
     #[test]
@@ -944,12 +1054,13 @@ mod tests {
                 ("readonly".into(), "Read only".into()),
             ]
         );
-        let unmarked = choices(&catalog);
+        let unmarked = choices(&catalog, &[]);
         assert!(unmarked.iter().all(|choice| choice.badge.is_none()));
         let catalog = catalog.owning(BTreeSet::from(["deep-work".parse().unwrap()]));
-        let choices = choices(&catalog);
+        let recent = ModelChoice::Model("openai/fast".parse().unwrap());
+        let choices = choices(&catalog, &[recent]);
         let badges = Vec::from_iter(choices.iter().map(|choice| choice.badge.clone()));
-        assert_eq!(badges, [Some(badge), None, None, None]);
+        assert_eq!(badges, [None, Some(badge), None, None]);
         let shown: Vec<_> = (choices.iter())
             .map(|choice| {
                 (
@@ -962,12 +1073,95 @@ mod tests {
         assert_eq!(
             shown,
             [
+                (false, "openai/fast", "gpt-5-mini · 128k context"),
                 (true, "deep-work", "anthropic/deep"),
                 (false, "anthropic/deep", "200k context"),
-                (false, "openai/fast", "gpt-5-mini · 128k context"),
                 (false, "local/qwen", "262.1k context · no images"),
             ]
         );
+    }
+
+    #[test]
+    fn a_draft_follows_live_defaults_when_clean_and_keeps_validating_them() {
+        let key = PreferencesFor {
+            product: "skyhook".parse().unwrap(),
+            place: Place::Machine {
+                machine: MachineId(1),
+                workspace: "/src".into(),
+            },
+        };
+        let mut defaults = Defaults::default();
+        let mut first = catalog();
+        defaults.apply(&key, &mut first, true);
+        let mut configured = catalog();
+        configured.preselected = Some(ModelChoice::Model("openai/fast".parse().unwrap()));
+        configured.default_mode = "readonly".parse().unwrap();
+        let changed = configured.defaults(None);
+        defaults.apply(&key, &mut configured, true);
+        assert_eq!(configured.defaults(None), changed);
+
+        // Neither a configuration push nor a new preference changes the pair
+        // behind the message. Reconnecting to this draft follows the same rule.
+        let last = Selection {
+            choice: ModelChoice::Model("local/qwen".parse().unwrap()),
+            mode: first.default_mode.clone(),
+        };
+        let mut writing = Chosen {
+            message: "go".to_owned(),
+            ..Chosen::default()
+        };
+        let mut pushed = catalog();
+        defaults.last = Some(last.clone());
+        defaults.apply(&key, &mut pushed, writing.follows_defaults(false, false));
+        assert_eq!(pushed.defaults(None), changed);
+        let mut unavailable = offering();
+        unavailable
+            .models
+            .shift_remove(&"openai/fast".parse::<ModelRef>().unwrap());
+        let mut unavailable = drafted(Catalog::new(unavailable));
+        defaults.apply(&key, &mut unavailable, false);
+        assert_eq!(unavailable.defaults(None), changed);
+        assert!(
+            writing
+                .start(&unavailable, &key.product, key.place.clone(), &[])
+                .is_none()
+        );
+        defaults.apply(&key, &mut first, false);
+        assert_eq!(first.defaults(None), changed);
+        assert!(
+            writing
+                .start(&first, &key.product, key.place.clone(), &[])
+                .is_some()
+        );
+
+        // Clearing the last unfinished input releases the hold without a push.
+        writing.message.clear();
+        assert!(!writing.follows_defaults(false, true));
+        assert!(writing.follows_defaults(false, false));
+        assert!(defaults.refresh(&mut first));
+        assert_eq!(first.defaults(None), (Some(last.choice), last.mode));
+
+        // Closing a picker releases the hold only if nothing was picked.
+        assert!(!writing.follows_defaults(true, false));
+        defaults.last = Some(Selection {
+            choice: ModelChoice::Model("openai/fast".parse().unwrap()),
+            mode: "readonly".parse().unwrap(),
+        });
+        assert!(defaults.refresh(&mut first));
+        assert_eq!(first.defaults(None), changed);
+        writing.mode = Some(first.default_mode.clone());
+        assert!(!writing.follows_defaults(false, false));
+        let elsewhere = PreferencesFor {
+            place: Place::Machine {
+                machine: MachineId(2),
+                workspace: "/src".into(),
+            },
+            ..key
+        };
+        let mut moved = catalog();
+        defaults.last = None;
+        defaults.apply(&elsewhere, &mut moved, false);
+        assert_eq!(moved.defaults(None), catalog().defaults(None));
     }
 
     /// Only an absent choice takes a default. Losing an explicit selection stops
@@ -976,7 +1170,7 @@ mod tests {
     fn an_opening_waits_for_the_choices_it_names() {
         let place = Place::Machine {
             machine: MachineId(1),
-            workspace: skyhook_base::path::TargetPath::new("~/src"),
+            workspace: "~/src".into(),
         };
         let typed = |chosen: Chosen| Chosen {
             message: "go".to_owned(),
@@ -1031,12 +1225,42 @@ mod tests {
         let allow = Some(ApprovalMode::Allow);
         let picked = (qwen.clone(), readonly, allow, names(&["sentry"]));
         assert_eq!(opened(&chosen, &catalog), Some(picked.clone()));
+        let key = PreferencesFor {
+            product: catalog.catalog.profile.host.clone(),
+            place: place.clone(),
+        };
+        let mut preferences = Defaults::default();
+        let last = Selection {
+            choice: qwen.clone(),
+            mode: "readonly".parse().unwrap(),
+        };
+        let mut defaults = catalog.clone();
+        preferences.last = Some(last);
+        preferences.apply(&key, &mut defaults, true);
+        let mut fresh = typed(Chosen::default());
+        assert_eq!(
+            opened(&fresh, &defaults),
+            Some((
+                qwen.clone(),
+                Some("readonly".into()),
+                ask,
+                names(&["postgres"])
+            ))
+        );
+        fresh.choice = Some(delegation.clone());
+        fresh.mode = Some("general".parse().unwrap());
+        assert_eq!(opened(&fresh, &defaults), opened(&fresh, &catalog));
         // Its provider signed out, the choice is held: the catalog still offers it.
         let local = BTreeSet::from(["local".parse().unwrap()]);
-        let signed_out = drafted(Catalog::new(offering()).signing_out(local));
+        let mut signed_out = drafted(Catalog::new(offering()).signing_out(local));
+        preferences.apply(&key, &mut signed_out, true);
+        assert_eq!(
+            opened(&typed(Chosen::default()), &signed_out).unwrap().0,
+            delegation
+        );
         assert_eq!(opened(&chosen, &signed_out), None);
         // Held though the list leaves it out, the field names it by its name alone.
-        let listed = choices(&signed_out.catalog);
+        let listed = choices(&signed_out.catalog, &[]);
         let shown = named(&listed, chosen.choice(&signed_out).unwrap());
         assert_eq!(
             (shown.title.as_str(), shown.detail.as_str()),
@@ -1054,8 +1278,21 @@ mod tests {
             .modes
             .shift_remove(&"readonly".parse::<ModeName>().unwrap());
         let lost_mode = drafted(Catalog::new(narrowed));
-        assert_eq!(chosen.mode(&lost_mode).as_str(), "readonly");
+        assert_eq!(chosen.mode_label(&lost_mode), "readonly · unavailable");
         assert_eq!(opened(&chosen, &lost_mode), None);
+
+        // A retained pick in a live composer doesn't fall back to the running mode.
+        let root = running(catalog.default_mode.clone());
+        let next =
+            |catalog: &DraftCatalog| Next::of(&root, &catalog.catalog, None, chosen.mode.clone());
+        let missing = next(&lost_mode);
+        assert_eq!(missing.mode_label(), chosen.mode_label(&lost_mode));
+        assert_eq!(missing.unavailable_mode(), chosen.unavailable(&lost_mode));
+        assert!(missing.selection().is_none());
+        assert_eq!(
+            next(&catalog).selection().unwrap().mode.as_str(),
+            "readonly"
+        );
         assert_eq!(opened(&chosen, &catalog), Some(picked));
         let mut renamed = offering();
         renamed.delegations.clear();
@@ -1079,7 +1316,8 @@ mod tests {
         // A product switched to while the catalog held is still the previous one's starts
         // nothing.
         let security: HostName = "skyhook-security".parse().unwrap();
-        let switched = typed(Chosen::default()).of_product(security.clone());
+        let mut switched = typed(Chosen::default());
+        switched.switch_product();
         assert!(
             switched
                 .start(&catalog, &security, place.clone(), &[])
@@ -1087,47 +1325,35 @@ mod tests {
         );
     }
 
-    /// A session works in the directory typed, else the one asked for, else the newest
-    /// used there, else the machine's own, else in none; and it starts with what was
-    /// typed, else the scope form's message, else what is attached alone, each attachment
-    /// without its file's name, and not at all with nothing to send or in no directory of
-    /// its machine.
+    /// Switching workspaces carries the same message and attachments. A scope form's
+    /// message fills an empty composer; otherwise an attachment alone can start it.
     #[test]
-    fn a_session_starts_in_the_directory_and_with_the_message_chosen() {
-        let used = [TargetPath::new("/u1"), TargetPath::new("/u2")];
-        let own = TargetPath::new("/home");
-        let mut chosen = Chosen::default();
-        let at =
-            |chosen: &Chosen, asked, used: &[TargetPath], own| chosen.workspace(asked, used, own);
-        assert_eq!(at(&chosen, None, &[], None), "");
-        assert_eq!(at(&chosen, None, &[], Some(&own)), "/home");
-        assert_eq!(at(&chosen, None, &used, Some(&own)), "/u1");
-        assert_eq!(at(&chosen, Some("/a"), &used, Some(&own)), "/a");
-        chosen.destination = Some((MachineId(1), Some("/t".to_owned())));
-        assert_eq!(at(&chosen, Some("/a"), &used, Some(&own)), "/t");
-
-        let on = |path: &str| Place::Machine {
+    fn a_session_starts_in_the_workspace_with_its_first_message() {
+        let workspace = Place::Machine {
             machine: MachineId(1),
-            workspace: TargetPath::new(path),
+            workspace: "/src".into(),
         };
         let product: HostName = "skyhook".parse().unwrap();
         let mut catalog = catalog();
         let started =
-            |chosen: &Chosen, catalog: &DraftCatalog, place, attached: &[Attachment]| match chosen
-                .start(
-                catalog, &product, place, attached,
-            )? {
-                Opening::New { message, .. } => {
-                    let first = message.unwrap();
-                    Some((first.text, first.attachments))
+            |chosen: &Chosen, catalog: &DraftCatalog, place: &Place, attached: &[Attachment]| {
+                match chosen.start(catalog, &product, place.clone(), attached)? {
+                    Opening::New {
+                        message,
+                        place: started,
+                        ..
+                    } => {
+                        assert_eq!(&started, place);
+                        let first = message.unwrap();
+                        Some((first.text, first.attachments))
+                    }
+                    Opening::Resume { .. } => unreachable!(),
                 }
-                Opening::Resume { .. } => unreachable!(),
             };
-        let said = |text: &str| Some((text.to_owned(), Vec::new()));
         let mut chosen = Chosen::default();
-        assert_eq!(started(&chosen, &catalog, on("/w"), &[]), None);
+        assert_eq!(started(&chosen, &catalog, &workspace, &[]), None);
         chosen.message = "  ".to_owned();
-        assert_eq!(started(&chosen, &catalog, on("/w"), &[]), None);
+        assert_eq!(started(&chosen, &catalog, &workspace, &[]), None);
         let note = Attachment::Text {
             file: Some("notes.txt".into()),
             content: "a note".to_owned(),
@@ -1138,16 +1364,30 @@ mod tests {
         }];
         let attached = std::slice::from_ref(&note);
         let alone = Some((String::new(), pasted.clone()));
-        assert_eq!(started(&chosen, &catalog, on("/w"), attached), alone);
+        assert_eq!(started(&chosen, &catalog, &workspace, attached), alone);
         chosen.message = "Fix it".to_owned();
-        assert_eq!(started(&chosen, &catalog, on(" "), &[]), None);
-        assert_eq!(started(&chosen, &catalog, on("/w"), &[]), said("Fix it"));
-        let scratch = started(&chosen, &catalog, Place::Scratch, &[]);
-        assert_eq!(scratch, said("Fix it"));
+        let other = Place::Machine {
+            machine: MachineId(2),
+            workspace: "/src".into(),
+        };
+        for place in [&workspace, &other] {
+            assert_eq!(
+                started(&chosen, &catalog, place, attached),
+                Some(("Fix it".to_owned(), pasted.clone()))
+            );
+        }
+        let sent = chosen.clone();
+        chosen.message = "Next task".to_owned();
+        assert!(!chosen.accepted(&sent));
+        assert_eq!(chosen.message, "Next task");
+        chosen = sent.clone();
+        let scratch = started(&chosen, &catalog, &Place::Scratch, &[]);
+        assert_eq!(scratch, Some(("Fix it".to_owned(), Vec::new())));
+        assert!(chosen.accepted(&sent));
+        assert_eq!(started(&chosen, &catalog, &other, &[]), None);
         catalog.form = Some(form());
-        chosen.message = String::new();
         let formed = Some(("Analyze the workspace.".to_owned(), pasted));
-        assert_eq!(started(&chosen, &catalog, on("/w"), attached), formed);
+        assert_eq!(started(&chosen, &catalog, &workspace, attached), formed);
     }
 
     fn form() -> ScopeForm {
@@ -1219,11 +1459,10 @@ mod tests {
     }
 
     /// A session is of the product picked while its form may start it, else of the first
-    /// it may (a chat's form, of the chat product in the scratch place); on the machine
-    /// picked, else the one asked for, else the first. A typed path pins even a default
-    /// machine. Another product keeps what was typed and where.
+    /// it may (a chat's form, of the chat product in the scratch place). Another
+    /// product keeps the message but not the choice of model.
     #[test]
-    fn a_session_starts_of_the_product_and_on_the_machine_chosen() {
+    fn a_session_starts_of_the_product_chosen() {
         let offer = |host: &str, place, presentation| Offered {
             profile: Profile {
                 host: host.parse().unwrap(),
@@ -1238,39 +1477,25 @@ mod tests {
             offer("d", PlaceKind::Scratch, Presentation::Workbench),
             offer("c", PlaceKind::Scratch, Presentation::Chat),
         ];
-        let of = |chosen: &Chosen, starter| {
-            let product = chosen.product(starter, &offered);
-            product.map(|offered| offered.profile.host.to_string())
+        let of = |starter: Starter, name: Option<&str>| {
+            let requested = name.map(|name| name.parse().unwrap());
+            starter
+                .product(&offered, requested.as_ref())
+                .map(|offered| offered.profile.host.to_string())
         };
-        let picked = |product: &str| Chosen {
-            product: Some(product.parse().unwrap()),
+        assert_eq!(of(Starter::Session, None).as_deref(), Some("a"));
+        assert_eq!(of(Starter::Session, Some("b")).as_deref(), Some("b"));
+        assert_eq!(of(Starter::Session, Some("c")).as_deref(), Some("a"));
+        assert_eq!(of(Starter::Chat, Some("b")).as_deref(), Some("c"));
+        assert_eq!(of(Starter::Chat, None).as_deref(), Some("c"));
+
+        let mut typed = Chosen {
+            message: "go".to_owned(),
+            choice: Some(ModelChoice::Model("local/qwen".parse().unwrap())),
             ..Chosen::default()
         };
-        assert_eq!(
-            of(&Chosen::default(), Starter::Session).as_deref(),
-            Some("a")
-        );
-        assert_eq!(of(&picked("b"), Starter::Session).as_deref(), Some("b"));
-        assert_eq!(of(&picked("c"), Starter::Session).as_deref(), Some("a"));
-        assert_eq!(of(&picked("b"), Starter::Chat).as_deref(), Some("c"));
-        assert_eq!(of(&Chosen::default(), Starter::Chat).as_deref(), Some("c"));
-
-        let (a, b) = (MachineId(2), MachineId(3));
-        let mut typed = picked("a");
-        assert_eq!(typed.machine(Some(a), Some(b)), Some(a));
-        let default = typed.machine(None, Some(a)).unwrap();
-        typed.destination = Some((default, Some(" /t ".to_owned())));
-        typed.message = "go".to_owned();
-        typed.choice = Some(ModelChoice::Model("local/qwen".parse().unwrap()));
-        for starting in [Some(b), None, Some(a)] {
-            assert_eq!(typed.machine(Some(b), starting), Some(a));
-            assert_eq!(typed.workspace(None, &[], None), " /t ");
-        }
-        let other = typed.of_product("b".parse().unwrap());
-        assert_eq!(other.message, "go");
-        assert_eq!(other.destination, typed.destination);
-        assert_eq!(other.choice, None);
-        typed.destination = Some((b, None));
-        assert_eq!(typed.workspace(Some("/on-a"), &[], None), "");
+        typed.switch_product();
+        assert_eq!(typed.message, "go");
+        assert_eq!(typed.choice, None);
     }
 }

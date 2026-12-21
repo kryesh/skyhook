@@ -3,7 +3,7 @@ mod interaction;
 
 pub use interaction::{
     HeaderError, MAX_HEADER, Question, QuestionAnswer, QuestionHeader, QuestionOption,
-    QuestionOutput, QuestionReply, Written,
+    QuestionOutput, QuestionPicks, QuestionReply, Written,
 };
 
 /// A queued message's name, which no other the loaded session queued has: each

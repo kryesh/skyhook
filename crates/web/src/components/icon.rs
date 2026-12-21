@@ -22,11 +22,9 @@ pub enum IconName {
     EyeOff,
     More,
     Settings,
-    Sessions,
     Copy,
     Download,
     Rotate,
-    Machines,
     LayoutSplit,
     WidthNarrow,
     WidthFull,
@@ -45,14 +43,20 @@ pub enum IconName {
     External,
     Triangle,
     Docs,
-    Person,
     Link,
     Delegation,
+    Layers,
+    Sliders,
+    Shield,
     FilePlus,
     FolderPlus,
     Trash,
     ArrowUp,
     ArrowDown,
+    Sidebar,
+    Bell,
+    Pin,
+    Clock,
 }
 
 impl IconName {
@@ -70,19 +74,17 @@ impl IconName {
             Self::More => (16.0, 4.0),
             Self::Edit
             | Self::Settings
-            | Self::Sessions
-            | Self::Machines
             | Self::Copy
             | Self::Rotate
             | Self::Download
             | Self::Docs
-            | Self::Person
             | Self::Link
             | Self::FilePlus
             | Self::FolderPlus
             | Self::Trash => (14.0, 14.0),
             Self::LayoutSplit | Self::WidthNarrow | Self::WidthFull => (16.0, 12.0),
             Self::Logo => (20.0, 20.0),
+            Self::Sidebar | Self::Bell | Self::Pin | Self::Clock => (24.0, 24.0),
             _ => (12.0, 12.0),
         }
     }
@@ -90,6 +92,18 @@ impl IconName {
     /// The drawing: a fixed string of shapes, written here and never from data.
     fn drawing(self, large: bool) -> &'static str {
         match self {
+            Self::Sidebar => {
+                r#"<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>"#
+            }
+            Self::Bell => {
+                r#"<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11a7 7 0 0 1 14 0c0 4 2 4 2 6H3c0-2 2-2 2-6ZM10 20q2 3 4 0M12 2v2"/></svg>"#
+            }
+            Self::Pin => {
+                r#"<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m16 3 5 5-3.2.8-4.2 5 .4 4.2-8-8 4.2.4 5-4.2zM10 14l-7 7"/></svg>"#
+            }
+            Self::Clock => {
+                r#"<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>"#
+            }
             Self::Check => {
                 r#"<svg viewBox="0 0 12 12"><path d="M2.5 6.5 5 9l4.5-6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
             }
@@ -129,9 +143,6 @@ impl IconName {
             Self::Settings => {
                 r#"<svg viewBox="0 0 14 14"><circle cx="7" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 1.2v2M7 10.8v2M1.2 7h2M10.8 7h2M2.9 2.9l1.4 1.4M9.7 9.7l1.4 1.4M2.9 11.1l1.4-1.4M9.7 4.3l1.4-1.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"#
             }
-            Self::Sessions => {
-                r#"<svg viewBox="0 0 14 14"><path d="M2 3.5h10M2 7h10M2 10.5h6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"#
-            }
             Self::Copy => {
                 r#"<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="4.5" width="8" height="8" rx="1"/><path d="M9.5 2.5v-.2a.8.8 0 0 0-.8-.8H2.3a.8.8 0 0 0-.8.8v6.4a.8.8 0 0 0 .8.8h.2"/></svg>"#
             }
@@ -155,9 +166,6 @@ impl IconName {
             }
             Self::Rotate => {
                 r#"<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7a5 5 0 1 1-1.5-3.6"/><path d="M11 1.5v2.6H8.4"/></svg>"#
-            }
-            Self::Machines => {
-                r#"<svg viewBox="0 0 14 14"><rect x="1.5" y="2" width="11" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="1.5" y="8" width="11" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>"#
             }
             Self::LayoutSplit => {
                 r#"<svg viewBox="0 0 16 12"><rect x="1" y="1" width="14" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 1v10" stroke="currentColor" stroke-width="1.3"/></svg>"#
@@ -218,11 +226,17 @@ impl IconName {
             Self::Docs => {
                 r#"<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2.5h3.5A1.5 1.5 0 0 1 7 4v8a1.2 1.2 0 0 0-1.2-1.2H2Z"/><path d="M12 2.5H8.5A1.5 1.5 0 0 0 7 4v8a1.2 1.2 0 0 1 1.2-1.2H12Z"/></svg>"#
             }
-            Self::Person => {
-                r#"<svg viewBox="0 0 14 14"><circle cx="7" cy="4.6" r="2.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2 12.5c.6-2.6 2.6-4 5-4s4.4 1.4 5 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"#
-            }
             Self::Link => {
                 r#"<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a2.5 2.5 0 0 0 3.5 0l2-2A2.5 2.5 0 0 0 8 2.5l-.7.7"/><path d="M8 6a2.5 2.5 0 0 0-3.5 0l-2 2A2.5 2.5 0 0 0 6 11.5l.7-.7"/></svg>"#
+            }
+            Self::Layers => {
+                r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>"#
+            }
+            Self::Sliders => {
+                r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/></svg>"#
+            }
+            Self::Shield => {
+                r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 8 3v6c0 5-4 8-8 11-4-3-8-6-8-11V5zM9 12l2 2 4-4"/></svg>"#
             }
             Self::Delegation => {
                 r#"<svg viewBox="0 0 12 12"><circle cx="3" cy="2.6" r="2" fill="currentColor"/><path d="M3 4.4v5.4h4.4M3 5.9h4.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9.3" cy="5.9" r="1.7" fill="currentColor"/><circle cx="9.3" cy="9.8" r="1.7" fill="currentColor"/></svg>"#

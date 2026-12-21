@@ -131,7 +131,7 @@ mod tests {
         let nested = jobs.test_lease(&child, spec).await;
         jobs.test_finish(nested.id(), Value::Null).await;
         let delegated_again = jobs
-            .test_pending(&child, agent_spec(Some(script.id()), "grandchild"))
+            .test_lease(&child, agent_spec(Some(script.id()), "grandchild"))
             .await;
         started(&jobs, &grandchild, delegated_again.id(), "grandchild").await;
         committed(&jobs, &grandchild).await;

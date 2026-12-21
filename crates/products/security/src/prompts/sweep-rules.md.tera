@@ -18,10 +18,10 @@ are made, checked and compared, resource limits, and any other invariant the cod
 
 Record each contract your steps decide on with its producers. A site where you cannot rule out
 another meaning (an error or absence read as success, permission or no limit, a swallowed error)
-is a suspected flaw naming producer, consumer and decision. When a flaw
-changes what a value means, follow it to every consumer, including a later action reading it
-from storage: each relying on the usual meaning is a flaw that needs the changed meaning, linked
-as its premise or chained after it.
+is a suspected flaw naming producer, consumer and decision. When a flaw changes what a value
+means, follow it to every consumer, including a later action reading it from storage and one
+starting outside the scope, recorded as the scope rule says: each relying on the usual meaning
+is a flaw that needs the changed meaning, linked as its premise or chained after it.
 
 An action is guarded by checks on the caller's identity, role or tenant, on ownership of the object
 it names, and on the step its workflow requires. One reachable without a check its policy needs, or

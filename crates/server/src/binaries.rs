@@ -35,11 +35,7 @@ fn listed(directory: &Path, gzip: bool) -> Result<Vec<(Platform, PathBuf)>, Unli
         }
         let path = entry.path();
         let named = name.to_str().and_then(|name| {
-            let platform = if gzip {
-                name.strip_suffix(".gz").unwrap_or(name)
-            } else {
-                name
-            };
+            let platform = if gzip { name.trim_suffix(".gz") } else { name };
             Platform::parse(platform).filter(|parsed| parsed.to_string() == platform)
         });
         // Followed through a link, as the file is when it is read.

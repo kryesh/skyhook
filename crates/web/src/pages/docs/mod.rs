@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use leptos::{html, prelude::*};
 use leptos_router::{
-    components::{Route, Router, Routes},
+    components::{Route, Routes},
     hooks::use_url,
     path,
 };
@@ -31,16 +31,14 @@ use contents::DocsContents;
 #[component]
 pub fn DocsSite() -> impl IntoView {
     crate::theme::apply();
-    let base = page::base().pathname();
-    let base = base.trim_end_matches('/').to_owned();
     view! {
         <Screen>
-            <Router base=base>
+            <page::BrowserRouter>
                 <Routes fallback=|| ()>
                     // One view for every page, kept as the page shown changes.
                     <Route path=path!("*page") view=|| view! { <PublicDocs><DocsView place=Place::Site/></PublicDocs> }/>
                 </Routes>
-            </Router>
+            </page::BrowserRouter>
         </Screen>
     }
 }
@@ -246,7 +244,7 @@ pub fn DocsView(place: Place) -> impl IntoView {
                     variant=Variant::Ghost
                     size=Size::Toolbar
                     pressed=browsing
-                    on_press=move |()| browsing.update(|open| *open = !*open)
+                    on_press=move |()| browsing.update(bool::toggle)
                 />
                 <span class="docs-title">{title}</span>
             </div>

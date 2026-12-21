@@ -103,6 +103,7 @@ fn scenarios(db: &Db, root: FlawId, open: &[PremiseRef]) -> Result<Vec<ReportedS
             })
         },
     )?;
+    let mut premises = super::undecided_premises(db, scenarios.iter().map(|s| s.candidate))?;
     for scenario in &mut scenarios {
         scenario.actions = rows(
             db,
@@ -122,9 +123,11 @@ fn scenarios(db: &Db, root: FlawId, open: &[PremiseRef]) -> Result<Vec<ReportedS
             params![scenario.candidate],
             |row| Ok(FlawId(row.get(0)?)),
         )?;
-        (scenario.conditions, scenario.unsettled) =
-            (super::undecided_premises(db, scenario.candidate.into())?.into_iter())
-                .partition(|premise| open.iter().any(|open| open.id == premise.id));
+        (scenario.conditions, scenario.unsettled) = premises
+            .remove(&scenario.candidate)
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|premise| open.iter().any(|open| open.id == premise.id));
         scenario.test = optional(
             db,
             concat!(
@@ -269,8 +272,9 @@ fn hardening(db: &Db) -> Result<Vec<Hardening>> {
             " FROM flaw_standing f JOIN node n ON n.id=f.node JOIN event e ON e.id=f.judged \
              LEFT JOIN (SELECT uf.flaw,u.candidate,u.severity,row_number() OVER (PARTITION BY \
              uf.flaw ORDER BY u.rank DESC,u.candidate) AS nth FROM candidate_flaw uf JOIN \
-             candidate_core u ON u.candidate=uf.candidate WHERE u.upheld AND NOT u.shortlisted \
-             AND u.merged_into IS NULL) b ON b.flaw=f.node AND b.nth=1",
+             candidate_state u ON u.candidate=uf.candidate WHERE ",
+            crate::store::ledger::views::validated_or_conditional!("u"),
+            " AND NOT u.shortlisted) b ON b.flaw=f.node AND b.nth=1",
             location_joins!("f.location"),
             " WHERE f.status=?1 AND n.merged_into IS NULL AND NOT EXISTS (SELECT 1 FROM \
              candidate_flaw cf JOIN finding_scenario s ON s.candidate=cf.candidate WHERE \

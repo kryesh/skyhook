@@ -27,8 +27,8 @@ pub use output::{
     MemberPage, OutputPreview, OutputTruncation, PageUnit,
 };
 pub use views::{
-    JOB_VIEW_SCHEMAS, JobEnvelope, JobListing, JobMetadata, JobView, JobViewSchemas, MoveTrigger,
-    Notice, Presentation, Release, ViewKind,
+    JOB_VIEW_SCHEMAS, JobEnvelope, JobListing, JobMetadata, JobStatus, JobView, JobViewSchemas,
+    MoveTrigger, Notice, Presentation, Release, ViewKind, Waiting,
 };
 
 #[derive(Clone, Copy, Debug, JsonSchema, Serialize, PartialEq, Eq, NamedEnum)]

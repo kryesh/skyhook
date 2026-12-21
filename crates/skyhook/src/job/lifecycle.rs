@@ -30,7 +30,9 @@ pub(super) enum Unclaimed {
 
 impl JobManager {
     /// Create a job for each of `specs`' agents, in one commit, in order, with
-    /// contiguous ids: all of them, each with its lease, or none.
+    /// contiguous ids: all of them, each with its lease, or none. Each is pending
+    /// as it is created, except one created under a cancelled parent: it stays
+    /// queued, cancelled with its parent, and its lease only fails.
     pub(crate) async fn create_all(
         &self,
         specs: Vec<(AgentId, JobSpec)>,
@@ -40,40 +42,47 @@ impl JobManager {
         self.inner
             .store
             .commit_on::<_, JobError>(parents, Command::Start, move |state| {
-                for (agent, spec) in &specs {
-                    if let Some(parent) = spec.parent
-                        && !state.jobs.contains(parent)
-                    {
-                        return Err(JobError::Unknown(parent));
-                    }
+                let mut created = Vec::with_capacity(specs.len());
+                let mut journaled = Vec::with_capacity(2 * specs.len());
+                let mut starts = Vec::with_capacity(specs.len());
+                for (job, (agent, spec)) in state.jobs.next_ids(specs.len()).zip(specs) {
+                    let parent = spec.parent.map(|id| state.job(id)).transpose()?;
                     // Only a busy turn makes calls.
-                    if spec.origin.is_some() && !state.agents.busy(agent) {
+                    if spec.origin.is_some() && !state.agents.busy(&agent) {
                         return Err(JobError::Interrupted);
                     }
+                    let cancelled = parent.is_some_and(JobFacts::cancel_requested);
+                    created.push((job, spec.parent, cancelled));
+                    let next = if !cancelled {
+                        Some(JobChange::Advance(JobTransition::Pending).event(job))
+                    } else if parent.is_some_and(JobFacts::cancel_recorded)
+                        && spec.role == JobRole::Agent
+                        && spec.accepts_input
+                    {
+                        // A crash before its cancelled end must not let `continue`
+                        // launch a call that inherited an explicit cancellation.
+                        Some(SessionEvent::JobCancelRequested { job })
+                    } else {
+                        None
+                    };
+                    let spec = Arc::new(spec);
+                    journaled.push((agent.clone(), SessionEvent::JobCreated { job, spec }));
+                    if let Some(event) = next {
+                        starts.push((agent, event));
+                    }
                 }
-                let ids = state.jobs.next_ids(specs.len());
-                let (created, journaled): (Vec<_>, Vec<_>) = (ids.into_iter().zip(specs))
-                    .map(|(job, (agent, spec))| {
-                        let parent = spec.parent;
-                        let spec = Arc::new(spec);
-                        (
-                            (job, parent),
-                            (agent, SessionEvent::JobCreated { job, spec }),
-                        )
-                    })
-                    .unzip();
+                // Observers see every sibling before the first pending transition.
+                journaled.extend(starts);
                 // A caller that gives up drops a lease wherever it lands, which
                 // cancels its job.
                 Ok(Plan::new(journaled, move |state, _| {
-                    let lease = |(id, parent): (JobId, Option<JobId>)| {
+                    let lease = |(id, parent, cancelled): (JobId, Option<JobId>, bool)| {
                         let cancellation = manager.token_under(&state.jobs, parent);
                         let input = state
                             .jobs
                             .modify(id, |entry, _| entry.live.start(cancellation.clone(), None))
                             .expect("a newly created job is held");
-                        // Created under a cancelled parent, it is cancelled with it.
-                        let parent = parent.and_then(|parent| state.jobs.get(parent));
-                        if parent.is_some_and(JobFacts::cancel_requested) {
+                        if cancelled {
                             manager.cancel_trees(state, vec![id], CancelScope::Outcome);
                         }
                         let run = Run(id, Invocation::default());
@@ -691,7 +700,7 @@ mod tests {
         };
         let lease: Box<dyn Send> = match op {
             Op::Create => Box::new(()),
-            Op::Transition => Box::new(jobs.test_pending(&agent, spec).await),
+            Op::Transition => Box::new(jobs.test_lease(&agent, spec).await),
             Op::Claim | Op::Send => {
                 let handler: ResumeHandler = Arc::new(|value, _| {
                     Box::pin(async move { Ok(ToolOutput::new(value.unwrap()).into()) })

@@ -117,8 +117,9 @@ sessions the machine runs can keep a copy, connect as the machine with it, and b
 sessions other accounts open there, until the machine is revoked. A copy of an account's own
 machine's key also [attaches](#attaching-a-command-line) a command line to that account's
 sessions on the machine, whether or not the daemon is connected: it views, prompts and answers
-them, and opens new ones there. Grant a machine only to
-accounts you would give a shell as the daemon's user. Withdrawing a grant does not
+them, and opens new ones there. It can also read the account's recent choices and update
+[personal preferences](server.md#personal-preferences). Grant a machine only to accounts
+you would give a shell as the daemon's user. Withdrawing a grant does not
 take the copy away.
 
 After withdrawing a grant from someone you no longer trust, revoke the machine on the server
@@ -344,7 +345,7 @@ where sessions take longer to stop.
 ## Running it in a container
 
 `just image` builds the daemon as a container image, `skyhook-daemon`, tagged with its version,
-such as `skyhook-daemon:0.8.2`, and `latest`; see
+such as `skyhook-daemon:0.8.3`, and `latest`; see
 [release builds](../development/setup.md#release-builds). The image is built for `linux/amd64`
 or `linux/arm64`. It holds `/bin/skyhook-daemon`, statically linked, and an empty `/state` that
 its user alone can use, and nothing else. It sets `SKYHOOK_STATE_DIR` to `/state` and

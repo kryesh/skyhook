@@ -9,9 +9,9 @@ use chrono::Local;
 use serde_json::Value;
 use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
-use skyhook_display::job::{JobEnvelope, JobState, shown};
-use skyhook_display::provider::protocol::ToolResult;
-use skyhook_display::tool::hints::{Hints, starts_child};
+use skyhook_display::job::{JobEnvelope, JobState, JobStatus, shown};
+use skyhook_display::provider::protocol::{ToolCall, ToolResult};
+use skyhook_display::tool::hints::{Hints, ToolSummary};
 use skyhook_display::words::{Precision, local_time};
 
 /// Characters of a card header's free-text detail, such as a command or name.
@@ -46,58 +46,45 @@ pub fn target_suffix(target: &TargetRef) -> String {
         .map_or_else(String::new, |name| format!(" @{name}"))
 }
 
-/// A child's target suffix; a request naming no valid target shows as given.
-fn requested_suffix(target: Result<TargetRef, &str>) -> String {
-    target.map_or_else(
-        |requested| format!(" @{requested}"),
-        |target| target_suffix(&target),
-    )
+fn summary(header: &mut Vec<Run>, tool: &str, summary: ToolSummary) {
+    header.push(Run::new(tool, Role::ToolName));
+    if let Some(target) = summary.target {
+        header.push(Run::new(format!(" @{target}"), Role::Target));
+    }
+    let subject = brief(summary.subject.text(), HEADER_DETAIL);
+    if !subject.is_empty() {
+        header.push(Run::new(format!(" {subject}"), Role::Detail));
+    }
 }
 
 pub(super) fn call_entry(
     key: EntryKey,
-    (tool, args, result): (
-        &str,
-        Option<&serde_json::Map<String, Value>>,
-        Option<&ToolResult>,
-    ),
+    call: &ToolCall,
+    result: Option<&ToolResult>,
     agent: &AgentId,
     projection: &Projection,
     open: bool,
 ) -> Entry {
-    let state = result.map(|result| {
-        if result.is_error {
-            JobState::Failed
-        } else {
-            JobState::Completed
-        }
-    });
+    let state = JobStatus::call(result).state;
     let mut header = Vec::new();
-    if let Some(state) = state {
+    if result.is_some() {
         header.push(Run::new(state_glyph(state), state_role(state)));
         header.push(Run::new(" ", Role::Plain));
     }
-    header.push(Run::new(tool, Role::ToolName));
-    // Unadmitted calls have only provider names/arguments, not a JobCreated
-    // role; admitted calls use job_entry instead.
-    if starts_child(tool)
-        && let Some(args) = args
-    {
-        let target = projection.child_target(agent, args.get(skyhook::tool::catalog::TARGET));
-        header.push(Run::new(requested_suffix(target), Role::Target));
-    }
-    if let Some(state) = state {
+    let caller = projection
+        .outline(agent)
+        .map(|outline| &outline.location.target);
+    summary(&mut header, call.name(), call.summary(caller));
+    if result.is_some() {
         header.push(Run::new(" · ", Role::Muted));
         header.push(Run::new(state.word(), state_role(state)));
     }
     let document = open.then(|| {
         // Collapsed cards never allocate a Value copy of the arguments.
-        let args = args.map_or(Value::Null, |args| Value::Object(args.clone()));
-        let hints = Hints::new(tool, &args);
+        let args = Value::Object(call.arguments().clone());
+        let hints = Hints::new(call.name(), &args);
         let mut document = Document::default();
-        if !args.is_null() {
-            document.arguments(hints);
-        }
+        document.arguments(hints);
         if let Some(result) = result {
             document.historical_output(hints, &result.result);
         }
@@ -108,6 +95,7 @@ pub(super) fn call_entry(
 
 pub(super) fn job_entry(
     job: &JobEnvelope,
+    approving: bool,
     projection: &Projection,
     outputs: &OutputStore,
     presentation: EntryView<'_>,
@@ -121,18 +109,19 @@ pub(super) fn job_entry(
     let key = EntryKey::Job(job.id);
     let timing = Timing::from(job.timing);
     let hints = Hints::new(&job.spec.tool, &job.spec.arguments);
+    let status = job.status(approving);
+    let role = if status.waiting.is_some() {
+        Role::Warning
+    } else {
+        state_role(status.state)
+    };
     let mut header = vec![
-        Run::new(state_glyph(job.state), state_role(job.state)),
+        Run::new(state_glyph(status.state), role),
         Run::new(" ", Role::Plain),
-        Run::new(job.spec.tool.clone(), Role::ToolName),
-        Run::new(requested_suffix(projection.job_target(job)), Role::Target),
-        Run::new(
-            format!(" {}", brief(&hints.summary(), HEADER_DETAIL)),
-            Role::Detail,
-        ),
-        Run::new(" · ", Role::Muted),
-        Run::new(job.state.word(), state_role(job.state)),
     ];
+    summary(&mut header, &job.spec.tool, job.spec.summary());
+    header.push(Run::new(" · ", Role::Muted));
+    header.push(Run::new(status.label(), role));
     if let Some(took) = timing.took() {
         header.push(Run::new(format!(" · {took}"), Role::Muted));
     }
@@ -179,7 +168,6 @@ mod tests {
     use crate::tui::format::Timing;
     use crate::tui::format::clean;
     use skyhook_display::job::{JobRole, JobState, RunTiming};
-    use skyhook_display::provider::protocol::ToolCall;
 
     /// `job`'s card with every detail `open` or none.
     fn card(job: &JobEnvelope, outputs: &OutputStore, open: bool) -> Entry {
@@ -194,6 +182,7 @@ mod tests {
         };
         job_entry(
             job,
+            false,
             &Projection::empty(&"test".parse().unwrap()),
             outputs,
             presentation,
@@ -277,10 +266,17 @@ mod tests {
             OutputStore::default(),
         );
         loaded(&mut outputs, job.id, value.clone());
-        let call = ("exec", None, Some(&result));
+        let call = ToolCall::new("old-call", "exec", serde_json::json!({})).unwrap();
         let kept = serde_json::json!({"items": [null, {"keep": false}]});
         for entry in [
-            call_entry(EntryKey::UnsavedStatus(0), call, &agent, &projection, true),
+            call_entry(
+                EntryKey::UnsavedStatus(0),
+                &call,
+                Some(&result),
+                &agent,
+                &projection,
+                true,
+            ),
             card(&job, &outputs, true),
         ] {
             assert!(has_code(&entry, |source| source == "  literal null    \n"));
@@ -339,10 +335,10 @@ mod tests {
         ] {
             let args = serde_json::json!({"target": target});
             let call = ToolCall::new("call", "agent", args).unwrap();
-            let fields = (call.name(), Some(call.arguments()), None);
             let entry = call_entry(
                 EntryKey::UnsavedStatus(0),
-                fields,
+                &call,
+                None,
                 &agent,
                 &projection,
                 open,

@@ -1,8 +1,12 @@
 //! What a front end shows of a tool call: builtin hints and generic fallbacks share one
 //! table.
 use super::names::{AGENT, SCRIPT};
+use crate::agent::QuestionHeader;
 use crate::code::Language;
+use crate::job::{JobRole, JobSpec};
+use crate::provider::protocol::ToolCall;
 use serde_json::Value;
+use skyhook_config::target::TargetRef;
 use skyhook_tools::output::FieldPointer;
 use std::borrow::Cow;
 use {Emphasis::*, Hint::*, Syntax::*};
@@ -40,8 +44,8 @@ pub enum Emphasis {
 enum Hint {
     /// An argument whose value summarizes the job in its header.
     Summary(&'static str),
-    /// A fixed header summary.
-    Label(&'static str),
+    /// A source workflow whose calls are shown beneath it.
+    Script,
     /// An argument holding literal source, never prose.
     Source(&'static str, Syntax, Emphasis),
     /// A result text field shown as its own labelled block.
@@ -58,7 +62,10 @@ enum Hint {
 const HINTS: &[(Option<&str>, Hint)] = &[
     (Some(AGENT), ChildTarget),
     (Some(AGENT), Text("reply", "Reply", Markdown)),
-    (Some(SCRIPT), Label("JavaScript workflow")),
+    (Some(SCRIPT), Script),
+    (Some("search"), Summary("pattern")),
+    (Some("glob"), Summary("pattern")),
+    (Some("fetch"), Summary("url")),
     (Some(SCRIPT), Source("source", Named("js"), Plain)),
     (Some("exec"), Source("command", Named("sh"), Plain)),
     (Some("exec"), Outcome("exit")),
@@ -113,6 +120,121 @@ pub fn outcome(tool: &str, result: &Value) -> Option<crate::job::Outcome> {
     })
 }
 
+/// What follows a call's literal tool name. A script has its own subject so a
+/// compact row can show the count of its calls in place of the description.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Subject {
+    Text(String),
+    Path(String),
+    Question(QuestionHeader),
+    Script,
+}
+
+impl Subject {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::Path(text) => text,
+            Self::Question(header) => header.as_str(),
+            Self::Script => "JavaScript workflow",
+        }
+    }
+
+    /// The directory prefix and the rest of the first line. Paths can belong
+    /// to a different OS than the front end's.
+    pub fn first_line(&self) -> (&str, &str) {
+        let line = self.text().lines().next().unwrap_or_default().trim();
+        if matches!(self, Self::Path(_))
+            && let Some(at) = line.rfind(['/', '\\'])
+        {
+            return line.split_at(at + 1);
+        }
+        ("", line)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolSummary {
+    /// A named target, never the session root.
+    pub target: Option<String>,
+    pub subject: Subject,
+}
+
+fn child(name: Option<&str>, prompt: Option<&str>) -> Subject {
+    let text = [name, prompt]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Subject::Text(text)
+}
+
+fn subject<'a>(tool: &str, get: impl Fn(&str) -> Option<&'a Value>) -> Subject {
+    rows(tool)
+        .find_map(|hint| match hint {
+            Script => Some(Subject::Script),
+            Summary(argument) => match get(argument)? {
+                Value::String(text) if argument == "path" => Some(Subject::Path(text.clone())),
+                Value::String(text) => Some(Subject::Text(text.clone())),
+                Value::Array(words) => {
+                    let words = words.iter().filter_map(Value::as_str);
+                    Some(Subject::Text(words.collect::<Vec<_>>().join(" ")))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| Subject::Text(String::new()))
+}
+
+impl JobSpec {
+    /// An admitted job records where it runs, including a child agent's target.
+    pub fn summary(&self) -> ToolSummary {
+        let argument = |key: &str| self.arguments.get(key)?.as_str();
+        let subject = match self.role {
+            JobRole::Agent => child(
+                self.name.as_ref().map(|name| name.as_str()),
+                argument("prompt"),
+            ),
+            JobRole::Question => argument("header")
+                .and_then(|header| header.parse().ok())
+                .map_or_else(|| Subject::Text(String::new()), Subject::Question),
+            JobRole::Script => Subject::Script,
+            JobRole::Tool | JobRole::Wait => subject(&self.tool, |key| self.arguments.get(key)),
+        };
+        ToolSummary {
+            target: self.location.target.name().map(ToString::to_string),
+            subject,
+        }
+    }
+}
+
+impl ToolCall {
+    /// A call without a job has only its arguments. A target refused on
+    /// admission still shows as requested.
+    pub fn summary(&self, caller: Option<&TargetRef>) -> ToolSummary {
+        if starts_child(self.name()) {
+            let argument = |key: &str| self.arguments().get(key)?.as_str();
+            let target = match argument("target") {
+                Some(requested) => match requested.parse::<TargetRef>() {
+                    Ok(target) => target.name().map(ToString::to_string),
+                    Err(_) => Some(requested.to_owned()),
+                },
+                None => caller.and_then(TargetRef::name).map(ToString::to_string),
+            };
+            return ToolSummary {
+                target,
+                subject: child(argument("name"), argument("prompt")),
+            };
+        }
+        ToolSummary {
+            target: None,
+            subject: subject(self.name(), |key| self.arguments().get(key)),
+        }
+    }
+}
+
 /// A call's tool and arguments, which select its hints.
 #[derive(Clone, Copy)]
 pub struct Hints<'a> {
@@ -133,20 +255,8 @@ impl<'a> Hints<'a> {
         rows(self.tool)
     }
 
-    pub fn summary(self) -> String {
-        let summary = self.rows().find_map(|hint| match hint {
-            Hint::Label(label) => Some(label.into()),
-            Hint::Summary(argument) => match self.args.get(argument)? {
-                Value::String(text) => Some(text.clone()),
-                Value::Array(words) => {
-                    let words = words.iter().filter_map(Value::as_str);
-                    Some(words.collect::<Vec<_>>().join(" "))
-                }
-                _ => None,
-            },
-            _ => None,
-        });
-        summary.unwrap_or_default()
+    pub fn script(self) -> bool {
+        self.rows().any(|hint| matches!(hint, Script))
     }
 
     /// The call's arguments as a front end shows them under [`ARGUMENTS`]: each member or
@@ -326,6 +436,48 @@ mod tests {
     use crate::job::Outcome;
     use serde_json::json;
     use skyhook_base::process::ExitStatus::{Exited, Terminated};
+
+    #[test]
+    fn summaries_distinguish_paths_from_patterns_urls_and_commands() {
+        let summary = |tool: &str, args| {
+            ToolCall::new("c", tool, args)
+                .unwrap()
+                .summary(None)
+                .subject
+        };
+        let pattern = json!({"path":"src", "pattern":"a/b"});
+        for tool in ["search", "glob"] {
+            assert_eq!(summary(tool, pattern.clone()).first_line(), ("", "a/b"));
+        }
+        let url = json!({"url":"https://example.org/a"});
+        assert_eq!(
+            summary("fetch", url).first_line(),
+            ("", "https://example.org/a")
+        );
+        let path = json!({"path":r"dir\file"});
+        assert_eq!(summary("read", path).first_line(), (r"dir\", "file"));
+        let command = "cd crates/web\ncargo test --lib";
+        let exec = summary("exec", json!({"command":command}));
+        assert_eq!(exec.text(), command);
+        assert_eq!(exec.first_line(), ("", "cd crates/web"));
+        assert_eq!(summary("script", json!({})), Subject::Script);
+    }
+
+    #[test]
+    fn a_child_summary_uses_the_recorded_target_once_admitted() {
+        let mut spec = crate::job::tests::spec("agent");
+        spec.role = JobRole::Agent;
+        spec.arguments = json!({"prompt":"inspect", "target":"bad name"});
+        let before = ToolCall::new("c", &spec.tool, spec.arguments.clone())
+            .unwrap()
+            .summary(None);
+        assert_eq!(before.target.as_deref(), Some("bad name"));
+        spec.name = Some("review".parse().unwrap());
+        spec.location.target = "worker".parse().unwrap();
+        let summary = spec.summary();
+        assert_eq!(summary.target.as_deref(), Some("worker"));
+        assert_eq!(summary.subject.text(), "review · inspect");
+    }
 
     /// A command's result tells how its process ended; another tool's tells nothing.
     #[test]

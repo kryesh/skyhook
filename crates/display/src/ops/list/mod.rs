@@ -7,7 +7,8 @@ pub use pushed::{
     ListDelta, ListPush, RowChange, RowDelta, SessionActivity, SessionList, Told, Window,
 };
 
-use std::cmp::Ordering;
+use std::borrow::Borrow;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
@@ -61,11 +62,44 @@ pub struct Filter {
     /// Only those in these groups.
     pub groups: Groups,
     pub chats: Chats,
+    /// Narrow both the rows and their counts to this workspace.
+    pub workspace: Option<WorkspaceScope>,
     /// Only those rooted where this says; those of every host and place where none is
     /// named.
     pub host: Option<OnHost>,
     /// Only this session; every one where none is named.
     pub session: Option<SessionId>,
+}
+
+/// A workspace is a directory on one host, independent of the host's name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum WorkspaceScope {
+    Host {
+        host: HostId,
+        path: String,
+    },
+    /// Sessions without a host, including those whose host was deleted.
+    Other,
+}
+
+impl WorkspaceScope {
+    pub fn of(site: &Site) -> Self {
+        match site.workspace() {
+            Some((host, path)) => Self::Host {
+                host,
+                path: path.to_owned(),
+            },
+            None => Self::Other,
+        }
+    }
+
+    fn admits(&self, site: &Site) -> bool {
+        let root = match self {
+            Self::Host { host, path } => Some((*host, path.as_str())),
+            Self::Other => None,
+        };
+        site.workspace() == root
+    }
 }
 
 /// Where the sessions a list holds are rooted.
@@ -89,19 +123,17 @@ impl OnHost {
         }
     }
 
-    fn admits(&self, site: &Site) -> bool {
-        match (self, site) {
-            (Self::Host(host), site) => site.host() == Some(*host),
-            (
-                Self::Workspace { machine, workspace },
-                Site::Machine {
-                    machine: on,
-                    workspace: rooted,
-                    ..
-                },
-            ) => (machine, workspace) == (on, rooted),
-            (Self::Workspace { .. }, _) => false,
+    /// The directory on that host, where the filter names one.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Host(_) => None,
+            Self::Workspace { workspace, .. } => Some(workspace.as_str()),
         }
+    }
+
+    /// Whether a session rooted in `path` on `host` passes this row filter.
+    pub fn admits(&self, host: HostId, path: &str) -> bool {
+        self.host() == host && self.path().is_none_or(|root| root == path)
     }
 }
 
@@ -311,9 +343,8 @@ pub struct ListPage {
     pub next: Option<Cursor>,
 }
 
-/// How many of the sessions a search found, of the chats the filter holds, are in each
-/// group, and how many on each host and in the server's own places, whatever group and
-/// host the filter names.
+/// How many sessions the search, chat policy and workspace scope find in each group,
+/// on each host and in the server's own places, before any row filters.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterCounts {
     pub needs_you: u32,
@@ -409,9 +440,8 @@ impl ListQuery {
 }
 
 impl ListQuery {
-    /// Whether its search finds `row`, of a product presented as `presentation`, whose
-    /// first prompt opens with `prompt`, among the chats its filter holds: one its counts
-    /// count, whatever group its filter names.
+    /// Whether the search, chat policy and workspace scope find `row` for both counts
+    /// and rows, before applying row-only filters.
     fn finds(
         &self,
         row: &SessionRow,
@@ -420,7 +450,9 @@ impl ListQuery {
     ) -> bool {
         let finds = |search: &Search| search.finds(row, prompt);
         let held = (self.filter.chats).admits(presentation, StateGroup::of(&row.summary));
-        held && self.search.as_ref().is_none_or(finds)
+        let scoped = |scope: &WorkspaceScope| scope.admits(&row.site);
+        held && self.filter.workspace.as_ref().is_none_or(scoped)
+            && self.search.as_ref().is_none_or(finds)
     }
 }
 
@@ -428,7 +460,12 @@ impl Filter {
     fn admits(&self, row: &SessionRow) -> bool {
         let state = self.groups.holds(StateGroup::of(&row.summary));
         let session = self.session.is_none_or(|session| row.id == session);
-        state && session && (self.host.as_ref()).is_none_or(|host| host.admits(&row.site))
+        let rooted = |on: &OnHost| {
+            row.site
+                .workspace()
+                .is_some_and(|(host, path)| on.admits(host, path))
+        };
+        state && session && self.host.as_ref().is_none_or(rooted)
     }
 }
 
@@ -500,11 +537,20 @@ impl Order {
         key: SortKey::LastActive,
         direction: Direction::Descending,
     };
+
+    /// Sort held rows or a selection of references by the same keys as a page cursor.
+    pub fn sort<T: Borrow<SessionRow>>(self, rows: &mut [T]) {
+        let key = |row: &T| Position::of(self.key, row.borrow());
+        match self.direction {
+            Direction::Ascending => rows.sort_by_cached_key(key),
+            Direction::Descending => rows.sort_by_cached_key(|row| Reverse(key(row))),
+        }
+    }
 }
 
 impl Direction {
     /// `ascending`, how two rows compare ascending, in this direction.
-    fn applied(self, ascending: Ordering) -> Ordering {
+    pub fn applied(self, ascending: Ordering) -> Ordering {
         match self {
             Self::Ascending => ascending,
             Self::Descending => ascending.reverse(),
@@ -732,8 +778,7 @@ mod tests {
         }
     }
 
-    /// Search and chat visibility narrow counts. Group, host, workspace and session
-    /// narrow the rows alone.
+    /// Group, host (even a directory on it) and session narrow the rows alone.
     #[test]
     fn counts_follow_the_search_and_chats_across_row_filters() {
         let machine = HostId::Machine(MachineId(1));
@@ -804,6 +849,35 @@ mod tests {
         query.filter.host = None;
         query.filter.session = Some(SessionId::from_bytes([4; 16]));
         check(&query, &[4]);
+    }
+
+    #[test]
+    fn a_workspace_narrows_counts_and_rows() {
+        let mut query = ListQuery::first(Order::NEWEST, PageRows::EVERY);
+        let mut found = rows();
+        // Neither case folding nor another host's directory of the same name counts.
+        for (index, id) in [(0, 1), (2, 3)] {
+            query.filter.workspace = Some(WorkspaceScope::of(&found[index].row.site));
+            let page = query.page(found.clone());
+            assert_eq!(ids(&page), [id]);
+            assert_eq!(page.counts.unwrap().all(), 1);
+        }
+        found[0].row.site = Site::Deleted(Uprooted::Machine);
+        found[1].row.site = Site::Own;
+        query.filter.workspace = Some(WorkspaceScope::Other);
+        query.filter.chats = Chats::Hidden;
+        query.filter.groups = Groups::only(StateGroup::Idle);
+        let page = query.page(found);
+        assert_eq!(ids(&page), [1]);
+        assert_eq!(
+            page.counts.unwrap(),
+            FilterCounts {
+                idle: 1,
+                working: 1,
+                server: 1,
+                ..FilterCounts::default()
+            }
+        );
     }
 
     /// A list asked for again holds as many rows as it held, a page at least, and is

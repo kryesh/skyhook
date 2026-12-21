@@ -1,44 +1,38 @@
-//! The machines and tethered clients the account is listed, as one list, each by whose it
-//! is, beside the one picked: a machine's general settings, its targets and its MCP servers; a tethered client's
-//! terminals and the targets and MCP servers of the file it was started with; and how a
-//! new machine is connected.
+//! Settings > Machines: the account's hosts and their activity, with the selected peer's
+//! connection, configuration, workspaces and sessions, and enrolment for a new machine.
+
+mod activity;
 
 use leptos::prelude::*;
-use leptos_router::hooks::use_navigate;
 use skyhook_base::decode::{Layer, Shape};
-use skyhook_base::host::Platform;
 use skyhook_config::target::MachineName;
-use skyhook_display::{Client, HostId, Hosts, PeerStatus, accounts::AccountName};
+use skyhook_display::{Client, HostId, PeerStatus, accounts::AccountName};
 
-use super::super::shell::{self, Held, Signed};
 use crate::{
+    accounts::Grant,
     api,
     components::{
-        Cell, Column, Confirm, DaemonDownload, DataTable, Enrolment, Glyph, ListBeside, ListItem,
-        Notice, NoticeTone, OnEdit, OwnerChoice, PaneTab, Plus, Row, SecretField, SectionLabel,
-        SettingRows, SettingsList, SettingsPaneHeader, SettingsTablePane, Span, StateGlyph,
-        TabNote, Width,
+        Button, Cell, Column, Confirm, ConnectMachine, DataTable, Field, Glyph, HostLine,
+        HostTable, IconName, Level, MachineHealth, Notice, OnEdit, OwnerChoice, PageHeader, Row,
+        Samples, SectionLabel, SettingRows, SettingsPaneHeader, SettingsScopeTabs,
+        SettingsTablePane, Size, Sorted, Span, Variant, Width, host_glyph,
     },
-    editor::{Configured, Editor, Readiness},
-    entries::{self, Kind, Owner, Shows},
-    hosts::{self, Changed, Pick},
-    listing::host::{Host, HostState},
-    live::Newest,
-    page,
-    page::Tasks,
+    editor::{Configured, Editor},
+    entries::{Kind, Owner, Section, Tab},
+    hosts::{self, Changed, Filter, Inventory, Pick, Waiting},
+    listing::load::Trends,
+    page::{self, Tasks},
+    pages::shell::{self, Held, Signed},
     settings::{self, Edit, Setting},
     table::SortKey,
 };
+use activity::Activity;
 
-/// The settings' machines: the machines and terminals the tab shows, as one list, and beside
-/// it what the address picks, else the first host listed.
 #[component]
 pub fn Machines() -> impl IntoView {
     let held = expect_context::<Held>();
-    let signed = expect_context::<Signed>();
+    let account = expect_context::<Signed>().name;
     let configured = expect_context::<Configured>();
-    let account = signed.name.clone();
-    // Whether the account is an admin, as the configuration's subscription reads it.
     let admin = configured.admin;
     let path = shell::at();
     let named = Memo::new(move |_| {
@@ -47,144 +41,217 @@ pub fn Machines() -> impl IntoView {
             Pick::parse(under.trim_matches('/'))
         })
     });
-    let hosts = Memo::new(move |_| held.hosts.held.get().unwrap_or_default());
-    let listed = {
-        let account = account.clone();
-        Memo::new(move |_| {
-            let shows = Shows {
-                only: None,
-                tab: configured.tab.get(),
-            };
-            hosts.with(|hosts| listing(hosts, &account, &shows))
+    let sort = RwSignal::new(None::<Sorted<usize>>);
+    let search = RwSignal::new(String::new());
+    let counts = held.counts();
+    let me = account.clone();
+    let inventory = Memo::new(move |_| {
+        held.hosts.held.with(|hosts| {
+            hosts
+                .as_ref()
+                .map(|hosts| Inventory::of(hosts, &me, counts.read().as_ref()))
+                .unwrap_or_default()
         })
-    };
-    let picked = Memo::new(move |_| {
-        named
-            .get()
-            .or_else(|| listed.with(|listed| listed.first().copied()))
     });
-    let navigate = use_navigate();
-    let pick = Callback::new(move |pick: Pick| {
-        navigate(
-            &format!(
-                "{}settings/machines/{}",
-                page::base().pathname(),
-                pick.path()
-            ),
-            Default::default(),
-        );
+    let filter = Memo::new(move |_| Filter::new(configured.tab.get(), &search.read()));
+    let connecting = Memo::new(move |_| named.get() == Some(Pick::Connect));
+    let downloads =
+        Memo::new(move |_| connecting.get() || inventory.with(Inventory::needs_daemons));
+    let about = held.about.daemons(downloads);
+    // Keep the bare route's choice separate so Back never inherits a named peer.
+    let implicit = Memo::new(move |before: Option<&Option<Pick>>| {
+        inventory
+            .read()
+            .implicit(before.copied().flatten(), &filter.read())
     });
-    let rows = {
-        let account = account.clone();
-        Signal::derive(move || {
-            hosts.with(|hosts| {
-                listed.with(|listed| {
-                    (listed.iter())
-                        .filter_map(|pick| item(hosts, &account, *pick))
-                        .collect::<Vec<_>>()
-                })
-            })
+    let shown = Memo::new(move |_| {
+        let pick = named.get().or_else(|| implicit.get())?;
+        inventory.read().selected(pick).cloned()
+    });
+    let host = Memo::new(move |_| shown.with(|line| line.as_ref().map(|line| line.host.id)));
+    let samples = samples(held, host);
+    // A new selection owns fresh editors and confirmations. Live readings and renames
+    // must not remount a form while someone is typing in it.
+    let selected = Memo::new(move |_| {
+        shown.with(|line| {
+            let line = line.as_ref()?;
+            Some((line.host.id, line.status, line.owner.clone(), admin.get()))
         })
-    };
-    let plus = Signal::stored(Some(Plus {
-        label: "Connect a machine".to_owned(),
-        on_add: Callback::new(move |()| pick.run(Pick::Connect)),
-    }));
-    // What is beside the list is drawn again for each host picked, and as its status or
-    // whether the account manages it changes; never as it is renamed.
-    let shown = {
-        let account = account.clone();
-        Memo::new(move |_| {
-            let pick = picked.get()?;
-            hosts.with(|hosts| match pick {
-                Pick::Host(HostId::Machine(id)) => {
-                    let machine = hosts.machines.iter().find(|machine| machine.id == id)?;
-                    let owner = Owner::of_machine(&machine.owner, &account);
-                    Some(Shown::Machine(id, machine.status, owner, admin.get()))
-                }
-                Pick::Host(HostId::Client(id)) => {
-                    let client = hosts.clients.iter().find(|client| client.id == id)?;
-                    Some(Shown::Client(id, client.status))
-                }
-                Pick::Connect => Some(Shown::Connect(admin.get())),
-            })
-        })
-    };
+    });
     let pane = move || {
-        let account = account.clone();
-        shown.get().map(|shown| match shown {
-            Shown::Machine(id, status, owner, admin) => {
-                view! { <MachinePane id status owner admin hosts held/> }.into_any()
-            }
-            Shown::Client(id, _) => view! { <ClientPane id hosts/> }.into_any(),
-            Shown::Connect(admin) => view! { <ConnectPane admin account hosts pick/> }.into_any(),
+        let (id, status, owner, admin) = selected.get()?;
+        let peer = Peer {
+            id,
+            status,
+            shown,
+            samples,
+            about,
+        };
+        Some(match id {
+            HostId::Machine(id) => view! { <MachinePane id peer owner admin held/> }.into_any(),
+            HostId::Client(id) => view! { <ClientPane id peer owner admin held/> }.into_any(),
+        })
+    };
+    let history = expect_context::<page::History>();
+    let pick = Callback::new(move |pick: Pick| {
+        search.set(String::new());
+        configured.tab.set(Tab::All);
+        history.replace(&pick.href());
+    });
+    let ready = Memo::new(move |_| held.hosts.held.with(Option::is_some));
+    let empty = Memo::new(move |_| inventory.read().visible(&filter.read()).next().is_none());
+    let missing = move || {
+        let Pick::Host(id) = named.get()? else {
+            return None;
+        };
+        let message = match id {
+            HostId::Machine(_) => "Machine no longer available",
+            HostId::Client(_) => "Tethered client no longer available",
+        };
+        (ready.get() && host.get().is_none())
+            .then(|| view! { <p class="machines-empty">{message}</p> })
+    };
+    let connect = move || {
+        (connecting.get() && ready.get()).then(|| {
+            view! { <ConnectPane admin=admin.get() account=account.clone() held about pick/> }
         })
     };
     view! {
         <div class="settings-machines">
-            <ListBeside list=move || view! { <SettingsList rows=rows plus=plus selected=picked on_pick=pick/> }>
-                {pane}
-            </ListBeside>
+            <div class="machines-toolbar">
+                <SettingsScopeTabs tab=configured.tab admin=admin/>
+                <Field input_type="search" value=search placeholder="Find a machine" size=Size::Toolbar on_change=move |next| search.set(next)/>
+                {move || if connecting.get() {
+                    view! { <Button label="Cancel" size=Size::Toolbar variant=Variant::Neutral href=Some(Signal::from("settings/machines".to_owned()))/> }.into_any()
+                } else {
+                    view! { <Button label="Connect a machine" icon=IconName::Plus size=Size::Toolbar variant=Variant::Neutral href=Some(Signal::from(Pick::Connect.href()))/> }.into_any()
+                }}
+            </div>
+            {connect}
+            <nav aria-label="Machines" class="machines-list">
+                <HostTable key="machines" hosts=inventory filter about
+                    selected=Signal::derive(move || host.get().map(HostLine::key_of))
+                    sort=sort on_sort=move |next| sort.set(Some(next))/>
+                {move || (ready.get() && empty.get()).then(|| view! {
+                    <p class="machines-empty">"No machines found"</p>
+                })}
+            </nav>
+            {missing}
+            {pane}
         </div>
     }
 }
 
-/// What the pane beside the list shows, by what it is drawn again for: of a machine, whose
-/// it is and whether the account is an admin too; of how a new one is connected, whether the
-/// account is an admin.
-#[derive(Clone, PartialEq)]
-enum Shown {
-    Machine(skyhook_display::MachineId, PeerStatus, Owner, bool),
-    Client(skyhook_display::ClientId, PeerStatus),
-    Connect(bool),
-}
-
-/// The hosts `shows` shows of those listed, each by whose it is: the machines, then the
-/// tethered clients.
-fn listing(hosts: &Hosts, account: &str, shows: &Shows) -> Vec<Pick> {
-    let machines = (hosts.machines.iter())
-        .filter(|machine| shows.holds(&Owner::of_machine(&machine.owner, account)))
-        .map(|machine| Pick::Host(HostId::Machine(machine.id)));
-    let clients = (hosts.clients.iter())
-        .filter(|client| shows.holds(&Owner::of_account(&client.account, account)))
-        .map(|client| Pick::Host(HostId::Client(client.id)));
-    machines.chain(clients).collect()
-}
-
-/// A host's row in the list: its name, what kind of host it is, whose it is, and its state's
-/// mark, or that it is revoked.
-fn item(hosts: &Hosts, account: &str, pick: Pick) -> Option<ListItem<Pick>> {
-    let (host, status, kind, owner) = match pick {
-        Pick::Host(HostId::Machine(id)) => {
-            let machine = hosts.machines.iter().find(|machine| machine.id == id)?;
-            let owner = Owner::of_machine(&machine.owner, account);
-            (Host::machine(machine, 0), machine.status, "Machine", owner)
-        }
-        Pick::Host(HostId::Client(id)) => {
-            let client = hosts.clients.iter().find(|client| client.id == id)?;
-            let owner = Owner::of_account(&client.account, account);
-            (Host::client(client, 0), client.status, "Terminal", owner)
-        }
-        Pick::Connect => return None,
-    };
-    let glyph = match status {
-        PeerStatus::Revoked => (Glyph::Cancelled, Some("Revoked".to_owned())),
-        PeerStatus::Enrolled => (health(host.state), None),
-    };
-    Some(ListItem {
-        glyph: Some(glyph),
-        detail: host.attached(),
-        kind: Some(kind.to_owned()),
-        owner: Some(owner.words()),
-        ..ListItem::new(pick, host.name)
+fn samples(held: Held, shown: Memo<Option<HostId>>) -> Memo<Samples> {
+    let trends = RwSignal::new(Trends::default());
+    Effect::new(move |_| {
+        let source = held.hosts.held.read();
+        let Some(hosts) = source.as_ref() else { return };
+        trends.update(|trends| {
+            for machine in &hosts.machines {
+                if let Some(totals) = &machine.totals {
+                    trends.observe(HostId::Machine(machine.id), totals);
+                }
+            }
+            for client in &hosts.clients {
+                if let Some(totals) = &client.totals {
+                    trends.observe(HostId::Client(client.id), totals);
+                }
+            }
+        });
+    });
+    Memo::new(move |_| {
+        let id = shown.get();
+        trends.with(|trends| {
+            let trend = id.and_then(|id| trends.of(id));
+            trend.map_or_else(Samples::default, |trend| Samples {
+                cpu: trend.cpu.iter().copied().collect(),
+                memory: trend.memory.iter().copied().collect(),
+            })
+        })
     })
 }
 
-fn health(state: HostState) -> Glyph {
-    match state {
-        HostState::Online => Glyph::Online,
-        HostState::Offline => Glyph::Offline,
-        HostState::Outdated => Glyph::Outdated,
+#[derive(Clone, Copy)]
+struct Peer {
+    id: HostId,
+    status: PeerStatus,
+    shown: Memo<Option<HostLine>>,
+    samples: Memo<Samples>,
+    about: Memo<Option<api::Held>>,
+}
+
+/// The common heading, activity and lifecycle of a machine or a tethered client.
+#[component]
+fn PeerPane(
+    peer: Peer,
+    kind: String,
+    manages: bool,
+    #[prop(optional, into)] dirty: Signal<bool>,
+    #[prop(optional, into)] refused: Signal<Option<String>>,
+    #[prop(optional, into)] on_save: Option<Callback<()>>,
+    #[prop(optional, into)] on_revert: Option<Callback<()>>,
+    children: Children,
+) -> impl IntoView {
+    let Peer {
+        id,
+        status,
+        shown,
+        samples,
+        about,
+    } = peer;
+    let activity = Activity::new(expect_context::<Held>(), id);
+    let title = Signal::derive(move || {
+        shown.with(|line| {
+            line.as_ref()
+                .map(|line| line.host.name.clone())
+                .unwrap_or_default()
+        })
+    });
+    let load = Signal::derive(move || shown.with(|line| line.as_ref()?.host.load.clone()));
+    let health = Signal::derive(move || {
+        shown.with(|line| {
+            let state = line.as_ref()?.host.state;
+            (status == PeerStatus::Enrolled).then(|| host_glyph(state))
+        })
+    });
+    let state = Signal::derive(move || {
+        refused.get().map(|said| (Glyph::Failed, said)).or_else(|| {
+            (status == PeerStatus::Revoked).then(|| (Glyph::Cancelled, "Revoked".to_owned()))
+        })
+    });
+    let tasks = Tasks::here();
+    let removal = RwSignal::new(None::<String>);
+    let remove = move |()| {
+        removal.set(None);
+        tasks.spawn(async move {
+            let done = match status {
+                PeerStatus::Enrolled => api::revoke(id).await,
+                PeerStatus::Revoked => api::delete_host(id).await,
+            };
+            if let Err(failure) = done {
+                removal.try_set(Some(failure.said()));
+            }
+        });
+    };
+    view! {
+        <section data-host=HostLine::key_of(id) class="machines-shown">
+            <div class="machines-title">
+                <SettingsPaneHeader
+                    title=title kind=Signal::stored(Some(kind)) health=health status=state
+                    action=hosts::action(status) confirm_text=activity.confirm(status)
+                    dirty=dirty deletable=manages
+                    on_save=crate::components::forward(on_save)
+                    on_revert=crate::components::forward(on_revert)
+                    on_delete=remove refused=removal
+                />
+                {activity.launch()}
+            </div>
+            <MachineHealth load samples/>
+            {move || shown.with(|line| line.as_ref()?.fix(about)).map(|fix| view! { <Notice spans=vec![fix]/> })}
+            <div class="machines-settings">{children()}</div>
+            {activity.workspaces()}
+        </section>
     }
 }
 
@@ -204,23 +271,15 @@ fn since(connected: Option<i64>) -> String {
 #[component]
 fn MachinePane(
     id: skyhook_display::MachineId,
-    status: PeerStatus,
+    peer: Peer,
     owner: Owner,
     admin: bool,
-    hosts: Memo<Hosts>,
     held: Held,
 ) -> impl IntoView {
     let configured = expect_context::<Configured>();
     let tasks = Tasks::here();
-    let machine = Memo::new(move |_| {
-        hosts.with(|hosts| {
-            hosts
-                .machines
-                .iter()
-                .find(|machine| machine.id == id)
-                .cloned()
-        })
-    });
+    let hosts = held.hosts.held;
+    let machine = Memo::new(move |_| hosts.with(|hosts| hosts.as_ref()?.machine(id).cloned()));
     let manages = hosts::manages(&owner, admin);
     let only = match &owner {
         Owner::Shared => None,
@@ -235,15 +294,15 @@ fn MachinePane(
     });
     let targets = Memo::new(move |_| Kind {
         origin: named.get(),
-        ..Kind::of("targets")
+        ..Kind::of(Section::Targets)
     });
     let me = expect_context::<Signed>().name;
     let servers = Memo::new(move |_| {
         let shadowed = machine.with(|machine| {
-            machine
-                .as_ref()
-                .map(|machine| hosts.with(|hosts| hosts::shadowed(machine, &hosts.machines, &me)))
-                .unwrap_or_default()
+            hosts.with(|hosts| match (machine, hosts) {
+                (Some(machine), Some(hosts)) => hosts::shadowed(machine, &hosts.machines, &me),
+                _ => Vec::new(),
+            })
         });
         let switches = !shadowed.contains(&Owner::You);
         Kind {
@@ -254,55 +313,9 @@ fn MachinePane(
                     .expect("a key is a name")
             }),
             shadowed,
-            ..Kind::of("mcp")
+            ..Kind::of(Section::Mcp)
         }
     });
-    let count = {
-        let only = only.clone();
-        move |kind: Memo<Kind>| {
-            let shows = Shows {
-                only: only.clone(),
-                tab: configured.tab.get(),
-            };
-            kind.with(|kind| {
-                configured
-                    .entries
-                    .with(|held| entries::items(kind, &shows, held).len() as u64)
-            })
-        }
-    };
-    let tabs = Signal::derive(move || {
-        let mut tabs = Vec::new();
-        if manages {
-            tabs.push(PaneTab {
-                key: "general".to_owned(),
-                label: "General".to_owned(),
-                note: None,
-            });
-        }
-        if status == PeerStatus::Revoked {
-            return tabs;
-        }
-        tabs.push(PaneTab {
-            key: "targets".to_owned(),
-            label: "Targets".to_owned(),
-            note: Some(TabNote::Count(count(targets))),
-        });
-        tabs.push(PaneTab {
-            key: "mcp".to_owned(),
-            label: "MCP servers".to_owned(),
-            note: Some(TabNote::Count(count(servers))),
-        });
-        tabs
-    });
-    let tab = RwSignal::new(
-        if manages || status == PeerStatus::Revoked {
-            "general"
-        } else {
-            "targets"
-        }
-        .to_owned(),
-    );
     // What the person changed of its settings, alone.
     let changed = RwSignal::new(Changed::default());
     let refused = RwSignal::new(None::<String>);
@@ -328,60 +341,43 @@ fn MachinePane(
             }
         });
     };
-    let withdrawing = RwSignal::new(None::<String>);
+    let withdrawing = RwSignal::new(None::<AccountName>);
     // What was refused of the account last typed to grant the machine to.
     let granting = RwSignal::new(None::<String>);
     let on_edit: OnEdit = Callback::new(move |(path, edit): (settings::Path, Edit)| {
         let key = path.first().cloned().unwrap_or_default();
-        if key == "grants" {
-            let grants = machine
-                .with_untracked(|machine| {
-                    machine.as_ref().and_then(|machine| machine.grants.clone())
-                })
-                .unwrap_or_default();
-            // The last one removed leaves the list empty, which clears it.
-            let named: Option<Vec<String>> = match edit {
-                Edit::Put(serde_json::Value::Array(items)) => Some(
-                    (items.iter())
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect(),
-                ),
-                Edit::Clear => Some(Vec::new()),
-                _ => None,
-            };
-            if let Some(named) = named {
-                if let Some(added) = named.iter().find(|name| !grants.contains(name)).cloned() {
-                    // A name no account may have is refused where it is typed, in the
-                    // server's words, and sent nowhere.
-                    let added = match added.parse::<AccountName>() {
-                        Ok(added) => added,
-                        Err(misnamed) => {
-                            granting.set(Some(misnamed.to_string()));
-                            return Ok(());
-                        }
-                    };
-                    granting.set(None);
-                    tasks.spawn(async move {
-                        if let Err(failure) = api::grant_machine(id, &added, true).await {
-                            granting.try_set(Some(failure.said()));
-                        }
-                    });
-                } else if let Some(gone) = grants.iter().find(|name| !named.contains(name)) {
-                    withdrawing.set(Some(gone.clone()));
-                }
-            }
+        if key != "grants" {
+            changed.update(|changed| changed.edit(&key, edit));
             return Ok(());
         }
-        changed.update(|changed| changed.edit(&key, edit));
+        let change = machine.with_untracked(|machine| {
+            let Some(grants) = machine.as_ref().and_then(|machine| machine.grants.as_ref()) else {
+                return Ok(None);
+            };
+            Grant::change(grants.iter().map(String::as_str), edit)
+        });
+        match change {
+            Ok(Some(Grant::Add(added))) => {
+                granting.set(None);
+                tasks.spawn(async move {
+                    if let Err(failure) = api::grant_machine(id, &added, true).await {
+                        granting.try_set(Some(failure.said()));
+                    }
+                });
+            }
+            Ok(Some(Grant::Withdraw(account))) => withdrawing.set(Some(account)),
+            Err(misnamed) => granting.set(Some(misnamed.to_string())),
+            Ok(None) => {}
+        }
         Ok(())
     });
-    let load = format!("{}machines/{}", page::base().pathname(), id.0);
-    let rows: Signal<Vec<Setting>> = Signal::derive(move || {
-        let Some(machine) = machine.get() else {
+    let rows = Memo::new(move |_| {
+        let machine = machine.read();
+        let Some(machine) = machine.as_ref() else {
             return Vec::new();
         };
         changed.get().rows(
-            &machine,
+            machine,
             manages,
             format!(
                 "{} {}",
@@ -389,7 +385,6 @@ fn MachinePane(
                 machine.platform.arch.as_str()
             ),
             since(machine.connected),
-            load.clone(),
         )
     });
     // The grant being withdrawn, asked while the machine still grants it: withdrawn, here or
@@ -402,7 +397,11 @@ fn MachinePane(
         })
     };
     Effect::new(move |_| {
-        if withdrawing.with(|account| account.as_deref().is_some_and(|account| !granted(account))) {
+        if withdrawing.with(|account| {
+            account
+                .as_ref()
+                .is_some_and(|account| !granted(account.as_str()))
+        }) {
             withdrawing.set(None);
             withdrawn.set(None);
         }
@@ -424,10 +423,7 @@ fn MachinePane(
                 refused=withdrawn
                 on_confirm=move |()| {
                     withdrawn.set(None);
-                    let gone = match gone.parse::<AccountName>() {
-                        Ok(gone) => gone,
-                        Err(misnamed) => return withdrawn.set(Some(misnamed.to_string())),
-                    };
+                    let gone = gone.clone();
                     tasks.spawn(async move {
                         if let Err(failure) = api::grant_machine(id, &gone, false).await {
                             withdrawn.try_set(Some(failure.said()));
@@ -441,171 +437,51 @@ fn MachinePane(
             />
         })
     };
-    // The account's own sessions on it, which revoking it names.
-    let sessions = crate::live::follow(held.link, move || {
-        let filter = skyhook_display::Filter {
-            host: Some(skyhook_display::OnHost::Host(HostId::Machine(id))),
-            ..Default::default()
-        };
-        Some(Newest(shell::newest(filter, 20).uncounted()))
-    });
-    let confirm = Signal::derive(move || {
-        let titles: Vec<String> = sessions.held.with(|held| {
-            let rows = held.iter().flat_map(|list| list.rows());
-            rows.map(|row| {
-                row.summary
-                    .title
-                    .as_ref()
-                    .map_or_else(|| "Untitled session".to_owned(), |title| title.text.clone())
-            })
-            .collect()
-        });
-        hosts::revoking(status, &titles)
-    });
-    let removal = RwSignal::new(None::<String>);
-    let remove = move |()| {
-        removal.set(None);
-        tasks.spawn(async move {
-            let done = match status {
-                PeerStatus::Enrolled => api::revoke(HostId::Machine(id)).await,
-                PeerStatus::Revoked => api::delete_host(HostId::Machine(id)).await,
-            };
-            if let Err(failure) = done {
-                removal.try_set(Some(failure.said()));
-            }
-        });
-    };
-    let state = Signal::derive(move || {
-        refused.get().map(|said| (Glyph::Failed, said)).or_else(|| {
-            (status == PeerStatus::Revoked).then(|| (Glyph::Cancelled, "Revoked".to_owned()))
-        })
-    });
-    let health = Signal::derive(move || {
-        machine.with(|machine| {
-            machine
-                .as_ref()
-                .filter(|machine| machine.status == PeerStatus::Enrolled)
-                .map(|machine| health(Host::machine(machine, 0).state))
-        })
-    });
-    let title = Signal::derive(move || {
-        machine
-            .with(|machine| machine.as_ref().map(|machine| machine.name.clone()))
-            .unwrap_or_default()
-    });
-    let body = move || {
-        match tab.get().as_str() {
-            "general" => view! {
-                <div role="tabpanel" class="settings-machines-general">
-                    <SettingRows key="General" rows=rows notes=Signal::derive(move || granting.get().map(|said| vec![(vec!["grants".to_owned()], said)]).unwrap_or_default()) on_edit=on_edit/>
-                    {withdraw}
-                </div>
-            }
-            .into_any(),
-            // A machine's entries are of its name: drawn again as it is renamed.
-            "targets" => {
-                let editor = Editor::new(
-                    configured,
-                    only.clone(),
-                    targets.get(),
-                    "target",
-                    Readiness::Attention,
-                );
-                view! { <div role="tabpanel"><SettingsTablePane editor key="targets"/></div> }.into_any()
-            }
-            _ => {
-                let editor = Editor::new(
-                    configured,
-                    only.clone(),
-                    servers.get(),
-                    "server",
-                    Readiness::Attention,
-                );
-                view! { <div role="tabpanel"><SettingsTablePane editor key="mcp-servers"/></div> }.into_any()
-            }
+    // Editors are scoped to the machine name and to the layers that can address it.
+    let group = move |kind: Memo<Kind>, key: &'static str| {
+        let only = only.clone();
+        move || {
+            let kind = kind.get();
+            let title = kind.section.label();
+            let editor = Editor::new(configured, only.clone(), kind);
+            view! { <SettingsTablePane editor title key/> }
         }
     };
+    let config = (peer.status == PeerStatus::Enrolled).then(|| {
+        view! {
+            {group(targets, "targets")}
+            {group(servers, "mcp-servers")}
+        }
+    });
     view! {
-        <section data-host=id.0 class="settings-machines-host">
-            <SettingsPaneHeader
-                title=title
-                kind=Signal::stored(Some(hosts::kind(&owner)))
-                health=health
-                status=state
-                action=hosts::action(status)
-                confirm_text=confirm
-                dirty=dirty
-                deletable=manages
-                tabs=tabs
-                tab=tab
-                on_tab=move |next: String| tab.set(next)
-                on_save=save
-                on_revert=move |()| changed.set(Changed::default())
-                on_delete=remove
-                refused=removal
-            />
-            {body}
-        </section>
+        <PeerPane peer kind=hosts::kind(&owner) manages dirty refused on_save=save on_revert=move |()| changed.set(Changed::default())>
+            <section class="machines-group machines-connection">
+                <SectionLabel text="Connection" level=Some(3)/>
+                <SettingRows key="General" rows=rows notes=Signal::derive(move || granting.get().map(|said| vec![(vec!["grants".to_owned()], said)]).unwrap_or_default()) on_edit=on_edit/>
+                {withdraw}
+            </section>
+            {config}
+        </PeerPane>
     }
 }
 
 /// A tethered client: its name, key and terminals, and the targets and MCP servers of the
 /// file it was started with, as its terminal told them.
 #[component]
-fn ClientPane(id: skyhook_display::ClientId, hosts: Memo<Hosts>) -> impl IntoView {
+fn ClientPane(
+    id: skyhook_display::ClientId,
+    peer: Peer,
+    owner: Owner,
+    admin: bool,
+    held: Held,
+) -> impl IntoView {
     let configured = expect_context::<Configured>();
     let client = Memo::new(move |_| {
-        hosts.with(|hosts| hosts.clients.iter().find(|client| client.id == id).cloned())
+        held.hosts
+            .held
+            .with(|hosts| hosts.as_ref()?.client(id).cloned())
     });
-    let status = client.with_untracked(|client| {
-        client
-            .as_ref()
-            .map_or(PeerStatus::Enrolled, |client| client.status)
-    });
-    let tab = RwSignal::new("general".to_owned());
-    let tabs = vec![
-        PaneTab {
-            key: "general".to_owned(),
-            label: "General".to_owned(),
-            note: None,
-        },
-        PaneTab {
-            key: "config".to_owned(),
-            label: "Config file".to_owned(),
-            note: None,
-        },
-    ];
-    let tasks = Tasks::here();
-    let removal = RwSignal::new(None::<String>);
-    let remove = move |()| {
-        removal.set(None);
-        tasks.spawn(async move {
-            let done = match status {
-                PeerStatus::Enrolled => api::revoke(HostId::Client(id)).await,
-                PeerStatus::Revoked => api::delete_host(HostId::Client(id)).await,
-            };
-            if let Err(failure) = done {
-                removal.try_set(Some(failure.said()));
-            }
-        });
-    };
-    let title = Signal::derive(move || {
-        client
-            .with(|client| client.as_ref().map(|client| client.name.clone()))
-            .unwrap_or_default()
-    });
-    let health = Signal::derive(move || {
-        client.with(|client| {
-            client
-                .as_ref()
-                .filter(|client| client.status == PeerStatus::Enrolled)
-                .map(|client| health(Host::client(client, 0).state))
-        })
-    });
-    let state = Signal::stored(
-        (status == PeerStatus::Revoked).then(|| (Glyph::Cancelled, "Revoked".to_owned())),
-    );
-    let rows = Signal::derive(move || {
+    let rows = Memo::new(move |_| {
         client.with(|client| {
             let Some(client) = client else {
                 return Vec::new();
@@ -620,34 +496,29 @@ fn ClientPane(id: skyhook_display::ClientId, hosts: Memo<Hosts>) -> impl IntoVie
             hosts::client_rows(client, client.terminals.iter().map(serving).collect())
         })
     });
-    let body = move || {
-        match tab.get().as_str() {
-        "general" => view! {
-            <div role="tabpanel" class="settings-machines-general">
-                <SettingRows key="General" rows=rows read_only=true on_edit=Callback::new(|_| Ok(()))/>
-            </div>
-        }.into_any(),
-        _ => view! { <ClientFile client configured/> }.into_any(),
-    }
-    };
     view! {
-        <section data-host=format!("c{}", id.0) class="settings-machines-host">
-            <SettingsPaneHeader
-                title=title
-                kind=Signal::stored(Some("Tethered client".to_owned()))
-                health=health
-                status=state
-                action=hosts::action(status)
-                confirm_text=hosts::revoking(status, &[])
-                dirty=Signal::stored(false)
-                tabs=Signal::stored(tabs)
-                tab=tab
-                on_tab=move |next: String| tab.set(next)
-                on_delete=remove
-                refused=removal
-            />
-            {body}
-        </section>
+        <PeerPane peer kind=format!("Tethered client · {}", owner.words()) manages=hosts::manages(&owner, admin)>
+            <section class="machines-group machines-connection">
+                <SectionLabel text="Connection" level=Some(3)/>
+                <SettingRows key="General" rows=rows read_only=true on_edit=Callback::new(|_| Ok(()))/>
+            </section>
+            <ClientFile client configured/>
+        </PeerPane>
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileSection {
+    Targets,
+    Mcp,
+}
+
+impl FileSection {
+    fn entries(self) -> Section {
+        match self {
+            Self::Targets => Section::Targets,
+            Self::Mcp => Section::Mcp,
+        }
     }
 }
 
@@ -665,8 +536,8 @@ fn ClientFile(client: Memo<Option<Client>>, configured: Configured) -> impl Into
         })
     });
     // Which is picked: a target or an MCP server, by its name.
-    let picked = RwSignal::new(None::<(&'static str, String)>);
-    let table = move |section: &'static str| {
+    let picked = RwSignal::new(None::<(FileSection, String)>);
+    let table = move |section: FileSection| {
         let rows = Signal::derive(move || {
             let selected = picked.get();
             file.with(|file| {
@@ -674,12 +545,12 @@ fn ClientFile(client: Memo<Option<Client>>, configured: Configured) -> impl Into
                     return Vec::new();
                 };
                 let named: Vec<(String, serde_json::Value)> = match section {
-                    "targets" => file
+                    FileSection::Targets => file
                         .targets
                         .iter()
                         .map(|(name, value)| (name.as_str().to_owned(), value.clone()))
                         .collect(),
-                    _ => file
+                    FileSection::Mcp => file
                         .mcp
                         .iter()
                         .map(|(name, value)| (name.clone(), value.clone()))
@@ -698,11 +569,11 @@ fn ClientFile(client: Memo<Option<Client>>, configured: Configured) -> impl Into
                         let alone = value.as_object().is_some_and(serde_json::Map::is_empty);
                         let columns = match section {
                             _ if alone => Vec::new(),
-                            "targets" => record
+                            FileSection::Targets => record
                                 .as_ref()
                                 .map(|record| settings::cells(record, &value))
                                 .unwrap_or_default(),
-                            _ => vec![(
+                            FileSection::Mcp => vec![(
                                 record
                                     .as_ref()
                                     .and_then(|record| settings::kind(record, &value))
@@ -726,27 +597,18 @@ fn ClientFile(client: Memo<Option<Client>>, configured: Configured) -> impl Into
                     .collect::<Vec<_>>()
             })
         });
-        let columns = match section {
-            "targets" => vec![
-                Column::new("name", "Name", Width::Fr(1.0)).sorts(),
-                Column::new("host", "Host", Width::Fr(1.0)).sorts(),
-                Column::new("transport", "Transport", Width::Px(120)).sorts(),
-            ],
-            _ => vec![
-                Column::new("name", "Name", Width::Fr(1.0)).sorts(),
-                Column::new("reach", "Transport", Width::Px(120)).sorts(),
-            ],
-        };
-        let sorted = RwSignal::new(None::<crate::components::Sorted>);
-        let label = if section == "targets" {
-            "Targets"
-        } else {
-            "MCP servers"
-        };
+        let mut columns = vec![Column::new("Name", Width::Fr(1.0))];
+        if section == FileSection::Targets {
+            columns.push(Column::new("Host", Width::Fr(1.0)));
+        }
+        columns.push(Column::new("Transport", Width::Px(120)));
+        let columns = Column::indexed(columns);
+        let sorted = RwSignal::new(None::<Sorted<usize>>);
+        let label = section.entries().label();
         view! {
             <section class="settings-machines-file-table">
                 <SectionLabel text=label level=Some(3)/>
-                <DataTable key=format!("file-{section}") columns=columns rows=rows choose=crate::components::Choose::Radio sort=sorted on_sort=move |next| sorted.set(Some(next))/>
+                <DataTable key=format!("file-{}", section.entries().key()) columns=columns rows=rows choose=crate::components::Choose::Radio sort=sorted on_sort=move |next| sorted.set(Some(next))/>
             </section>
         }
     };
@@ -755,12 +617,12 @@ fn ClientFile(client: Memo<Option<Client>>, configured: Configured) -> impl Into
         let value = file.with(|file| {
             let file = file.as_ref()?;
             match section {
-                "targets" => file
+                FileSection::Targets => file
                     .targets
                     .iter()
                     .find(|(held, _)| held.as_str() == name)
                     .map(|(_, value)| value.clone()),
-                _ => file.mcp.get(&name).cloned(),
+                FileSection::Mcp => file.mcp.get(&name).cloned(),
             }
         })?;
         let record = record_of(configured, section)?;
@@ -782,12 +644,12 @@ fn ClientFile(client: Memo<Option<Client>>, configured: Configured) -> impl Into
                 ..row.clone()
             };
             match (section, &row.path[..], &row.control) {
-                ("targets", [key], settings::Control::Text { text, .. })
+                (FileSection::Targets, [key], settings::Control::Text { text, .. })
                     if key == "workspace" && text == "." =>
                 {
                     fixed("Home directory".to_owned())
                 }
-                ("targets", [key], _) if key == "via" && row.holds_nothing() => {
+                (FileSection::Targets, [key], _) if key == "via" && row.holds_nothing() => {
                     fixed(format!("Directly from {client}"))
                 }
                 _ => row.clone(),
@@ -826,9 +688,9 @@ fn ClientFile(client: Memo<Option<Client>>, configured: Configured) -> impl Into
         })
     };
     view! {
-        <div role="tabpanel" class="settings-machines-file">
+        <div class="settings-machines-file" aria-label="Config file">
             {move || match file.with(Option::is_some) {
-                true => view! { {table("targets")} {table("mcp")} }.into_any(),
+                true => view! { {table(FileSection::Targets)} {table(FileSection::Mcp)} }.into_any(),
                 false => view! { <span class="settings-machines-unconnected">"Not connected"</span> }.into_any(),
             }}
             {entry}
@@ -839,13 +701,13 @@ fn ClientFile(client: Memo<Option<Client>>, configured: Configured) -> impl Into
 /// What a schema says an entry of a file's `section` may hold, as the account writes it. A
 /// file's servers run where its terminal roots sessions, as a machine's do: they are
 /// described as a machine's, whose name the description does not depend on.
-fn record_of(configured: Configured, section: &str) -> Option<skyhook_base::decode::Record> {
+fn record_of(configured: Configured, section: FileSection) -> Option<skyhook_base::decode::Record> {
     let kind = match section {
-        "mcp" => Kind {
+        FileSection::Mcp => Kind {
             machine: Some("entry".parse().ok()?),
-            ..Kind::of(section)
+            ..Kind::of(section.entries())
         },
-        _ => Kind::of(section),
+        FileSection::Targets => Kind::of(section.entries()),
     };
     let row = kind.row("entry".parse().ok()?);
     match configured.shape_of(&row, Layer::User)? {
@@ -861,76 +723,24 @@ fn record_of(configured: Configured, section: &str) -> Option<skyhook_base::deco
 fn ConnectPane(
     admin: bool,
     account: String,
-    hosts: Memo<Hosts>,
+    held: Held,
+    about: Memo<Option<api::Held>>,
     pick: Callback<Pick>,
 ) -> impl IntoView {
-    let tasks = Tasks::here();
+    let hosts = held.hosts.held;
     let layer = RwSignal::new(Layer::User);
-    let masked = RwSignal::new(true);
-    let held = RwSignal::new(None::<api::Held>);
-    let platform = RwSignal::new(None::<Platform>);
-    tasks.spawn(async move {
-        if let Ok(api::Server {
-            held: Some(about), ..
-        }) = api::server().await
-        {
-            platform.try_set(crate::pages::new_session::first_platform(&about.daemons));
-            held.try_set(Some(about));
-        }
-    });
-    // The machines listed as it opened: one of its owner's enrolled after is the one it
-    // waits for.
-    let before: Vec<_> =
-        hosts.with_untracked(|hosts| hosts.machines.iter().map(|machine| machine.id).collect());
+    let waiting = hosts.with_untracked(|hosts| hosts.as_ref().map(Waiting::from_hosts));
     Effect::new(move |_| {
         let owner = Owner::in_layer(layer.get());
         let new = hosts.with(|hosts| {
-            let mut new = hosts
-                .machines
-                .iter()
-                .filter(|machine| !before.contains(&machine.id));
-            new.find(|machine| Owner::of_machine(&machine.owner, &account) == owner)
-                .map(|machine| machine.id)
+            waiting
+                .as_ref()?
+                .enrolled(hosts.as_ref()?, &account, &owner)
         });
         if let Some(new) = new {
             pick.run(Pick::Host(HostId::Machine(new)));
         }
     });
-    let download = move || {
-        let about = held.get()?;
-        let first = crate::pages::new_session::first_platform(&about.daemons)?;
-        let chosen = Signal::derive(move || platform.get().unwrap_or(first));
-        Some(view! {
-            <div class="settings-machines-connect-part settings-machines-connect-daemon">
-                <SectionLabel text="Daemon" level=Some(3)/>
-                <DaemonDownload platforms=about.daemons.clone() platform=chosen on_platform=move |next| platform.set(Some(next)) server=about.daemon_server()/>
-            </div>
-        })
-    };
-    // The token of whose the machine is to be, read again as that changes.
-    let token = move || {
-        let layer = layer.get();
-        let enrolment = Enrolment::new(layer);
-        enrolment.read();
-        let label = match layer {
-            Layer::System => "System enrolment token",
-            Layer::User => "Your enrolment token",
-        };
-        view! {
-            {move || enrolment.refused.get().map(|said| view! { <Notice tone=NoticeTone::Bad spans=vec![Span::new(said)]/> })}
-            <div class="settings-machines-connect-part">
-                <SectionLabel text=label level=Some(3)/>
-                <SecretField
-                    label=label
-                    value=enrolment.token
-                    masked=masked
-                    on_mask=move |next| masked.set(next)
-                    rotating="The current token stops enrolling new machines and clients."
-                    on_rotate=move |()| enrolment.rotate()
-                />
-            </div>
-        }
-    };
     let owners = admin.then(|| {
         view! {
             <OwnerChoice choices=vec![Layer::User, Layer::System] value=layer on_change=move |next| layer.set(next)/>
@@ -938,12 +748,10 @@ fn ConnectPane(
     });
     view! {
         <section data-pane="connect" class="settings-machines-host">
-            <SettingsPaneHeader title="Connect a machine" mono=false dirty=Signal::stored(false) deletable=false/>
+            <PageHeader level=Level::Detail title="Connect a machine"/>
             <div class="settings-machines-connect">
                 {owners}
-                {token}
-                {download}
-                <StateGlyph glyph=Glyph::Working text="Waiting for a machine" size=11/>
+                <ConnectMachine layer about/>
             </div>
         </section>
     }

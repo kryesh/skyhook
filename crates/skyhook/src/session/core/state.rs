@@ -151,6 +151,14 @@ impl CoreState {
         self.agent_states.get(agent)?.stopped(agent, &self.requests)
     }
 
+    /// A session with no journal entries yet. Its presentation decides whether the
+    /// list row will track the root's latest answer.
+    pub(in crate::session) fn empty(presentation: Presentation) -> Self {
+        let mut state = Self::default();
+        state.listed.reply = super::listed::Reply::of(presentation, None);
+        state
+    }
+
     /// Open the state the journal's rows leave, with `counters` from its index.
     pub(in crate::session) fn open(
         counters: Counters,
@@ -317,6 +325,10 @@ impl CoreState {
 
     pub(crate) fn phase(&self) -> &SessionPhase {
         &self.phase
+    }
+
+    pub(crate) fn stopped_at(&self) -> Option<i64> {
+        self.phase.stopped_at(self.last_activity())
     }
 
     /// Whether an instance without viewers can close. Queued input outlives

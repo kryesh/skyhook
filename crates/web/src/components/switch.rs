@@ -9,6 +9,9 @@ pub fn Switch(
     /// Its words, shown beside it.
     #[prop(optional, into)]
     label: MaybeProp<String>,
+    /// When its words are outside the control, e.g. the name in a list row.
+    #[prop(optional, into)]
+    name: MaybeProp<String>,
     #[prop(optional, into)] disabled: Signal<bool>,
     #[prop(into)] on_toggle: Callback<bool>,
 ) -> impl IntoView {
@@ -19,6 +22,7 @@ pub fn Switch(
                 type="button"
                 role="switch"
                 id=id
+                aria-label=name
                 aria-checked=move || on.get().to_string()
                 disabled=disabled
                 class="switch-track"

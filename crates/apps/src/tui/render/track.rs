@@ -211,7 +211,7 @@ impl Records {
 #[cfg(test)]
 mod tests {
     use super::super::super::app::{
-        tests::{Screen, capture_work, draw, recv, settle_at, viewing},
+        tests::{Screen, capture_work, recv, viewing},
         tests::{ask, observe_until, played_fixture, streamed},
     };
     use super::super::cache::tests::{mixed_history, statuses, top};
@@ -321,7 +321,8 @@ mod tests {
 
         let mut app = viewing(&source, Tab::Conversation).await;
         let mut work = capture_work(&mut app);
-        draw(&mut app);
+        let mut screen = Screen::new(60, 24);
+        screen.draw(&mut app);
         let track = app.render.content_rect;
         let mut mouse = async |app: &mut App, kind, row| {
             let (column, modifiers) = (track.right() - 1, KeyModifiers::NONE);
@@ -331,7 +332,7 @@ mod tests {
                 row,
                 modifiers,
             }));
-            settle_at(app, &mut work, 60).await;
+            screen.settle(app, &mut work).await;
             Track::of(app).shown.start
         };
         let mut last = mouse(&mut app, MouseEventKind::Down(MouseButton::Left), track.y).await;
@@ -356,17 +357,18 @@ mod tests {
         let (_root, mut app) = statuses(2 * model::Budget::DEFAULT.page).await;
         crate::tui::app::tests::unsaved_at(&mut app, None, "drafted");
         let mut work = capture_work(&mut app);
+        let mut screen = Screen::new(60, 24);
         app.focus = crate::tui::app::Pane::Content;
         app.event(Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)));
-        settle_at(&mut app, &mut work, 60).await;
+        screen.settle(&mut app, &mut work).await;
         assert!(top(&app).contains("drafted"), "{}", top(&app));
         for _ in 0..3 {
-            settle_at(&mut app, &mut work, 60).await;
+            screen.settle(&mut app, &mut work).await;
             assert!(top(&app).contains("drafted"), "{}", top(&app));
         }
         app.release();
-        settle_at(&mut app, &mut work, 60).await;
-        settle_at(&mut app, &mut work, 60).await;
+        screen.settle(&mut app, &mut work).await;
+        screen.settle(&mut app, &mut work).await;
         assert!(top(&app).contains("drafted"), "{}", top(&app));
     }
 
@@ -380,9 +382,10 @@ mod tests {
         };
         let (_root, mut app) = statuses(400).await;
         let mut work = capture_work(&mut app);
+        let mut screen = Screen::new(60, 24);
         // The jump comes while the window reads the page above its start.
         app.scroll_to(Some(0));
-        draw(&mut app);
+        screen.draw(&mut app);
         assert!(app.window.as_ref().is_some_and(model::Window::loading));
         let track = app.render.content_rect;
         let mouse = |app: &mut App, kind, row| {
@@ -412,7 +415,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert!(app.selection.is_some());
-        draw(&mut app);
+        screen.draw(&mut app);
         assert_eq!(ordinal(&app), jumped);
         app.event(Event::Key(KeyEvent::new(
             KeyCode::PageDown,
@@ -431,7 +434,7 @@ mod tests {
                 .map(|(_, row)| row.text());
             rows.find_map(|text| text.strip_prefix("Status · status ")?.parse::<usize>().ok())
         };
-        settle_at(&mut app, &mut work, 60).await;
+        screen.settle(&mut app, &mut work).await;
         assert_eq!(ordinal(&app), paged);
         assert!(status(&app).is_some(), "{}", top(&app));
     }
@@ -454,7 +457,8 @@ mod tests {
         let turn = model.turn().await;
         turn.delta("text", ItemKind::Text, &text);
         observe_until(&mut app, |app| streamed(&app.snapshot, &text)).await;
-        draw(&mut app);
+        let mut screen = Screen::new(60, 24);
+        screen.draw(&mut app);
         let live = live_row(&app).unwrap();
         let track = Track::of(&app);
         assert_eq!(track.shown.end, track.total);
@@ -468,7 +472,7 @@ mod tests {
         let mut thumb = track.shown.start;
         while app.scroll_offset() > live {
             app.event(wheel.clone());
-            draw(&mut app);
+            screen.draw(&mut app);
             let at = Track::of(&app).shown.start;
             assert!(at < thumb, "{at} after {thumb}");
             thumb = at;

@@ -237,7 +237,7 @@ pub(super) fn not_utf8() -> ToolError {
 /// A line's text without its LF or CRLF terminator.
 fn without_terminator(line: &str) -> &str {
     line.strip_suffix('\n')
-        .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
+        .map_or(line, |line| line.trim_suffix('\r'))
 }
 
 pub(super) fn empty(query: &Query, total: Option<usize>, terminal: bool) -> LinePage {
@@ -931,7 +931,7 @@ mod tests {
             "{}\n{}\n{}",
             "a".repeat(CONTENT_BYTES / 2),
             "b".repeat(CONTENT_BYTES / 2),
-            escaped.repeat((IO_BUFFER_BYTES + CONTENT_BYTES).div_ceil(escaped.len()))
+            escaped.repeat(IO_BUFFER_BYTES.div_ceil(escaped.len()))
         );
         let source = saved(&text);
         let read =

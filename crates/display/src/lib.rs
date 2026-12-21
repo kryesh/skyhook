@@ -1,6 +1,6 @@
 //! The display interface: what a front end opens sessions from, reads them through and
-//! sends them its commands with, as data both ends share: what the server and every front end
-//! hold in common, and nothing only one front end uses. It holds a session's records
+//! sends them its commands with. This contract defines how to interpret its data even
+//! for features only one front end exposes. It holds a session's records
 //! and what folding them shows, each operation a front end sends with the reply it names,
 //! the wire they cross by, and the client of a session served at the other end of a
 //! connection. Each request either answers is a type naming its reply, an [`Operation`];
@@ -31,12 +31,12 @@ pub mod words;
 
 pub use catalog::{
     Backend, Catalog, CatalogMcp, CatalogModel, Draft, DraftCatalog, DraftPlace, Listed, ModeEntry,
-    Offered, Offering, Picked,
+    ModeStatus, Offered, Offering, Picked,
 };
 pub use ops::account::{Account, Accounted, Described};
 pub use ops::commands::{
     Activate, Begin, CancelJob, Continue, Continued, Interrupt, Note, Noted, Prompt, Rename, Rest,
-    Save, SaveId, SavePiece, Saved, Scripted, SetTitle, Shutdown, StartScript,
+    Save, SaveId, SavePiece, Saved, Scripted, SetTitle, Shutdown, StartScript, WorkspaceEdit,
 };
 pub use ops::files::{
     Base, Diff, Differences, Edit, Edits, FileRead, FilesPush, Find, PageEnd, READ_BYTES, ReadFile,
@@ -50,23 +50,26 @@ pub use ops::list::{
     Chats, Counting, Cursor, Direction, Filter, FilterCounts, Found, Groups, List, ListDelta,
     ListPage, ListPush, ListQuery, NotAPage, NotASearch, NotGroups, OnHost, Order, PageRows,
     PlaceOrder, Position, RowChange, RowDelta, Search, SessionActivity, SessionList, SortKey,
-    Sorted, Start, StateGroup, Told, Window,
+    Sorted, Start, StateGroup, Told, Window, WorkspaceScope,
 };
 pub use ops::logins::{
     Attempt, AttemptId, Authorizing, Checked, DeviceCode, Kept, ProviderLogin, Settle,
 };
 pub use ops::pages::{Inspect, Supplied, Survey};
+pub use ops::preferences::{
+    Preferences, PreferencesFor, RecentPush, Selection, SetSidebar, Sidebar,
+};
 pub use ops::prompts::{Answer, SetApprovals};
 pub use ops::queue::{EditRow, Enqueue, Enqueued, FinishEdit, Queued, Withdraw};
 pub use ops::reads::{
-    AgentGrants, Blob, ChildPage, Grants, Inspected, JobAt, JobColumn, JobRows, JobValue, JobViews,
-    Load, Loaded, Outcome, Outline, Outlined, Output, OutputPush, Read, Replies, RequestAt,
-    RequestColumn, RequestValue, Title, Want, shown,
+    AgentGrants, Blob, ChildPage, Grants, Inspected, JobAt, JobColumn, JobHeading, JobValue,
+    JobViews, Load, Loaded, Outcome, Outline, Outlined, Output, OutputPush, Read, Replies,
+    RequestAt, RequestColumn, RequestValue, SortedRow, Title, Want, shown,
 };
 pub use ops::sessions::{
-    ClientId, Directories, Held, SessionRow, Shelter, Site, Stats, StatsList, Uprooted, Workspaces,
-    WorkspacesAfter, WorkspacesPage,
+    ClientId, Directories, Held, SessionRow, Shelter, Site, Stats, StatsList, Uprooted,
 };
+pub use ops::workspaces::{ForgetWorkspace, SaveWorkspace, SavedWorkspace, WorkspacePush};
 pub use refusal::Refusal;
 pub use updates::{Change, Closure, Growth, Missed, Piece, Streamed, Update};
 

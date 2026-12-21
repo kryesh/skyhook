@@ -709,7 +709,7 @@ fn defining(
     if accounts.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
-    let held = Vec::from_iter((0..accounts.len()).map(|at| format!("?{}", at + 2)));
+    let held = Vec::from_fn(accounts.len(), |at| format!("?{}", at + 2));
     let sql = format!(
         "SELECT d.account FROM document d JOIN named_entry e ON e.document = d.id \
          WHERE d.account IN ({}) AND d.product IS NULL \
@@ -771,7 +771,10 @@ mod tests {
     use super::*;
     use crate::{
         account::tests::{account, caller},
-        config::{Change, Named, tests::entry},
+        config::{
+            Change, Named,
+            tests::{Subscriber, catch_up, entry},
+        },
         http::tests::{Answer, answered},
         sessions::tests::{
             Hosted, Model, Reply, SPEAKS, chat, directory, prompt, provider, registered, tether,
@@ -906,6 +909,17 @@ mod tests {
         )
     }
 
+    /// Alice's `work` provider uses the hosted model and a device sign-in issuer.
+    async fn with_work() -> (Hosted, Issuer) {
+        let hosted = Hosted::start().await;
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
+        hosted
+            .put("alice", Layer::User, "providers", "work", &work)
+            .await;
+        (hosted, issuer)
+    }
+
     /// What the management API answers `account`, signed in anew, with on `path`.
     async fn api(hosted: &Hosted, account: &str, method: Method, path: &str) -> Answer {
         let bearer = [hosted.bearer(account).await];
@@ -927,7 +941,7 @@ mod tests {
 
     /// `layer`'s entry `provider` as `account` has it now.
     async fn defined(hosted: &Hosted, account: &str, layer: Layer, provider: &str) -> Defined {
-        let account = caller(&hosted.app.accounts, account).await.account.id;
+        let account = hosted.app.accounts.named(account).await.id;
         let name = provider.parse().unwrap();
         let defined = hosted.app.configs.provider(account, layer, &name);
         bounded(defined).await.unwrap().unwrap()
@@ -1092,8 +1106,8 @@ mod tests {
     #[tokio::test]
     async fn a_tethered_command_line_signs_in_and_reads_the_login_on_its_connection() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         hosted
             .put("alice", Layer::User, "providers", "work", &work)
             .await;
@@ -1179,12 +1193,7 @@ mod tests {
     /// the other learns of that success.
     #[tokio::test]
     async fn a_replaced_sign_in_is_told_it_was_replaced_not_the_replacements_outcome() {
-        let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (hosted, issuer) = with_work().await;
         let (first, second) = (hosted.connect("alice").await, hosted.connect("alice").await);
         let provider: ProviderName = "work".parse().unwrap();
         let log_in = || Chore::LogIn {
@@ -1220,8 +1229,8 @@ mod tests {
     #[tokio::test]
     async fn another_account_sees_nothing_of_a_sign_in_under_way() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         account(&hosted.app.accounts, "bob", crate::account::Role::User).await;
         hosted
             .put("alice", Layer::User, "providers", "work", &work)
@@ -1251,12 +1260,7 @@ mod tests {
     /// read until another begins.
     #[tokio::test]
     async fn a_replaced_sign_in_keeps_nothing_and_a_refused_one_is_reported() {
-        let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (hosted, issuer) = with_work().await;
         let first = begun(&hosted, "alice", "user", "work").await;
         let settling = settling(&hosted, "alice", Layer::User, "work", first.attempt).await;
         let second = begun(&hosted, "alice", "user", "work").await;
@@ -1286,8 +1290,8 @@ mod tests {
     #[tokio::test]
     async fn changing_or_deleting_an_entry_ends_and_forgets_its_sign_in() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         let alice = caller(&hosted.app.accounts, "alice").await;
         let held = || hosted.app.logins.current.lock().unwrap().len();
         for n in 0..3 {
@@ -1328,12 +1332,7 @@ mod tests {
     /// longer does.
     #[tokio::test]
     async fn a_renamed_provider_keeps_its_login() {
-        let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (hosted, issuer) = with_work().await;
         let code = begun(&hosted, "alice", "user", "work").await;
         issuer.decide(&code, StatusCode::OK);
         settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
@@ -1362,8 +1361,8 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_of_an_entry_changed_before_it_began_keeps_nothing() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         hosted
             .put("alice", Layer::User, "providers", "work", &work)
             .await;
@@ -1388,12 +1387,7 @@ mod tests {
     /// asker signed out before the service accepted the code keeps nothing, and says why.
     #[tokio::test]
     async fn a_sign_in_whose_asker_signed_out_keeps_nothing() {
-        let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (hosted, issuer) = with_work().await;
         let alice = caller(&hosted.app.accounts, "alice").await;
         let read = defined(&hosted, "alice", Layer::User, "work").await;
         let begun = hosted.app.logins.log_in(read, Asker::Signed(alice.leave()));
@@ -1414,8 +1408,8 @@ mod tests {
     #[tokio::test]
     async fn a_system_sign_in_whose_asker_lost_admin_keeps_nothing() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         hosted
             .put("root", Layer::System, "providers", "work", &work)
             .await;
@@ -1449,12 +1443,7 @@ mod tests {
     /// as whoever waits for that is told.
     #[tokio::test]
     async fn signing_out_forgets_the_login_and_ends_the_sign_in_under_way() {
-        let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (hosted, issuer) = with_work().await;
         let code = begun(&hosted, "alice", "user", "work").await;
         issuer.decide(&code, StatusCode::OK);
         settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
@@ -1488,8 +1477,8 @@ mod tests {
     #[tokio::test]
     async fn a_kept_login_is_read_and_forgotten_by_its_own_layer_alone() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         account(&hosted.app.accounts, "bob", crate::account::Role::User).await;
         for (account, layer) in [
             ("alice", Layer::User),
@@ -1531,8 +1520,8 @@ mod tests {
     #[tokio::test]
     async fn a_refresh_keeps_nothing_in_an_entry_that_replaced_the_one_it_read() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         hosted
             .put("alice", Layer::User, "providers", "work", &work)
             .await;
@@ -1572,12 +1561,7 @@ mod tests {
     /// reaches nobody.
     #[tokio::test]
     async fn a_sign_in_under_way_ends_with_the_servers_stop() {
-        let mut hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (mut hosted, issuer) = with_work().await;
         let code = begun(&hosted, "alice", "user", "work").await;
         hosted.stop().await;
         assert!(hosted.app.logins.tasks.is_empty());
@@ -1629,8 +1613,8 @@ mod tests {
     #[tokio::test]
     async fn a_browser_sign_in_keeps_a_login_only_from_its_own_return() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         hosted
             .put("root", Layer::System, "providers", "work", &work)
             .await;
@@ -1698,12 +1682,7 @@ mod tests {
     /// cancelled, and keeps the login the entry keeps.
     #[tokio::test]
     async fn a_cancelled_sign_in_keeps_the_kept_login() {
-        let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (hosted, issuer) = with_work().await;
         let code = begun(&hosted, "alice", "user", "work").await;
         issuer.decide(&code, StatusCode::OK);
         settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
@@ -1749,8 +1728,8 @@ mod tests {
     #[tokio::test]
     async fn a_subscriber_holds_each_change_of_the_logins_it_reads() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         account(&hosted.app.accounts, "carol", crate::account::Role::Admin).await;
         hosted
             .put("alice", Layer::User, "providers", "work", &work)
@@ -1765,26 +1744,14 @@ mod tests {
             .unwrap();
         let (alice, root) = (hosted.connect("alice").await, hosted.connect("root").await);
         let carol = hosted.connect("carol").await;
-        let mut followers = Vec::new();
-        for sessions in [&alice, &root, &carol, &terminal.sessions] {
-            let skyhook::display::Sessions::Remote(remote) = sessions else {
-                unreachable!("a display connection is remote");
-            };
-            let following = remote.subscribe_configuration(Named::Config, TheirSkills::Hidden);
-            followers.push((remote, bounded(following).await.unwrap()));
-        }
-        macro_rules! caught {
-            () => {
-                for (remote, following) in &mut followers {
-                    crate::config::tests::caught_up((remote, TheirSkills::Hidden), following).await;
-                }
-            };
-        }
-        let read = |followers: &[(_, (_, _))], layer, provider| {
+        let connections = [&alice, &root, &carol, &terminal.sessions];
+        let following = connections.map(|sessions| Subscriber::new(sessions, TheirSkills::Hidden));
+        let mut followers = futures_util::future::join_all(following).await;
+        let read = |followers: &[Subscriber], layer, provider| {
             let held = followers
                 .iter()
-                .map(|(_, (held, _))| held_login(held, layer, provider));
-            Vec::from_iter(held.map(Option::<&LoginShown>::cloned))
+                .map(|s| held_login(&s.held, layer, provider).cloned());
+            Vec::from_iter(held)
         };
         let kept = |signed, attempt| Some(LoginShown::Kept { signed, attempt });
         let out = || Signed::Out(LoginReason::LoggedOut);
@@ -1798,17 +1765,16 @@ mod tests {
             let path = login("user", "work");
             tokio::spawn(async move { answered(&app, Method::POST, &path, &bearer, None).await })
         };
-        let (_, (held, follows)) = &mut followers[0];
-        held.apply(bounded(follows.recv()).await.unwrap());
+        followers[0].next().await;
         issuer.giving.send_replace(true);
         let begun = bounded(beginning).await.unwrap();
         let code: DeviceCode = serde_json::from_value(begun.body).unwrap();
-        caught!();
+        catch_up(&mut followers).await;
         let pending = kept(out(), Some(Shown::Pending(code.clone())));
         assert_eq!(read(&followers, Layer::User, "work")[0], pending);
         issuer.decide(&code, StatusCode::OK);
         settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
-        caught!();
+        catch_up(&mut followers).await;
         assert_eq!(
             read(&followers, Layer::User, "work")[0],
             kept(Signed::In, None)
@@ -1820,7 +1786,7 @@ mod tests {
             layer: Layer::System,
         };
         let code = code_of(bounded(root.call(log_in)).await.unwrap());
-        caught!();
+        catch_up(&mut followers).await;
         let under_way = [
             usable(false),
             kept(out(), Some(Shown::Pending(code.clone()))),
@@ -1833,7 +1799,7 @@ mod tests {
             layer: Layer::System,
         };
         bounded(root.call(cancel)).await.unwrap();
-        caught!();
+        catch_up(&mut followers).await;
         let log_in = Chore::LogIn {
             provider: shared(),
             layer: Layer::System,
@@ -1841,7 +1807,7 @@ mod tests {
         let code = code_of(bounded(root.call(log_in)).await.unwrap());
         issuer.decide(&code, StatusCode::OK);
         settled(&hosted, "root", Layer::System, "shared", code.attempt).await;
-        caught!();
+        catch_up(&mut followers).await;
         assert_eq!(read(&followers, Layer::System, "shared")[0], usable(true));
 
         // An account's own entry of the name takes the system's place.
@@ -1854,13 +1820,13 @@ mod tests {
                 crate::config::tests::PROVIDER,
             )
             .await;
-        caught!();
+        catch_up(&mut followers).await;
         assert_eq!(read(&followers, Layer::System, "shared")[0], None);
         // An admin's own entry of the name leaves it the system's to read and sign in.
         hosted
             .put("root", Layer::User, "providers", "shared", &work)
             .await;
-        caught!();
+        catch_up(&mut followers).await;
         let admins = read(&followers, Layer::System, "shared");
         assert_eq!(admins[1], kept(Signed::In, None));
         let leave = caller(&hosted.app.accounts, "root").await.leave();
@@ -1868,19 +1834,19 @@ mod tests {
         let deleted =
             (hosted.app.configs).change(leave, Layer::User, Named::Config, deleted, Vec::new());
         bounded(deleted).await.unwrap();
-        caught!();
+        catch_up(&mut followers).await;
         let leave = caller(&hosted.app.accounts, "alice").await.leave();
         let deleted = vec![(entry("providers", "shared"), Change::Delete)];
         let deleted =
             (hosted.app.configs).change(leave, Layer::User, Named::Config, deleted, Vec::new());
         bounded(deleted).await.unwrap();
-        caught!();
+        catch_up(&mut followers).await;
         let log_out = Chore::LogOut {
             provider: shared(),
             layer: Layer::System,
         };
         bounded(root.call(log_out)).await.unwrap();
-        caught!();
+        catch_up(&mut followers).await;
         assert_eq!(read(&followers, Layer::System, "shared")[0], usable(false));
         let renamed = vec![(
             entry("providers", "work"),
@@ -1889,14 +1855,14 @@ mod tests {
         let renamed =
             (hosted.app.configs).change(leave, Layer::User, Named::Config, renamed, Vec::new());
         bounded(renamed).await.unwrap();
-        caught!();
+        catch_up(&mut followers).await;
         assert_eq!(
             read(&followers, Layer::User, "job")[0],
             kept(Signed::In, None)
         );
         let signed_out = api(&hosted, "alice", Method::DELETE, &login("user", "job")).await;
         assert_eq!(signed_out.status, StatusCode::NO_CONTENT);
-        caught!();
+        catch_up(&mut followers).await;
 
         // Many changes of one entry at once: each subscriber ends holding what the last of
         // them left.
@@ -1909,19 +1875,18 @@ mod tests {
             async move { drop(api(hosted, "root", method, &path).await) }
         });
         futures_util::future::join_all(churn).await;
-        caught!();
+        catch_up(&mut followers).await;
         // A tell of a name waits for the one before it, and one of another name is pushed
         // meanwhile.
         let logins = &hosted.app.logins;
         let turn = logins.telling.turn(&shared()).await;
         logins.changed(None, &shared());
         until(async || (holders(&logins.telling, &shared()) > 1).then_some(())).await;
-        let alice = caller(&hosted.app.accounts, "alice").await.account.id;
+        let alice = hosted.app.accounts.named("alice").await.id;
         logins.changed(Some(alice), &"job".parse().unwrap());
-        let (_, (held, follows)) = &mut followers[0];
-        held.apply(bounded(follows.recv()).await.unwrap());
+        followers[0].next().await;
         drop(turn);
-        caught!();
+        catch_up(&mut followers).await;
     }
 
     /// While a login's turn is held, as a refresh holds it, its changes are pushed, its
@@ -1929,32 +1894,19 @@ mod tests {
     /// kept the login waits, and reads it once the turn is let go.
     #[tokio::test]
     async fn a_held_login_turn_keeps_only_a_settled_sign_in_waiting() {
-        let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (hosted, issuer) = with_work().await;
         let alice = hosted.connect("alice").await;
-        let skyhook::display::Sessions::Remote(remote) = &alice else {
-            unreachable!("a display connection is remote");
-        };
-        let mut following =
-            bounded(remote.subscribe_configuration(Named::Config, TheirSkills::Hidden))
-                .await
-                .unwrap();
+        let mut following = Subscriber::new(&alice, TheirSkills::Hidden).await;
         let code = begun(&hosted, "alice", "user", "work").await;
         issuer.decide(&code, StatusCode::OK);
         settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
-        crate::config::tests::caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
 
         let defined = defined(&hosted, "alice", Layer::User, "work").await;
         let (logins, entry) = (&hosted.app.logins, defined.entry());
         let turn = logins.turns.turn(&entry).await;
         logins.changed(entry.owner(), &defined.provider);
-        following
-            .0
-            .apply(bounded(following.1.recv()).await.unwrap());
+        following.next().await;
         let status = api(&hosted, "alice", Method::GET, &login("user", "work")).await;
         assert_eq!(status.status, StatusCode::OK, "{}", status.body);
         let draft = skyhook_display::Draft {
@@ -1964,9 +1916,7 @@ mod tests {
             blocked: skyhook_display::tool::policy::ModeCapabilities::empty(),
         };
         bounded(alice.catalog(draft)).await.unwrap();
-        bounded(remote.subscribe_configuration(Named::Config, TheirSkills::Hidden))
-            .await
-            .unwrap();
+        Subscriber::new(&alice, TheirSkills::Hidden).await;
         let waiting = logins.state(defined, Settle::Settled(code.attempt));
         let letting = async {
             until(async || (holders(&logins.turns, &entry) > 1).then_some(())).await;
@@ -1981,12 +1931,7 @@ mod tests {
     /// all the same.
     #[tokio::test]
     async fn a_draft_follows_its_providers_sign_in_and_out() {
-        let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
-        hosted
-            .put("alice", Layer::User, "providers", "work", &work)
-            .await;
+        let (hosted, issuer) = with_work().await;
         let skyhook::display::Sessions::Remote(remote) = hosted.connect("alice").await else {
             unreachable!("a display connection is remote");
         };
@@ -2024,8 +1969,8 @@ mod tests {
     #[tokio::test]
     async fn a_connection_asks_by_its_accounts_role_as_it_is_now() {
         let hosted = Hosted::start().await;
-        let (issuer, model) = (Issuer::start().await, Model::start().await);
-        let work = codex(&model, &issuer);
+        let issuer = Issuer::start().await;
+        let work = codex(&hosted.model, &issuer);
         hosted
             .put("root", Layer::System, "providers", "shared", &work)
             .await;

@@ -141,10 +141,11 @@ pub(super) mod tests {
         let session = viewer.facts().id;
         let mut updates = bounded(viewer.observe()).await.unwrap().updates;
         let named = session.to_string();
-        let account = crate::account::tests::caller(&hosted.app.accounts, "alice").await;
-        let saved = hosted.app.layers.spill(account.account.id).join(&named);
+        let account = hosted.app.accounts.named("alice").await.id;
+        let saved = hosted.app.layers.spill(account).join(&named);
         std::fs::create_dir_all(&saved).unwrap();
-        let journal = hosted.sessions("alice").await.join(&named);
+        let sessions = hosted.app.layers.sessions(account);
+        let journal = sessions.join(&named);
         assert!(journal.is_dir());
 
         let unknown = skyhook_display::identity::SessionId::from_bytes([7; 16]).to_string();
@@ -184,7 +185,7 @@ pub(super) mod tests {
             delete(&hosted, "alice", &other).await.status,
             StatusCode::NO_CONTENT
         );
-        assert!(!hosted.sessions("alice").await.join(&other).exists());
+        assert!(!sessions.join(&other).exists());
     }
 
     /// Whether no session is marked as being deleted any more on `hosted`, and so none
@@ -222,8 +223,8 @@ pub(super) mod tests {
         let alice = hosted.connect("alice").await;
         let session = chat(&alice, None).await.facts().id;
         let named = session.to_string();
-        let journal = hosted.sessions("alice").await.join(&named);
-        let account = caller(&hosted.app.accounts, "alice").await.account.id;
+        let account = hosted.app.accounts.named("alice").await.id;
+        let journal = hosted.app.layers.sessions(account).join(&named);
         // A file where the session's saved output would be a directory, which removing
         // that directory fails on.
         let saved = hosted.app.layers.spill(account).join(&named);
@@ -279,8 +280,8 @@ pub(super) mod tests {
         let alice = hosted.connect("alice").await;
         let session = chat(&alice, None).await.facts().id;
         let missing = chat(&alice, None).await.facts().id;
-        let sessions = hosted.sessions("alice").await;
-        let account = caller(&hosted.app.accounts, "alice").await.account.id;
+        let account = hosted.app.accounts.named("alice").await.id;
+        let sessions = hosted.app.layers.sessions(account);
         let spill = hosted.app.layers.spill(account);
         let journal = sessions.join(session.to_string());
         let saved = spill.join(session.to_string());

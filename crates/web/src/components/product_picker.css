@@ -1,8 +1,2 @@
-/* ProductPicker */
-.product-picker {
-  box-sizing: border-box; width: 100%; margin: 0; padding: 0; border: 0; min-width: 0; display: flex;
-  flex-direction: column; gap: 7px; font-family: var(--sk-font-body); font-size: var(--sk-text-body);
-  line-height: var(--sk-leading-body); color: var(--sk-ink); background: var(--sk-base);
-}
-.product-picker-legend { padding: 0 0 7px; }
-.product-picker-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 7px; }
+/* A single product is a label, not a dropdown. */
+.product-picker-title { display: inline-flex; align-items: center; min-width: 0; gap: 5px; font-size: var(--sk-text-toolbar); color: var(--sk-ink-2); }

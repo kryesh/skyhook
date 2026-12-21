@@ -1,38 +1,176 @@
-//! What an opened tool row shows of its job's output, followed while the row is open and let
-//! go as it closes: the output as it stands, and, where it holds only part of a text field,
-//! the whole field page by page once a person asks; and the images its call returned, as
-//! the session holds them.
+//! Open rows share a job's output across the session's panes. Each reader may also
+//! ask for the rest of a text field, followed page by page until that row closes.
 
 use leptos::prelude::*;
+use skyhook_base::job::JobId;
+use skyhook_display::job::RunTiming;
 use skyhook_display::job::shown::OUTPUT;
 use skyhook_display::remote::Viewer;
-use skyhook_display::tool::hints::Hints;
+use skyhook_display::tool::hints::{Hints, reaches};
+use skyhook_display::words::Precision;
 use skyhook_display::{Inspected, Output, OutputPush};
 use skyhook_media::{AttachmentRef, ImageRef};
 
-use crate::components::{Button, Image, Size, ToolArguments, ToolSection, Variant, output_part};
+use crate::components::{
+    Button, Confirm, Image, Size, ToolArguments, ToolSection, Variant, output_part,
+};
 use crate::conversation::tools::{
-    OutputPart, ToolRow, field_language, output, page, returned as returned_parts,
+    OpenOutputs, OutputPart, ToolRow, field_language, output, page, returned as returned_parts,
 };
 
-use super::{Shown, pictures::Source};
+use super::{Live, Shown, pictures::Source};
 
 /// The call and its result in both the conversation and Jobs.
 #[component]
-pub fn ToolDetails(
-    row: Memo<Option<ToolRow>>,
-    /// Whether what follows is pushed while the row is open; let go, what it holds stays.
-    #[prop(optional, into)]
-    followed: Option<Signal<bool>>,
-) -> impl IntoView {
+pub fn ToolDetails(row: Memo<Option<ToolRow>>) -> impl IntoView {
+    let shown = expect_context::<Shown>();
+    // When the job ends, dismiss any outstanding confirmation along with its button.
+    let cancellable = Memo::new(move |_| row.with(|row| row.as_ref()?.cancellable()));
     view! {
-        <ToolArguments row/>
-        <RowOutput row followed/>
+        <div class="session-tool-details">
+            <div class="session-tool-facts">
+                {move || row.with(|row| Some(facts(shown, row.as_ref()?)))}
+                {move || cancellable.get().map(|job| cancel_job(shown, row, job))}
+            </div>
+            <ToolArguments row/>
+            <RowOutput row/>
+        </div>
     }
 }
 
+fn facts(shown: Shown, row: &ToolRow) -> impl IntoView + use<> {
+    let started = match row.line.timing {
+        RunTiming::Since(since) | RunTiming::Took { since, .. } => Some(format!(
+            "Started {}",
+            crate::page::local_time(since, Precision::Seconds)
+        )),
+        RunTiming::Unstarted => None,
+    };
+    let place = row.workspace.as_ref().and_then(|workspace| {
+        let host = row.line.summary.target.clone().or_else(|| shown.machine());
+        // A fetch reaches out from a host, rather than working in a directory there.
+        match (reaches(&row.tool), host) {
+            (true, Some(host)) => Some(format!("From {host}")),
+            (true, None) => None,
+            (false, Some(host)) => Some(format!("In {workspace} on {host}")),
+            (false, None) => Some(format!("In {workspace}")),
+        }
+    });
+    [started, place]
+        .into_iter()
+        .flatten()
+        .map(|fact| view! { <span>{fact}</span> })
+        .collect_view()
+}
+
+fn cancel_job(shown: Shown, row: Memo<Option<ToolRow>>, job: JobId) -> impl IntoView {
+    let asking = RwSignal::new(None::<String>);
+    let refused = RwSignal::new(None::<String>);
+    let ask = move |()| {
+        refused.set(None);
+        asking.set(row.with_untracked(|row| {
+            let row = row.as_ref()?;
+            let (dir, subject) = row.line.summary.subject.first_line();
+            Some(format!("{} {dir}{subject}", row.tool))
+        }));
+    };
+    let cancel = move |()| {
+        shown.cancels.cancel(shown.live, job, refused, move || {
+            asking.try_set(None);
+        });
+    };
+    view! {
+        <Button label="Cancel job" variant=Variant::Danger size=Size::Row on_press=ask/>
+        {move || asking.get().map(|what| view! {
+            <Confirm
+                title=format!("Cancel job {job}?")
+                text=what
+                confirm="Cancel job"
+                id="job-cancel"
+                refused=refused
+                on_confirm=cancel
+                on_cancel=move |()| asking.set(None)
+            />
+        })}
+    }
+}
+
+/// One owner per open job, independent of which row opened it first.
+#[derive(Clone, Copy)]
+pub(super) struct Outputs(StoredValue<OpenOutputs<(Owner, Whole)>, LocalStorage>);
+
+#[derive(Clone, Copy)]
+struct Whole {
+    read: RwSignal<Option<Inspected>, LocalStorage>,
+    refused: RwSignal<Option<String>>,
+}
+
+impl Outputs {
+    pub(super) fn new() -> Self {
+        Self(StoredValue::new_local(OpenOutputs::default()))
+    }
+
+    fn open(self, live: Live, job: JobId) -> Whole {
+        let mut outputs = self.0.write_value();
+        let (_, whole) = outputs.open(job, || {
+            let owner = crate::page::unparented();
+            let whole = owner.with(|| Whole::new(live, job));
+            (owner, whole)
+        });
+        on_cleanup(move || {
+            self.0.try_update_value(|outputs| outputs.close(job));
+        });
+        *whole
+    }
+}
+
+impl Whole {
+    fn new(live: Live, job: JobId) -> Self {
+        let read = RwSignal::new_local(None);
+        let refused = RwSignal::new(None);
+        Effect::new(move |_| {
+            refused.set(None);
+            if let Some(viewer) = live.joined() {
+                follow(viewer, Output::whole(job), refused, move |push| {
+                    if let OutputPush::Replaced(view) | OutputPush::Followed(view) = push {
+                        read.try_set(Some(view));
+                    }
+                });
+            }
+        });
+        Self { read, refused }
+    }
+}
+
+/// The effect that observes the viewer owns this subscription. Rejoining drops it
+/// before starting another on the new viewer.
+fn follow(
+    viewer: Viewer,
+    output: Output,
+    refused: RwSignal<Option<String>>,
+    mut fold: impl FnMut(OutputPush) + 'static,
+) {
+    crate::page::Tasks::here().spawn(async move {
+        let (first, mut subscription) = match viewer.follow_output(output).await {
+            Ok(followed) => followed,
+            Err(refusal) => {
+                refused.try_set(Some(refusal.to_string()));
+                return;
+            }
+        };
+        fold(OutputPush::Replaced(first));
+        while let Ok(push) = subscription.recv().await {
+            let ended = matches!(push, OutputPush::Ended(_));
+            fold(push);
+            if ended {
+                return;
+            }
+        }
+    });
+}
+
 #[component]
-fn RowOutput(row: Memo<Option<ToolRow>>, followed: Option<Signal<bool>>) -> impl IntoView {
+fn RowOutput(row: Memo<Option<ToolRow>>) -> impl IntoView {
     let shown = expect_context::<Shown>();
     let job = row.with_untracked(|row| row.as_ref().and_then(ToolRow::job_id));
     let images = Memo::new(move |_| row.with(|row| row.as_ref().map(|row| row.images.clone())));
@@ -58,14 +196,15 @@ fn RowOutput(row: Memo<Option<ToolRow>>, followed: Option<Signal<bool>>) -> impl
                     let returned = row.returned.as_ref()?;
                     let parts = returned_parts(&row.tool, &row.arguments, returned);
                     Some(view! {
-                        <ToolSection title=OUTPUT json>{parts.into_iter().map(output_part).collect_view()}</ToolSection>
+                        <ToolSection title=OUTPUT inline=true json>{parts.into_iter().map(output_part).collect_view()}</ToolSection>
                     })
                 })}
                 {images}
             </div>
         }.into_any();
     };
-    let whole = RwSignal::new_local(None::<Inspected>);
+    let shared = shown.outputs.open(shown.live, job);
+    let whole = shared.read;
     let paged = RwSignal::new_local(None::<Vec<String>>);
     let refused = RwSignal::new(None::<String>);
     let spec = Memo::new(move |_| {
@@ -74,90 +213,45 @@ fn RowOutput(row: Memo<Option<ToolRow>>, followed: Option<Signal<bool>>) -> impl
                 .map(|row| (row.tool.clone(), row.arguments.clone()))
         })
     });
-    // Followed for as long as the row is open, on the viewer the session is joined by:
-    // dropping a subscription lets it go. Each is held by the row, whoever asked for it, so
-    // a read asked by a press outlives the press, and each is followed again as the session
-    // is joined again.
-    let follows = crate::page::Tasks::here();
-    let let_go = move || follows.end();
-    let follow = move |viewer: Viewer, output: Output, fold: Box<dyn Fn(OutputPush)>| {
-        let work = async move {
-            let (first, mut subscription) = match viewer.follow_output(output).await {
-                Ok(followed) => followed,
-                Err(refusal) => {
-                    refused.try_set(Some(refusal.to_string()));
-                    return;
-                }
-            };
-            fold(OutputPush::Replaced(first));
-            while let Ok(push) = subscription.recv().await {
-                let ended = matches!(push, OutputPush::Ended(_));
-                fold(push);
-                if ended {
-                    return;
-                }
-            }
+    // On rejoin, keep the text in place until its replacement catches up or ends.
+    let asked = RwSignal::new(None::<Output>);
+    Effect::new(move |_| {
+        let Some(field) = asked.get() else { return };
+        refused.set(None);
+        let Some(viewer) = shown.live.joined() else {
+            return;
         };
-        follows.spawn(work);
-    };
-    let whole_of = move |viewer: Viewer| {
-        let fold = move |push| match push {
-            OutputPush::Replaced(read) | OutputPush::Followed(read) => {
-                drop(whole.try_set(Some(read)))
-            }
-            OutputPush::Ended(_) => {}
-        };
-        follow(viewer, Output::whole(job), Box::new(fold));
-    };
-    // The field read whole, once asked.
-    let asked = StoredValue::new(None::<Output>);
-    // Read again as the session is joined again, the field is read into a copy beside what
-    // is shown, which takes its place once it holds as much or the read ends: what the
-    // reader looks at stays where it is.
-    let pages_of = move |viewer: Viewer, field: Output, again: bool| {
-        let copy = StoredValue::new_local(again.then(Vec::<String>::new));
-        let shown_so_far = move || paged.with_untracked(|paged| paged.as_ref().map_or(0, Vec::len));
-        let fold = move |push| {
+        let shown = paged.with_untracked(|paged| paged.as_ref().map_or(0, Vec::len));
+        let mut copy = (shown > 0).then(Vec::new);
+        follow(viewer, field, refused, move |push| {
             let (replaced, lines) = match push {
                 OutputPush::Replaced(read) => (true, page(&read)),
                 OutputPush::Followed(read) => (false, page(&read)),
                 OutputPush::Ended(_) => (false, Vec::new()),
             };
-            let ended = lines.is_empty() && !replaced;
-            let copied = copy.try_update_value(|copy| {
-                let copy = copy.as_mut()?;
+            if let Some(held) = &mut copy {
                 if replaced {
-                    copy.clear();
+                    held.clear();
                 }
-                copy.extend(lines.iter().cloned());
-                Some(copy.len())
-            });
-            match copied.flatten() {
-                Some(held) if held >= shown_so_far() || ended => {
-                    let whole = copy.try_update_value(Option::take).flatten();
-                    paged.try_set(whole);
+                let ended = lines.is_empty() && !replaced;
+                held.extend(lines);
+                if held.len() >= shown || ended {
+                    paged.try_set(copy.take());
                 }
-                Some(_) => {}
-                None if replaced => drop(paged.try_set(Some(lines))),
-                None => drop(paged.try_update(|paged| paged.get_or_insert_default().extend(lines))),
+            } else if replaced {
+                paged.try_set(Some(lines));
+            } else {
+                paged.try_update(|paged| paged.get_or_insert_default().extend(lines));
             }
-        };
-        follow(viewer, field, Box::new(fold));
-    };
-    Effect::new(move |_| {
-        let viewer = shown.live.joined();
-        let following = followed.is_none_or(|followed| followed.get());
-        let_go();
-        refused.set(None);
-        let Some(viewer) = viewer.filter(|_| following) else {
-            return;
-        };
-        whole_of(viewer.clone());
-        if let Some(field) = asked.get_value() {
-            pages_of(viewer, field, true);
-        }
+        });
     });
     let ready = Memo::new(move |_| whole.with(Option::is_some));
+    let live = Memo::new(move |_| {
+        whole.with(|read| {
+            read.as_ref()
+                .is_some_and(|read| !read.view.state().is_terminal())
+        })
+    });
     let json = Signal::derive(move || {
         whole.with(|read| {
             read.as_ref()
@@ -181,11 +275,8 @@ fn RowOutput(row: Memo<Option<ToolRow>>, followed: Option<Signal<bool>>) -> impl
         let mut field = Output::whole(job);
         field.field = Some(cut.field().clone());
         field.start = Some(1);
-        asked.set_value(Some(field.clone()));
+        asked.set(Some(field));
         paged.set(Some(Vec::new()));
-        if let Some(viewer) = shown.live.viewer() {
-            pages_of(viewer, field, false);
-        }
     };
     // A child agent's row leads to its conversation.
     let child = Memo::new(move |_| shown.live.child(job));
@@ -200,7 +291,7 @@ fn RowOutput(row: Memo<Option<ToolRow>>, followed: Option<Signal<bool>>) -> impl
                 }
             })}
             <Show when=move || ready.get()>
-                <ToolSection title=OUTPUT json>
+                <ToolSection title=OUTPUT inline=true live json>
                     {move || {
                         let (parts, cut) = lines.get()?;
                         let more = cut.is_some() && paged.with(Option::is_none);
@@ -213,7 +304,7 @@ fn RowOutput(row: Memo<Option<ToolRow>>, followed: Option<Signal<bool>>) -> impl
                     }}
                     {move || paged.with(|lines| {
                         let lines = lines.as_ref()?;
-                        let field = asked.with_value(|asked| asked.as_ref()?.field.clone())?;
+                        let field = asked.with(|asked| asked.as_ref()?.field.clone())?;
                         let language = spec.with(|spec| {
                             let (tool, arguments) = spec.as_ref()?;
                             field_language(Hints::new(tool, arguments), &field)
@@ -226,7 +317,7 @@ fn RowOutput(row: Memo<Option<ToolRow>>, followed: Option<Signal<bool>>) -> impl
                 </ToolSection>
             </Show>
             {images}
-            {move || refused.get().map(|refused| view! { <span class="session-output-refused">{refused}</span> })}
+            {move || refused.get().or_else(|| shared.refused.get()).map(|refused| view! { <span class="session-output-refused">{refused}</span> })}
         </div>
     }
     .into_any()

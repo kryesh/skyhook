@@ -484,17 +484,36 @@ impl SessionStore {
             }
         };
         let db = SharedDb::new(db, log);
+        // Before the first append the bare image holds only dictionaries. Product
+        // initialization runs its own SQL, so read its result as on a reopen.
+        let (mut state, observed) = if !existing && schema.extension().is_none() {
+            (
+                CoreState::empty(schema.presentation()),
+                core::Observed::default(),
+            )
+        } else {
+            // Read the state in the cleanup transaction, not one snapshot per query.
+            // No sync needed: what a crash undoes, the next open removes again.
+            let restore = |db: &crate::db::Db| -> Result<_, SessionError> {
+                let opened = open_state(db, id, schema.presentation())?;
+                db::remove_staged(db)?;
+                Ok(opened)
+            };
+            db.write(restore).map_err(|error| match error {
+                db::WriteError::Refused(error) => error,
+                db::WriteError::Unconfirmed(error) => SessionError::from(error),
+            })?
+        };
+        // A reopened session runs nothing until something changes it.
+        if existing {
+            state.set_phase(SessionPhase::Viewing);
+        }
         // The core reads on a connection of its own, so that it never waits behind
         // other reads.
         let pool = crate::db::ReadPool::new(path.clone(), db::opener());
         let own = crate::db::Own::new(path, db::opener());
         let reads = Reads::Pool(Arc::new(pool), schema.latest());
         let core_reads = Reads::Own(Arc::new(own), schema.latest());
-        let (mut state, observed) = open_state(&db.lock(), id, schema.presentation())?;
-        // A reopened session runs nothing until something changes it.
-        if existing {
-            state.set_phase(SessionPhase::Viewing);
-        }
         let state = (state, observed);
         let core_journal = Journal {
             session: id,

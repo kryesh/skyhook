@@ -14,7 +14,7 @@ use skyhook_display::wire::{
     ServedPage, ServerMessage, SessionsRequest, StreamId, Subscription, TerminalHello,
     TerminalTold, ViewerId, ViewerRequest, ViewerSubscription, Violation, decoded, write,
 };
-use skyhook_display::{Missed, PageRows, Refusal, Update};
+use skyhook_display::{Missed, PageRows, Refusal, Update, WorkspacePush};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -635,6 +635,9 @@ enum Pushing {
     Accounts(BoxStream<'static, Result<AccountsPush, Missed>>),
     Page(Box<local::PageSubscription>),
     Hosts(local::HostsSubscription),
+    SavedWorkspaces(tokio::sync::broadcast::Receiver<WorkspacePush>),
+    Recent(BoxStream<'static, Result<skyhook_display::RecentPush, Missed>>),
+    Selection(BoxStream<'static, Result<Option<skyhook_display::Selection>, Missed>>),
     Files(Box<local::FilesSubscription>),
     Output(Box<local::OutputSubscription>),
     Configuration(BoxStream<'static, Result<ConfigurationPush, Missed>>),
@@ -669,6 +672,21 @@ impl Pushing {
                 let listing = sessions.subscribe_accounts().await?;
                 Self::opened((listing.accounts, listing.pushes), Self::Accounts)
             }
+            Subscription::SavedWorkspaces => {
+                sessions.admit().await?;
+                Self::opened(
+                    sessions.host().subscribe_saved_workspaces().await?,
+                    Self::SavedWorkspaces,
+                )
+            }
+            Subscription::Recent => {
+                sessions.admit().await?;
+                Self::opened(sessions.host().subscribe_recent().await?, Self::Recent)
+            }
+            Subscription::Selection(request) => Self::opened(
+                sessions.subscribe_selection(request).await?,
+                Self::Selection,
+            ),
             Subscription::Hosts => Self::opened(sessions.subscribe_hosts().await?, Self::Hosts),
             Subscription::Configuration(document, theirs) => {
                 let listing = sessions.subscribe_configuration(document, theirs).await?;
@@ -719,10 +737,13 @@ impl Pushing {
         let encoded = match self {
             Self::Sessions(list) => codec::encode(&list.recv().await?),
             Self::Activity(rows) => codec::encode(&rows.activity().await?),
+            Self::Recent(pushes) => codec::encode(&next(pushes).await?),
+            Self::Selection(pushes) => codec::encode(&next(pushes).await?),
             Self::Accounts(pushes) => codec::encode(&next(pushes).await?),
             Self::Configuration(pushes) => codec::encode(&next(pushes).await?),
             Self::Draft(draft) => return Ok(Cow::Borrowed(draft.changed().await?.1)),
             Self::Page(page) => codec::encode(&page.recv().await?),
+            Self::SavedWorkspaces(rows) => codec::encode(&rows.recv().await?),
             Self::Hosts(hosts) => codec::encode(&hosts.recv().await?),
             Self::Files(files) => codec::encode(&files.recv().await?),
             Self::Output(output) => codec::encode(&output.recv().await?),

@@ -2,18 +2,19 @@
 //! on until another delegation, model or mode is chosen for the next message; the messages
 //! queued for it, edited in place or removed.
 
-use leptos::prelude::*;
+use leptos::{html, prelude::*};
 use skyhook_display::agent::{RowId, Seen};
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
-use skyhook_display::{Activate, EditRow, Enqueue, Interrupt, Queued, Withdraw};
+use skyhook_display::{Activate, Continue, EditRow, Interrupt, Queued, Withdraw};
 
 use crate::components::{
-    Button, Composer, ComposerAttach, ComposerKind, ComposerMode, ComposerModel, MessageQueue,
-    ModeChoices, Secondary, Size, Variant, narrow,
+    Button, Composer, ComposerAttach, ComposerKind, FieldNote, MessageQueue, ModePicker,
+    ModelPicker, Secondary, Shortcut, Size, SwitcherHandle, Variant, focus_message,
 };
-use crate::conversation::composer::{Sending, blank, interruptible, usage};
-use crate::draft::{self, Editing, Next, unnamed};
+use crate::conversation::composer::{Sending, blank, interruptible};
+use crate::draft::{self, Editing, Next};
+use crate::pages::shell::{Compose, Held, Navigation};
 
 use super::{Shown, Side};
 
@@ -28,10 +29,10 @@ struct Fields {
 }
 
 impl Fields {
-    fn new(refused: RwSignal<Option<String>>) -> Self {
+    fn new() -> Self {
         Self {
             text: RwSignal::new(String::new()),
-            attach: ComposerAttach::new(refused),
+            attach: ComposerAttach::new(),
             choice: RwSignal::new(None),
             mode: RwSignal::new(None),
         }
@@ -60,9 +61,8 @@ pub struct Draft {
     editing: Fields,
     edit: RwSignal<Editing>,
     unsent: RwSignal<draft::Unsent>,
-    pub refused: RwSignal<Option<String>>,
-    pub picking: RwSignal<bool>,
-    pub moding: RwSignal<bool>,
+    refused: RwSignal<Option<String>>,
+    queue_refused: RwSignal<Option<String>>,
     mounted: RwSignal<bool>,
     sending: RwSignal<bool>,
     tasks: crate::page::Tasks,
@@ -72,15 +72,13 @@ pub struct Draft {
 
 impl Draft {
     pub fn new() -> Self {
-        let refused = RwSignal::new(None);
         let draft = Self {
-            writing: Fields::new(refused),
-            editing: Fields::new(refused),
+            writing: Fields::new(),
+            editing: Fields::new(),
             edit: RwSignal::new(Editing::Idle),
             unsent: RwSignal::new(draft::Unsent::default()),
-            refused,
-            picking: RwSignal::new(false),
-            moding: RwSignal::new(false),
+            refused: RwSignal::new(None),
+            queue_refused: RwSignal::new(None),
             mounted: RwSignal::new(false),
             sending: RwSignal::new(false),
             tasks: crate::page::Tasks::here(),
@@ -134,9 +132,8 @@ impl Draft {
     pub fn leave(self) {
         self.claims.end();
         self.edit.write().leave();
-        self.picking.set(false);
-        self.moding.set(false);
         self.refused.set(None);
+        self.queue_refused.set(None);
     }
 
     fn start(self, row: RowId, original: Queued) {
@@ -156,7 +153,7 @@ impl Draft {
         let request = self.edit.write().finish(save.then_some(message));
         shown
             .live
-            .call_in(self.tasks, request, self.refused, move |result| {
+            .call_in(self.tasks, request, self.queue_refused, move |result| {
                 let retry = self.edit.write().complete(
                     result.is_some(),
                     &mut self.named.write_value(),
@@ -199,7 +196,7 @@ pub(super) fn ContinueButton(
     let shown = expect_context::<Shown>();
     let draft = shown.live.draft;
     // An unfinished edit can stay open while the root resumes without that row.
-    let request = move || next(shown, draft.writing)?.continuing();
+    let request = move || next(shown, draft.writing)?.selection();
     let offered = Memo::new(move |_| {
         shown.live.snapshot.with(|snapshot| {
             snapshot.as_ref().is_some_and(|snapshot| {
@@ -221,8 +218,12 @@ pub(super) fn ContinueButton(
         if let Some(close) = close_menu {
             close.run(());
         }
-        if let Some(request) = untrack(request) {
-            shown.live.call(request, refused, |_| {});
+        if let Some(selection) = untrack(request) {
+            let request = Continue {
+                choice: selection.choice,
+                mode: selection.mode,
+            };
+            shown.live.call_in(draft.tasks, request, refused, |_| {});
         }
     };
     move || {
@@ -234,17 +235,30 @@ pub(super) fn ContinueButton(
     }
 }
 
-/// What the next message runs on and in, as the box chooses them wide and a phone's header
-/// does narrow: the delegations and models offered, and the modes.
-pub fn choosers(shown: Shown) -> (ComposerModel, Signal<Option<ComposerMode>>) {
+/// A visit owns the shortcuts even if Files is the only pane on screen and
+/// the composer has never been mounted.
+#[derive(Clone, Copy)]
+pub(super) struct Choosers {
+    pub model: ModelPicker,
+    pub mode: Signal<Option<ModePicker>>,
+    pub writable: Memo<bool>,
+    pub refused: Signal<Option<String>>,
+}
+
+pub(super) fn choosers(shown: Shown) -> Choosers {
+    let held = expect_context::<Held>();
     let live = shown.live;
     let draft = live.draft;
     let catalog = move || {
         live.facts
             .with(|facts| Some(facts.as_ref()?.catalog.clone()))
     };
-    let choices =
-        Signal::derive(move || catalog().as_deref().map(draft::choices).unwrap_or_default());
+    let choices = Signal::derive(move || {
+        catalog()
+            .as_deref()
+            .map(|catalog| held.choices(catalog))
+            .unwrap_or_default()
+    });
     let selected = Memo::new(move |_| next(shown, draft.fields()));
     let gone = Signal::derive(move || {
         selected.with(|next| next.as_ref()?.gone.as_ref().map(ToString::to_string))
@@ -253,7 +267,17 @@ pub fn choosers(shown: Shown) -> (ComposerModel, Signal<Option<ComposerMode>>) {
     let changed = Signal::derive(move || {
         selected.with(|next| next.as_ref().is_some_and(|next| next.changed))
     });
-    let model = ComposerModel {
+    let writable = Memo::new(move |_| {
+        live.joins.with(Option::is_some)
+            && live.read_only.with(Option::is_none)
+            && live.snapshot.with(|snapshot| {
+                snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.phase.failure().is_none())
+            })
+    });
+    let model = ModelPicker {
+        handle: SwitcherHandle::when(Shortcut::MODEL, move || writable.get_untracked()),
         choices,
         value,
         on_pick: Callback::new(move |next: ModelChoice| {
@@ -269,7 +293,9 @@ pub fn choosers(shown: Shown) -> (ComposerModel, Signal<Option<ComposerMode>>) {
             if draft
                 .edit
                 .with_untracked(|edit| matches!(edit, Editing::Idle | Editing::Claiming))
-                && (gone.get_untracked().is_some() || retrying())
+                && (selected
+                    .with_untracked(|next| next.as_ref().is_some_and(|next| next.root_gone))
+                    || retrying())
             {
                 live.call(
                     Activate {
@@ -281,43 +307,49 @@ pub fn choosers(shown: Shown) -> (ComposerModel, Signal<Option<ComposerMode>>) {
             }
             untrack(|| draft.fields()).choice.set(Some(next));
         }),
-        open: draft.picking.into(),
-        on_open: Callback::new(move |open| draft.picking.set(open)),
         changed,
         gone,
     };
     let modes = Signal::derive(move || catalog().as_deref().map(draft::modes).unwrap_or_default());
-    let mode = ComposerMode {
-        choices: ModeChoices {
-            modes,
-            value: Signal::derive(move || {
-                selected.with(|next| match next {
-                    Some(next) if !next.mode_ready => "Choose mode".to_owned(),
-                    Some(next) => next
-                        .mode
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
-                    None => String::new(),
-                })
-            }),
-            on_pick: Callback::new(move |name: String| {
-                if let Ok(name) = name.parse() {
-                    untrack(|| draft.fields()).mode.set(Some(name));
-                }
-            }),
-        },
-        open: draft.moding.into(),
-        on_open: Callback::new(move |open| draft.moding.set(open)),
-    };
     let pick = Memo::new(move |_| {
         selected.with(|next| {
             next.as_ref()
                 .is_some_and(|next| next.pick_mode(shown.chat.get()))
         })
     });
-    let mode = Signal::derive(move || pick.get().then_some(mode));
-    (model, mode)
+    let mode = ModePicker {
+        handle: SwitcherHandle::when(Shortcut::MODE, move || {
+            writable.get_untracked() && pick.get_untracked()
+        }),
+        modes,
+        value: Signal::derive(move || {
+            selected.with(|next| next.as_ref().map(Next::mode_label).unwrap_or_default())
+        }),
+        on_pick: Callback::new(move |name: String| {
+            if let Ok(name) = name.parse() {
+                untrack(|| draft.fields()).mode.set(Some(name));
+            }
+        }),
+    };
+    Effect::new(move |_| {
+        if !writable.get() {
+            model.handle.close();
+            mode.handle.close();
+        } else if !pick.get() {
+            mode.handle.close();
+        }
+    });
+    Choosers {
+        model,
+        mode: Signal::derive(move || pick.get().then_some(mode)),
+        writable,
+        refused: Signal::derive(move || {
+            draft
+                .refused
+                .get()
+                .or_else(|| selected.with(|next| next.as_ref()?.unavailable_mode()))
+        }),
+    }
 }
 
 #[component]
@@ -345,14 +377,39 @@ pub fn SessionComposer() -> impl IntoView {
         };
         sending.get().placeholder(idle).to_owned()
     });
-    let (model, mode) = choosers(shown);
+    let Choosers {
+        model,
+        mode,
+        writable,
+        refused,
+    } = expect_context::<Choosers>();
+    let blocked = Signal::derive(move || model.gone.with(Option::is_some));
+    let field = NodeRef::<html::Textarea>::new();
+    let navigation = expect_context::<Navigation>();
+    let selected = Compose::Session(shown.detail);
+    Effect::new(move |_| {
+        if navigation.compose.get() != Some(selected) || !writable.get() || blocked.get() {
+            return;
+        }
+        let Some(field) = field.get() else { return };
+        if !field.is_connected() {
+            return;
+        }
+        if !shown.visible(Side::Left) {
+            shown.show_conversation();
+            return;
+        }
+        navigation.compose.set(None);
+        if !shown.pending.any.get_untracked() {
+            focus_message(&field);
+        }
+    });
     let sendable = Signal::derive(move || {
         let fields = draft.fields();
         live.joins.with(Option::is_some)
             && !draft.sending.get()
             && !draft.edit.with(Editing::pending)
-            && !model.holds_back()
-            && next(shown, fields).is_some_and(|next| next.mode_ready)
+            && next(shown, fields).and_then(Next::selection).is_some()
             && fields
                 .attach
                 .ready(|files| fields.text.with(|text| !blank(text, files)))
@@ -365,21 +422,16 @@ pub fn SessionComposer() -> impl IntoView {
         if untrack(|| draft.active()) {
             return draft.finish(shown, true);
         }
+        let Some(selection) = untrack(|| next(shown, draft.writing)?.selection()) else {
+            return;
+        };
         let message = draft.writing.take();
         draft.sending.set(true);
         let seen = Seen::At(
             live.snapshot
                 .with_untracked(|s| s.as_ref().map_or(0, |s| s.revision)),
         );
-        let enqueue = Enqueue {
-            prompts: vec![Queued {
-                attachments: message.attachments.iter().cloned().map(unnamed).collect(),
-                text: message.text.clone(),
-                choice: message.choice.clone(),
-                mode: message.mode.clone(),
-            }],
-            seen,
-        };
+        let enqueue = draft::enqueue(&message, selection, seen);
         live.call_in(draft.tasks, enqueue, draft.refused, move |reply| {
             draft.sending.set(false);
             if let Some(row) = reply.and_then(|reply| reply.rows.first().copied()) {
@@ -395,14 +447,6 @@ pub fn SessionComposer() -> impl IntoView {
     let secondary = Signal::derive(move || {
         activity.with(|root| interruptible(root.as_ref()).then(|| "Interrupt".to_owned()))
     });
-    let used = Signal::derive(move || {
-        let root = shown.root.get()?;
-        live.snapshot.with(|snapshot| {
-            let snapshot = snapshot.as_ref()?;
-            let totals = snapshot.usage.get(&root).copied().unwrap_or_default();
-            Some(usage(&totals, snapshot.views.context.get(&root)))
-        })
-    });
     let can_edit = Signal::derive(move || draft.edit.with(|edit| matches!(edit, Editing::Idle)));
     let edit = Callback::new(move |row: RowId| {
         if !can_edit.get_untracked() {
@@ -412,7 +456,7 @@ pub fn SessionComposer() -> impl IntoView {
         live.call_in(
             draft.claims,
             EditRow { row },
-            draft.refused,
+            draft.queue_refused,
             move |message| {
                 if let Some(message) = message {
                     draft.start(row, message);
@@ -423,7 +467,7 @@ pub fn SessionComposer() -> impl IntoView {
         );
     });
     let remove =
-        Callback::new(move |row: RowId| live.call(Withdraw { row }, draft.refused, |_| {}));
+        Callback::new(move |row: RowId| live.call(Withdraw { row }, draft.queue_refused, |_| {}));
     let restoring_disabled =
         Signal::derive(move || !can_edit.get() || draft.writing.attach.ready(|_| ()).is_none());
     let unsent_row = move |(at, message): (usize, &Queued)| {
@@ -456,14 +500,15 @@ pub fn SessionComposer() -> impl IntoView {
                 .collect_view()
         })
     };
-    let child = move || !chat.get() && shown.watched.get() != shown.root.get();
-    // A phone's header chooses what the next message runs on and in, not its box.
-    let narrow = narrow();
     let composer = move || {
+        let as_chat = chat.get();
+        if !as_chat && shown.child.with(Option::is_some) {
+            return None;
+        }
         let fields = draft.fields();
-        let (wide, as_chat) = (!narrow.get(), chat.get());
-        view! {
-        <Composer
+        Some(view! {
+        <Composer docked=true
+            field
             kind=if as_chat { ComposerKind::Chat } else { ComposerKind::Session }
             placeholder=placeholder
             text=fields.text
@@ -476,19 +521,20 @@ pub fn SessionComposer() -> impl IntoView {
                 label: secondary,
                 on_press: interrupt,
             }
-            model=wide.then_some(model)
-            mode=if wide { mode.get() } else { None }
+            gone=model.gone
+            blocked
             attach=fields.attach
-            usage=Signal::derive(move || used.get().filter(|_| !chat.get()))
-            refused=draft.refused
-        />
-        }
+            refused=refused>
+            {model.button()}
+            {move || mode.get().map(ModePicker::button)}
+        </Composer>
+        })
     };
     view! {
         <MessageQueue activity=activity can_edit=can_edit on_edit=edit on_remove=remove/>
+        {move || draft.queue_refused.get().map(|text| view! { <FieldNote text error=true/> })}
         <ol class="message-queue">{unsent}</ol>
         <div class="session-composer-context">
-            {move || child().then(|| view! { <strong>"To root"</strong> })}
             {move || draft.active().then(|| view! {
                 <strong>"Editing queued message"</strong>
                 <Button label="Cancel edit" size=Size::Toolbar variant=Variant::Neutral on_press=move |()| draft.finish(shown, false)/>

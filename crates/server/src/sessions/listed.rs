@@ -1,6 +1,6 @@
-//! The list rows and first prompts the sessions open here tell, written to the index
-//! off the loop that tells them, in the order each session tells its own, and what each
-//! write changed of a row pushed to its account's subscriptions once it has committed.
+//! Persist what open sessions tell the host off the session loop. Each turn writes the
+//! latest row and first prompt per session and all accepted selections in order. Only
+//! committed changes reach account subscribers.
 
 use std::{
     collections::HashMap,
@@ -8,7 +8,7 @@ use std::{
 };
 
 use skyhook::{
-    db::{Db, DbError},
+    db::{Db, DbError, DbResult, preferences},
     session::SessionStore,
 };
 use skyhook_display::{
@@ -18,13 +18,14 @@ use skyhook_display::{
 };
 
 use super::index::{self, Watching, Which};
-use crate::{Server, account::AccountId};
+use crate::{Server, account::AccountId, notices::Saved};
 
-/// What the sessions told that is not yet written, the newest of each session's alone,
-/// and whether a task is writing it.
+/// What the sessions told that is not yet written, and whether a task is writing it.
 #[derive(Default)]
 pub(crate) struct Listing {
     told: HashMap<(AccountId, SessionId), Told>,
+    // Unlike rows, selections across sessions must retain acceptance order.
+    selections: Vec<(AccountId, Saved)>,
     writing: bool,
 }
 
@@ -47,6 +48,21 @@ impl Told {
     }
 }
 
+/// One failed change must not undo another session's or account's write.
+fn isolated<T>(db: &Db, write: impl FnOnce() -> DbResult<T>) -> DbResult<Option<T>> {
+    db.execute("SAVEPOINT told", Vec::new())?;
+    let value = match write() {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::error!(%error, "could not save a change from a session");
+            db.execute("ROLLBACK TO told", Vec::new())?;
+            None
+        }
+    };
+    db.execute("RELEASE told", Vec::new())?;
+    Ok(value)
+}
+
 impl Server {
     /// Write the row `session` told, held as `held` says, to the index.
     pub(super) fn listed(
@@ -55,7 +71,9 @@ impl Server {
         summary: SessionSummary,
         held: Held,
     ) {
-        self.tell(session, |told| told.row = Some((summary, Some(held))));
+        self.tell(|listing| {
+            listing.told.entry(session).or_default().row = Some((summary, Some(held)))
+        });
     }
 
     /// Write `prompt`, the opening of `account`'s `session`'s first prompt, to the index.
@@ -65,24 +83,25 @@ impl Server {
         session: SessionId,
         prompt: FirstPrompt,
     ) {
-        self.tell((account, session), |told| told.prompt = Some(prompt));
+        self.tell(|listing| {
+            listing.told.entry((account, session)).or_default().prompt = Some(prompt)
+        });
     }
 
-    /// Keep what `session` told, as `told` sets it, to be written without waiting for the
-    /// store: what it tells while older of its kind waits replaces it, as the rows wait
-    /// until the write takes them, so the last told is the last written.
-    fn tell(self: &Arc<Self>, session: (AccountId, SessionId), told: impl FnOnce(&mut Told)) {
+    pub(super) fn selected(self: &Arc<Self>, account: AccountId, saved: Saved) {
+        self.tell(|listing| listing.selections.push((account, saved)));
+    }
+
+    fn tell(self: &Arc<Self>, told: impl FnOnce(&mut Listing)) {
         let mut listing = self.listing.lock().unwrap();
-        told(listing.told.entry(session).or_default());
+        told(&mut listing);
         if !std::mem::replace(&mut listing.writing, true) {
             drop(self.tasks.spawn(self.clone().write_listed()));
         }
     }
 
-    /// Write what was told, all that waits in each turn of the store, until none is left,
-    /// pushing what each turn changed of the rows subscriptions follow as it commits. What
-    /// a write fails to write is put back under what was told since, and the writer
-    /// stops: it is written with the next telling, not asked of a failing store at once.
+    /// Keep failed rows under newer changes for the next telling. A failed
+    /// preference write doesn't block later acceptances.
     async fn write_listed(self: Arc<Self>) {
         loop {
             // Retain the batch until commit, without copying every row for rollback.
@@ -90,41 +109,60 @@ impl Server {
             let (server, taken) = (self.clone(), kept.clone());
             let write = move |db: &Db| {
                 let mut taken = taken.lock().unwrap();
-                *taken = std::mem::take(&mut server.listing.lock().unwrap().told);
+                let selections = {
+                    let mut listing = server.listing.lock().unwrap();
+                    *taken = std::mem::take(&mut listing.told);
+                    std::mem::take(&mut listing.selections)
+                };
                 let (mut changes, mut failed) = (Vec::new(), HashMap::new());
                 for (&session, told) in &*taken {
-                    // Each session's own, so one that fails leaves the others written.
-                    db.execute("SAVEPOINT told", Vec::new())?;
-                    let which = Which::Session(session.0, session.1);
-                    let written =
-                        Watching::before(db, &server.links.notices, which).and_then(|watching| {
-                            told.write(db, session)?;
-                            watching.after(db)
-                        });
+                    let written = isolated(db, || {
+                        let which = Which::Session(session.0, session.1);
+                        let watching = Watching::before(db, &server.links.notices, which)?;
+                        told.write(db, session)?;
+                        watching.after(db)
+                    })?;
                     match written {
-                        Ok(changed) => changes.extend(changed),
-                        Err(error) => {
-                            tracing::error!(%error, "a session's list row was not written");
-                            db.execute("ROLLBACK TO told", Vec::new())?;
+                        Some(changed) => changes.extend(changed),
+                        None => {
                             failed.insert(session, told.clone());
                         }
                     }
-                    db.execute("RELEASE told", Vec::new())?;
                 }
-                Ok::<_, DbError>((changes, failed))
+                let mut saved = Vec::new();
+                for (account, entry) in selections {
+                    let save = || {
+                        preferences::submit(
+                            db,
+                            account.0,
+                            entry.peer,
+                            &entry.path,
+                            &entry.product,
+                            &entry.selection,
+                        )
+                    };
+                    if isolated(db, save)?.is_some() {
+                        saved.push((account, entry));
+                    }
+                }
+                Ok::<_, DbError>((changes, failed, saved))
             };
             let notices = self.links.notices.clone();
-            let pushed = move |(changes, failed)| {
+            let pushed = move |(changes, failed, saved)| {
+                for (account, selection) in saved {
+                    notices.saved(account, selection);
+                }
                 notices.push(changes);
                 failed
             };
             let result = self.layers.system.write_told(write, pushed).await;
             let mut listing = self.listing.lock().unwrap();
+            let committed = result.is_ok();
             let failed = match result {
                 Ok(failed) if failed.is_empty() && !listing.told.is_empty() => continue,
                 Ok(failed) => failed,
                 Err(error) => {
-                    tracing::error!(%error, "sessions' list rows were not written");
+                    tracing::error!(%error, "session changes were not written");
                     std::mem::take(&mut *kept.lock().unwrap())
                 }
             };
@@ -132,6 +170,9 @@ impl Server {
                 let newer = listing.told.entry(session).or_default();
                 newer.row = newer.row.take().or(older.row);
                 newer.prompt = newer.prompt.take().or(older.prompt);
+            }
+            if committed && !listing.selections.is_empty() {
+                continue;
             }
             listing.writing = false;
             return;
@@ -222,7 +263,7 @@ pub(super) mod tests {
     }
 
     /// Until the writer finishes, successfully or not.
-    async fn settled(hosted: &Hosted) {
+    pub(in crate::sessions) async fn settled(hosted: &Hosted) {
         until(async || {
             let listing = hosted.app.listing.lock().unwrap();
             (!listing.writing).then_some(())
@@ -252,7 +293,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_told_row_is_in_the_index_before_its_change_is_pushed() {
         let hosted = Hosted::start().await;
-        let alice = caller(&hosted.app.accounts, "alice").await.account.id;
+        let alice = hosted.app.accounts.named("alice").await.id;
         let web = hosted.connect("alice").await;
         let viewer = open(&web, Place::Scratch, None).await.unwrap();
         let session = viewer.facts().id;
@@ -361,7 +402,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_start_settles_unreported_and_open_rows() {
         let mut hosted = Hosted::start().await;
-        let alice = caller(&hosted.app.accounts, "alice").await.account.id;
+        let alice = hosted.app.accounts.named("alice").await.id;
         let web = hosted.connect("alice").await;
         let viewer = open(&web, Place::Scratch, None).await.unwrap();
         let session = viewer.facts().id;
@@ -441,7 +482,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_chat_is_listed_as_a_chat_with_its_reply() {
         let mut hosted = Hosted::start().await;
-        let alice = caller(&hosted.app.accounts, "alice").await.account.id;
+        let alice = hosted.app.accounts.named("alice").await.id;
         let identity = registered(&hosted, "alice").await;
         let (_root, root) = directory();
         let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
@@ -477,7 +518,7 @@ pub(super) mod tests {
     async fn what_a_write_fails_to_write_is_written_with_the_next_telling() {
         let hosted = Hosted::start().await;
         let app = &hosted.app;
-        let alice = caller(&app.accounts, "alice").await.account.id;
+        let alice = app.accounts.named("alice").await.id;
         let (a, b) = (
             SessionId::from_bytes([1; 16]),
             SessionId::from_bytes([2; 16]),

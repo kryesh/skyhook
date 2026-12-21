@@ -1,122 +1,54 @@
-//! What the session changed of its workspace: the base its reader compares with, the edits
-//! its journal records newest first, read a page at a time and extended by each record of
-//! one as the session makes it, and the files that differ beside their diffs, a hunk at a
-//! time and more of each file as its reader asks, with the way to each file in the editor.
+//! The workspace's uncommitted changes: the files that differ from `HEAD` beside their
+//! diffs, with a way to each file in the editor.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use leptos::prelude::*;
 use skyhook_base::bounded::Bounded;
 use skyhook_base::path::TargetPath;
 use skyhook_display::code::Language;
-use skyhook_display::remote::Viewer;
-use skyhook_display::session::{ChangeAuthor, EventRecord, Page, RecordSeq, SessionEvent};
-use skyhook_display::words::Precision;
-use skyhook_display::{Base, Edit, Edits, Refusal};
 use skyhook_root::{Diffed, Difference, FileDiff, Hunk, LINES, LineEnd, MAX_LINES, Sign};
 
 use crate::components::{
-    Button, ChangeMark, CodeBlock, CodeLine, Disclosure, LineMark, ListBeside, Mark, Notice,
-    NoticeTone, SectionLabel, Segment, Segmented, Size, Span, Tone, Variant, coloured,
+    Button, ChangeMark, CodeBlock, CodeLine, Disclosure, DisclosureStyle, LineMark, ListBeside,
+    ListLayout, Mark, Notice, NoticeTone, Segment, Segmented, Size, Span, Tone, Variant, coloured,
 };
 use crate::workbench::changes::{Numbered, header, numbered, sides};
 use crate::workbench::counted;
 use crate::workbench::files::{refused, relative};
 
 use super::Shown;
-use super::files::shown_mark;
-use super::paged::{Batch, Paged, Source};
 use super::workspace::{Workspace, root};
 
 #[component]
 pub fn ChangesView(workspace: Workspace, on_open: Callback<String>) -> impl IntoView {
-    let keys = Memo::new(move |_| {
-        let keys = workspace.diffed(|files| {
-            (files.iter())
-                .map(|file| file.path.as_str().to_owned())
-                .collect::<Vec<_>>()
-        });
-        keys.unwrap_or_default()
+    // Keep the list mounted as individual files change, not a copy of every hunk.
+    let answer = Memo::new(move |_| {
+        workspace.differences.with(|held| {
+            Some(match held.as_ref()?.answer() {
+                Ok(diff) => Ok(matches!(diff, Diffed::Files { .. })),
+                Err(refusal) => Err(refused(refusal)),
+            })
+        })
     });
-    view! {
-        <ListBeside list=move || view! { <ChangeList workspace=workspace keys=keys/> } width=340 handle=true>
-            <DiffView workspace=workspace keys=keys on_open=on_open/>
-        </ListBeside>
-    }
-}
-
-/// The session's edits, newest first.
-#[derive(Clone, PartialEq)]
-struct Edited;
-
-impl Source for Edited {
-    type Row = Edit;
-
-    fn newest_first(&self) -> bool {
-        true
-    }
-
-    fn frontier(&self, live: &super::Live) -> Option<RecordSeq> {
-        live.snapshot
-            .with_untracked(|snapshot| snapshot.as_ref().map(|snapshot| snapshot.applied))
-    }
-
-    fn read(
-        &self,
-        viewer: Viewer,
-        after: Option<RecordSeq>,
-        count: usize,
-    ) -> impl Future<Output = Result<Batch<Edit>, Refusal>> + 'static {
-        let page = after.map_or(Page::Last, Page::Before);
-        async move {
-            let mut edits = viewer
-                .call(Edits {
-                    page,
-                    limit: count + 1,
-                })
-                .await?;
-            edits.reverse();
-            let next = (edits.len() > count).then(|| edits[count - 1].at);
-            edits.truncate(count);
-            Ok((edits, next))
+    move || match answer.get() {
+        Some(Err(refused)) => view! {
+            <div class="diff-view-notice"><Notice tone=NoticeTone::Bad lines=vec![refused]/></div>
         }
+        .into_any(),
+        Some(Ok(false)) => view! {
+            <div class="diff-view-notice">
+                <Notice boxed=false lines=vec!["Not in a repository.".to_owned()]/>
+            </div>
+        }
+        .into_any(),
+        Some(Ok(true)) => view! { <DiffView workspace=workspace on_open=on_open/> }.into_any(),
+        None => ().into_any(),
     }
-}
-
-/// The edit `record` journals, where it journals one.
-fn edit_of(record: &EventRecord) -> Option<Edit> {
-    let SessionEvent::FilesChanged {
-        by,
-        target,
-        changes,
-    } = &record.event
-    else {
-        return None;
-    };
-    Some(Edit {
-        at: record.sequence,
-        timestamp_millis: record.timestamp_millis,
-        agent: record.agent.clone(),
-        by: *by,
-        target: target.clone(),
-        changes: changes.clone(),
-    })
 }
 
 #[component]
-fn ChangeList(workspace: Workspace, keys: Memo<Vec<String>>) -> impl IntoView {
-    let shown = expect_context::<Shown>();
-    let live = shown.live;
-    let edits = Paged::new(live, || Some(Edited));
-    live.on_record(move |record| {
-        if let Some(edit) = edit_of(record) {
-            edits.moved(edit);
-        }
-    });
-    let bases = vec![
-        Segment::new("session", "This session"),
-        Segment::new("uncommitted", "All uncommitted"),
-    ];
+fn ChangeList(workspace: Workspace, keys: Memo<Vec<String>>, root: Memo<String>) -> impl IntoView {
     let totals = Memo::new(move |_| {
         workspace.diffed(|files| {
             (files.iter()).fold((0, 0), |(added, removed), file| match file.difference {
@@ -129,109 +61,28 @@ fn ChangeList(workspace: Workspace, keys: Memo<Vec<String>>) -> impl IntoView {
             })
         })
     });
-    let root = Memo::new(move |_| root(shown).unwrap_or_default());
-    let rows = Memo::new(move |_| {
-        let root = root.get();
-        edits.held.with(|held| {
-            held.iter()
-                .flat_map(|held| held.rows())
-                .flat_map(|edit| {
-                    let by = match edit.by {
-                        ChangeAuthor::Viewer => "you".to_owned(),
-                        ChangeAuthor::Job(_) | ChangeAuthor::Host => live.name(&edit.agent),
-                    };
-                    let at = crate::page::local_time(edit.timestamp_millis, Precision::Minutes);
-                    let root = root.clone();
-                    (edit.changes.iter()).map(move |change| {
-                        let path = change.path.as_str();
-                        let name = relative(&root, path);
-                        (edit.at, path.to_owned(), name, at.clone(), by.clone())
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-    // How many edits the session made is not known before they are read, so the rest are
-    // offered uncounted.
-    let more = move || {
-        edits
-            .held
-            .with(|held| held.as_ref().is_some_and(|held| held.next.is_some()))
-    };
     view! {
         <nav class="change-list">
-            <div class="change-list-base" class:change-list-still=move || !workspace.readable()>
-                <Segmented
-                    options=bases
-                    value=Signal::derive(move || match workspace.base.get() {
-                        Base::Session => "session".to_owned(),
-                        Base::Head => "uncommitted".to_owned(),
-                    })
-                    size=Size::Row
-                    fill=true
-                    on_change=move |value: String| {
-                        workspace.extra.set(BTreeMap::new());
-                        workspace.base.set(if value == "uncommitted" { Base::Head } else { Base::Session });
-                    }
-                />
-            </div>
             {move || totals.get().map(|(added, removed)| view! {
-                <div class="change-list-all" aria-current="true">
-                    <span class="change-list-all-name">"All changes"</span>
+                <div class="change-list-head">
+                    <span class="change-list-title">"Uncommitted"</span>
                     <span class="change-list-added">{format!("+{added}")}</span>
                     <span class="change-list-removed">{format!("−{removed}")}</span>
                 </div>
             })}
-            {move || (!rows.with(Vec::is_empty)).then(|| view! {
-                <div class="change-list-group">
-                    <div class="change-list-label"><SectionLabel text="Edits"/></div>
-                    <For each=move || rows.get() key=|(at, path, ..)| (*at, path.clone()) let:row>
-                        {
-                            let (_, path, name, at, by) = row;
-                            let yours = by == "you";
-                            let meta = format!("{at} · {by}");
-                            move || {
-                                let words = view! {
-                                    <span class="change-list-path">{name.clone()}</span>
-                                    <span class="change-list-meta" class:change-list-yours=yours>{meta.clone()}</span>
-                                };
-                                if keys.with(|keys| keys.binary_search(&path).is_ok()) {
-                                    let path = path.clone();
-                                    view! {
-                                        <button type="button" data-sk-hover="true" class="change-list-edit" on:click=move |_| workspace.reveal.set(Some(path.clone()))>{words}</button>
-                                    }.into_any()
-                                } else {
-                                    view! { <div class="change-list-edit">{words}</div> }.into_any()
-                                }
-                            }
-                        }
-                    </For>
-                    {move || more().then(|| view! {
-                        <div class="change-list-more">
-                            <Button label="Show earlier" variant=Variant::Neutral size=Size::Toolbar on_press=move |()| edits.more()/>
-                        </div>
-                    })}
-                </div>
-            })}
-            {move || edits.refused.get().map(|refused| view! { <span class="change-list-refused">{refused}</span> })}
-            {move || (!keys.with(Vec::is_empty)).then(|| view! {
-                <div class="change-list-group">
-                    <div class="change-list-label"><SectionLabel text="Files"/></div>
-                    <For each=move || keys.get() key=Clone::clone let:path>
-                        {
-                            let name = path.clone();
-                            let marked = path.clone();
-                            let mark = Memo::new(move |_| workspace.file(&marked, |file| shown_mark(file.mark, workspace.base.get())));
-                            view! {
-                                <button type="button" data-sk-hover="true" class="change-list-file" on:click=move |_| workspace.reveal.set(Some(path.clone()))>
-                                    {move || mark.get().map(|mark| view! { <ChangeMark mark=mark/> })}
-                                    <span class="change-list-path">{move || relative(&root.get(), &name)}</span>
-                                </button>
-                            }
-                        }
-                    </For>
-                </div>
-            })}
+            <For each=move || keys.get() key=Clone::clone let:path>
+                {
+                    let name = path.clone();
+                    let marked = path.clone();
+                    let mark = Memo::new(move |_| workspace.file(&marked, |file| Mark::from(file.mark)));
+                    view! {
+                        <button type="button" data-sk-hover="true" class="change-list-file" on:click=move |_| workspace.reveal.set(Some(path.clone()))>
+                            {move || mark.get().map(|mark| view! { <ChangeMark mark=mark/> })}
+                            <span class="change-list-path">{move || relative(&root.get(), &name)}</span>
+                        </button>
+                    }
+                }
+            </For>
         </nav>
     }
 }
@@ -243,22 +94,17 @@ fn diff_id(path: &str) -> String {
 
 /// The diffs of the files that differ, each opened and closed by its reader.
 #[component]
-fn DiffView(
-    workspace: Workspace,
-    keys: Memo<Vec<String>>,
-    on_open: Callback<String>,
-) -> impl IntoView {
+fn DiffView(workspace: Workspace, on_open: Callback<String>) -> impl IntoView {
     let shown = expect_context::<Shown>();
     let closed = RwSignal::new(HashSet::<String>::new());
     let root = Memo::new(move |_| root(shown).unwrap_or_default());
-    // Keep the list mounted as individual files change, not a copy of every hunk.
-    let answer = Memo::new(move |_| {
-        workspace.differences.with(|held| {
-            Some(match held.as_ref()?.answer() {
-                Ok(diff) => Ok(matches!(diff, Diffed::Files { .. })),
-                Err(refusal) => Err(refused(refusal)),
-            })
-        })
+    let keys = Memo::new(move |_| {
+        let keys = workspace.diffed(|files| {
+            (files.iter())
+                .map(|file| file.path.as_str().to_owned())
+                .collect::<Vec<_>>()
+        });
+        keys.unwrap_or_default()
     });
     let cut = Memo::new(move |_| {
         workspace
@@ -286,46 +132,31 @@ fn DiffView(
     });
     let collapse = move |()| closed.set(keys.get_untracked().into_iter().collect());
     let layouts = vec![
-        Segment::new("unified", "Unified"),
-        Segment::new("sides", "Side by side"),
+        Segment::new(false, "Unified"),
+        Segment::new(true, "Side by side"),
     ];
     view! {
-        <section class="diff-view">
-            {move || match answer.get() {
-                Some(Err(refused)) => notice(refused).into_any(),
-                Some(Ok(false)) => view! {
-                    <div class="diff-view-notice">
-                        <Notice boxed=false lines=vec!["Not in a repository.".to_owned()]/>
-                    </div>
-                }
-                .into_any(),
-                Some(Ok(true)) => view! {
-                    <div class="diff-view-head">
-                        <span class="diff-view-headline">{move || counted(keys.with(Vec::len) as u64, "file changed", "files changed")}</span>
-                        <Segmented
-                            options=layouts.clone()
-                            value=Signal::derive(move || if workspace.sides.get() { "sides" } else { "unified" }.to_owned())
-                            size=Size::Row
-                            on_change=move |value: String| workspace.sides.set(value == "sides")
-                        />
-                        <Button label="Collapse all" variant=Variant::Neutral size=Size::Row on_press=collapse/>
-                    </div>
-                    {move || cut.get().then(|| view! {
-                        <div class="diff-view-cut">"More changed files not shown."</div>
-                    })}
-                    <For each=move || keys.get() key=Clone::clone let:path>
-                        <FileDiffView path=path root=root closed=closed workspace=workspace on_open=on_open/>
-                    </For>
-                }
-                .into_any(),
-                None => ().into_any(),
-            }}
-        </section>
+        <ListBeside list=move || view! { <ChangeList workspace=workspace keys=keys root=root/> } layout=ListLayout::Stack(260)>
+            <section class="diff-view">
+                <div class="diff-view-head">
+                    <span class="diff-view-headline">{move || counted(keys.with(Vec::len) as u64, "file changed", "files changed")}</span>
+                    <Segmented
+                        options=layouts
+                        value=workspace.sides
+                        size=Size::Row
+                        on_change=move |value| workspace.sides.set(value)
+                    />
+                    <Button label="Collapse all" variant=Variant::Neutral size=Size::Row on_press=collapse/>
+                </div>
+                {move || cut.get().then(|| view! {
+                    <div class="diff-view-cut">"More changed files not shown."</div>
+                })}
+                <For each=move || keys.get() key=Clone::clone let:path>
+                    <FileDiffView path=path root=root closed=closed workspace=workspace on_open=on_open/>
+                </For>
+            </section>
+        </ListBeside>
     }
-}
-
-fn notice(words: String) -> impl IntoView {
-    view! { <div class="diff-view-notice"><Notice tone=NoticeTone::Bad lines=vec![words]/></div> }
 }
 
 #[component]
@@ -382,10 +213,8 @@ fn FileDiffView(
             })
         })
     };
-    let mark = Memo::new(move |_| {
-        let base = workspace.base.get();
-        file.with(|file| file.as_ref().map(|file| shown_mark(file.mark, base)))
-    });
+    let mark =
+        Memo::new(move |_| file.with(|file| file.as_ref().map(|file| Mark::from(file.mark))));
     let language = StoredValue::new(Language::file(&path));
     let target = StoredValue::new(TargetPath::new(path.clone()));
     let extra = Memo::new(move |_| {
@@ -443,7 +272,7 @@ fn FileDiffView(
             <header class="diff-view-file-head">
                 {move || mark.get().map(|mark| view! { <ChangeMark mark=mark/> })}
                 <h2 class="diff-view-file-name">
-                    <Disclosure open=open summary=summary meta=meta controls=body_id.clone() chevron_end=true mono=true panel=true on_toggle=toggle/>
+                    <Disclosure open=open summary=summary meta=meta controls=body_id.clone() style=DisclosureStyle::Panel on_toggle=toggle/>
                 </h2>
                 {move || (mark.get() != Some(Mark::Deleted)).then(|| {
                     let opened = opened.clone();

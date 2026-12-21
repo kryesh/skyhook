@@ -17,8 +17,8 @@ use skyhook_base::decode::Writing;
 use skyhook_display::code::Language;
 
 use super::{
-    Button, CodeEditor, Control, Field, FieldNote, Glyph, Icon, IconName, Opt, SectionLabel,
-    SettingTable, Size, StateGlyph, Tone, Variant,
+    Button, ChoiceField, CodeEditor, Control, Field, FieldNote, Glyph, Icon, IconName, Opt,
+    SectionLabel, SettingTable, Size, StateGlyph, Tone, Variant,
     setting_controls::{
         entries, list, listed_pairs, pairs, pick_name, rename, secret_field, with_left,
     },
@@ -204,7 +204,7 @@ pub(super) struct Held {
     current: Memo<Option<Setting>>,
     pub(super) id: String,
     needed: Signal<bool>,
-    note: Signal<Option<String>>,
+    pub(super) note: Signal<Option<String>>,
     edit: Callback<Edit, Result<(), Unnamed>>,
 }
 
@@ -542,15 +542,50 @@ impl Held {
     }
 }
 
+/// Where the inline field is drawn determines its label, size and available choices.
+pub(super) enum Place {
+    Cell(Option<Signal<Vec<settings::Choice>>>),
+    Row(Signal<bool>),
+    Form { label: String, segmented: bool },
+}
+
+/// A labelled field in a responsive form, using the same choices, placeholders
+/// and edits as a setting row. A change of value never replaces the input.
+#[component]
+pub fn SettingField(
+    id: String,
+    current: Memo<Option<Setting>>,
+    #[prop(into)] notes: Signal<Notes>,
+    #[prop(optional)] segmented: bool,
+    #[prop(into)] on_edit: OnEdit,
+) -> impl IntoView {
+    let held = Held::new(current, id, notes, on_edit);
+    let layout = Memo::new(move |_| {
+        current.with(|row| {
+            let row = row.as_ref()?;
+            Some((Drawn::of(&row.control, false), row.label.clone()))
+        })
+    });
+    move || {
+        let (drawn, label) = layout.get()?;
+        Some(field(drawn, &held, Place::Form { label, segmented }))
+    }
+}
+
 /// The same inline controls in a full row and in a table cell. A table shows
 /// anything that needs more than a field as words.
-pub(super) fn field(
-    drawn: Drawn,
-    held: &Held,
-    size: Size,
-    none_on: Signal<bool>,
-    keys: Option<Signal<Vec<settings::Choice>>>,
-) -> AnyView {
+pub(super) fn field(drawn: Drawn, held: &Held, place: Place) -> AnyView {
+    let (size, none_on, label, segmented, keys) = match place {
+        Place::Cell(keys) => (Size::Row, Signal::stored(false), None, false, keys),
+        Place::Row(none_on) => (Size::Toolbar, none_on, None, false, None),
+        Place::Form { label, segmented } => (
+            Size::Form,
+            Signal::stored(false),
+            Some(label),
+            segmented,
+            None,
+        ),
+    };
     let (id, needed, note) = (held.id.clone(), held.needed, held.note);
     let put = held.put();
     match drawn {
@@ -573,6 +608,7 @@ pub(super) fn field(
             view! {
                 <Field
                     id=id
+                    label=label
                     value=held.text()
                     placeholder=placeholder
                     mono=drawn == Drawn::Text
@@ -587,9 +623,10 @@ pub(super) fn field(
             .into_any()
         }
         Drawn::Select => view! {
-            <Field
+            <ChoiceField
                 id=id
-                control=Control::Select
+                label=label
+                segmented=segmented
                 options=held.reading(|kind| match kind {
                     Kind::Select { options, left, .. } => Some(with_left(left, options)),
                     _ => None,
@@ -655,9 +692,8 @@ fn control_view(
             .into_any()
         }
         Drawn::Choose => view! {
-            <Field
+            <ChoiceField
                 id=id
-                control=Control::Select
                 options=held.reading(|kind| match kind {
                     Kind::Choose { options, .. } => Some(with_left("Required", options)),
                     _ => None,
@@ -690,9 +726,8 @@ fn control_view(
             let (pick, typed) = (put.clone(), put);
             view! {
                 <span class="setting-rows-either">
-                    <Field
+                    <ChoiceField
                         id=id.clone()
-                        control=Control::Select
                         options=held.reading(|kind| match kind {
                             Kind::Either { options, left, .. } => Some(with_left(left, options)),
                             _ => None,
@@ -723,17 +758,16 @@ fn control_view(
             .into_any()
         }
         Drawn::Whole => view! {
-            <Field
+            <ChoiceField
                 id=id
-                control=Control::Select
                 options=held.reading(|kind| match kind {
-                    Kind::Whole { left } => Some(vec![Opt::new("", left.clone()), Opt::new("none", "None")]),
+                    Kind::Whole { left } => Some(vec![Opt::left(false, left.clone()), Opt::new(true, "None")]),
                     _ => None,
                 })
-                value=Signal::derive(move || if none_on.get() { "none".to_owned() } else { String::new() })
+                value=none_on
                 size=Size::Toolbar
                 error=note
-                on_change=move |next: String| put(if next.is_empty() { Edit::Clear } else { Edit::Put(Value::Null) })
+                on_change=move |none| put(if none { Edit::Put(Value::Null) } else { Edit::Clear })
             />
         }
         .into_any(),
@@ -794,7 +828,7 @@ fn control_view(
             />
         }
         .into_any(),
-        _ => field(drawn, held, Size::Toolbar, none_on, None),
+        _ => field(drawn, held, Place::Row(none_on)),
     }
 }
 

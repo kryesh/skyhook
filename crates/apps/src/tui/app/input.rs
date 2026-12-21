@@ -9,9 +9,9 @@ use crate::tui::model::Tab;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
 use skyhook::config::{ConfigError, SelectionError};
 use skyhook_base::decode::Expected;
-use skyhook_display::Catalog;
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
+use skyhook_display::{Catalog, ModeStatus};
 
 /// What takes the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,22 +121,28 @@ impl App {
     /// A terminal message names its mode even when the person hasn't touched the
     /// picker. Do not treat the old name as consent to a wider edition.
     pub(super) fn needs_mode(&mut self) -> bool {
-        if !self.mode_picked
-            && self
-                .projection
-                .outline(self.root_agent())
-                .is_some_and(|root| !root.keeps_mode(&self.catalog()))
-        {
-            self.toast("Select a mode with /mode before running this session");
-            return true;
+        let catalog = self.catalog();
+        let status = match self.projection.outline(self.root_agent()) {
+            Some(root) if !self.mode_picked => root.mode_status(&catalog),
+            _ => catalog.mode_status(&self.mode, None),
+        };
+        match status {
+            ModeStatus::Ready => return false,
+            ModeStatus::Unavailable => self.toast(format!(
+                "Mode {} is unavailable. Choose another with /mode",
+                self.mode
+            )),
+            ModeStatus::Reselect => {
+                self.toast("Select a mode with /mode before running this session")
+            }
         }
-        false
+        true
     }
 
     /// Start on what the command line names and in the mode it names.
     pub fn start_on(&mut self, StartOn { choice, mode }: StartOn) {
         if let Some(choice) = choice {
-            self.choice = choice;
+            self.choice = Some(choice);
             self.choice_picked = true;
         }
         if let Some(mode) = mode {
@@ -565,7 +571,7 @@ mod tests {
         let (_root, mut app) = draft_fixture().await;
         let (model, mode) = (app.choice.clone(), app.mode.clone());
         let typo: ModeName = "read-onyl".parse().unwrap();
-        let refused = StartOn::offered(&app.catalog(), Some(model.clone()), Some(&typo));
+        let refused = StartOn::offered(&app.catalog(), model.clone(), Some(&typo));
         assert_eq!(
             refused.err().unwrap().to_string(),
             "invalid mode `read-onyl`: mode is not configured, expected one of `general`"
@@ -580,12 +586,20 @@ mod tests {
             refused.starts_with("invalid model `test/gone`"),
             "{refused}"
         );
-        let ModelChoice::Model(name) = &model else {
+        let Some(ModelChoice::Model(name)) = &model else {
             unreachable!("the fixture runs on a model");
         };
         let unlisted = (*app.catalog()).clone();
         let unlisted = unlisted.signing_out([name.provider.clone()].into());
-        let offered = StartOn::offered(&unlisted, Some(model.clone()), Some(&mode));
+        let mut catalog = (*app.drafts.catalog()).clone();
+        catalog.catalog = std::sync::Arc::new(unlisted);
+        catalog.preselected = None;
+        app.drafted(Ok(catalog));
+        app.redrafted();
+        assert_eq!(app.choice, None);
+        app.submit("keep this".into());
+        assert_eq!(app.editor.text(), "keep this");
+        let offered = StartOn::offered(&app.catalog(), model.clone(), Some(&mode));
         app.start_on(offered.unwrap());
         assert_eq!((&app.choice, &app.mode), (&model, &mode));
     }
@@ -653,7 +667,11 @@ mod tests {
     async fn composer_pastes_submit_in_place() {
         let (_root, mut app) = draft_fixture().await;
         // Keep the submitted message queued without starting a provider/session.
-        let (path, model, mode) = ("pending.js".into(), app.choice.clone(), app.mode.clone());
+        let (path, model, mode) = (
+            "pending.js".into(),
+            app.choice.clone().unwrap(),
+            app.mode.clone(),
+        );
         app.phase = Phase::Draft {
             root: app.selected.clone(),
             approvals: None,
@@ -781,13 +799,13 @@ mod tests {
 
     #[tokio::test]
     async fn tab_steps_modes_in_the_composer_and_rows_in_the_focused_pane() {
-        let (_root, mut app) = draft_fixture().await;
         let modes = format!(
             "{CONFIG}modes:\n  general:\n    capabilities: [read, agents]\n  look:\n    capabilities: []\n  none:\n    capabilities: []"
         );
         // A session offers the modes it was opened with.
         let policy = std::sync::Arc::new(skyhook::tool::policy::AllowAll);
-        let (mut model, kept) = play(&mut app, &modes, Some(policy), std::sync::Arc::new(())).await;
+        let (_root, mut app, mut model, kept) =
+            played_draft(&modes, Some(policy), std::sync::Arc::new(())).await;
         begun(&mut app, &kept).await;
         let (children, _turns) = spawn_children(&mut app, &mut model, 1).await;
         let child = children[0].clone();

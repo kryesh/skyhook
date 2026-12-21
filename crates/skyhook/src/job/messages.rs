@@ -290,22 +290,21 @@ mod tests {
         manager.pending_delivery(owner).await.messages()[0].clone()
     }
 
-    /// More replies from a foreground child than a preview samples, each longer
-    /// than a preview shows of one string.
-    async fn many_replies(
-        manager: &JobManager,
-        (owner, child): (&AgentId, &AgentId),
-        job: JobId,
-    ) -> Vec<String> {
-        let mut texts = Vec::new();
-        for index in 0..80 {
-            let text = format!("reply {index} {}", "x".repeat(1024));
-            commit(manager, child, job, &text).await;
-            texts.push(text);
-        }
-        let receipt = manager.pending_delivery(owner).await;
-        assert!(receipt.messages().is_empty());
-        texts
+    /// Seed a child's progress in one commit before inspecting delivery.
+    async fn progress_batch(
+        session: &TestRuntime,
+        child: &AgentId,
+        texts: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Vec<MessageSeq> {
+        let entries = texts.into_iter().map(|text| {
+            let message = crate::job::tests::progress(text.as_ref());
+            (child.clone(), SessionEvent::MessageCommitted { message })
+        });
+        let records = session.store.append_all(entries.collect()).await.unwrap();
+        records
+            .iter()
+            .map(|record| record.sequence.message())
+            .collect()
     }
 
     /// A finished foreground child's result saves every reply before its answer.
@@ -313,8 +312,14 @@ mod tests {
     /// returning it leaves none to message events, live and across replay.
     #[tokio::test]
     async fn a_finished_foreground_childs_result_saves_all_its_replies() {
-        let (_root, manager, owner, child, job) = child_job(false).await;
-        let texts = many_replies(&manager, (&owner, &child), job).await;
+        let (session, manager, owner, child, job) = child_job(false).await;
+        // More replies than a preview samples, each longer than it shows of one string.
+        let body = "x".repeat(1024);
+        let texts: Vec<_> = (0..80)
+            .map(|index| format!("reply {index} {body}"))
+            .collect();
+        progress_batch(&session, &child, &texts).await;
+        assert!(manager.pending_delivery(&owner).await.messages().is_empty());
         answer(&manager, &child, job, "final").await;
         manager.test_reply(job, "final").await;
         let present = async |args| {
@@ -361,7 +366,7 @@ mod tests {
                 AssistantItem::text("visible", 1, text),
             ])
         };
-        let before = session.store.records().len();
+        let before = session.store.applied();
         for blank in ["", " \t\n"] {
             manager
                 .commit_child_message(&child, job, turn(blank), |_| Vec::new())
@@ -369,7 +374,7 @@ mod tests {
                 .unwrap();
             assert!(!manager.has_pending(&owner));
         }
-        assert_eq!(session.store.records().len(), before + 2);
+        assert_eq!(session.store.applied(), before.next().next());
         let event = SessionEvent::MessageCommitted {
             message: turn("visible"),
         };
@@ -473,10 +478,8 @@ mod tests {
         let (session, manager, owner) = owner_session().await;
         for (agent, (sizes, unrelated, batches)) in (1..).zip(cases) {
             let (child, job) = agent_job(&session, agent, true).await;
-            let mut pending = Vec::new();
-            for size in sizes {
-                pending.push(commit(&manager, &child, job, &"x".repeat(size)).await);
-            }
+            let texts = sizes.into_iter().map(|size| "x".repeat(size));
+            let mut pending = progress_batch(&session, &child, texts).await;
             let mut finished = vec![job];
             if unrelated {
                 finished.push(tool_job(&manager, &owner).await);

@@ -26,7 +26,24 @@ pub enum AgentDisplayState {
     Job(JobState),
 }
 
+impl AgentId {
+    /// A child takes its owner's name, or its numbered name when not named.
+    pub fn display_name(&self, owner: Option<&JobEnvelope>) -> String {
+        owner
+            .and_then(|job| job.spec.name.as_ref())
+            .map_or_else(|| self.default_name(), ToString::to_string)
+    }
+}
+
 impl AgentDisplayState {
+    /// Waiting for a person, not the parent or another event.
+    pub fn needs_you(self) -> bool {
+        matches!(
+            self,
+            Self::Waiting(WaitReason::Input | WaitReason::Permission)
+        )
+    }
+
     /// A turn that ended without its answer, as its job would have ended.
     pub fn stopped(failure: &TurnFailure) -> Self {
         Self::Job(failure.ended())
@@ -214,6 +231,9 @@ mod tests {
             JobRole::Agent,
             JobState::Queued,
         );
+        assert_eq!(child.display_name(Some(&owner)), "agent 1");
+        Arc::make_mut(&mut owner.spec).name = Some("reader".parse().unwrap());
+        assert_eq!(child.display_name(Some(&owner)), "reader");
         let turns = Turns::read(&AgentsPage {
             agents: vec![AgentSummary {
                 agent: child.clone(),

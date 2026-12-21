@@ -1,11 +1,9 @@
 //! What an account's display connections are told of what the account holds. Each change
-//! of its sessions' rows, of the hosts it lists and of the configuration it runs its
-//! sessions with is pushed, in the order the changes commit, to the subscriptions that
-//! follow them, which keep what they hold from it, and so is each change of an account's
-//! record, to the subscriptions to accounts that hold it: its own account's and every
-//! admin's. A subscription to a draft's catalog is told by kind alone that what new
-//! sessions launch from may have changed, lossy and repeatable, and reads the catalog
-//! again. What owns each event tells the accounts it concerns.
+//! of its saved workspaces, session rows, hosts and configuration is pushed in commit
+//! order to the subscriptions that follow them. Each change of an account record goes to
+//! its own account's subscribers and every admin's. Subscribers to a draft's catalog are
+//! told only what kind of document changed and read the catalog again. What owns each
+//! event tells the accounts it concerns.
 
 use std::{
     collections::HashMap,
@@ -13,9 +11,9 @@ use std::{
 };
 
 use skyhook::display::local::{HostsTold, RowChanges};
-use skyhook_display::RowChange;
 use skyhook_display::config::effective::ConfigurationDelta;
 use skyhook_display::config::row::Named;
+use skyhook_display::{Missed, RowChange, Selection, WorkspacePush, identity::HostName};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -29,8 +27,8 @@ use crate::link::{Concerned, Told};
 /// lags, which reads the catalog again as one notice does.
 const HELD: usize = 16;
 
-/// How many changes of an account's rows, or of its hosts, a subscription that takes none
-/// is kept, after which it lags and reads what it holds afresh.
+/// How many row changes a subscription that takes none is kept, after which it lags and
+/// reads what it holds afresh.
 const ROWS_HELD: usize = 64;
 
 /// How many changes of accounts a subscription to them that takes none is kept, after
@@ -68,12 +66,52 @@ struct Followed {
     /// Each change of the account's own record, for the subscriptions that hold it alone.
     account: broadcast::Sender<AccountChange>,
     hosts: broadcast::Sender<HostsTold>,
+    workspaces: broadcast::Sender<WorkspacePush>,
+    selections: broadcast::Sender<Arc<Saved>>,
     /// Each change of each document's configuration as each reader of it reads it, made
     /// as a subscription first follows it and let go once none does.
     configuration: HashMap<(Named, Reader), broadcast::Sender<ConfigurationTold>>,
     /// Each change of every other account's own skills, for the subscriptions of the
     /// account's admin's sign-ins that show them.
     their_skills: broadcast::Sender<ConfigurationTold>,
+}
+
+/// The key stays on the server. A recent picker sees only the choice, and a
+/// draft sees only submissions for its own product and place.
+pub(crate) struct Saved {
+    pub peer: Option<i64>,
+    pub path: String,
+    pub product: HostName,
+    pub selection: Selection,
+}
+
+impl Notices {
+    pub(crate) fn selections(&self, account: AccountId) -> broadcast::Receiver<Arc<Saved>> {
+        self.following(account, |followed| followed.selections.subscribe())
+    }
+
+    pub(crate) fn saved(&self, account: AccountId, saved: Saved) {
+        if let Some(followed) = self.held().get(&account) {
+            let _ = followed.selections.send(Arc::new(saved));
+        }
+    }
+}
+
+pub(crate) fn selections<T: Send + 'static>(
+    told: broadcast::Receiver<Arc<Saved>>,
+    pick: impl Fn(&Saved) -> Option<T> + Send + 'static,
+) -> futures_util::stream::BoxStream<'static, Result<T, Missed>> {
+    Box::pin(futures_util::stream::try_unfold(
+        (told, pick),
+        |(mut told, pick)| async move {
+            loop {
+                let saved = told.recv().await?;
+                if let Some(item) = pick(&saved) {
+                    return Ok(Some((item, (told, pick))));
+                }
+            }
+        },
+    ))
 }
 
 /// What is told of a document's configuration as one reader of it reads it.
@@ -99,6 +137,8 @@ impl Notices {
             rows: broadcast::channel(ROWS_HELD).0,
             account: broadcast::channel(ACCOUNTS_HELD).0,
             hosts: broadcast::channel(ROWS_HELD).0,
+            workspaces: broadcast::channel(ROWS_HELD).0,
+            selections: broadcast::channel(ROWS_HELD).0,
             configuration: HashMap::new(),
             their_skills: broadcast::channel(ROWS_HELD).0,
         }))
@@ -289,6 +329,16 @@ impl Notices {
             if let Some(followed) = held.get(&account) {
                 drop(followed.rows.send(changes.into()));
             }
+        }
+    }
+
+    pub(crate) fn workspaces(&self, account: AccountId) -> broadcast::Receiver<WorkspacePush> {
+        self.following(account, |followed| followed.workspaces.subscribe())
+    }
+
+    pub(crate) fn push_workspace(&self, account: AccountId, change: WorkspacePush) {
+        if let Some(followed) = self.held().get(&account) {
+            drop(followed.workspaces.send(change));
         }
     }
 

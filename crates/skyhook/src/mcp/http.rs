@@ -585,8 +585,7 @@ pub(super) mod tests {
         }
     }
 
-    // Chunked encoding intentionally omits Content-Length so the tests exercise
-    // streaming enforcement rather than the early header-size check.
+    // Chunked encoding exercises the streaming response path without Content-Length.
     pub(in crate::mcp) async fn http_fixture(
         status: &str,
         content_type: &str,
@@ -632,38 +631,67 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn http_bodies_are_bounded_before_parsing() {
-        let oversized = vec![b'x'; MAX_MESSAGE_BYTES + 1];
-        let small = br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec();
-        let sse = "text/event-stream";
-        // POST and GET bound an event stream before its event terminator too.
-        for (status, content_type, body, get) in [
-            ("200 OK", "application/json", oversized.clone(), false),
-            ("200 OK", "application/json", small, false),
-            ("200 OK", sse, oversized.clone(), false),
-            ("200 OK", sse, oversized, true),
-        ] {
-            let accepted = body.len() <= MAX_MESSAGE_BYTES;
-            let (uri, server) = http_fixture(status, content_type, body).await;
-            let client = client(Default::default());
-            if get {
-                let stream = client.get_stream(uri, None, None, None, HashMap::new());
-                assert!(stream.await.unwrap().next().await.unwrap().is_err());
-                server.await.unwrap();
-                continue;
-            }
-            let result =
-                (client.post_message(uri, ping_message(), None, None, HashMap::new())).await;
-            match result {
-                Ok(StreamableHttpPostResponse::Sse(mut stream, _)) if content_type == sse => {
-                    assert!(stream.next().await.unwrap().is_err());
-                }
-                Ok(StreamableHttpPostResponse::Json(..)) => assert!(accepted),
-                Err(StreamableHttpError::UnexpectedServerResponse(ref text)) => {
-                    assert!(!accepted && text.contains("byte limit"), "{text}");
-                }
-                _ => panic!("{status} {content_type}"),
-            }
-            server.await.unwrap();
+        // One unknown-length response chunk, rejected before either POST parser
+        // reads it. The same allocation backs both streams.
+        let oversized = Bytes::from(vec![0; MAX_MESSAGE_BYTES + 1]);
+        let response = |kind| Response {
+            status: StatusCode::OK,
+            headers: HeaderMap::from_iter([(header::CONTENT_TYPE, HeaderValue::from_static(kind))]),
+            length: None,
+            body: futures_util::stream::iter([Ok(oversized.clone())]).boxed(),
+        };
+        let ping = ping_message();
+        let json = parse_post_response(response("application/json"), &ping, false).await;
+        assert_matches!(json, Err(StreamableHttpError::UnexpectedServerResponse(text))
+            if text.contains("byte limit"));
+        let sse = parse_post_response(response("text/event-stream"), &ping, false).await;
+        let StreamableHttpPostResponse::Sse(mut stream, _) = sse.unwrap() else {
+            panic!("expected POST event stream");
+        };
+        assert!(stream.next().await.unwrap().is_err());
+
+        // GET limits each event, not the stream. An exact fit ends across a
+        // split CRLF, then an unterminated event exceeds the cap mid-line.
+        let chunks =
+            ["data: a\r", "\n\r\ndata: b", "cd"].map(|s| Ok(Bytes::from_static(s.as_bytes())));
+        let mut events = bounded_events(futures_util::stream::iter(chunks).boxed(), 8);
+        assert_eq!(
+            events.next().await.unwrap().unwrap().data.as_deref(),
+            Some("a")
+        );
+        assert!(events.next().await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn chunked_http_delivers_json_and_post_and_get_events() {
+        let client = client(Default::default());
+        let json = br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec();
+        let (uri, server) = http_fixture("200 OK", "application/json", json).await;
+        let post = client.post_message(uri, ping_message(), None, None, HashMap::new());
+        assert_matches!(
+            bounded(post).await,
+            Ok(StreamableHttpPostResponse::Json(..))
+        );
+        bounded(server).await.unwrap();
+
+        for get in [false, true] {
+            let body = b"data: hello\n\n".to_vec();
+            let (uri, server) = http_fixture("200 OK", "text/event-stream", body).await;
+            let mut stream = if get {
+                bounded(client.get_stream(uri, None, None, None, HashMap::new()))
+                    .await
+                    .unwrap()
+            } else {
+                let post = client.post_message(uri, ping_message(), None, None, HashMap::new());
+                let StreamableHttpPostResponse::Sse(stream, _) = bounded(post).await.unwrap()
+                else {
+                    panic!("expected POST event stream");
+                };
+                stream
+            };
+            let event = bounded(stream.next()).await.unwrap().unwrap();
+            assert_eq!(event.data.as_deref(), Some("hello"));
+            bounded(server).await.unwrap();
         }
     }
 

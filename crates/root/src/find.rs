@@ -71,7 +71,7 @@ impl Operation for Find {
                     found.more = true;
                     break;
                 }
-                let named = path.strip_prefix(&workspace).unwrap_or(&path);
+                let named = path.trim_prefix(&workspace);
                 found.paths.push(named.to_string_lossy().into_owned());
             }
             Ok(found)

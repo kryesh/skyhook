@@ -115,7 +115,7 @@ pub(in crate::job::output) fn trailing_lines(
     budget: usize,
     cost: impl Fn(&[u8]) -> usize,
 ) -> (&[u8], usize) {
-    let body = end.strip_suffix(b"\n").unwrap_or(end);
+    let body = end.trim_suffix(b"\n");
     let (mut start, mut count, mut used) = (end.len(), 0, 0);
     while count < lines && start > 0 {
         let line_end = if count == 0 { body.len() } else { start - 1 };

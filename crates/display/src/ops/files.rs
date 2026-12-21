@@ -9,12 +9,10 @@ use skyhook_root::{Diffed, FileDiff, MAX_LINES, Refusal};
 use std::collections::{BTreeMap, HashSet};
 
 /// The directory `dir`, each entry marked with how it differs from the `HEAD` of the
-/// directory's repository, as [`skyhook_root::Listing`] names it, and whether Git ignores it: only those
-/// that differ when `changed_only`.
+/// directory's repository, as [`skyhook_root::Listing`] names it, and whether Git ignores it.
 #[derive(Serialize, Deserialize)]
 pub struct Tree {
     pub dir: TargetPath,
-    pub changed_only: bool,
 }
 
 /// At most `limit` bytes of the regular file `path`, from `from` on. A file of at most

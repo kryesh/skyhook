@@ -1,47 +1,28 @@
-//! A list of the session's that its source pages and sorts: read from its start as what it
-//! lists or its order changes; read again as far as it was read as the session is observed
-//! again, so its reader keeps their place, and as a row arrives whose place only the source
-//! knows; and read a page further as its reader asks. Its rows are never ordered here.
+//! The agent's sorted prefix. Only changing the source or observing again
+//! replaces it. Pages extend it and individual changes keep it live.
 
 use std::collections::HashMap;
 
 use leptos::{html, prelude::*};
-use skyhook_display::Refusal;
 use skyhook_display::identity::AgentId;
-use skyhook_display::remote::Viewer;
-use skyhook_display::session::{EventRecord, ObservationSnapshot};
+use skyhook_display::session::{
+    Applied, EventRecord, ObservationSnapshot, SortedPage, SortedStart,
+};
+use skyhook_display::{Load, SortedRow};
 
-use crate::components::{LoadMore, MoreKind};
+use crate::components::{ScrollMore, Sorted};
 use crate::page::Tasks;
-use crate::workbench::{Keyed, Listed, Moved, Reading};
+use crate::workbench::{Listed, Reading};
 
 use super::{AgentTab, Live, Shown, Side};
 
 /// Rows a page reads.
 pub const PAGE: usize = 128;
 
-/// The rows read and the source's continuation when another page follows.
-pub type Batch<T> = (Vec<T>, Option<<T as Keyed>::Cursor>);
-
-/// What a list lists and in which order, which reads its rows.
-pub trait Source: Clone + PartialEq + Send + Sync + 'static {
-    type Row: Keyed + Clone + PartialEq + 'static;
-
-    /// Whether its order reads newest first from its start, where a row new to the session
-    /// goes first.
-    fn newest_first(&self) -> bool;
-
-    /// The newest row the session holds now, which a list read now has or knows is past
-    /// what it read.
-    fn frontier(&self, live: &Live) -> Option<<Self::Row as Keyed>::Key>;
-
-    /// The `count` rows after `after`, from its start where none is given.
-    fn read(
-        &self,
-        viewer: Viewer,
-        after: Option<<Self::Row as Keyed>::Cursor>,
-        count: usize,
-    ) -> impl Future<Output = Result<Batch<Self::Row>, Refusal>> + 'static;
+#[derive(Clone, PartialEq)]
+struct List<C> {
+    agent: AgentId,
+    sort: Sorted<C>,
 }
 
 /// A list and its table can each scroll. Keep their offsets and how far the
@@ -108,33 +89,36 @@ impl AgentList {
     }
 }
 
-pub struct Paged<S: Source> {
+#[derive(Clone, Copy)]
+enum Page {
+    First(usize),
+    More,
+}
+
+pub struct Paged<S: SortedRow> {
     /// What it holds, none until its first page is read.
-    pub held: RwSignal<Option<Listed<S::Row>>, LocalStorage>,
-    pub refused: RwSignal<Option<String>>,
-    source: Memo<Option<S>>,
-    reading: StoredValue<Option<Reading<S::Row>>, LocalStorage>,
+    pub held: RwSignal<Option<Listed<S>>, LocalStorage>,
+    refused: RwSignal<Option<(Page, String)>>,
+    visible: Memo<bool>,
+    source: Memo<Option<List<S::Column>>>,
+    reading: RwSignal<Option<Reading<S>>, LocalStorage>,
     tasks: Tasks,
     live: Live,
 }
 
-impl<S: Source> Clone for Paged<S> {
+impl<S: SortedRow> Clone for Paged<S> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S: Source> Copy for Paged<S> {}
+impl<S: SortedRow> Copy for Paged<S> {}
 
-impl<S: Source> Paged<S> {
-    pub fn new(live: Live, source: impl Fn() -> Option<S> + Send + Sync + 'static) -> Self {
-        Self::start(live, source, || PAGE)
-    }
-
+impl<S: SortedRow> Paged<S> {
     pub fn agent(
         shown: Shown,
         tab: AgentTab,
-        source: impl Fn(AgentId) -> Option<S> + Send + Sync + 'static,
+        order: impl Fn() -> Option<Sorted<S::Column>> + Send + Sync + 'static,
     ) -> (Self, AgentList) {
         // A built tab stays live when hidden, but don't read a different agent's
         // pages or open outputs for it until this tab is actually shown.
@@ -156,7 +140,13 @@ impl<S: Source> Paged<S> {
         };
         let paged = Self::start(
             shown.live,
-            move || source(agent.get()?),
+            visible,
+            move || {
+                Some(List {
+                    agent: agent.get()?,
+                    sort: order()?,
+                })
+            },
             move || {
                 places.with_value(|places| {
                     agent
@@ -192,20 +182,22 @@ impl<S: Source> Paged<S> {
 
     fn start(
         live: Live,
-        source: impl Fn() -> Option<S> + Send + Sync + 'static,
+        visible: Memo<bool>,
+        source: impl Fn() -> Option<List<S::Column>> + Send + Sync + 'static,
         first: impl Fn() -> usize + 'static,
     ) -> Self {
         let paged = Self {
             held: RwSignal::new_local(None),
             refused: RwSignal::new(None),
+            visible,
             source: Memo::new(move |_| source()),
-            reading: StoredValue::new_local(None),
+            reading: RwSignal::new_local(None),
             tasks: Tasks::here(),
             live,
         };
         // Observing again follows every join and every lag, and the viewer it reads through
         // is the one joined then.
-        Effect::new(move |before: Option<Option<S>>| {
+        Effect::new(move |before: Option<Option<List<S::Column>>>| {
             let source = paged.source.get();
             live.observed.track();
             if before.as_ref() != Some(&source) {
@@ -213,8 +205,8 @@ impl<S: Source> Paged<S> {
                 paged.refused.set(None);
             }
             paged.tasks.end();
-            paged.reading.set_value(None);
-            paged.read(None, first());
+            paged.reading.set(None);
+            paged.read(Page::First(first()));
             source
         });
         paged
@@ -224,114 +216,124 @@ impl<S: Source> Paged<S> {
     /// a job. Stopping the session can also interrupt both without a record.
     pub fn follow(
         self,
-        take: impl Fn(&S, &ObservationSnapshot, Option<&EventRecord>) + Copy + 'static,
+        take: impl Fn(&AgentId, &ObservationSnapshot, Option<(&EventRecord, &Applied)>) + Copy + 'static,
     ) {
-        let fold = move |record: Option<&EventRecord>| {
+        let fold = move |record: Option<(&EventRecord, &Applied)>| {
             let source = self.source.read_untracked();
             let snapshot = self.live.snapshot.read_untracked();
             if let (Some(source), Some(snapshot)) = (source.as_ref(), snapshot.as_ref())
                 && (record.is_some() || !snapshot.phase.runs())
             {
-                take(source, snapshot, record);
+                take(&source.agent, snapshot, record);
             }
         };
-        self.live.on_record(move |record| fold(Some(record)));
+        self.live
+            .on_record(move |record, applied| fold(Some((record, applied))));
         Effect::new(move |_| {
             self.live.events.track();
             fold(None);
         });
     }
 
-    /// The cursor, not a count that can lag the page, says whether more follow.
-    pub fn footer(
-        self,
-        class: &'static str,
-        total: impl Fn(&S) -> u64 + Send + Sync + 'static,
-    ) -> impl IntoView {
+    /// Observe a fresh marker after each read, not each live row change. The
+    /// cursor, not a count that can lag the page, says whether more follow.
+    pub fn footer(self) -> impl IntoView {
         let more = Memo::new(move |_| {
-            let source = self.source.read();
-            let held = self.held.read();
-            let list = held.as_ref().filter(|list| list.next.is_some())?;
-            let shown = list.rows().len() as u64;
-            let total = total(source.as_ref()?).max(shown + 1);
-            let kind = if list.newest_first() {
-                MoreKind::Earlier
-            } else {
-                MoreKind::More
-            };
-            Some((shown, total, kind))
+            self.held
+                .with(|held| held.as_ref().is_some_and(|list| list.next.is_some()))
         });
-        view! {
-            {move || self.refused.get().map(|refused| view! { <span class="session-list-refused">{refused}</span> })}
-            {move || more.get().map(|(shown, total, kind)| view! {
-                <div class=class>
-                    <LoadMore shown=shown total=total kind=kind on_more=move |()| self.more()/>
+        move || {
+            if !self.visible.get() || !self.between_pages() {
+                return None;
+            }
+            let (page, error) = match self.refused.get() {
+                Some((page, error)) => (page, Some(error)),
+                None if more.get() => (Page::More, None),
+                None => return None,
+            };
+            let failed = error.is_some();
+            Some(view! {
+                <div class="session-list-end">
+                    {error.map(|error| view! { <span class="session-list-refused" role="status">{error}</span> })}
+                    <ScrollMore label="Retry loading" failed on_more=move |()| self.read(page)/>
                 </div>
-            })}
+            })
         }
     }
 
-    /// Continue where the source stopped, unless a read is under way or none is left.
-    pub fn more(self) {
-        if self.reading.with_value(Option::is_none)
-            && let Some(next) = self.held.with_untracked(|held| held.as_ref()?.next.clone())
-        {
-            self.read(Some(next), PAGE);
-        }
-    }
-
-    /// A read from the start replaces the list as far as it has been read.
-    fn read(self, after: Option<<S::Row as Keyed>::Cursor>, first: usize) {
-        let (Some(source), Some(viewer)) = (self.source.get_untracked(), self.live.viewer()) else {
+    fn read(self, page: Page) {
+        let (Some(List { agent, sort }), Some(viewer)) =
+            (self.source.get_untracked(), self.live.viewer())
+        else {
             return;
         };
-        let (reading, count) = if after.is_some() {
-            (Reading::more(), PAGE)
-        } else {
-            let count = self.held.with_untracked(|held| {
-                held.as_ref()
-                    .map_or(first, |held| held.rows().len().max(PAGE))
-            });
-            (
-                Reading::first(source.newest_first(), source.frontier(&self.live)),
-                count,
-            )
+        if self.reading.with_untracked(Option::is_some) {
+            return;
+        }
+        let (reading, start, count) = match page {
+            Page::First(first) => {
+                let count = self.held.with_untracked(|held| {
+                    held.as_ref()
+                        .map_or(first, |held| held.rows().len().max(PAGE))
+                });
+                (
+                    Reading::first(sort.column, sort.direction),
+                    SortedStart::First(sort.column),
+                    count,
+                )
+            }
+            Page::More => {
+                let Some(next) = self.held.with_untracked(|held| held.as_ref()?.next.clone())
+                else {
+                    return;
+                };
+                (Reading::more(), SortedStart::After(next), PAGE)
+            }
         };
-        self.reading.set_value(Some(reading));
+        self.reading.set(Some(reading));
+        let read = Load {
+            agent: agent.clone(),
+            want: S::want(SortedPage {
+                start,
+                direction: sort.direction,
+            }),
+            page: 0,
+            list: count,
+        };
         self.tasks.spawn(async move {
-            let read = source.read(viewer, after, count).await;
-            let reading = self
-                .reading
-                .write_value()
-                .take()
-                .expect("one page in flight");
+            let read = viewer.call(read).await;
+            let reading = self.reading.write().take().expect("one page in flight");
             match read {
-                Ok((rows, next)) => {
+                Ok(mut loaded) => {
                     self.refused.set(None);
-                    let again = self
-                        .held
-                        .try_update(|held| reading.answered(held, rows, next));
-                    if again == Some(true) {
-                        self.read(None, PAGE);
+                    if !loaded.children.is_empty() {
+                        self.live.windows.update(|windows| {
+                            if let Some(window) =
+                                windows.current_mut().filter(|w| w.agent() == &agent)
+                            {
+                                window.read_calls(std::mem::take(&mut loaded.children));
+                            }
+                        });
                     }
+                    let (rows, next) = S::rows(loaded);
+                    self.held.update(|held| reading.answered(held, rows, next));
                 }
-                Err(refusal) => self.refused.set(Some(refusal.to_string())),
+                Err(refusal) => self.refused.set(Some((page, refusal.to_string()))),
             }
         });
     }
 
-    pub fn moved(self, row: S::Row) {
-        let moved = self.held.try_maybe_update(|held| {
-            let moved = match self.reading.write_value().as_mut() {
+    /// Keep the current order through an outstanding read; its answer was
+    /// measured against that boundary too.
+    pub fn between_pages(self) -> bool {
+        self.reading.with(Option::is_none)
+    }
+
+    pub fn moved(self, row: S) {
+        self.held
+            .maybe_update(|held| match self.reading.write_untracked().as_mut() {
                 Some(reading) => reading.moved(held.as_mut(), row),
-                None => held
-                    .as_mut()
-                    .map_or(Moved::Unchanged, |held| held.moved(row)),
-            };
-            (moved == Moved::Taken, moved)
-        });
-        if moved == Some(Moved::Unplaced) {
-            self.read(None, PAGE);
-        }
+                None => held.as_mut().is_some_and(|held| held.moved(row)),
+            });
     }
 }

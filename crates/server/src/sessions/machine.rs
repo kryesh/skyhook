@@ -69,6 +69,7 @@ pub(super) mod tests {
 
     use serde_json::json;
     use skyhook::{
+        db::{Db, OpenMode},
         display::{Sessions, Updates, Viewer},
         session::SessionStore,
     };
@@ -76,7 +77,7 @@ pub(super) mod tests {
     use skyhook_base::host::Platform;
     use skyhook_display::{
         Account as Chore, Answer, Begin, Directories, DraftPlace, Interrupt, List, Machine,
-        MachineOwner, Opening, Place, Site, Stats, Update, Workspaces,
+        MachineOwner, Opening, Place, Site, Stats, Update,
         interaction::{ApprovalReply, PromptAnswer},
         remote,
         session::RuntimeEvent,
@@ -98,8 +99,8 @@ pub(super) mod tests {
             tests::{MACHINE, Running, machine},
         },
         sessions::tests::{
-            Asked, Hosted, SPEAKS, chat, drafted, ended, open, opening, owned, plain, prompt,
-            registered, root_runs, tether,
+            Asked, Hosted, SPEAKS, chat, connected_sessions, drafted, ended, last, open, opening,
+            owned, plain, preferences_for, prompt, registered, root_runs, submit, tether,
         },
         tests::{bounded, until},
     };
@@ -118,8 +119,8 @@ pub(super) mod tests {
         let identity = Identity::generate();
         let mut running = machine(&hosted.app, &identity, name, Some(token), MACHINE);
         running.admitted().await;
-        let root = caller(&hosted.app.accounts, "root").await;
-        let machines = hosted.app.links.machines(&root.account).await.unwrap();
+        let root = hosted.app.accounts.named("root").await;
+        let machines = hosted.app.links.machines(&root).await.unwrap();
         let key = identity.public_key().to_string();
         let enrolled = machines.iter().find(|machine| machine.key == key);
         Daemon {
@@ -540,6 +541,11 @@ pub(super) mod tests {
             [granted.id]
         );
         let refused = async |sessions: &Sessions, machine: MachineId| {
+            let request = preferences_for("skyhook", on(machine, &workspace));
+            assert_eq!(
+                last(sessions, request).await,
+                Err(Refusal::NoMachine(machine))
+            );
             let refused = open(sessions, on(machine, &workspace), None).await;
             let message = refused.err().unwrap().to_string();
             assert_eq!(message, format!("You may use no machine {machine}"));
@@ -563,6 +569,7 @@ pub(super) mod tests {
         closed(&hosted, "alice", session).await;
         let alice = hosted.connect("alice").await;
         let listed = bounded(alice.call(List::newest())).await.unwrap().rows;
+        refused(&alice, granted.id).await;
         let unnamed = Site::Machine {
             machine: granted.id,
             name: None,
@@ -626,7 +633,17 @@ pub(super) mod tests {
             let resumed = bounded(sessions.open(Opening::resume(session, Attended))).await;
             assert_eq!(resumed.err(), Some(Refusal::NotYours(session)));
         }
+        hosted.model.says("ok");
+        let here = preferences_for("skyhook", on(bench.id, &workspace));
+        let chosen = submit(&opened, &alice, here).await;
+        let there = preferences_for("skyhook", on(rack.id, &workspace));
+        assert_eq!(last(&alice, there.clone()).await.unwrap(), None);
+        let (recent, _) = bounded(connected_sessions(sessions).subscribe_recent())
+            .await
+            .unwrap();
+        assert_eq!(recent, [chosen.choice]);
         let unused = Refusal::NoMachine(rack.id);
+        assert_eq!(last(sessions, there).await, Err(unused.clone()));
         let drafted_here = attached.roots.draft(workspace.as_str());
         let drafted_here = drafted(sessions, "skyhook", drafted_here).await;
         let elsewhere = opening(&drafted_here.unwrap(), on(rack.id, &workspace));
@@ -648,16 +665,6 @@ pub(super) mod tests {
                 "{place:?}"
             );
         }
-        let recent = async |machine| {
-            let page = bounded(sessions.call(Workspaces {
-                machine,
-                after: None,
-            }));
-            page.await.unwrap().workspaces
-        };
-        assert_eq!(recent(bench.id).await, std::slice::from_ref(&workspace));
-        assert_eq!(recent(rack.id).await, []);
-
         // It reads what its sessions launch with, as a tethered command line of the account
         // reads it but with its machine's rows, and acts on nothing of the account.
         let identity = registered(&hosted, "alice").await;
@@ -733,6 +740,8 @@ pub(super) mod tests {
         let Sessions::Remote(remote) = sessions else {
             panic!("attached across a connection");
         };
+        let saved = bounded(remote.subscribe_saved_workspaces()).await;
+        assert_eq!(saved.err(), Some(Refusal::NoAccount));
         let accounts = bounded(remote.subscribe_accounts()).await;
         assert_eq!(accounts.err(), Some(Refusal::NoAccount));
         let document = skyhook_display::config::row::Named::Config;
@@ -876,26 +885,13 @@ pub(super) mod tests {
         busy(&viewer, false).await;
     }
 
-    /// What `account`'s session `session` journaled of its turns and jobs, one line per
+    /// What the session journaled of its turns and jobs, one line per
     /// record, with `workspace` written as a placeholder, in no fixed order: jobs ending
     /// side by side record in none. Of a job's failure it keeps what the failure left and
     /// why, not the step it names, nor a result's error text that names it: a cancelled
     /// call that has not stopped within its grace is abandoned, and its failure names no
     /// step, however the call was ended.
-    pub(crate) async fn journaled(
-        hosted: &Hosted,
-        account: &str,
-        session: SessionId,
-        workspace: &str,
-    ) -> Vec<String> {
-        use skyhook::db::{Db, OpenMode};
-        let account = caller(&hosted.app.accounts, account).await.account.id;
-        let kept = hosted
-            .app
-            .layers
-            .sessions(account)
-            .join(session.to_string());
-        let journal = Db::connect(&kept.join("session.db"), OpenMode::ReadOnly).unwrap();
+    fn journaled(journal: &Db, workspace: &str) -> Vec<String> {
         let sql = "SELECT e.agent || ' ' || e.kind, coalesce(t.state, f.state, ''), \
                    coalesce(j.tool || ' ' || j.background, ''), \
                    coalesce(d.effects || ' ' || d.request || ' ' || d.cause, '') \
@@ -995,6 +991,9 @@ pub(super) mod tests {
             let workspace = workspace(directory.path());
             let viewer = open(&alice, on(daemon.id, &workspace), None).await.unwrap();
             let session = viewer.facts().id;
+            let sessions = hosted.sessions("alice").await;
+            let path = sessions.join(session.to_string()).join("session.db");
+            let journal = || Db::connect(&path, OpenMode::ReadOnly).unwrap();
             at_work(&mut hosted, &viewer).await;
             let mut updates = bounded(viewer.observe()).await.unwrap().updates;
             let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
@@ -1006,15 +1005,15 @@ pub(super) mod tests {
                     daemon.running.as_ref().unwrap().mute();
                     hosted.stopping();
                     // Once each of the three jobs at work has ended.
-                    let at = workspace.as_str();
+                    let db = journal();
+                    let sql =
+                        "SELECT count(*) FROM entry WHERE agent = 1 AND kind = 'job_finished'";
                     until(async || {
-                        let records = journaled(&hosted, "alice", session, at).await;
-                        let finished = records
-                            .iter()
-                            .filter(|record| record.starts_with("1 job_finished"));
-                        (finished.count() == 3).then_some(())
+                        let count = db.query_row(sql, Vec::new(), |row| Ok(row.get::<i64>(0)?));
+                        (count.unwrap() == Some(3)).then_some(())
                     })
                     .await;
+                    drop(db);
                     daemon.running = None;
                     hosted.stopped().await;
                 }
@@ -1044,7 +1043,7 @@ pub(super) mod tests {
             };
             assert_eq!(ended(&mut updates).await, Missed::Closed(closure));
             drop((viewer, alice));
-            let records = journaled(&hosted, "alice", session, workspace.as_str()).await;
+            let records = journaled(&journal(), workspace.as_str());
             if let Some(running) = &mut daemon.running {
                 let ended = running.ended().await;
                 let requested = (workspace.as_str().to_owned(), Ended::Requested);
@@ -1170,7 +1169,7 @@ pub(super) mod tests {
         let viewer = open(&alice, on(daemon.id, &relative), None).await.unwrap();
         let printed = called(&mut hosted, &viewer, "exec", json!({"command": "pwd"})).await;
         assert!(printed.contains(absolute.as_str()), "{printed}");
-        let account = caller(&hosted.app.accounts, "alice").await.account.id;
+        let account = hosted.app.accounts.named("alice").await.id;
         let session = viewer.facts().id;
         let scope = super::super::listed::tests::scope(&hosted, account);
         let find = move |db: &skyhook::db::Db| super::super::index::find(db, &scope, session);
@@ -1264,7 +1263,7 @@ pub(super) mod tests {
         let token = links.rotate(root, Enrols::System).await.unwrap().reveal();
         let mut again = machine(&hosted.app, &daemon.identity, "peer", Some(&token), MACHINE);
         again.admitted().await;
-        let admin = caller(&hosted.app.accounts, "root").await.account;
+        let admin = hosted.app.accounts.named("root").await;
         let listed = links.machines(&admin).await.unwrap();
         let ids = Vec::from_iter(listed.iter().map(|listed| listed.id));
         assert_eq!(ids.len(), 1);

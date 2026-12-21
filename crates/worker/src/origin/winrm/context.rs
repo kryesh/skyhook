@@ -69,10 +69,10 @@ impl Context {
                 (Mechanism::Ntlm(ntlm, acquired.credentials_handle), sealing)
             }
             Package::Kerberos { identity, kdc } => {
-                let config = KerberosConfig {
-                    kdc_resolution: sspi::KdcResolution::KdcUrl(Some(kdc.clone())),
-                    client_computer_name: crate::target::computer_name(),
-                };
+                let config = KerberosConfig::new(
+                    sspi::KdcResolution::KdcUrl(Some(kdc.clone())),
+                    crate::target::computer_name(),
+                );
                 let mut client = Box::new(Kerberos::new_client_from_config(config)?);
                 let credentials = Credentials::AuthIdentity(identity.clone());
                 let acquired = (client.acquire_credentials_handle())

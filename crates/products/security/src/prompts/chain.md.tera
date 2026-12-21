@@ -8,7 +8,8 @@ leaves for a later action or another flow. Read the readers of each state it lea
 state's `research_node` lists them; `research_begin`'s changes name those recorded since its last chain) and follow
 the ones that matter: where the wrong state continues, record the candidate that performs that
 path after the flaw's action; a reader you rule out may get `context` evidence on the flaw saying
-why, where worth noting.
+why, where worth noting. A flaw in a reader starting outside the run's scope goes in the chain of
+the candidate starting in scope that performs the reader's path.
 {%- if capability_security_live and (capability_exec or capability_network) %}
 Where no code is available, observe the effect in an environment serving it.
 {%- endif %}

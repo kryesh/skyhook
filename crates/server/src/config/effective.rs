@@ -1202,7 +1202,7 @@ mod tests {
 
     use super::*;
     use crate::account::tests::caller;
-    use crate::config::tests::{HTTP, PROVIDER, caught_up, entry, machined, value};
+    use crate::config::tests::{HTTP, PROVIDER, Subscriber, entry, machined, value};
     use crate::config::{Change, Grantee, Named};
     use crate::sessions::tests::{Hosted, owned, system};
 
@@ -1409,9 +1409,7 @@ mod tests {
         let server = &hosted.app;
         let gpu = system(&hosted, "gpu", &["alice"]).await;
         let mut mine = Some(owned(&hosted, "alice", "mine").await);
-        let skyhook::display::Sessions::Remote(remote) = &hosted.connect("alice").await else {
-            unreachable!("a display connection is remote");
-        };
+        let sessions = hosted.connect("alice").await;
         let set = async |account, layer, row, body: &str| {
             hosted.set(account, layer, row, body).await.unwrap();
         };
@@ -1430,11 +1428,8 @@ mod tests {
         let write =
             move |db: &Db| crate::config::rows::put(db, None, None, &written.0, None, written.1);
         server.layers.system.write(write).await.unwrap();
-        let subscribed = crate::tests::bounded(
-            remote.subscribe_configuration(Named::Config, TheirSkills::Hidden),
-        );
-        let mut following = subscribed.await.unwrap();
-        let read = |following: &(Configuration, _), row: &Row| entry_of(&following.0, row).clone();
+        let mut following = Subscriber::new(&sessions, TheirSkills::Hidden).await;
+        let read = |following: &Subscriber, row: &Row| entry_of(&following.held, row).clone();
         assert_eq!(read(&following, &stale).shown, Shown::Shared(Shared::Named));
         let local = entry("providers", "local");
         assert!(matches!(
@@ -1442,7 +1437,7 @@ mod tests {
             Shown::Shared(Shared::Provider { .. })
         ));
         change(root, Layer::System, stale, Change::Delete).await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
 
         let own = entry("delegations", "own");
         set(
@@ -1452,19 +1447,19 @@ mod tests {
             "{model: local/m, children: {late/m: Later}}",
         )
         .await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert_eq!(read(&following, &own).left_out.len(), 1);
         let late = entry("providers", "late");
         set("root", Layer::System, late.clone(), PROVIDER).await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert!(read(&following, &own).left_out.is_empty());
         change(root, Layer::System, late, Change::Delete).await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert_eq!(read(&following, &own).left_out.len(), 1);
 
         let default = value("default_delegation");
         set("alice", Layer::User, default.clone(), "absent").await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert_eq!(read(&following, &default).left_out.len(), 1);
         set(
             "alice",
@@ -1473,10 +1468,10 @@ mod tests {
             "{model: local/m, children: {}}",
         )
         .await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert!(read(&following, &default).left_out.is_empty());
 
-        let fault = |following: &(Configuration, _), row: &Row| match read(following, row).shown {
+        let fault = |following: &Subscriber, row: &Row| match read(following, row).shown {
             Shown::Written(written) => (written.sources, written.fault),
             shown => panic!("{row} is the account's own: {shown:?}"),
         };
@@ -1496,7 +1491,7 @@ mod tests {
             "{host: r, transport: {ssh: {}}, via: jump}",
         )
         .await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert_eq!(fault(&following, &routed), (false, None));
         change(
             root,
@@ -1505,7 +1500,7 @@ mod tests {
             Change::Rename("leap".parse().unwrap()),
         )
         .await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert!(fault(&following, &routed).1.is_some());
 
         let started = entry("targets", "started");
@@ -1516,12 +1511,12 @@ mod tests {
             "{host: s, transport: {ssh: {}}, origin: gpu}",
         )
         .await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert_eq!(fault(&following, &started), (false, None));
         // A target of the account's may name every target and machine a session of it may use,
         // and jump through its SSH targets alone.
-        let named = |following: &(Configuration, _), name: &str| {
-            let mut routes = following.0.routes.iter();
+        let named = |following: &Subscriber, name: &str| {
+            let mut routes = following.held.routes.iter();
             let routes = routes.find(|routes| routes.layer == Layer::User).unwrap();
             let named = |names: &[String]| names.iter().any(|held| held == name);
             (named(&routes.origins), named(&routes.jumps))
@@ -1541,14 +1536,14 @@ mod tests {
             .set(root, gpu.id.into(), hidden)
             .await
             .unwrap();
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert!(fault(&following, &started).1.is_some());
         assert_eq!(named(&following, "gpu"), (false, false));
 
         let bound = entry("targets", "bound");
         let target = "{host: b, transport: {ssh: {user: u, password: {env: PW}}}, origin: mine}";
         set("alice", Layer::User, bound.clone(), target).await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert_eq!(fault(&following, &bound), (true, None));
         let id = mine.as_ref().map(|mine| mine.id.into()).unwrap();
         let revoked = hosted
@@ -1557,7 +1552,7 @@ mod tests {
             .revoke(alice, crate::link::Role::Machine, id);
         revoked.await.unwrap().await;
         drop(mine.take());
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert!(!fault(&following, &bound).0);
         let deleted = hosted
             .app
@@ -1565,7 +1560,7 @@ mod tests {
             .delete(alice, crate::link::Role::Machine, id);
         deleted.await.unwrap().await;
         let _again = owned(&hosted, "alice", "mine").await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         assert_eq!(fault(&following, &bound), (true, None));
     }
 
@@ -1578,27 +1573,19 @@ mod tests {
     async fn an_admin_reads_the_system_entry_its_own_replaces_and_each_servers_grants() {
         let hosted = Hosted::start().await;
         let server = &hosted.app;
-        let subscribe = async |account: &str| {
-            let skyhook::display::Sessions::Remote(remote) = hosted.connect(account).await else {
-                unreachable!("a display connection is remote");
-            };
-            let subscribed = remote.subscribe_configuration(Named::Config, TheirSkills::Hidden);
-            let following = crate::tests::bounded(subscribed).await.unwrap();
-            (remote, following)
-        };
         let set = async |account, layer, row, body: &str| {
             hosted.set(account, layer, row, body).await.unwrap();
         };
         let docs = entry("mcp", "docs");
         set("root", Layer::System, docs.clone(), HTTP).await;
-        let (root, mut roots) = subscribe("root").await;
-        let (alice, mut alices) = subscribe("alice").await;
-        assert_eq!((roots.0.admin, alices.0.admin), (true, false));
+        let mut roots = Subscriber::signed_in(&hosted, "root").await;
+        let mut alices = Subscriber::signed_in(&hosted, "alice").await;
+        assert_eq!((roots.held.admin, alices.held.admin), (true, false));
         let every = Access {
             every: true,
             accounts: Vec::new(),
         };
-        let system = entry_of(&roots.0, &docs).clone();
+        let system = entry_of(&roots.held, &docs).clone();
         let Shown::Written(written) = &system.shown else {
             panic!("an admin reads the system's rows as written: {system:?}");
         };
@@ -1606,17 +1593,17 @@ mod tests {
         let own = "{transport: streamable_http, url: 'http://127.0.0.1:2/mcp'}";
         set("root", Layer::User, docs.clone(), own).await;
         set("alice", Layer::User, docs.clone(), own).await;
-        caught_up((&root, TheirSkills::Hidden), &mut roots).await;
-        caught_up((&alice, TheirSkills::Hidden), &mut alices).await;
-        let mine = entry_of(&roots.0, &docs);
+        roots.catch_up().await;
+        alices.catch_up().await;
+        let mine = entry_of(&roots.held, &docs);
         assert_eq!((&mine.layer, mine.replaces), (&Origin::User, true));
         assert_eq!(mine.replaced.as_deref(), Some(&system));
-        let shown = roots.0.shown();
+        let shown = roots.held.shown();
         let placed = shown.iter().filter(|entry| entry.row == docs);
         let placed = Vec::from_iter(placed.map(|entry| entry.layer.clone()));
         let alice = Origin::Account("alice".parse().unwrap());
         assert_eq!(placed, [Origin::System, Origin::User, alice]);
-        let theirs = entry_of(&alices.0, &docs);
+        let theirs = entry_of(&alices.held, &docs);
         assert_eq!((theirs.replaces, &theirs.replaced), (true, &None));
         // What the system's delegation leaves out is as it would compose in the admin's place.
         let deep = entry("delegations", "deep");
@@ -1629,8 +1616,8 @@ mod tests {
             "{model: local/m, children: {}}",
         )
         .await;
-        caught_up((&root, TheirSkills::Hidden), &mut roots).await;
-        let mine = entry_of(&roots.0, &deep);
+        roots.catch_up().await;
+        let mine = entry_of(&roots.held, &deep);
         let left_out = LeftOut::Child {
             delegation: "deep".parse().unwrap(),
             model: "missing/m".parse().unwrap(),
@@ -1662,8 +1649,8 @@ mod tests {
             Vec::new(),
         );
         narrowed.await.unwrap();
-        caught_up((&root, TheirSkills::Hidden), &mut roots).await;
-        let replaced = entry_of(&roots.0, &docs).replaced.clone().unwrap();
+        roots.catch_up().await;
+        let replaced = entry_of(&roots.held, &docs).replaced.clone().unwrap();
         let Shown::Written(written) = replaced.shown else {
             panic!("the system's entry an admin's replaces reads as written");
         };
@@ -1676,8 +1663,8 @@ mod tests {
         // A grantee's deletion takes its grants, which is pushed as their servers' change.
         let deleted = server.delete_account(root_leave, "alice".parse().unwrap());
         crate::tests::bounded(deleted).await.unwrap();
-        caught_up((&root, TheirSkills::Hidden), &mut roots).await;
-        let replaced = entry_of(&roots.0, &docs).replaced.clone().unwrap();
+        roots.catch_up().await;
+        let replaced = entry_of(&roots.held, &docs).replaced.clone().unwrap();
         let Shown::Written(written) = replaced.shown else {
             panic!("the system's entry an admin's replaces reads as written");
         };
@@ -1695,30 +1682,22 @@ mod tests {
         let set = async |account, row, body: &str| {
             hosted.set(account, Layer::User, row, body).await.unwrap();
         };
-        let subscribe = async |account: &str| {
-            let skyhook::display::Sessions::Remote(remote) = hosted.connect(account).await else {
-                unreachable!("a display connection is remote");
-            };
-            let subscribed = remote.subscribe_configuration(Named::Config, TheirSkills::Hidden);
-            let following = crate::tests::bounded(subscribed).await.unwrap();
-            (remote, following)
-        };
         let target = entry("targets", "box");
         let host = "{host: box, transport: {ssh: {user: me, password: own-pass-42}}}";
         set("bob", value("max_child_depth"), "2").await;
         set("alice", target.clone(), host).await;
         set("alice", entry("targets", "above"), host).await;
         set("alice", value("max_child_depth"), "3").await;
-        let (root, mut roots) = subscribe("root").await;
+        let mut roots = Subscriber::signed_in(&hosted, "root").await;
         assert!(
             roots
-                .0
+                .held
                 .entries
                 .iter()
                 .map(EffectiveEntry::place)
                 .is_sorted()
         );
-        let (bob, mut bobs) = subscribe("bob").await;
+        let mut bobs = Subscriber::signed_in(&hosted, "bob").await;
         let of = |held: &Configuration, origin: Origin| {
             let mut entries = held.entries.iter();
             entries
@@ -1734,9 +1713,9 @@ mod tests {
             }
             shown => panic!("another account's row is read as written: {shown:?}"),
         };
-        assert_eq!(host_of(of(&roots.0, alice())), Some("box".into()));
+        assert_eq!(host_of(of(&roots.held, alice())), Some("box".into()));
         assert!(
-            !serde_json::to_string(&roots.0)
+            !serde_json::to_string(&roots.held)
                 .unwrap()
                 .contains("own-pass-42")
         );
@@ -1744,7 +1723,7 @@ mod tests {
             let mut entries = held.entries.iter();
             entries.any(|entry| matches!(entry.layer, Origin::Account(_)))
         };
-        assert!(!others(&bobs.0));
+        assert!(!others(&bobs.held));
         let mine = "{host: mine, transport: {ssh: {}}}";
         set("root", target.clone(), mine).await;
         set(
@@ -1753,16 +1732,16 @@ mod tests {
             "{host: moved, transport: {ssh: {}}}",
         )
         .await;
-        caught_up((&root, TheirSkills::Hidden), &mut roots).await;
-        assert_eq!(host_of(of(&roots.0, Origin::User)), Some("mine".into()));
-        assert_eq!(host_of(of(&roots.0, alice())), Some("moved".into()));
+        roots.catch_up().await;
+        assert_eq!(host_of(of(&roots.held, Origin::User)), Some("mine".into()));
+        assert_eq!(host_of(of(&roots.held, alice())), Some("moved".into()));
         let root_leave = caller(&server.accounts, "root").await.admin().unwrap();
         let deleted = server.delete_account(root_leave, "alice".parse().unwrap());
         crate::tests::bounded(deleted).await.unwrap();
-        caught_up((&root, TheirSkills::Hidden), &mut roots).await;
-        assert_eq!(of(&roots.0, alice()), None);
-        caught_up((&bob, TheirSkills::Hidden), &mut bobs).await;
-        assert!(!others(&bobs.0));
+        roots.catch_up().await;
+        assert_eq!(of(&roots.held, alice()), None);
+        bobs.catch_up().await;
+        assert!(!others(&bobs.held));
     }
 
     /// An MCP server's entry says whether the reader's new sessions start it, as their
@@ -1780,20 +1759,16 @@ mod tests {
         set("root", Layer::System, search.clone(), HTTP).await;
         let chosen = |body| set("root", Layer::System, value("mcp_defaults"), body);
         chosen("{search: false}").await;
-        let skyhook::display::Sessions::Remote(remote) = hosted.connect("alice").await else {
-            unreachable!("a display connection is remote");
-        };
-        let subscribed = remote.subscribe_configuration(Named::Config, TheirSkills::Hidden);
-        let mut following = crate::tests::bounded(subscribed).await.unwrap();
+        let mut following = Subscriber::signed_in(&hosted, "alice").await;
         let starts = |held: &Configuration| entry_of(held, &search).starts;
-        assert_eq!(starts(&following.0), Some(McpDefault::Off));
+        assert_eq!(starts(&following.held), Some(McpDefault::Off));
         let own = |body| set("alice", Layer::User, value("mcp_defaults"), body);
         own("{other: false}").await;
-        caught_up((&remote, TheirSkills::Hidden), &mut following).await;
-        assert_eq!(starts(&following.0), Some(McpDefault::On));
+        following.catch_up().await;
+        assert_eq!(starts(&following.held), Some(McpDefault::On));
         own("{search: false}").await;
-        caught_up((&remote, TheirSkills::Hidden), &mut following).await;
-        assert_eq!(starts(&following.0), Some(McpDefault::Off));
+        following.catch_up().await;
+        assert_eq!(starts(&following.held), Some(McpDefault::Off));
         // Once withheld, even when a change to defaults revisits the server, it
         // isn't beneath an account's own entry of the same name.
         let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
@@ -1806,24 +1781,24 @@ mod tests {
             .unwrap();
         set("alice", Layer::User, search.clone(), HTTP).await;
         own("{search: true}").await;
-        caught_up((&remote, TheirSkills::Hidden), &mut following).await;
-        assert!(!entry_of(&following.0, &search).replaces);
-        assert_eq!(starts(&following.0), Some(McpDefault::On));
+        following.catch_up().await;
+        assert!(!entry_of(&following.held, &search).replaces);
+        assert_eq!(starts(&following.held), Some(McpDefault::On));
         // A server of the account's own machine starts as the account's rows of it say, a
         // system machine of the same name's choice of its servers no part of it.
         let _system = system(&hosted, "desk", &[]).await;
         let _own = owned(&hosted, "alice", "desk").await;
         let on_desk = machined("desk", "mcp", "search");
         set("alice", Layer::User, on_desk.clone(), HTTP).await;
-        caught_up((&remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         let desk = |held: &Configuration| entry_of(held, &on_desk).starts;
-        assert_eq!(desk(&following.0), Some(McpDefault::On));
+        assert_eq!(desk(&following.held), Some(McpDefault::On));
         let chosen = Row::Value {
             machine: Some("desk".parse().unwrap()),
             key: "mcp_defaults".parse().unwrap(),
         };
         set("root", Layer::System, chosen, "{search: false}").await;
-        caught_up((&remote, TheirSkills::Hidden), &mut following).await;
-        assert_eq!(desk(&following.0), Some(McpDefault::On));
+        following.catch_up().await;
+        assert_eq!(desk(&following.held), Some(McpDefault::On));
     }
 }

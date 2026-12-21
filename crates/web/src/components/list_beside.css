@@ -1,15 +1,46 @@
-/* ListBeside: the list beside the pane; narrow, the pane follows the list. */
-.list-beside { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: stretch; }
-.list-beside-list { flex: 0 1 var(--list-beside-width); min-width: 0; border-right: 1px solid var(--sk-hairline); }
-.list-beside-pane { flex: 999 1 560px; min-width: 0; }
-.list-beside-handled { flex-wrap: nowrap; }
-.list-beside-handled > .list-beside-list { flex: 0 0 var(--list-beside-width); border-right: 0; }
-.list-beside-handled > .list-beside-pane { flex: 1 1 0; }
-.list-beside-handle { flex: none; width: var(--sk-w-split); display: grid; }
-@container sk-screen (max-width: 600px) {
-  .list-beside, .list-beside-handled { flex-wrap: wrap; }
-  .list-beside-list, .list-beside-handled > .list-beside-list {
-    flex: 1 1 100%; border-right: 0; border-bottom: 1px solid var(--sk-hairline);
+.list-beside { container: list-beside / inline-size; flex: 1; min-width: 0; display: flex; }
+.list-beside-list { min-width: 0; background: var(--sk-panel); }
+.list-beside-pane { flex: 1; min-width: 0; }
+
+/* A fluid list moves above the form when the two no longer fit side by side. */
+.list-beside-fluid { flex-basis: auto; flex-wrap: wrap; }
+.list-beside-fluid > .list-beside-list { flex: 0 0 clamp(186px, 28%, 310px); border-right: 1px solid var(--sk-hairline); }
+@container list-beside (max-width: 670px) {
+  .list-beside-fluid > .list-beside-list {
+    flex-basis: 100%; max-height: 30cqh; overflow-y: auto; border-right: 0; border-bottom: 1px solid var(--sk-hairline);
   }
-  .list-beside-handle { display: none; }
+  .list-beside-fluid > .list-beside-pane { flex-basis: 100%; }
+}
+
+/* Resizable panes scroll independently. */
+.list-beside-handled { min-height: 0; flex-direction: column; }
+.list-beside-row { flex: 1; min-height: 0; display: flex; }
+.list-beside-row > .list-beside-list { flex: 0 0 var(--list-beside-width); min-height: 0; }
+.list-beside-row > .list-beside-pane {
+  min-height: 0; overflow-y: auto; display: flex; flex-direction: column;
+}
+.list-beside-handle { flex: none; display: grid; }
+
+.list-beside-stack { background: var(--sk-base); }
+.list-beside-stack > .list-beside-list {
+  max-width: 60%; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start;
+}
+@container list-beside (max-width: 600px) {
+  .list-beside-stack { flex: none; flex-direction: column; }
+  .list-beside-stack > .list-beside-list { flex: none; max-width: none; border-bottom: 1px solid var(--sk-hairline); }
+  .list-beside-stack > .list-beside-handle { display: none; }
+  .list-beside-stack > .list-beside-pane { flex: none; }
+}
+
+.list-beside-drawer { position: relative; contain: size; --list-beside-toggle: none; }
+.list-beside-drawer > .list-beside-list { display: flex; flex-shrink: 1; }
+.list-beside-drawer > .list-beside-pane { min-width: min(240px, 100%); }
+.list-beside-shade { display: none; }
+@container list-beside (max-width: 620px) {
+  .list-beside-drawer { --list-beside-toggle: flex; }
+  .list-beside-drawer > .list-beside-handle, .list-beside-drawer > .list-beside-list { display: none; }
+  .list-beside-open > .list-beside-list {
+    position: absolute; inset: 0 auto 0 0; display: flex; width: min(320px, 90%); z-index: 2;
+  }
+  .list-beside-open > .list-beside-shade { display: block; position: absolute; inset: 0; z-index: 1; background: var(--sk-scrim); border: 0; }
 }

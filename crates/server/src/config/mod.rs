@@ -830,32 +830,66 @@ pub(crate) mod tests {
             tests::{account, caller},
         },
         sessions::tests::{Hosted, owned, system},
-        tests::server,
     };
 
-    /// What a subscriber holds until it equals a fresh read of its connection, shown every
-    /// other account's skills as `theirs` says, taking each push as it comes: one whose
-    /// push never comes is held as it was, and times out.
-    pub(crate) async fn caught_up(
-        (remote, theirs): (&skyhook_display::remote::Sessions, TheirSkills),
-        (held, follows): &mut (
-            Configuration,
-            skyhook_display::remote::ConfigurationSubscription,
-        ),
-    ) {
-        loop {
-            let fresh = remote.subscribe_configuration(Named::Config, theirs);
-            let (fresh, _) = crate::tests::bounded(fresh).await.unwrap();
-            if *held == fresh {
-                return;
-            }
-            let push = crate::tests::bounded(follows.recv()).await.unwrap();
-            held.apply(push);
-            // What has arrived already is taken before reading afresh again.
-            while let Some(push) = futures_util::FutureExt::now_or_never(follows.recv()) {
-                held.apply(push.unwrap());
+    /// A shared configuration as held by one display connection.
+    pub(crate) struct Subscriber {
+        pub(crate) held: Configuration,
+        pushes: skyhook_display::remote::ConfigurationSubscription,
+        remote: skyhook_display::remote::Sessions,
+        theirs: TheirSkills,
+    }
+
+    impl Subscriber {
+        pub(crate) async fn new(
+            sessions: &skyhook::display::Sessions,
+            theirs: TheirSkills,
+        ) -> Self {
+            let skyhook::display::Sessions::Remote(remote) = sessions else {
+                unreachable!("a display connection is remote");
+            };
+            let following = remote.subscribe_configuration(Named::Config, theirs);
+            let (held, pushes) = crate::tests::bounded(following).await.unwrap();
+            Self {
+                held,
+                pushes,
+                remote: remote.clone(),
+                theirs,
             }
         }
+
+        pub(crate) async fn signed_in(hosted: &Hosted, account: &str) -> Self {
+            Self::new(&hosted.connect(account).await, TheirSkills::Hidden).await
+        }
+
+        pub(crate) async fn next(&mut self) {
+            let push = crate::tests::bounded(self.pushes.recv()).await.unwrap();
+            self.held.apply(push);
+        }
+
+        /// Apply pushes until this subscriber agrees with a fresh read on its connection.
+        /// Drain the batch against that same snapshot before asking for another one.
+        pub(crate) async fn catch_up(&mut self) {
+            loop {
+                let fresh = self
+                    .remote
+                    .subscribe_configuration(Named::Config, self.theirs);
+                let (fresh, _) = crate::tests::bounded(fresh).await.unwrap();
+                if self.held != fresh {
+                    self.next().await;
+                }
+                while let Some(push) = futures_util::FutureExt::now_or_never(self.pushes.recv()) {
+                    self.held.apply(push.unwrap());
+                }
+                if self.held == fresh {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn catch_up(followers: &mut [Subscriber]) {
+        futures_util::future::join_all(followers.iter_mut().map(Subscriber::catch_up)).await;
     }
 
     /// A fixture product whose settings name tools, at most `limit` of them, which warns
@@ -1021,13 +1055,15 @@ pub(crate) mod tests {
         Vec::from_iter(keys.iter().map(|key| Segment::Key((*key).into())))
     }
 
+    pub(crate) fn seed_local(db: &Db, body: &str) -> DbResult<()> {
+        let local = entry("providers", "local");
+        rows::put(db, None, None, &local, None, body).map(drop)
+    }
+
     /// A server with the admin `root` and the user `alice`, and the leave of each.
     pub(crate) async fn fixture() -> (tempfile::TempDir, Server, Leave, Leave) {
-        let data = tempfile::tempdir().unwrap();
-        let server = server(data.path(), "http://skyhook.example", None).await;
-        let root = caller(&server.accounts, "root").await.admin().unwrap();
-        let alice = caller(&server.accounts, "alice").await.leave();
-        (data, server, root, alice)
+        let (data, server, root, alice) = crate::tests::fixture().await;
+        (data, server, root.admin().unwrap(), alice.leave())
     }
 
     /// Make `changes` to `layer`'s shared configuration.
@@ -1263,13 +1299,7 @@ pub(crate) mod tests {
         // router, still in its name's place.
         let sessions = hosted.connect("alice").await;
         // What a subscription holds follows the machines as a fresh read does.
-        let skyhook::display::Sessions::Remote(remote) = &sessions else {
-            unreachable!("a display connection is remote");
-        };
-        let subscribed = crate::tests::bounded(
-            remote.subscribe_configuration(Named::Config, TheirSkills::Hidden),
-        );
-        let mut following = subscribed.await.unwrap();
+        let mut following = Subscriber::new(&sessions, TheirSkills::Hidden).await;
         let shown = |target| crate::link::MachineSettings {
             target: Some(target),
             ..Default::default()
@@ -1279,17 +1309,17 @@ pub(crate) mod tests {
         settings.await.unwrap();
         assert_eq!(launched(None).await, (bound, false));
         assert_eq!(faults().await, std::slice::from_ref(&origin));
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         unrefused().await;
         let visible = shown(crate::link::Visibility::Visible);
         let settings = hosted.app.links.set(alice.leave(), mine.id.into(), visible);
         settings.await.unwrap();
         assert_eq!(faults().await, []);
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         mine.outdate(&hosted, &sessions).await;
         assert_eq!(launched(None).await, (bound, false));
         assert_eq!(faults().await, std::slice::from_ref(&origin));
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
         unrefused().await;
 
         // A stale target still shadows the system target. The system machine's
@@ -1320,7 +1350,7 @@ pub(crate) mod tests {
             .revoke(alice.leave(), machine, mine.id.into());
         revoked.await.unwrap().await;
         stale(vec![origin]).await;
-        caught_up((remote, TheirSkills::Hidden), &mut following).await;
+        following.catch_up().await;
 
         fn secrets(shape: &Shape, found: &mut BTreeSet<(&'static str, usize)>) {
             use skyhook_base::decode::Sources;
@@ -1555,7 +1585,7 @@ pub(crate) mod tests {
         account(&server.accounts, "bob", Role::User).await;
         let product: HostName = "skyhook".parse().unwrap();
         let offered = async |name| {
-            let id = caller(&server.accounts, name).await.account.id;
+            let id = server.accounts.named(name).await.id;
             let effective = server.configs.effective(id, &product, None, Got::default());
             let mcp = effective.await.unwrap().shared.config.mcp;
             Vec::from_iter(mcp.into_keys())
@@ -1651,7 +1681,7 @@ pub(crate) mod tests {
         set(&server, alice, Layer::User, entry("mcp", "own"), HTTP)
             .await
             .unwrap();
-        let id = caller(&server.accounts, "alice").await.account.id;
+        let id = server.accounts.named("alice").await.id;
         let mine = "mine".parse().unwrap();
         let provider = server.configs.provider(id, Layer::User, &mine).await;
         assert!(provider.unwrap().is_some());
@@ -1911,7 +1941,9 @@ pub(crate) mod tests {
     async fn a_typed_row_round_trips() {
         let hosted = Hosted::start().await;
         let server = &*hosted.app;
-        let alice = caller(&server.accounts, "alice").await.leave();
+        let alice = caller(&server.accounts, "alice").await;
+        let id = alice.account.id;
+        let alice = alice.leave();
         let bare_body =
             "dialect: anthropic\nmodels:\n  m: {model: x, max_context: 4096, max_output: 512}\n";
         let first = format!("{bare_body}api_key: sk-first\nheaders: {{x-team: red}}\n");
@@ -1946,7 +1978,6 @@ pub(crate) mod tests {
         let mut resaved = read.clone();
         resaved["entries"][1]["revision"] = serde_json::json!("7");
         assert_eq!(listed(server, "alice", Layer::User).await, resaved);
-        let id = caller(&server.accounts, "alice").await.account.id;
         let provider = "own".parse().unwrap();
         let defined = server.configs.provider(id, Layer::User, &provider);
         let defined = defined.await.unwrap().unwrap();
@@ -2026,7 +2057,6 @@ pub(crate) mod tests {
             vec![(local, Change::Put(value))],
         );
         saved.await.unwrap();
-        let id = caller(&server.accounts, "alice").await.account.id;
         let held = server
             .layers
             .system
@@ -2067,7 +2097,7 @@ pub(crate) mod tests {
                     bastion,
                 )
             };
-            let id = caller(&server.accounts, "alice").await.account.id;
+            let id = server.accounts.named("alice").await.id;
             let product = "skyhook".parse().unwrap();
             system("bastion", "host: b\ntransport: {ssh: {}}\n")
                 .await
@@ -2147,7 +2177,7 @@ pub(crate) mod tests {
         for (leave, layer, row, body) in rows {
             set(&server, leave, layer, row, &body).await.unwrap();
         }
-        let id = caller(&server.accounts, "alice").await.account.id;
+        let id = server.accounts.named("alice").await.id;
         let product: HostName = "skyhook".parse().unwrap();
         let runtime = async || {
             let effective = server

@@ -1,2 +1,8 @@
+.settings-list-pane {
+  padding-inline: calc(clamp(var(--sk-pad-form), 2.2cqw, 24px) - 10px);
+  --setting-label: clamp(140px, 28%, 240px);
+  --setting-control: 1fr;
+}
+
 /* SettingsListPane: what the server said where no entry could be shown. */
 .settings-list-pane-said { display: grid; padding: 10px; }

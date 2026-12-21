@@ -241,17 +241,15 @@ fn value_widths(panel: &Panel) -> Vec<usize> {
         .chain([panel.columns.len()])
         .max()
         .unwrap_or_default();
-    (0..columns)
-        .map(|column| {
-            let header = panel.columns.get(column).map_or(0, |title| title.width());
-            (panel.rows.iter())
-                .filter_map(|row| row.values.get(column))
-                .map(|cell| cell.text.width())
-                .chain([header])
-                .max()
-                .unwrap_or_default()
-        })
-        .collect()
+    Vec::from_fn(columns, |column| {
+        let header = panel.columns.get(column).map_or(0, |title| title.width());
+        (panel.rows.iter())
+            .filter_map(|row| row.values.get(column))
+            .map(|cell| cell.text.width())
+            .chain([header])
+            .max()
+            .unwrap_or_default()
+    })
 }
 
 /// A panel row's label as it is drawn: indented by its depth.

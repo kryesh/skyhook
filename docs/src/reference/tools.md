@@ -21,9 +21,13 @@ completion. It returns the existing queried view, not another wrapper, and accep
 `start` and `pattern` for text or JSON, `offset` and `context` for text, and `unit` and `query`
 for JSON.
 `all` cannot be combined with `job`, and the other selections require `job` unless they restate
-their defaults. `control({job, send})` delivers JSON input to a job and `control({job, cancel: true})`
-cancels it and its descendants; each completes without a result, and a `null` send counts as
-absent.
+their defaults.
+
+`control({job, send})` delivers JSON input to a job and `control({job, cancel: true})` requests
+cancellation of it and its descendants. Both complete without a result. A `null` send counts as
+absent. For `control`, `job` is a numeric job ID or the [name of one of the calling agent's
+installed children](../scripting/jobs-and-agents.md#job-names), even after it finishes.
+`jobs({job})` takes only the numeric ID.
 
 Use `wait({timeout?: seconds})` (or `await tool.wait(...)` in scripts) to yield until an agent
 event or a timeout, then inspect the relevant jobs. The returned view's `.result` is

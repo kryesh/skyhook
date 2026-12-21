@@ -2,44 +2,21 @@
 //! the line under it. Its caller owns its value, and everything it shows may change.
 
 use leptos::prelude::*;
+use skyhook_base::decode::SecretSource;
 
 use super::{
     Check, CheckKind, Completes, Edge, FieldNote, Input, Opt, Segment, Segmented, Select, Size,
     Switch, slug,
 };
 
-/// Where a secret may be read from besides its value: its name, its words, and what the
-/// field asks for when it is read from there.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Source {
-    pub name: String,
-    pub label: String,
-    pub asks: String,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Control {
     #[default]
     Text,
-    /// One of its options.
-    Select,
-    /// One of its options, side by side.
-    Segmented,
     Checkbox,
     Switch,
     /// A secret, typed here or read from one of its sources.
     Secret,
-}
-
-/// Where a secret may come from: typed here, or one of its `sources`.
-pub(super) fn sourced(sources: &[Source]) -> Vec<Opt> {
-    std::iter::once(Opt::new("", "Entered here"))
-        .chain(
-            sources
-                .iter()
-                .map(|source| Opt::new(source.name.clone(), source.label.clone())),
-        )
-        .collect()
 }
 
 #[component]
@@ -49,9 +26,6 @@ pub fn Field(
     label: MaybeProp<String>,
     #[prop(optional)] control: Control,
     #[prop(optional, into)] value: Signal<String>,
-    /// A choice's options.
-    #[prop(optional, into)]
-    options: Signal<Vec<Opt>>,
     #[prop(optional, into)] placeholder: MaybeProp<String>,
     #[prop(optional, into)] mono: Signal<bool>,
     /// The kind of text: `text`, `email`, `url`, `search`, `number` or `password`.
@@ -73,68 +47,38 @@ pub fn Field(
     #[prop(optional)] size: Size,
     #[prop(optional, into)] disabled: Signal<bool>,
     #[prop(optional)] autocomplete: Option<&'static str>,
-    /// For a secret, the sources besides its value it may be read from.
+    /// The source selector, including the option to type the value here.
     #[prop(optional, into)]
-    sources: Signal<Vec<Source>>,
-    /// For a secret, what the field asks for where it is typed here.
-    #[prop(optional, into)]
-    asks: Signal<String>,
+    sources: Signal<Vec<Opt<Option<SecretSource>>>>,
     /// For a secret, the source it is read from; none is its value.
     #[prop(optional, into)]
-    source: Signal<Option<String>>,
+    source: Signal<Option<SecretSource>>,
     #[prop(optional, into)] on_change: Option<Callback<String>>,
     #[prop(optional, into)] on_toggle: Option<Callback<bool>>,
-    #[prop(optional, into)] on_source: Option<Callback<Option<String>>>,
+    #[prop(optional, into)] on_source: Option<Callback<Option<SecretSource>>>,
     /// For text, the list it completes from.
     #[prop(optional)]
     completes: Option<Completes>,
 ) -> impl IntoView {
-    // Its id is fixed for its life, so a label that changes stays bound to its input.
-    let labelled = label.get_untracked();
-    let id = id.or_else(|| {
-        labelled
-            .as_deref()
-            .map(|label| format!("f-{}", slug(label)))
-    });
-    let note_id = id.as_ref().map(|id| format!("{id}-note"));
-    let error = Signal::derive(move || error.get().filter(|error| !error.is_empty()));
-    let help = Signal::derive(move || {
-        help.get()
-            .filter(|help| !help.is_empty() && error.get().is_none())
-    });
-    let described = {
-        let note_id = note_id.clone();
-        Signal::derive(move || {
-            (error.get().is_some() || help.get().is_some())
-                .then(|| note_id.clone())
-                .flatten()
-        })
-    };
-    let edge = Signal::derive(move || match (error.get().is_some(), needed.get()) {
-        (true, _) => Edge::Refused,
-        (false, true) => Edge::Needed,
-        (false, false) => Edge::Plain,
-    });
+    let frame = Frame::new(id, label, error, help, needed);
     let changed = super::forward(on_change);
     let toggled = super::forward(on_toggle);
-    let binary = matches!(control, Control::Checkbox | Control::Switch);
-    // Segments are buttons of a group the id is not given to, so the label is for nothing.
-    let labels = control != Control::Segmented;
-    let shown = (id.as_ref())
-        .filter(|_| labelled.is_some() && !binary)
-        .map(|id| view! { <label id=format!("{id}-label") for=labels.then(|| id.clone()) class="field-label">{move || label.get()}</label> });
+    let placement = match control {
+        Control::Checkbox | Control::Switch => Label::Inline,
+        Control::Text | Control::Secret => Label::Above,
+    };
     let drawn = match control {
         Control::Text => view! {
             <Input
-                id=id.clone()
+                id=frame.id.clone()
                 value=value
                 kind=input_type
                 placeholder=placeholder
                 size=size
                 mono=mono
                 numeric=numeric
-                edge=edge
-                described=described
+                edge=frame.edge
+                described=frame.described
                 disabled=disabled
                 autocomplete=autocomplete
                 on_input=changed
@@ -142,37 +86,10 @@ pub fn Field(
             />
         }
         .into_any(),
-        Control::Select => view! {
-            <Select
-                id=id.clone()
-                options=options
-                value=value
-                size=size
-                mono=mono
-                edge=edge
-                described=described
-                disabled=disabled
-                on_change=changed
-            />
-        }
-        .into_any(),
-        Control::Segmented => {
-            let segments = Signal::derive(move || {
-                options.with(|options| {
-                    (options.iter())
-                        .map(|option| Segment::new(option.value.clone(), option.label.clone()))
-                        .collect()
-                })
-            });
-            view! {
-                <Segmented options=segments value=value size=size fill=true on_change=move |next| changed.run(next)/>
-            }
-            .into_any()
-        }
         Control::Checkbox => view! {
             <span class="field-check">
                 <Check
-                    id=id.clone()
+                    id=frame.id.clone()
                     kind=CheckKind::Box
                     checked=checked
                     label=label
@@ -184,49 +101,36 @@ pub fn Field(
         .into_any(),
         Control::Switch => view! {
             <span class="field-check">
-                <Switch id=id.clone() on=checked label=label disabled=disabled on_toggle=toggled/>
+                <Switch id=frame.id.clone() on=checked label=label disabled=disabled on_toggle=toggled/>
             </span>
         }
         .into_any(),
         Control::Secret => {
             let typed = move || source.get().is_some();
             let offered = Memo::new(move |_| sources.with(|sources| !sources.is_empty()));
-            // What the field asks for: the source's, or its own where it is typed here.
-            let asking = move || match source.get() {
-                Some(name) => sources.with(|sources| {
-                    (sources.iter())
-                        .find(|held| held.name == name)
-                        .map_or(name, |held| held.asks.clone())
-                }),
-                None => asks.get(),
-            };
             view! {
                 <span class="field-secret">
                     {move || offered.get().then(|| view! {
                         <span class="field-source">
                             <Select
-                                options=Signal::derive(move || sources.with(|sources| sourced(sources)))
-                                value=Signal::derive(move || source.get().unwrap_or_default())
+                                options=sources
+                                value=source
                                 size=size
                                 disabled=disabled
-                                on_change=move |picked: String| {
-                                    if let Some(pick) = on_source {
-                                        pick.run((!picked.is_empty()).then_some(picked));
-                                    }
-                                }
+                                on_change=super::forward(on_source)
                             />
                         </span>
                     })}
                     <span class="field-secret-value">
                     <Input
-                        id=id.clone()
+                        id=frame.id.clone()
                         value=value
                         kind=Signal::derive(move || if typed() { "text" } else { "password" })
-                        placeholder=Signal::derive(move || placeholder.get().or_else(|| Some(asking())))
+                        placeholder=placeholder
                         size=size
                         mono=Signal::derive(typed)
-                        edge=edge
-                        described=described
+                        edge=frame.edge
+                        described=frame.described
                         disabled=disabled
                         autocomplete=Some("off")
                         on_input=changed
@@ -237,13 +141,159 @@ pub fn Field(
             .into_any()
         }
     };
-    let error_id = note_id.clone();
-    view! {
-        <div class="field" class:field-disabled=disabled class:field-touch=size == Size::Touch>
-            {shown}
-            {drawn}
-            {move || error.get().map(|text| view! { <FieldNote id=error_id.clone() text error=true/> })}
-            {move || help.get().map(|text| view! { <FieldNote id=note_id.clone() text/> })}
-        </div>
+    frame.draw(size, disabled, placement, drawn)
+}
+
+#[component]
+pub fn ChoiceField<K: Clone + Eq + std::hash::Hash + Send + Sync + 'static>(
+    #[prop(optional, into)] id: Option<String>,
+    #[prop(optional, into)] label: MaybeProp<String>,
+    #[prop(into)] options: Signal<Vec<Opt<K>>>,
+    #[prop(into)] value: MaybeProp<K>,
+    #[prop(optional)] segmented: bool,
+    #[prop(optional, into)] placeholder: MaybeProp<String>,
+    #[prop(optional, into)] mono: Signal<bool>,
+    #[prop(optional, into)] error: MaybeProp<String>,
+    #[prop(optional, into)] needed: Signal<bool>,
+    #[prop(optional)] size: Size,
+    #[prop(optional, into)] disabled: Signal<bool>,
+    #[prop(into)] on_change: Callback<K>,
+) -> impl IntoView {
+    let frame = Frame::new(id, label, error, MaybeProp::default(), needed);
+    let drawn = if segmented {
+        let segments = Signal::derive(move || {
+            options
+                .get()
+                .into_iter()
+                .map(|option| Segment::new(option.value, option.label))
+                .collect::<Vec<_>>()
+        });
+        view! {
+            <Segmented
+                attr:id=frame.id.clone()
+                attr:aria-labelledby=frame.label_id.clone()
+                attr:aria-describedby=frame.described
+                options=segments value size fill=true on_change
+            />
+        }
+        .into_any()
+    } else {
+        view! {
+            <Select
+                id=frame.id.clone()
+                label options value placeholder size mono
+                edge=frame.edge
+                described=frame.described
+                disabled on_change
+            />
+        }
+        .into_any()
+    };
+    let placement = if segmented {
+        Label::Group
+    } else {
+        Label::Above
+    };
+    frame.draw(size, disabled, placement, drawn)
+}
+
+enum Label {
+    Inline,
+    Above,
+    Group,
+}
+
+struct Frame {
+    id: Option<String>,
+    label: MaybeProp<String>,
+    label_id: Option<String>,
+    note_id: Option<String>,
+    error: Signal<Option<String>>,
+    help: Signal<Option<String>>,
+    described: Signal<Option<String>>,
+    edge: Signal<Edge>,
+}
+
+impl Frame {
+    fn new(
+        id: Option<String>,
+        label: MaybeProp<String>,
+        error: MaybeProp<String>,
+        help: MaybeProp<String>,
+        needed: Signal<bool>,
+    ) -> Self {
+        // Its id is fixed for its life, so a label that changes stays bound to its input.
+        let labelled = label.get_untracked();
+        let id = id.or_else(|| {
+            labelled
+                .as_deref()
+                .map(|label| format!("f-{}", slug(label)))
+        });
+        let label_id = labelled.and(id.as_ref()).map(|id| format!("{id}-label"));
+        let note_id = id.as_ref().map(|id| format!("{id}-note"));
+        let error = Signal::derive(move || error.get().filter(|error| !error.is_empty()));
+        let help = Signal::derive(move || {
+            help.get()
+                .filter(|help| !help.is_empty() && error.get().is_none())
+        });
+        let described = {
+            let note_id = note_id.clone();
+            Signal::derive(move || {
+                (error.get().is_some() || help.get().is_some())
+                    .then(|| note_id.clone())
+                    .flatten()
+            })
+        };
+        let edge = Signal::derive(move || match (error.get().is_some(), needed.get()) {
+            (true, _) => Edge::Refused,
+            (false, true) => Edge::Needed,
+            (false, false) => Edge::Plain,
+        });
+        Self {
+            id,
+            label,
+            label_id,
+            note_id,
+            error,
+            help,
+            described,
+            edge,
+        }
+    }
+
+    fn draw(
+        self,
+        size: Size,
+        disabled: Signal<bool>,
+        placement: Label,
+        drawn: AnyView,
+    ) -> impl IntoView {
+        let Self {
+            id,
+            label,
+            label_id,
+            note_id,
+            error,
+            help,
+            ..
+        } = self;
+        let shown = match placement {
+            Label::Inline => None,
+            Label::Above => label_id.map(|label_id| {
+                view! { <label id=label_id for=id class="field-label">{move || label.get()}</label> }.into_any()
+            }),
+            Label::Group => label_id.map(|label_id| {
+                view! { <span id=label_id class="field-label">{move || label.get()}</span> }.into_any()
+            }),
+        };
+        let error_id = note_id.clone();
+        view! {
+            <div class="field" class:field-disabled=disabled class:field-touch=size == Size::Touch>
+                {shown}
+                {drawn}
+                {move || error.get().map(|text| view! { <FieldNote id=error_id.clone() text error=true/> })}
+                {move || help.get().map(|text| view! { <FieldNote id=note_id.clone() text/> })}
+            </div>
+        }
     }
 }

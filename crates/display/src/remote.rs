@@ -7,8 +7,8 @@ use super::wire::{
 };
 use super::{
     Diff, Draft, DraftCatalog, Entry, FilesPush, Hosts, HostsPush, ListPage, ListPush, ListQuery,
-    Missed, Offered, Opening, Operation, Output, OutputPush, PageRows, Refusal, SessionActivity,
-    SessionList, Supplied, Update, ViewerFacts, codec, wire,
+    Missed, Offered, Opening, Operation, Output, OutputPush, PageRows, Refusal, SavedWorkspace,
+    SessionActivity, SessionList, Supplied, Update, ViewerFacts, WorkspacePush, codec, wire,
 };
 use crate::accounts::{AccountRecord, AccountsPush};
 use crate::config::effective::{Configuration, ConfigurationPush};
@@ -845,6 +845,21 @@ subscription!(
     /// The accounts the connection may see, then what changes of them.
     Sessions::subscribe_accounts() -> (Vec<AccountRecord>, AccountsSubscription),
     wire::Subscription::Accounts, AccountsPush, AccountsPush::Lagged
+);
+subscription!(
+    /// The signed-in account's saved workspaces, then what changes of them.
+    Sessions::subscribe_saved_workspaces() -> (Vec<SavedWorkspace>, SavedWorkspacesSubscription),
+    wire::Subscription::SavedWorkspaces, WorkspacePush, WorkspacePush::Lagged
+);
+subscription!(
+    /// The account's picker order across products and places.
+    Sessions::subscribe_recent() -> (Vec<crate::config::delegation::ModelChoice>, RecentSubscription),
+    wire::Subscription::Recent, crate::RecentPush, crate::RecentPush::Lagged
+);
+subscription!(
+    /// The last submission for one product and place.
+    Sessions::subscribe_selection(request: crate::PreferencesFor) -> (Option<crate::Selection>, SelectionSubscription),
+    wire::Subscription::Selection(request), Option<crate::Selection>, std::convert::identity
 );
 subscription!(
     /// Every host the connection's account lists, then what changes of them.

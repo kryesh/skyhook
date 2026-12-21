@@ -1,7 +1,12 @@
 //! What the server wrote into the page as it served it, and what the page keeps of itself
 //! across a reload.
 
+mod history;
+
+pub use history::{BrowserRouter, History, follows, redirect};
+
 use chrono::Local;
+use leptos::prelude::Owner;
 use skyhook_display::wire::Build;
 use skyhook_display::words::{self, Precision};
 use wasm_bindgen::JsCast as _;
@@ -188,6 +193,21 @@ pub async fn wait(ms: i32) {
 pub fn copy(text: &str) -> Option<wasm_bindgen_futures::JsFuture> {
     let clipboard = window().navigator().clipboard();
     (!clipboard.is_undefined()).then(|| clipboard.write_text(text).into())
+}
+
+/// An owner with no parent: what is made under it goes only as it is cleaned up, and
+/// letting it go leaves nothing behind in the owner current as it was made, which a child
+/// would (each child is listed in its parent until the parent is cleaned up).
+pub fn unparented() -> Owner {
+    let current = Owner::current();
+    if let Some(current) = current.clone() {
+        current.unset();
+    }
+    let unparented = Owner::new();
+    if let Some(current) = current {
+        current.set();
+    }
+    unparented
 }
 
 /// Where a screen's requests run: each dropped, wherever it waits, as the owner that made

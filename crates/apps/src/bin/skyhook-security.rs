@@ -18,7 +18,6 @@ use skyhook_security::{RunRequest, Security, Severity};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const ABOUT: &str = "Evidence-led security research over a flaw-first ledger";
-const STATE: &str = "security-state.json";
 
 /// Red emphasis in place of Skyhook's blue; code keeps the shared syntax palette.
 /// Emphasis contrasts 3.5:1 on the selected row and 4.7:1 on the user surface;
@@ -87,7 +86,7 @@ fn main() {
             // The Research tab and the scope form come with `Security`'s sessions: its
             // factory's form and its extension's views, as any host gets them.
             Invocation::Interactive(session) => {
-                exit_on(name, tui::run(&Security, session, STATE, LOOK, &mode).await)
+                exit_on(name, tui::run(&Security, session, LOOK, &mode).await)
             }
         }
     });

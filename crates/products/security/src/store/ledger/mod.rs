@@ -4,6 +4,7 @@
 pub(in crate::store) mod bearing;
 pub(in crate::store) mod events;
 pub(in crate::store) mod facts;
+pub(in crate::store) mod fold;
 pub(in crate::store) mod standing;
 pub(in crate::store) mod views;
 

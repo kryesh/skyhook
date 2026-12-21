@@ -8,6 +8,7 @@ use schemars::{
     transform::{RecursiveTransform, Transform},
 };
 use serde_json::Value;
+use std::sync::Arc;
 
 /// The schema keyword declaring the value a result's absent member stands for, which a script
 /// reads in its place; serialized, the member stays absent.
@@ -38,6 +39,11 @@ impl Transform for Absence {
 /// Typed arguments keep the deserialization contract: defaults and `Option`
 /// fields remain omissible even when the output type would emit the same fields.
 pub fn input_schema_for<I: JsonSchema + 'static>() -> Value {
+    (*shared_input_schema::<I>()).clone()
+}
+
+/// The unmodified input schema shared by registrations of the same type.
+pub fn shared_input_schema<I: JsonSchema + 'static>() -> Arc<Value> {
     generated::<I>(Contract::Input, || {
         input_settings()
             .into_generator()
@@ -59,14 +65,15 @@ pub fn input_settings() -> SchemaSettings {
 
 /// Results are described by their serialization contract.
 pub fn result_schema<O: JsonSchema + 'static>() -> Value {
-    generated::<O>(Contract::Result, || {
+    let schema = generated::<O>(Contract::Result, || {
         SchemaSettings::default()
             .for_serialize()
             .with_transform(RecursiveTransform(omit_null))
             .with_transform(RecursiveTransform(reflow_description))
             .into_generator()
             .into_root_schema_for::<O>()
-    })
+    });
+    (*schema).clone()
 }
 
 /// A doc comment's wrapped lines joined into the description a model reads.
@@ -84,20 +91,23 @@ enum Contract {
 
 /// `T`'s schema under `contract`, generated once per process: every registry
 /// declaring the type shares it.
-fn generated<T: 'static>(contract: Contract, generate: impl FnOnce() -> schemars::Schema) -> Value {
+fn generated<T: 'static>(
+    contract: Contract,
+    generate: impl FnOnce() -> schemars::Schema,
+) -> Arc<Value> {
     use std::{
         any::TypeId,
         collections::HashMap,
         sync::{LazyLock, Mutex, PoisonError},
     };
-    static GENERATED: LazyLock<Mutex<HashMap<(TypeId, Contract), Value>>> =
-        LazyLock::new(Mutex::default);
+    type Schemas = HashMap<(TypeId, Contract), Arc<Value>>;
+    static GENERATED: LazyLock<Mutex<Schemas>> = LazyLock::new(Mutex::default);
     let generated = || GENERATED.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (TypeId::of::<T>(), contract);
     if let Some(schema) = generated().get(&key) {
         return schema.clone();
     }
-    let schema = schema_value(generate());
+    let schema = Arc::new(schema_value(generate()));
     generated().entry(key).or_insert(schema).clone()
 }
 

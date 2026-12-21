@@ -88,7 +88,7 @@ pub fn ItemList(
                 <span class="item-list-kind">
                     <Select
                         options=options
-                        value=Signal::derive(move || kind.get().unwrap_or_default())
+                        value=kind
                         size=Size::Row
                         on_change=move |next: String| chosen.set(Some(next))
                     />

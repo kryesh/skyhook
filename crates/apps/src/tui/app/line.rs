@@ -94,12 +94,14 @@ impl App {
         }
     }
 
-    /// Once everything asked of the session before now is answered.
+    /// Once the session and preference writer have answered everything asked so far.
     pub fn flushed(&self) -> impl Future<Output = ()> + use<> {
         let (flushed, done) = oneshot::channel();
         self.ask(Ask::Flush(flushed));
+        let saved = self.prefs.flushed();
         async {
             let _ = done.await;
+            saved.await;
         }
     }
 }

@@ -4,7 +4,6 @@
 //! other is still there.
 
 use std::{
-    convert::Infallible,
     io,
     pin::Pin,
     task::{Context, Poll, ready},
@@ -263,7 +262,7 @@ pub(crate) fn transport<S: Socket>(
     let (chunks, written) = mpsc::channel(1);
     let (heard, hearing) = mpsc::channel(1);
     let (ended, end) = oneshot::channel();
-    let (owner, dropped) = oneshot::channel::<Infallible>();
+    let (owner, dropped) = oneshot::channel();
     tokio::spawn(pump(socket, written, heard, ended, dropped, ending));
     // What was heard, then how the stream ended: a pump stopped without saying cut it
     // short.
@@ -296,7 +295,7 @@ async fn pump<S: Socket>(
     mut written: mpsc::Receiver<Bytes>,
     heard: mpsc::Sender<Bytes>,
     ended: oneshot::Sender<io::Result<()>>,
-    dropped: oneshot::Receiver<Infallible>,
+    dropped: oneshot::Receiver<!>,
     ending: impl Future<Output = ()>,
 ) {
     let (mut sink, mut listening) = listen(socket);

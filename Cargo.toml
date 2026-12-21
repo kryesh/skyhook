@@ -23,7 +23,7 @@ members = [
 default-members = ["crates/apps"]
 
 [workspace.package]
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
@@ -80,12 +80,13 @@ indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
 mimalloc = "0.1"
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 proc-macro2 = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 quote = "1"
 rcgen = "0.14"
 regex = "1"
+regex-syntax = "0.8"
 reqwest = { version = "0.13.4", default-features = false, features = [
     "rustls",
     "json",
@@ -108,7 +109,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_bytes = "0.11"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 serde_path_to_error = "0.1"
-serde-saphyr = "2"
+serde-saphyr = "3.1"
 serde_with = { version = "3", default-features = false, features = ["macros"] }
 sha2 = "0.11"
 struson = "0.8"
@@ -132,7 +133,7 @@ tokio-util = { version = "0.7", features = ["io", "io-util", "rt"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 zeroize = "1"
 
 [profile.dev.package."*"]

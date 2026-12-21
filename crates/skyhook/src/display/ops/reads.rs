@@ -43,16 +43,6 @@ impl Perform<Viewer> for skyhook_display::JobViews {
     }
 }
 
-impl Perform<Viewer> for skyhook_display::JobRows {
-    async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
-        let rows = on
-            .session()
-            .jobs()
-            .roots(self.agent, self.sorted, self.count);
-        Ok(rows.await.map_err(HarnessError::from)?)
-    }
-}
-
 impl Perform<Viewer> for skyhook_display::Replies {
     async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
         Ok(on.session().store().replies(self.0).await?)

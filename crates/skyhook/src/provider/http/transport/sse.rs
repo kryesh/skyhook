@@ -94,7 +94,7 @@ impl SseParser {
             return Ok(None);
         }
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
+        let value = value.trim_prefix(' ');
         // Count framing too, including empty data fields.
         self.size += line.len() + 1;
         if self.size > MAX_EVENT_BYTES {
@@ -170,8 +170,15 @@ mod tests {
 
     #[test]
     fn oversize_is_an_error() {
-        let mut oversized = Bytes::from(vec![b'x'; MAX_EVENT_BYTES + 1]);
-        assert!(SseParser::default().next(&mut oversized).is_err());
+        // Resume an unfinished line one byte below the event limit.
+        let mut parser = SseParser {
+            line: vec![b'x'; MAX_EVENT_BYTES - 1],
+            ..Default::default()
+        };
+        let mut last = Bytes::from_static(b"x");
+        assert!(parser.next(&mut last).unwrap().is_none());
+        let error = parser.next(&mut Bytes::from_static(b"x")).unwrap_err();
+        assert_eq!(error.kind(), Protocol);
     }
 
     #[tokio::test]

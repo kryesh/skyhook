@@ -1,92 +1,142 @@
-//! The one drawing of a choice of several in a list: its options, one of which may be what
-//! leaving the choice out gives, read as a placeholder while it is chosen.
+//! A field's choice, searched and picked in the shared switcher.
 
 use leptos::prelude::*;
 
-use super::{Edge, Size};
+use super::{Edge, Icon, IconName, Size, SwitchItem, Switcher, SwitcherHandle};
 
-/// An option: its value, its words, and the group it is shown under, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Opt {
-    pub value: String,
+pub struct Opt<K> {
+    pub value: K,
     pub label: String,
+    pub left: bool,
     pub group: Option<String>,
+    pub detail: Option<String>,
 }
 
-impl Opt {
-    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+impl<K> Opt<K> {
+    pub fn new(value: K, label: impl Into<String>) -> Self {
         Self {
-            value: value.into(),
+            value,
             label: label.into(),
+            left: false,
             group: None,
+            detail: None,
         }
+    }
+
+    /// The option that leaves a field unset.
+    pub fn left(value: K, label: impl Into<String>) -> Self {
+        Self {
+            left: true,
+            ..Self::new(value, label)
+        }
+    }
+
+    fn words(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{} · {detail}", self.label),
+            None => self.label.clone(),
+        }
+    }
+
+    fn item(self, chosen: Option<&K>) -> SwitchItem<K>
+    where
+        K: Eq,
+    {
+        // Keep the group with each option even when search hides the start of a group.
+        let mut search = self.words();
+        if let Some(group) = &self.group {
+            search.push(' ');
+            search.push_str(group);
+        }
+        let current = Some(&self.value) == chosen;
+        SwitchItem::new(
+            self.value,
+            search,
+            current,
+            view! {
+                <span class="switcher-label select-option">
+                    {self.group.map(|group| view! { <small>{group}</small> })}
+                    {self.label}
+                    {self.detail.map(|detail| view! { <small class="select-detail">{detail}</small> })}
+                </span>
+            },
+        )
     }
 }
 
 #[component]
-pub fn Select(
+pub fn Select<K: Clone + Eq + Send + Sync + 'static>(
     #[prop(optional, into)] id: MaybeProp<String>,
-    #[prop(into)] options: Signal<Vec<Opt>>,
-    #[prop(into)] value: Signal<String>,
+    #[prop(optional, into)] label: MaybeProp<String>,
+    #[prop(into)] options: Signal<Vec<Opt<K>>>,
+    #[prop(optional, into)] value: MaybeProp<K>,
+    /// Shown only on the button when no option matches.
+    #[prop(optional, into)]
+    placeholder: MaybeProp<String>,
     #[prop(optional)] size: Size,
     #[prop(optional, into)] mono: Signal<bool>,
     #[prop(optional, into)] edge: Signal<Edge>,
     #[prop(optional, into)] described: MaybeProp<String>,
     #[prop(optional, into)] disabled: Signal<bool>,
-    #[prop(into)] on_change: Callback<String>,
+    #[prop(into)] on_change: Callback<K>,
 ) -> impl IntoView {
-    // The option that leaves the choice out has no value, and reads as a placeholder.
-    // The value is set again once the options are drawn, since options drawn anew keep
-    // whichever place the person last chose.
-    let select = NodeRef::<leptos::html::Select>::new();
+    let handle = SwitcherHandle::anchored();
+    let title =
+        Signal::derive(move || label.get().unwrap_or_else(|| "Choose an option".to_owned()));
+    let shown = Memo::new(move |_| {
+        let chosen = value.get();
+        options.with(|options| {
+            let option = options
+                .iter()
+                .find(|opt| Some(&opt.value) == chosen.as_ref());
+            let text = option.map_or_else(|| placeholder.get().unwrap_or_default(), Opt::words);
+            (
+                text,
+                options.is_empty() || disabled.get(),
+                option.is_none_or(|option| option.left),
+            )
+        })
+    });
+    let text = move || shown.with(|(text, ..)| text.clone());
+    let disabled = move || shown.with(|(_, disabled, _)| *disabled);
     Effect::new(move |_| {
-        options.track();
-        let value = value.get();
-        if let Some(select) = select.get() {
-            select.set_value(&value);
+        if disabled() {
+            handle.close();
         }
     });
-    let left = move || {
-        value.with(String::is_empty)
-            && options.with(|options| options.first().is_some_and(|first| first.value.is_empty()))
+    let items = move || {
+        let chosen = value.get();
+        options
+            .get()
+            .into_iter()
+            .map(|opt| opt.item(chosen.as_ref()))
+            .collect()
+    };
+    let pick = move |next: K| {
+        if value.with_untracked(|chosen| chosen.as_ref() != Some(&next)) {
+            on_change.run(next);
+        }
     };
     view! {
-        <select
-            node_ref=select
+        <button
+            type="button"
             id=id
-            prop:value=value
+            title=text
+            aria-haspopup="listbox"
+            aria-expanded=move || handle.is_open().to_string()
+            aria-controls=move || handle.is_open().then_some("switcher-options")
             aria-invalid=move || (edge.get() != Edge::Plain).then_some("true")
             aria-describedby=described
             disabled=disabled
             class=move || format!("select control-{} {}", size.name(), edge.get().class())
             class:select-mono=mono
-            class:select-left=left
-            on:change=move |event| on_change.run(event_target_value(&event))
+            class:select-left=move || shown.with(|(.., left)| *left)
+            on:click:capture=move |event| handle.toggle(event)
         >
-            {move || {
-                let chosen = value.get();
-                let option = |Opt { value, label, .. }: Opt| {
-                    let selected = value == chosen;
-                    view! { <option value=value selected=selected>{label}</option> }
-                };
-                // Options of one group, next to each other, are shown under its label.
-                let mut runs: Vec<(Option<String>, Vec<Opt>)> = Vec::new();
-                for opt in options.get() {
-                    match runs.last_mut() {
-                        Some((group, run)) if *group == opt.group => run.push(opt),
-                        _ => runs.push((opt.group.clone(), vec![opt])),
-                    }
-                }
-                runs.into_iter()
-                    .map(|(group, run)| {
-                        let run = run.into_iter().map(option).collect_view();
-                        match group {
-                            Some(group) => view! { <optgroup label=group>{run}</optgroup> }.into_any(),
-                            None => run.into_any(),
-                        }
-                    })
-                    .collect_view()
-            }}
-        </select>
+            <span class="picker-value">{text}</span>
+            <Icon icon=IconName::ChevronDown size=10/>
+        </button>
+        <Switcher handle title items on_pick=pick/>
     }
 }

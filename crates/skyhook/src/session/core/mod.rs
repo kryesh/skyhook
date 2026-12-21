@@ -4,12 +4,16 @@
 //! the next command runs. The commands queued together form a group whose commits
 //! one sync makes durable: once one of them commits, what they defer and their
 //! replies wait for it.
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::{
+    sync::{Arc, Mutex, PoisonError, RwLock},
+    task::{Context, Poll, Wake, Waker},
+    time::Instant,
+};
 
 use chrono::Utc;
 use tokio::sync::{broadcast, oneshot, watch};
 
-use super::{Schema, SessionError, blob::Attachments, db, store::SessionLock};
+use super::{Schema, SessionError, blob::Attachments, db, store::SessionLock, todo::StateTodos};
 use crate::target::TargetDefinition;
 use skyhook_base::job::JobId;
 use skyhook_display::identity::{AgentId, SessionId};
@@ -35,6 +39,7 @@ pub(crate) struct Plan<T> {
     entries: Vec<(AgentId, SessionEvent)>,
     /// The definitions the entries pin, which the journal keeps beside them.
     targets: Vec<TargetDefinition>,
+    state_todos: Option<StateTodos>,
     outputs: Vec<Prepared>,
     attachments: Attachments,
     live: Live<T>,
@@ -58,6 +63,7 @@ impl<T> Plan<T> {
         Self {
             entries,
             targets: Vec::new(),
+            state_todos: None,
             outputs: Vec::new(),
             attachments: Attachments::default(),
             live,
@@ -84,6 +90,7 @@ impl<T> Plan<T> {
         Plan {
             entries,
             targets: self.targets,
+            state_todos: self.state_todos,
             outputs: self.outputs,
             attachments: self.attachments,
             live: Box::new(live),
@@ -108,6 +115,11 @@ impl<T> Plan<T> {
 
     pub(crate) fn defining(mut self, targets: impl IntoIterator<Item = TargetDefinition>) -> Self {
         self.targets.extend(targets);
+        self
+    }
+
+    pub(crate) fn state_todos(mut self, entry: RecordSeq, edition: Option<RecordSeq>) -> Self {
+        self.state_todos = edition.map(|edition| StateTodos { entry, edition });
         self
     }
 
@@ -354,19 +366,20 @@ impl Core {
             synced: 0,
             outbox: Vec::new(),
             told,
+            copies: db::Copies::default(),
         };
-        if writer.owner.is_some() {
-            // Nothing here needs a sync: what a crash undoes, the next open removes again.
-            let removed = writer.db.write(db::remove_staged);
-            removed.map_err(crate::db::DbError::from)?;
-        }
         // What a command drops, as an abandoned job lease, may spawn its cleanup.
         let runtime = tokio::runtime::Handle::current();
         let thread = std::thread::Builder::new()
             .name(format!("session-{id}"))
             .spawn(move || {
                 // Waiting on the queue is outside the runtime; its commands run inside.
-                while let Some(command) = queue.blocking_recv() {
+                let waker = Waker::from(Arc::new(Parked(std::thread::current())));
+                if writer.owner.is_some() {
+                    db::Copies::watch(&writer.db, waker.clone());
+                }
+                let mut context = Context::from_waker(&waker);
+                while let Some(command) = writer.next(&mut queue, &mut context) {
                     let _runtime = runtime.enter();
                     // What is already queued behind it joins its group; nothing waits
                     // for more.
@@ -380,6 +393,9 @@ impl Core {
                         }
                     }
                     writer.flush();
+                    if writer.owner.is_some() {
+                        writer.copies.long(&writer.db);
+                    }
                 }
                 let _runtime = runtime.enter();
                 // Only the session's owner closes it; a replica shares its connection.
@@ -426,6 +442,16 @@ impl Core {
     }
 }
 
+/// Both the command queue and the log wake the core thread, which waits outside
+/// the runtime so closing the session never depends on a runtime timer.
+struct Parked(std::thread::Thread);
+
+impl Wake for Parked {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
 /// Run `work`; a panic in it stops the session.
 fn guarded<T>(writer: &mut Writer, work: impl FnOnce(&mut Writer) -> T) -> Result<T, SessionError> {
     let run = std::panic::AssertUnwindSafe(|| work(&mut *writer));
@@ -468,9 +494,49 @@ pub(super) struct Writer {
     outbox: Vec<Outgoing>,
     /// What a list row of the session showed as its host was last told it changed.
     told: Listed,
+    /// When the log was last copied into the database.
+    copies: db::Copies,
 }
 
 impl Writer {
+    /// Wait for work, copying a batch of the log if the writer stays idle.
+    fn next(
+        &mut self,
+        queue: &mut tokio::sync::mpsc::UnboundedReceiver<Work>,
+        context: &mut Context<'_>,
+    ) -> Option<Work> {
+        let mut pause = None;
+        loop {
+            if let Poll::Ready(command) = queue.poll_recv(context) {
+                return command;
+            }
+            let Some(written) = self.copy_due() else {
+                std::thread::park();
+                continue;
+            };
+            // A wake need not mean a command arrived. Keep the same deadline
+            // across spurious wakes and check for intervening commits at expiry.
+            let (paused, until) =
+                *pause.get_or_insert_with(|| (written, Instant::now() + db::COPY_PAUSE));
+            if let Some(left) = until.checked_duration_since(Instant::now()) {
+                std::thread::park_timeout(left);
+            } else {
+                self.copies.idle(&self.db, paused);
+                pause = None;
+            }
+        }
+    }
+
+    /// The commits made so far, if the log is due a copy once the writer pauses. Only
+    /// the session's owner copies it: once it lets go of the session another may write
+    /// the database, and a checkpoint beside another connection's writes can meet the
+    /// fault SQLite before 3.51.3 has when a checkpoint begins as a writer restarts
+    /// the log.
+    fn copy_due(&self) -> Option<u64> {
+        self.owner.as_ref()?;
+        self.copies.due(&self.db)
+    }
+
     /// Run `plan` against the current state, if its phase admits `command`, and
     /// commit what it plans, dated and moving the phase as `command` does. A
     /// command that closes the session releases it once it applies.
@@ -530,7 +596,13 @@ impl Writer {
         let work = |db: &crate::db::Db| {
             plan.attachments.insert(db)?;
             (outputs.into_iter()).try_for_each(|output| output.insert(db))?;
-            encoder.records(db, &records, &plan.targets, &shared.schema)?;
+            encoder.records(
+                db,
+                &records,
+                &plan.targets,
+                plan.state_todos,
+                &shared.schema,
+            )?;
             // Held through COMMIT, or through the rollback and what its rows reopen to,
             // so no reader sees the state ahead of the journal.
             let mut state = shared.write();
@@ -881,7 +953,7 @@ mod tests {
     use crate::agent::tests::{Script, Step, enqueue_prompts, models, response, tool_call};
     use crate::agent::tests::{answer, mode, mode_name, open_session};
     use crate::agent::{Harness, HarnessConfig, Modes, Root, SessionHandle};
-    use crate::session::CoreState;
+    use crate::session::{CoreState, Journal, SessionError, SessionStore, Wait};
     use crate::tests::bounded;
     use skyhook_display::Queued;
     use skyhook_display::interaction::{Asked, PromptId};
@@ -891,6 +963,28 @@ mod tests {
     use skyhook_display::tool::policy::Capability;
     use std::sync::Arc;
     use tokio::sync::watch;
+
+    impl SessionStore {
+        /// Read on the core's journal before taking the state lock. Register the wait
+        /// in that same command so no change can land between the read and the wait.
+        pub(crate) async fn until_read<T: Send + 'static>(
+            &self,
+            read: impl FnOnce(&Journal) -> Wait<T> + Send + 'static,
+        ) -> Result<T, SessionError> {
+            let (reply, outcome) = tokio::sync::oneshot::channel();
+            let register = move |writer: &mut super::Writer| {
+                let wait = read(&writer.journal);
+                writer.hold(wait.jobs())?;
+                writer.change(|state| state.wait(wait, reply));
+                Ok::<_, SessionError>(())
+            };
+            self.inner.core.call(register).await??;
+            match outcome.await {
+                Ok(outcome) => Ok(outcome),
+                Err(_) => Err(self.behind(|state| state.refusal()).await),
+            }
+        }
+    }
 
     /// Until the root's activity, as observers are told it, is `done`.
     async fn root_until(session: &SessionHandle, done: impl Fn(&AgentActivity) -> bool) {

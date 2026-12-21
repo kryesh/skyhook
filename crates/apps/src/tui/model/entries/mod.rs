@@ -151,10 +151,10 @@ pub struct Inputs<'a> {
 }
 
 impl<'a> Inputs<'a> {
-    /// `request` as the session reads it: each agent's newest as the live slice holds
-    /// it, which a session that stopped settles; any other as the window has it.
     pub fn request(&self, request: RequestSeq) -> Option<&'a RequestRecord> {
-        (self.live.requests.get(request)).or_else(|| self.window.request(request))
+        self.live
+            .requests
+            .freshest(request, self.window.request(request))
     }
 
     /// A job as the session last showed it.
@@ -710,7 +710,7 @@ mod tests {
         let _ = bounded(asked).await.unwrap();
         observe_seen_until(&mut app, |_, seen| count(seen, model_failed) == 1).await;
         assert_eq!(shown(&mut app).await.0.matches("failed partial").count(), 1);
-        let (choice, mode) = (app.choice.clone(), app.mode.clone());
+        let (choice, mode) = (app.choice.clone().unwrap(), app.mode.clone());
         let retry = || Continue {
             choice: choice.clone(),
             mode: mode.clone(),

@@ -258,7 +258,10 @@ impl App {
                             self.toast(notice);
                         }
                     }
-                    Err(error) => self.toast(error.to_string()),
+                    Err(error) => {
+                        self.toast(error.to_string());
+                        self.redrafted();
+                    }
                 }
             }
             Work::Toast(message) => self.toast(message),
@@ -439,6 +442,7 @@ impl App {
         {
             return;
         }
+        let following = self.follows_defaults();
         match event {
             Event::Key(mut key) => {
                 key.kind = KeyEventKind::Press;
@@ -553,10 +557,6 @@ impl App {
                                         return;
                                     }
                                     self.activate_prompt();
-                                    if self.prompt_input().choice != index && self.multiple_pages()
-                                    {
-                                        self.invalidate_page();
-                                    }
                                     self.prompt_input_mut().choice = index;
                                     self.set_page_editing(false);
                                     self.reveal_prompt();
@@ -647,6 +647,9 @@ impl App {
                 self.reveal_prompt();
             }
             _ => {}
+        }
+        if !following {
+            self.redrafted();
         }
     }
     /// Scroll the view's top to where row `y` sits down the scrollbar track, which

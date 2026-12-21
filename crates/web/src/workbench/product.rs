@@ -49,15 +49,13 @@ pub enum Width {
 /// The widths of `section`'s columns: each as wide as its longest entry or its header, at
 /// most 200 pixels, and the column with the longest entry takes what remains.
 pub fn widths(section: &Section) -> Vec<Width> {
-    let longest: Vec<usize> = (0..section.columns.len())
-        .map(|at| {
-            (section.records.iter())
-                .filter_map(|record| record.cells.get(at))
-                .map(|cell| cell.text.chars().count())
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
+    let longest = Vec::from_fn(section.columns.len(), |at| {
+        (section.records.iter())
+            .filter_map(|record| record.cells.get(at))
+            .map(|cell| cell.text.chars().count())
+            .max()
+            .unwrap_or(0)
+    });
     let widest = (longest.iter().enumerate())
         .max_by_key(|(at, longest)| (**longest, std::cmp::Reverse(*at)))
         .map(|(at, _)| at);

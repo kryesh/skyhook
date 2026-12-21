@@ -15,10 +15,10 @@ use skyhook_display::session::{
 use skyhook_display::{
     Chats, ClientId, Cursor, Direction, FilterCounts, Groups, Held, HostId, ListPage, ListQuery,
     MachineId, OnHost, PageRows, PlaceKind, PlaceOrder, Position, SessionRow, SortKey, Sorted,
-    Start, StateGroup,
+    Start, StateGroup, WorkspaceScope,
 };
 
-use super::{Bound, Narrowed, Scope, Which, product, session, site_at};
+use super::{Bound, Scope, Which, product, session, site_at};
 use crate::account::AccountId;
 
 /// A new session's record, `?1` to `?5`, and its row as [`cells`] binds it from `?6`.
@@ -224,10 +224,14 @@ fn group(rank: i64) -> DbResult<StateGroup> {
     group.ok_or_else(|| corrupt(format!("{rank} ranks no state")))
 }
 
-/// What keeps the sessions `scope` lists that `query` finds, in a title or in a first
-/// prompt, after `WHERE`: in any ASCII case, as SQLite's `lower` folds it, and matched as
-/// text rather than as a `LIKE` pattern, whose length SQLite bounds.
-fn found(bound: &mut Bound, scope: &Scope, query: &ListQuery) -> String {
+/// The predicate and host index for the matches, with the row-only host filter
+/// omitted for counts. Search as text, not a `LIKE` pattern, whose length SQLite bounds.
+fn found(
+    bound: &mut Bound,
+    scope: &Scope,
+    query: &ListQuery,
+    on: Option<&OnHost>,
+) -> (String, Option<HostId>) {
     let mut found = bound.found(scope, query.filter.chats);
     if let Some(search) = &query.search {
         let sought = bound.bind(search.as_str());
@@ -236,7 +240,24 @@ fn found(bound: &mut Bound, scope: &Scope, query: &ListQuery) -> String {
              OR instr(lower(s.first_prompt), lower({sought})) > 0)"
         );
     }
-    found
+    let (host, path) = match (&query.filter.workspace, on) {
+        (None, None) => return (found, None),
+        (None, Some(on)) => (on.host(), on.path()),
+        (Some(WorkspaceScope::Host { host, path }), on)
+            if on.is_none_or(|on| on.admits(*host, path)) =>
+        {
+            (*host, Some(path.as_str()))
+        }
+        (Some(WorkspaceScope::Other), None) => {
+            found += " AND (s.place = 'scratch' OR EXISTS (\
+                       SELECT 1 FROM session_root_deleted d WHERE d.session = s.id))";
+            return (found, None);
+        }
+        // The row filter excludes the entire workspace.
+        (Some(_), _) => return (found + " AND 0", None),
+    };
+    found += &bound.on(scope, host, path);
+    (found, Some(host))
 }
 
 /// What a list sorts by first, in order, as an index on the session's columns holds it;
@@ -255,15 +276,15 @@ fn count(value: i64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-/// Count what the search and chat policy find, before any of the page's other filters.
+/// Count what the search, chat policy and workspace scope find, before row filters.
 fn counts(db: &Db, scope: &Scope, query: &ListQuery) -> DbResult<FilterCounts> {
     let mut counts = FilterCounts::default();
-    let (_, from) = scope.sited();
     let mut bound = Bound::default();
-    let found = found(&mut bound, scope, query);
-    if query.search.is_some() || scope.narrowed.is_some() {
+    let (found, host) = found(&mut bound, scope, query, None);
+    let (_, from) = scope.sited_on(host);
+    if query.search.is_some() || scope.narrowed.is_some() || query.filter.workspace.is_some() {
         // Group matches once rather than search titles and prompts again for each tally
-        // or visit all the account's roots to count one terminal's workspace.
+        // or visit all the account's roots to count a single workspace.
         // A deleted root still counts towards its state, but no longer names a host.
         let sql = format!(
             "SELECT CASE s.place \
@@ -348,11 +369,9 @@ fn counts(db: &Db, scope: &Scope, query: &ListQuery) -> DbResult<FilterCounts> {
 
 /// The rows of a page in order, with a lookahead to tell whether another follows.
 fn listed(scope: &Scope, query: &ListQuery) -> (String, Vec<Value>) {
-    let host = query.filter.host.as_ref().map(OnHost::host);
-    let (sited, from) = scope.sited_on(host);
     let mut bound = Bound::default();
-    let mut found = found(&mut bound, scope, query);
-    found += &bound.on(scope, query.filter.host.as_ref());
+    let (mut found, host) = found(&mut bound, scope, query, query.filter.host.as_ref());
+    let (sited, from) = scope.sited_on(host);
     let groups = query.filter.groups;
     if groups != Groups::ALL {
         let ranks: Vec<_> = groups.iter().map(|group| bound.bind(rank(group))).collect();
@@ -408,13 +427,7 @@ fn listed(scope: &Scope, query: &ListQuery) -> (String, Vec<Value>) {
     // A host needs a sort. Keep just the keys and rowids of the best rows and the
     // lookahead in that sort, then join the details in page order. An account scan
     // streams directly, and looking up every row twice would not help an unbounded list.
-    let host_first = !matches!(
-        (&scope.narrowed, host),
-        (None, None)
-        // Opposite host kinds use the detail joins in their predicates.
-        | (Some(Narrowed::Machine { .. }), Some(HostId::Client(_)))
-        | (Some(Narrowed::Terminal { .. }), Some(HostId::Machine(_)))
-    );
+    let host_first = scope.narrowed.is_some() || host.is_some();
     let listed = if host_first && query.rows != PageRows::EVERY {
         let limit = bound.bind(query.rows.get());
         let details = sited!("page CROSS JOIN session s ON s.recorded = page.recorded");
@@ -493,7 +506,7 @@ mod tests {
 
     use super::*;
     use crate::link::{PeerId, Role};
-    use crate::sessions::index::{Rooted, find, insert, list, mark, uproot};
+    use crate::sessions::index::{Narrowed, Rooted, find, insert, list, mark, uproot};
     use crate::store::Database;
 
     /// A new system store, kept while the directory is.
@@ -791,6 +804,19 @@ mod tests {
                     query.filter.host = Some(OnHost::Host(host));
                     pages(db, &scope, &shown, query.clone())?;
                 }
+                // One row per page, with the same paths on other hosts and other paths
+                // on these hosts. A connection's own narrowing still applies.
+                for (host, path) in [
+                    (HostId::Client(ClientId(laptop.0)), "/w"),
+                    (HostId::Machine(MachineId(bench.0)), "/a"),
+                ] {
+                    let mut query = ListQuery::first(Order::NEWEST, PageRows::try_from(1).unwrap());
+                    query.filter.workspace = Some(WorkspaceScope::Host {
+                        host,
+                        path: path.into(),
+                    });
+                    pages(db, &scope, &shown, query)?;
+                }
                 if scope.narrowed.is_none() {
                     check_queries(db, &scope, shown, ClientId(laptop.0), MachineId(bench.0))?;
                 }
@@ -801,6 +827,8 @@ mod tests {
             archived.row.site = Site::Deleted(Uprooted::Machine);
             let mut query = every;
             query.search = Some("archive".parse().unwrap());
+            pages(db, &listed, &rows, query.clone())?;
+            query.filter.workspace = Some(WorkspaceScope::Other);
             pages(db, &listed, &rows, query)
         })
         .await;
@@ -881,6 +909,18 @@ mod tests {
                 check(query)?;
             }
         }
+        let mut scoped = small.clone();
+        scoped.filter.chats = Chats::Hidden;
+        scoped.filter.workspace = Some(WorkspaceScope::Other);
+        check(scoped.clone())?;
+        scoped.filter.workspace = Some(WorkspaceScope::Host {
+            host: HostId::Machine(machine),
+            path: "/b".into(),
+        });
+        scoped.search = Some("parser".parse().unwrap());
+        check(scoped.clone())?;
+        scoped.filter.host = Some(OnHost::Host(HostId::Client(client)));
+        check(scoped)?;
         let mut one = ListQuery::first(Order::NEWEST, PageRows::try_from(1).unwrap());
         one.filter.host = Some(OnHost::Host(HostId::Machine(machine)));
         one.filter.session = Some(id(13));

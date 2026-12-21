@@ -6,7 +6,7 @@ use crate::tui::format::{Timing, clean};
 use chrono::{Local, NaiveDate};
 use skyhook_display::provider::protocol::Usage;
 use skyhook_display::session::{
-    ModelPurpose, RequestNumber, RequestPhase, RequestRecord, RequestSeq,
+    ModelPurpose, RequestNumber, RequestRecord, RequestSeq, RequestStatus,
 };
 use skyhook_display::words::count;
 use skyhook_display::words::{Precision, local_time};
@@ -17,7 +17,7 @@ pub struct RequestRow {
     pub number: RequestNumber,
     pub purpose: ModelPurpose,
     pub model: String,
-    pub phase: RequestPhase,
+    pub status: RequestStatus,
     pub usage: Usage,
     /// When the request was sent, on the local clock.
     pub sent: String,
@@ -29,20 +29,9 @@ impl RequestRow {
         [
             self.number.to_string(),
             self.sent.clone(),
-            match self.purpose {
-                ModelPurpose::Agent => "Agent",
-                ModelPurpose::Compaction => "Compaction",
-            }
-            .into(),
+            self.purpose.word().into(),
             self.model.clone(),
-            match self.phase {
-                RequestPhase::Requested | RequestPhase::Open { .. } => "Running",
-                RequestPhase::Retrying { .. } => "Retrying",
-                RequestPhase::Failed { .. } => "Failed",
-                RequestPhase::Interrupted { .. } => "Interrupted",
-                RequestPhase::Completed { .. } => "Completed",
-            }
-            .into(),
+            self.status.label(),
         ]
     }
 
@@ -67,7 +56,7 @@ pub(super) fn request_entry(
         number: record.number,
         purpose: record.purpose,
         model: clean(record.profile.profile.model.as_str()).replace('\n', " "),
-        phase: record.phase.clone(),
+        status: record.phase.status(),
         usage: record.usage,
         sent: local_time(record.requested_millis, today, &Local, Precision::Seconds),
         timing: request_timing(record),

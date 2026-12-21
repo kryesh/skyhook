@@ -222,7 +222,6 @@ impl App {
                 self.claim_root(Claim::First);
                 self.history.push(input.submission.text);
                 self.history_browse = None;
-                self.remember_selection(&input.choice, &input.mode);
                 if interrupted {
                     return self.ask(Ask::Interrupt(TakenBack::Start));
                 }
@@ -322,7 +321,10 @@ impl App {
         }
         let title = path.display().to_string();
         let Phase::Open { line, claim, .. } = &mut self.phase else {
-            let (choice, mode) = (self.choice.clone(), self.mode.clone());
+            let Some(choice) = self.choice.clone() else {
+                return self.toast("No model or delegation is available");
+            };
+            let mode = self.mode.clone();
             return self.begin_session(PendingStart::Script { path, choice, mode });
         };
         let script = Offer::new(path);
@@ -464,7 +466,7 @@ mod tests {
             local.prefs.clone(),
             local.tx.clone(),
         );
-        let mut app = App::new(None, sessions, workspace, (None, None), prefs, drafts, tx);
+        let mut app = App::new(None, sessions, workspace, prefs, drafts, tx);
         let catalog = app.catalog();
         let mut modes = catalog.modes.values();
         assert!(!modes.any(|mode| mode.capabilities.contains(&Exec)));
@@ -498,8 +500,8 @@ mod tests {
         assert!(app.viewer().is_none());
         let other: skyhook_display::provider::model::ModelRef = "test/other".parse().unwrap();
         assert!(app.catalog().offered_models().eq([&other]));
-        assert_eq!(app.choice.to_string(), "test/first");
-        assert_eq!(app.queue[0].choice, app.choice);
+        assert_eq!(app.choice.as_ref().unwrap().to_string(), "test/first");
+        assert_eq!(Some(&app.queue[0].choice), app.choice.as_ref());
         app.choose_model(other.into());
         app.command(crate::tui::commands::Command::Retry);
         app.work(next_lifecycle(&mut rx).await);
@@ -546,10 +548,12 @@ mod tests {
         let mut rx = capture_work(&mut app);
         app.submit("first input".into());
         assert!(app.creating() && app.viewer().is_none());
-        app.choice = "test/second"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/second"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         let attachments = vec![png_attachment("queued.png").await];
         app.submit(Submission {
             text: "second input".into(),
@@ -586,10 +590,12 @@ mod tests {
         let mut rx = capture_work(&mut app);
         block_sessions(&app);
         app.submit("first".into());
-        app.choice = "test/second"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/second"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         let attachments = vec![png_attachment("second.png").await];
         app.submit(Submission {
             text: "second".into(),
@@ -624,14 +630,8 @@ mod tests {
     #[tokio::test]
     async fn an_interrupt_during_creation_stops_the_first_turn() {
         for resumed in [false, true] {
-            let (_root, mut app) = draft_fixture().await;
-            let (_model, _kept) = play(
-                &mut app,
-                crate::tests::CONFIG,
-                None,
-                std::sync::Arc::new(()),
-            )
-            .await;
+            let (_root, mut app, _model, _kept) =
+                played_draft(crate::tests::CONFIG, None, std::sync::Arc::new(())).await;
             let mut rx = capture_work(&mut app);
             app.submit("first input".into());
             key(&mut app, KeyCode::Esc, M::NONE);
@@ -860,10 +860,12 @@ mod tests {
     #[tokio::test]
     async fn an_unconfigured_model_keeps_the_input_queued_and_pauses() {
         let (_root, mut app) = draft_fixture().await;
-        app.choice = "test/removed"
-            .parse::<skyhook_display::provider::model::ModelRef>()
-            .unwrap()
-            .into();
+        app.choice = Some(
+            "test/removed"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         app.submit("input".into());
         assert_eq!(
             unsaved(&app, app.root_agent()),
@@ -882,6 +884,7 @@ mod tests {
         for stop in [Stop::Quit, Stop::Shutdown] {
             for attached in [false, true] {
                 let (_root, mut app) = draft_fixture().await;
+                app.persist_preferences();
                 let mut rx = capture_work(&mut app);
                 app.submit("first".into());
                 // A local viewer stands in for one launched on the machine.
@@ -896,6 +899,12 @@ mod tests {
                     Stop::Shutdown => app.shutdown(),
                 }
                 worked(&mut app, &mut rx, |app| app.stage == Stage::Stopped).await;
+                let local = local_preferences(&app.workspace, &app.drafts.product);
+                let last = local.load().unwrap().last.unwrap();
+                assert_eq!(
+                    (&last.choice, &last.mode),
+                    (app.choice.as_ref().unwrap(), &app.mode)
+                );
                 let viewer = app.viewer().unwrap();
                 let title = bounded(viewer.call(Title)).await;
                 if attached && stop == Stop::Quit {

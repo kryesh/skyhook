@@ -1,40 +1,92 @@
-//! The Sessions and Chats lists: each searched, filtered and sorted at its source,
-//! a page at a time, with bulk deletion of the selected rows.
+//! History pages the current group in the shell. Only a text search needs another
+//! subscription: the inventory does not include first prompts.
 
 use std::collections::BTreeSet;
 
 use leptos::prelude::*;
 use skyhook_display::{
-    Filter, Groups, ListQuery, Order, PageRows, Search, SortKey, StateGroup, identity::SessionId,
+    Groups, ListQuery, Order, PageRows, Search, StateGroup, identity::SessionId,
 };
 
 use crate::{
     api,
     components::{
-        Action, Confirm, ListSearch, MainHeader, More, PageHeader, SessionFilters, SessionGroups,
-        SessionTable, Sorted, Variant, narrow,
+        Action, Confirm, IconName, MainHeader, More, Notice, NoticeTone, PageHeader,
+        SessionFilters, SessionTable, Variant,
     },
-    listing::{CHATS, Collection, SESSIONS},
+    listing::{
+        History, Line,
+        dock::{Area, WorkspaceLink},
+    },
     live,
-    pages::shell::{Grouped, Held},
+    pages::{
+        shell::{Held, Navigation},
+        workspaces::Catalog,
+    },
 };
 
 #[component]
 pub fn Sessions() -> impl IntoView {
-    view! { <SessionList collection=SESSIONS/> }
+    let navigation = expect_context::<Navigation>();
+    let held = expect_context::<Held>();
+    let catalog = expect_context::<Catalog>();
+    // Never keep picks or a deletion confirmation across changes of scope.
+    move || {
+        if let Some(area @ Area::Sessions(_)) = navigation.active.get() {
+            return view! { <SessionList area/> }.into_any();
+        }
+        let workspaces = Action {
+            href: Some("workspaces".to_owned()),
+            ..Action::new("Workspaces", Variant::Neutral)
+        };
+        let (tone, text, actions) = if let Some(why) = held.recent.refused.get() {
+            (NoticeTone::Bad, why.to_string(), vec![])
+        } else if let Some(why) = catalog.error() {
+            let retry = Action {
+                on_press: Some(Callback::new(move |()| catalog.retry())),
+                ..Action::new("Retry", Variant::Neutral)
+            };
+            (NoticeTone::Bad, why, vec![retry])
+        } else if !catalog.ready() || held.recent.held.with(Option::is_none) {
+            (NoticeTone::Muted, "Loading workspaces…".to_owned(), vec![])
+        } else if navigation.requested.get() == WorkspaceLink::Bare {
+            (
+                NoticeTone::Muted,
+                "Choose or create a workspace to see its history.".to_owned(),
+                vec![workspaces],
+            )
+        } else {
+            (
+                NoticeTone::Warn,
+                "This workspace is unavailable.".to_owned(),
+                vec![workspaces],
+            )
+        };
+        view! {
+            <MainHeader ruled=true><PageHeader title="History"/></MainHeader>
+            <div class="history-notice">
+                <Notice boxed=false tone actions lines=vec![text]/>
+            </div>
+        }
+        .into_any()
+    }
 }
 
 #[component]
 pub fn Chats() -> impl IntoView {
-    view! { <SessionList collection=CHATS/> }
+    view! { <SessionList area=Area::Chats/> }
 }
 
 /// How many sessions a page of the table holds.
 const PAGE: u32 = 50;
 
 #[component]
-fn SessionList(collection: &'static Collection) -> impl IntoView {
+fn SessionList(area: Area) -> impl IntoView {
+    let collection = area.collection();
     let held = expect_context::<Held>();
+    let inventory = held.list(&area);
+    let area = StoredValue::new(area);
+    let navigation = expect_context::<Navigation>();
     let search = RwSignal::new(String::new());
     let state = RwSignal::new(None::<StateGroup>);
     let order = RwSignal::new(Order::NEWEST);
@@ -44,70 +96,91 @@ fn SessionList(collection: &'static Collection) -> impl IntoView {
     let refused = RwSignal::new(None::<String>);
     let page = PageRows::try_from(PAGE).expect("a page holds rows");
     let found = Memo::new(move |_| search.with(|search| search.parse::<Search>().ok()));
-    // A phone lists what needs a person apart, in the server's order, and filters by state
-    // and orders by nothing else.
-    let narrow = narrow();
-    let query = Memo::new(move |_| ListQuery {
-        filter: Filter {
-            groups: state.get().map_or(Groups::ALL, Groups::only),
-            ..collection.filter()
-        },
-        search: found.get(),
-        ..ListQuery::first(order.get(), page)
+    let groups = move || state.get().map_or(Groups::ALL, Groups::only);
+    let remote = live::follow(held.link, move || {
+        let search = found.get()?;
+        Some(ListQuery {
+            filter: area.with_value(|area| area.filter(groups())),
+            search: Some(search),
+            ..ListQuery::first(order.get(), page)
+        })
     });
-    let list = live::follow(held.link, move || (!narrow.get()).then(|| query.get()));
-    let grouped = Grouped::of(held, collection.filter(), found, narrow.0);
-    let lines = held.lines(list);
-    // What is picked of the sessions the table shows.
-    let shown_picked = Signal::derive(move || {
-        let picked = picked.get();
-        lines.with(|lines| {
-            (lines.iter())
-                .filter(|line| picked.contains(&line.detail.id))
+    let limit = RwSignal::new(page.get());
+    Effect::watch(
+        move || (found.get(), state.get(), order.get()),
+        move |_, _, _| limit.set(page.get()),
+        false,
+    );
+    let searched = move || found.with(Option::is_some);
+    let history = Memo::new_owning(move |previous| {
+        let offered = held.offered.read();
+        let away = held.away.read();
+        let line = |row: &skyhook_display::SessionRow| Line::history(row, &offered, &away);
+        let answer = if searched() {
+            remote
+                .now(|list| {
+                    Some((
+                        list.rows().iter().map(line).collect(),
+                        list.counts()?.clone(),
+                    ))
+                })
+                .flatten()
+        } else {
+            let dock = held.dock.read();
+            let area = area.read_value();
+            let group = dock.group(&area);
+            inventory.now(|list| {
+                let lines = group
+                    .page(list.rows(), groups(), order.get(), limit.get())
+                    .into_iter()
+                    .map(line)
+                    .collect();
+                (lines, group.counts.clone())
+            })
+        };
+        History::show(previous, answer)
+    });
+    let pending = Memo::new(move |_| history.read().pending);
+    let counts = Memo::new(move |_| history.read().counts.clone());
+    let shown_picked = Memo::new(move |_| {
+        picked.with(|picked| {
+            history
+                .read()
+                .selectable()
+                .iter()
                 .map(|line| line.detail.id)
+                .filter(|id| picked.contains(id))
                 .collect::<BTreeSet<_>>()
         })
     });
-    let counts = Memo::new(move |_| {
-        list.held
-            .with(|list| list.as_ref().and_then(|list| list.counts().cloned()))
-    });
     let more = Signal::derive(move || {
-        let (shown, more) = list.held.with(|list| {
-            list.as_ref()
-                .map(|list| (list.rows().len() as u64, list.more()))
-        })?;
+        if pending.get() {
+            return None;
+        }
         let mut counts = counts.get()?;
-        let total = match state.get() {
+        let total = u64::from(match state.get() {
             Some(group) => *counts.of(group),
             None => counts.all(),
+        });
+        let shown = history.read().lines.len() as u64;
+        let search = searched();
+        let more = if search {
+            remote.now(|list| list.more())?
+        } else {
+            shown < total
         };
         more.then(|| More {
             shown,
-            total: u64::from(total),
-            on_more: Callback::new(move |()| list.ask(page)),
+            total,
+            on_more: Callback::new(move |()| {
+                if search {
+                    remote.ask(page);
+                } else {
+                    limit.update(|limit| *limit = limit.saturating_add(page.get()));
+                }
+            }),
         })
     });
-    let sort = Signal::derive(move || {
-        let Order { key, direction } = order.get();
-        let column = collection
-            .columns()
-            .find(|(_, held)| *held == key)
-            .map(|(column, _)| column.to_owned())?;
-        Some(Sorted { column, direction })
-    });
-    let on_sort = move |sorted: Sorted| {
-        let key = collection
-            .columns()
-            .find(|(column, _)| *column == sorted.column)
-            .map(|(_, key)| key);
-        if let Some(key) = key {
-            order.set(Order {
-                key,
-                direction: sorted.direction,
-            });
-        }
-    };
     let on_pick = move |(session, on): (SessionId, bool)| {
         picked.update(|picked| {
             match on {
@@ -117,8 +190,9 @@ fn SessionList(collection: &'static Collection) -> impl IntoView {
         });
     };
     let on_pick_all = move |on: bool| {
-        let keys = lines.with(|lines| {
-            lines
+        let keys = history.with(|history| {
+            history
+                .selectable()
                 .iter()
                 .map(|line| line.detail.id)
                 .collect::<BTreeSet<_>>()
@@ -127,9 +201,9 @@ fn SessionList(collection: &'static Collection) -> impl IntoView {
     };
     // What the deletion takes, as the sessions now stand.
     let doomed = Signal::derive(move || {
-        lines.with(|lines| {
+        history.with(|history| {
             shown_picked.with(|picked| {
-                (lines.iter())
+                (history.selectable().iter())
                     .filter(|line| picked.contains(&line.detail.id))
                     .map(|line| line.title.clone())
                     .collect::<Vec<_>>()
@@ -157,31 +231,74 @@ fn SessionList(collection: &'static Collection) -> impl IntoView {
             });
         }
     };
-    let searched = ListSearch {
-        placeholder: collection.search,
-        text: search.into(),
-        on_text: Callback::new(move |text| search.set(text)),
-    };
+    let title = Signal::derive(move || {
+        let label = navigation.places.with(|places| {
+            area.with_value(|area| places.get(area).map(|place| place.label.clone()))
+        });
+        format!("History · {}", label.as_deref().unwrap_or(collection.title))
+    });
+    let links = Memo::new(move |_| (navigation.back.get(), navigation.create.get()));
     let header = move || {
-        view! {
-            <PageHeader
-                title=collection.title
-                actions=vec![Action { href: Some(collection.create.href.to_owned()), ..Action::new(collection.create.label, Variant::Primary) }]
-                search=searched
-            />
+        let (back, create) = links.get();
+        let mut actions = Vec::new();
+        if let Some(detail) = back {
+            actions.push(Action {
+                icon: Some(IconName::ChevronLeft),
+                href: Some(detail.to_string()),
+                ..Action::new(
+                    format!("Back to current {}", collection.item.to_ascii_lowercase()),
+                    Variant::Text,
+                )
+            });
         }
-    };
-    let phone = move || {
-        view! {
-            <MainHeader>{header()}</MainHeader>
-            <SessionGroups needing=grouped.needing rest=grouped.rest now=held.now more=grouped.more/>
+        if let Some(href) = create {
+            actions.push(Action {
+                icon: Some(IconName::Plus),
+                href: Some(href),
+                ..Action::new(collection.create.label, Variant::Primary)
+            });
         }
+        view! { <PageHeader title actions/> }
     };
-    let wide = move || {
-        view! {
-        <MainHeader>{header()}</MainHeader>
+    let notice = move || {
+        let failure = if searched() {
+            remote.refused.get()
+        } else {
+            inventory.refused.get()
+        };
+        let noun = collection.title.to_ascii_lowercase();
+        let (tone, text, actions) = if let Some(why) = failure {
+            (NoticeTone::Bad, why.to_string(), vec![])
+        } else if pending.get() || !history.read().lines.is_empty() {
+            return None;
+        } else if searched() || state.get().is_some() {
+            let clear = Action {
+                on_press: Some(Callback::new(move |()| {
+                    search.set(String::new());
+                    state.set(None);
+                })),
+                ..Action::new("Clear filters", Variant::Neutral)
+            };
+            (
+                NoticeTone::Muted,
+                format!("No {noun} match these filters."),
+                vec![clear],
+            )
+        } else {
+            (NoticeTone::Muted, format!("No {noun} yet."), vec![])
+        };
+        let boxed = tone == NoticeTone::Bad;
+        Some(view! {
+            <div class="history-notice">
+                <Notice boxed tone lines=vec![text] actions/>
+            </div>
+        })
+    };
+    view! {
+        <div class="history-header"><MainHeader ruled=true>{header}</MainHeader></div>
         <SessionFilters
-            search=searched
+            collection=collection
+            search=search
             counts=counts
             state=state
             on_state=move |group| state.set(group)
@@ -189,17 +306,17 @@ fn SessionList(collection: &'static Collection) -> impl IntoView {
             on_delete=move |()| asking.set(true)
             on_clear=move |()| picked.set(BTreeSet::new())
             refused=refused
-            order=collection.shows(SortKey::Place).then_some(order)
+            order=order
         />
         <SessionTable
             collection=collection
-            lines=lines
+            lines=Signal::derive(move || history.read().lines.clone())
+            pending=pending
             now=held.now
             picked=shown_picked
             on_pick=on_pick
             on_pick_all=on_pick_all
-            sort=sort
-            on_sort=on_sort
+            order=order
             more=more
         />
         {move || asking.get().then(|| {
@@ -216,10 +333,6 @@ fn SessionList(collection: &'static Collection) -> impl IntoView {
                 />
             }
         })}
-        }
-    };
-    move || match narrow.get() {
-        true => phone().into_any(),
-        false => wide().into_any(),
+        {notice}
     }
 }

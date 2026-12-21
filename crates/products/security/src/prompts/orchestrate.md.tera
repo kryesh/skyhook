@@ -104,7 +104,8 @@ the findings, then:
 - Launch a `settle` child to review the loose ends, briefed with every premise of an exhausted
   settle and every undecided code premise of an `unproven` candidate.
 - Have `target` map the files an inventory look's reply names as owned by no component
-  (`research_task` reads a look's reply): each component it records owes its own look.
+  (`research_task` reads a look's reply), marking each component in or out of the scope: each
+  it records in scope that receives external input owes its own look.
 - Start the stage that records anything missing, and run the scheduler again while anything is
   owed.
 

@@ -572,15 +572,6 @@ pub(crate) mod tests {
             self.test_lease(agent, spec).await.into_test_id()
         }
 
-        pub(super) async fn test_pending(
-            &self,
-            agent: &AgentId,
-            spec: JobSpec,
-        ) -> JobLease<stage::Pending> {
-            let lease = self.test_lease(agent, spec).await;
-            lease.pending().await.unwrap()
-        }
-
         /// A running job with no worker.
         pub(crate) async fn test_running(
             &self,

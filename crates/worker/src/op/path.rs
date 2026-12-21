@@ -10,6 +10,8 @@ pub enum PathKind {
     Existing,
     /// A file to write, whose missing parent directories the write creates.
     Writable,
+    /// A new entry in an existing directory. Like a removal, never follow a final link.
+    NewEntry,
     Removable,
     /// An existing directory a process runs in.
     WorkingDirectory,

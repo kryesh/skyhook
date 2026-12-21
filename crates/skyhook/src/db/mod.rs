@@ -19,12 +19,18 @@ use skyhook_base::enums::NamedEnum;
 use skyhook_media::BlobDigest;
 
 mod failure;
+pub mod preferences;
 mod reads;
 pub use failure::{failure_at, failure_cells};
 pub(crate) use reads::Own;
 pub use reads::{Opener, ReadPool, Turn};
 
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The bytes of write-ahead log a writer keeps once the log restarts: SQLite cuts a longer
+/// log file back to this in the first commit after, so a file longer than this holds
+/// that much log not yet restarted.
+pub(crate) const LOG_KEPT: u64 = 64 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -216,7 +222,7 @@ pub struct Dictionaries<'a>(pub &'a Db, pub Seeding);
 impl Dictionaries<'_> {
     /// `table` holds exactly `values`, by name.
     pub fn names<T: NamedEnum>(&self, table: &'static str, values: &[T]) -> DbResult<()> {
-        self.flagged(table, [], values, |_| [])
+        self.columns(table, [], values, |_| [])
     }
 
     /// `table` holds `values`, each with its `flags`, a column of `columns` each.
@@ -235,16 +241,12 @@ impl Dictionaries<'_> {
     /// `table` holds `values`, each with its position among them as its `rank`, so SQL
     /// orders them as the enum does.
     pub fn ranked<T: NamedEnum>(&self, table: &'static str, values: &[T]) -> DbResult<()> {
-        let rank = |value: T| {
-            values
-                .iter()
-                .position(|other| other.as_str() == value.as_str())
-        };
-        self.columns(table, ["rank"], values, |value| {
-            [Value::Integer(
-                rank(value).expect("ranks values it lists") as i64
-            )]
-        })
+        let rows = values
+            .iter()
+            .enumerate()
+            .map(|(rank, value)| (value.as_str(), [Value::Integer(rank as i64)]))
+            .collect();
+        self.rows(table, ["rank"], rows)
     }
 
     /// `table` holds `values`, each with its `cells`, one per column of `columns`.
@@ -255,43 +257,57 @@ impl Dictionaries<'_> {
         values: &[T],
         cells: impl Fn(T) -> [Value; N],
     ) -> DbResult<()> {
-        let columns: String = columns.map(|column| format!(", {column}")).concat();
-        let columns = format!("name{columns}");
-        let Self(db, seeding) = *self;
-        let mut expected: std::collections::BTreeMap<_, _> = values
+        let rows = values
             .iter()
             .map(|value| (value.as_str(), cells(*value)))
             .collect();
+        self.rows(table, columns, rows)
+    }
+
+    fn rows<const N: usize>(
+        &self,
+        table: &'static str,
+        columns: [&str; N],
+        mut expected: Vec<(&str, [Value; N])>,
+    ) -> DbResult<()> {
+        let mut columns_sql = String::from("name");
+        for column in columns {
+            columns_sql.push_str(", ");
+            columns_sql.push_str(column);
+        }
+        let Self(db, seeding) = *self;
         if let Seeding::Fill = seeding {
-            let slots: String = (2..=N + 1).map(|slot| format!(", ?{slot}")).collect();
-            let sql = format!("INSERT INTO {table} ({columns}) VALUES (?1{slots})");
+            let slots = ", ?".repeat(N);
+            let sql = format!("INSERT INTO {table} ({columns_sql}) VALUES (?{slots})");
             let statement = db.prepare(sql)?;
-            for value in values {
-                let mut params = params![*value];
-                params.extend(expected[value.as_str()].clone());
+            for (name, cells) in &expected {
+                let mut params = Vec::with_capacity(N + 1);
+                params.push(name.sql());
+                params.extend_from_slice(cells);
                 statement.execute(params)?;
             }
         }
-        // Each row consumes its expected entry, so a repeat or unknown row fails.
-        db.query(
-            format!("SELECT {columns} FROM {table}"),
-            Vec::new(),
-            |row| {
-                let Value::Text(name) = row.get_value(0)? else {
+        // Walk the primary key in order. A missing, repeated or unknown row breaks
+        // the match without building and consuming a tree for each dictionary.
+        expected.sort_by_key(|&(name, _)| name);
+        expected.dedup_by_key(|(name, _)| *name);
+        let mut expected = expected.into_iter();
+        let sql = format!("SELECT {columns_sql} FROM {table} ORDER BY name COLLATE BINARY");
+        db.scan(sql, Vec::new(), |row| {
+            let Some((name, cells)) = expected.next() else {
+                return Err(DbError::Dictionary(table));
+            };
+            if !matches!(row.get_value(0)?, Value::Text(found) if found == name) {
+                return Err(DbError::Dictionary(table));
+            }
+            for (column, cell) in cells.into_iter().enumerate() {
+                if row.get_value(column as i32 + 1)? != cell {
                     return Err(DbError::Dictionary(table));
-                };
-                let Some(cells) = expected.remove(name.as_str()) else {
-                    return Err(DbError::Dictionary(table));
-                };
-                for (column, cell) in cells.into_iter().enumerate() {
-                    if row.get_value(column as i32 + 1)? != cell {
-                        return Err(DbError::Dictionary(table));
-                    }
                 }
-                Ok(())
-            },
-        )?;
-        if !expected.is_empty() {
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if expected.next().is_some() {
             return Err(DbError::Dictionary(table));
         }
         Ok(())
@@ -518,14 +534,24 @@ impl Db {
     }
 
     /// Settings for a connection that writes: foreign keys enforced, temporary tables
-    /// in memory, 64 MiB of log kept after a checkpoint, and commits that sync at checkpoints rather than each
-    /// commit. A write-ahead database stays consistent across a power loss under that
-    /// setting, though its last commits can be lost.
+    /// in memory, [`LOG_KEPT`] of log kept after a checkpoint, and commits that sync at
+    /// checkpoints rather than each commit. A write-ahead database stays consistent across
+    /// a power loss under that setting, though its last commits can be lost.
     pub fn configure_writer(&self) -> DbResult<()> {
-        self.batch(concat!(
-            "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; ",
-            "PRAGMA journal_size_limit = 67108864;"
+        self.batch(&format!(
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; \
+             PRAGMA journal_size_limit = {LOG_KEPT};"
         ))
+    }
+
+    /// Copy what the write-ahead log holds into the database, as far as the reads in
+    /// progress allow, without waiting for them, and return whether that was all of it.
+    /// No transaction may be open on this connection.
+    pub(crate) fn checkpoint(&self) -> DbResult<bool> {
+        let copy = "PRAGMA wal_checkpoint(PASSIVE)";
+        let all =
+            |row: &Row| Ok(row.get::<i64>(0)? == 0 && row.get::<i64>(1)? == row.get::<i64>(2)?);
+        Ok(self.query_row(copy, Vec::new(), all)?.unwrap_or(false))
     }
 
     /// Whether no transaction is open on this connection.

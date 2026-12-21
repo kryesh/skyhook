@@ -3,11 +3,11 @@
 FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/debian:trixie-slim AS builder
 
 # The stable Rust the workspace requires; clang, lld and LLVM follow its LLVM major.
-ARG RUST_TOOLCHAIN=1.100.0
+ARG RUST_TOOLCHAIN=1.100.1
 # The gn revision V8's DEPS names; Debian's own is too old for V8's build files.
-ARG GN_REVISION=641ace93dd9560e75e7add0d08f77b446fbb3b78
+ARG GN_REVISION=938087829fcbcc8fd87835ee301dd522c7637685
 # Debian's own just predates the justfile's settings.
-ARG JUST_VERSION=1.59.0
+ARG JUST_VERSION=1.60.0
 
 ENV CARGO_HOME=/usr/local/cargo
 ENV RUSTUP_HOME=/usr/local/rustup
@@ -57,11 +57,6 @@ RUN git clone --depth 1 --branch "v$(cat version)" --recurse-submodules --shallo
         https://github.com/denoland/rusty_v8 src \
     && rm src/rust-toolchain.toml
 
-# A V8 that needs a newer clang than the builder's stops here, naming the version it needs.
-RUN required=$(sed -n "s/^CLANG_REVISION = 'llvmorg-\([0-9]*\)-.*/\1/p" src/tools/clang/scripts/update.py) \
-    && [ "$(clang -dumpversion | cut -d. -f1)" -ge "$required" ] \
-    || { echo "V8 $(cat version) needs clang $required or newer" >&2; exit 1; }
-
 # GN runs bindgen itself: it is built from crates.io source at the checkout's version, with the
 # rustfmt and the libclang it looks for beside it.
 RUN cargo install --locked --quiet bindgen-cli --root bindgen \
@@ -80,18 +75,28 @@ RUN resources=clang/lib/clang/$(clang -dumpversion | cut -d. -f1) \
     && ln -s "$(clang -print-resource-dir)/include" "$resources/include" \
     && ln -s "$(clang --rtlib=compiler-rt -print-libgcc-file-name)" "$runtime/libclang_rt.builtins.a"
 
-# rusty_v8's build script downloads a toolchain it finds missing. These stand-ins say what it
-# would download is present: GN uses the builder's Rust (rust_sysroot_absolute) but lists the
-# vendored rustc as an input, and the build tools it runs on this machine compile against this
-# machine's own headers and libraries rather than a Debian sysroot.
+# rusty_v8 checks for both toolchains before it reads GN's options. Mark their downloads
+# as satisfied: GN uses the builder's Rust but lists the vendored rustc as an input, and
+# Torque generates the layouts without metagen's libclang. On arm64 the script also looks
+# for both cross-compilation sysroots, even for a native build.
 RUN cd src \
-    && mkdir -p third_party/rust-toolchain/bin "build/linux/debian_sid_$(dpkg --print-architecture)-sysroot" \
+    && mkdir -p third_party/rust-toolchain/bin third_party/llvm-libclang \
+        build/linux/debian_sid_amd64-sysroot build/linux/debian_sid_arm64-sysroot \
     && ln -s "$(rustc --print sysroot)/bin/rustc" third_party/rust-toolchain/bin/rustc \
-    && python3 -I -B -c 'import sys; sys.path.insert(0, "tools"); from v8_deps import deps; \
-        toolchain = deps["third_party/rust-toolchain"]; \
-        ours = next(o for o in toolchain["objects"] if eval(o["condition"], {"host_os": "linux", "host_cpu": sys.argv[1]})); \
-        sys.stdout.write("https://storage.googleapis.com/" + toolchain["bucket"] + "/" + ours["object_name"])' \
-        "$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')" > third_party/rust-toolchain/.rusty_v8_version
+    && python3 -I -B - <<'PY'
+import platform, sys
+from pathlib import Path
+sys.path.insert(0, "tools")
+from v8_deps import deps
+
+machine = platform.machine()
+cpu = {"x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
+for path in ("third_party/rust-toolchain", "third_party/llvm-libclang"):
+    dep = deps[path]
+    obj = next(o for o in dep["objects"] if eval(o["condition"], {"host_os": "linux", "host_cpu": cpu}))
+    url = f"https://storage.googleapis.com/{dep['bucket']}/{obj['object_name']}"
+    (Path(path) / ".rusty_v8_version").write_text(url)
+PY
 
 # V8's GN build passes unstable flags to rustc, which a stable toolchain takes only under
 # RUSTC_BOOTSTRAP; it is set for this build alone. Nothing V8 builds uses glib; with use_glib, GN
@@ -100,7 +105,8 @@ RUN --network=none cd src \
     && target=$(uname -m)-unknown-linux-gnu \
     && V8_FROM_SOURCE=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/v8/build RUSTC_BOOTSTRAP=1 \
         CLANG_BASE_PATH=/v8/clang LIBCLANG_PATH=/usr/local/llvm/lib \
-        GN_ARGS="v8_enable_webassembly=false symbol_level=0 exclude_unwind_tables=true use_glib=false \
+        EXTRA_GN_ARGS="v8_enable_webassembly=false v8_use_metagen=false use_sysroot=false \
+            symbol_level=0 exclude_unwind_tables=true use_glib=false \
             clang_version=\"$(clang -dumpversion | cut -d. -f1)\" \
             rust_sysroot_absolute=\"$(rustc --print sysroot)\" \
             rustc_version=\"$(rustc -V | tr -c '[:alnum:].\n-' -)\" \
@@ -126,7 +132,7 @@ COPY --from=v8 /v8/librusty_v8.a /v8/src_binding.rs /v8/
 # ============================================
 FROM builder AS workers
 ARG ZIG_VERSION=0.17.1
-ARG ZIGBUILD_VERSION=0.24.1
+ARG ZIGBUILD_VERSION=0.25.1
 ENV PATH=/usr/local/zig:$PATH
 RUN mkdir /usr/local/zig \
     && curl -fsS "https://ziglang.org/download/$ZIG_VERSION/zig-$(uname -m)-linux-$ZIG_VERSION.tar.xz" \

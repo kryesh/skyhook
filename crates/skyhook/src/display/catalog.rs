@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// A draft's catalog: what a new session of `launch` in a place of the kind `place` is
 /// offered, every mode it may start in among it, and what it starts with: the launch's
 /// configured default, which a form preselects only where the catalog lists it, falling back
-/// to the default model or the first model it lists. It lists no model
+/// to the default model or the first choice it lists. It lists no model
 /// of a provider [signed out](crate::config::Config::signed_out), nor a delegation that
 /// runs on one.
 pub(crate) async fn draft(launch: &Launch, place: PlaceKind) -> DraftCatalog {
@@ -25,13 +25,12 @@ pub(crate) async fn draft(launch: &Launch, place: PlaceKind) -> DraftCatalog {
     let offered = offered.signing_out(runtime.config().signed_out(program).await);
     let chosen = launch.choice.choice().clone();
     let model = ModelChoice::Model(runtime.default_model().name());
-    let first = offered.listed_models().next();
-    let first = first.map(|(model, _)| ModelChoice::Model(model.clone()));
-    let mut fallen = [Some(chosen.clone()), Some(model), first]
+    let preselected = [chosen.clone(), model]
         .into_iter()
-        .flatten();
+        .find(|choice| offered.lists(choice))
+        .or_else(|| offered.listed().next().map(|listed| listed.choice()));
     DraftCatalog {
-        preselected: fallen.find(|choice| offered.lists(choice)),
+        preselected,
         choice: chosen,
         catalog: Arc::new(offered),
         default_mode: runtime.default_mode().clone(),
@@ -147,7 +146,7 @@ mod tests {
     /// Where its host follows which providers are signed in, a draft lists no model of one
     /// that signs in and keeps no login, nor a delegation that runs on one, whose children
     /// it does not narrow, and preselects the default model where the default delegation is
-    /// not listed, the first model it lists where neither is, and nothing where nothing is;
+    /// not listed, the first choice it lists where neither is, and nothing where nothing is;
     /// it still offers every model, and starts on what is named or on its launch's choice
     /// as given. Where its host follows none, as a terminal on its own, it lists every model.
     #[tokio::test]
@@ -192,14 +191,12 @@ mod tests {
         assert_eq!(children, ["work/m"]);
         assert_eq!(draft.preselected, Some(choice("test/second")));
         let named = choice("work/m");
-        assert_eq!(draft.choice_of(Some(&named)), &named);
-        assert_eq!(draft.choice_of(None), &choice("deep"));
 
         let first = test.replace("providers:\n", "");
         let defaults = "default_model: work/m\ndefault_delegation: deep\n";
         let later = format!("providers:\n{WORK}{first}{defaults}{delegations}");
         let after = drafted(&later, followed()).await;
-        assert_eq!(after.preselected, Some(choice("test/first")));
+        assert_eq!(after.preselected, Some(choice("quick")));
         let only = drafted(&format!("providers:\n{WORK}"), followed()).await;
         assert!(!only.catalog.lists(&named) && only.preselected.is_none());
         assert_eq!(only.choice, named);

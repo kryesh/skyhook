@@ -629,7 +629,7 @@ fn escape(word: &str, line_start: bool) -> Cow<'_, str> {
 
 /// Whether text after a `&` reads as an entity reference, such as `amp;` or `#38;`.
 fn entity(rest: &str) -> bool {
-    let rest = rest.strip_prefix('#').unwrap_or(rest);
+    let rest = rest.trim_prefix('#');
     let name = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
     name > 0 && rest.as_bytes().get(name) == Some(&b';')
 }

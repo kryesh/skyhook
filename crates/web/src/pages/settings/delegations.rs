@@ -1,12 +1,9 @@
-//! The delegations: the shared configuration's, each an entry; and beside them, of each
-//! owner the tab shows that writes any of it, or of the account's own and, to an admin, the
-//! system's, each delegation a product makes of its own settings, drawn from the section of
-//! them it declares its delegation table, on the model the product serves it starts on.
+//! Regular delegations are entries. A product's own delegation is a table of children
+//! in its settings, listed once per owner with rows in that table.
 
 use leptos::prelude::*;
 use serde_json::{Map, Value};
 use skyhook_base::decode::{Layer, Shape};
-use skyhook_display::config::effective::{Configuration, EffectiveEntry};
 use skyhook_display::config::row::{Named, Row};
 use skyhook_display::config::skill::TheirSkills;
 use skyhook_display::identity::HostName;
@@ -16,11 +13,10 @@ use super::super::shell::Held;
 use crate::{
     api,
     components::{
-        Glyph, ListBeside, ListItem, OnEdit, Plus, SettingRows, SettingsList, SettingsPane,
-        SettingsPaneHeader,
+        Glyph, ListItem, OnEdit, Plus, SettingRows, SettingsListPane, SettingsPaneHeader,
     },
-    editor::{Configured, Editor, Readiness, ValueEditor},
-    entries::{self, Owner, Shows},
+    editor::{Configured, Editor, ValueEditor},
+    entries::{self, DelegationTable, Owner, Shows},
     live::{self, Configuring, Followed},
     page::Tasks,
     settings::{self, Control, Setting, State},
@@ -30,64 +26,17 @@ use crate::{
 /// the delegation, and its settings as the account reads them.
 #[derive(Clone)]
 struct Own {
-    product: HostName,
+    host: HostName,
     badge: Option<Badge>,
     declared: OwnDelegation,
     followed: Followed<Configuring>,
-}
-
-impl Own {
-    fn holds(&self, entry: &EffectiveEntry) -> bool {
-        matches!(&entry.row, Row::Entry { machine: None, section, .. } if *section == self.declared.section)
-    }
-
-    /// The entries of its delegation table of `owner`'s, as the account reads them, each of
-    /// the system's an admin's own takes the place of among them: tracked.
-    fn entries(&self, owner: &Owner) -> Vec<EffectiveEntry> {
-        self.followed.held.with(|held| {
-            held.iter()
-                .flat_map(Configuration::shown)
-                .filter(|entry| self.holds(entry) && Owner::of(&entry.layer) == *owner)
-                .collect()
-        })
-    }
-
-    /// Show each owner who has entries, as well as any layer the account can write.
-    fn owners(&self, admin: bool) -> Vec<Owner> {
-        self.followed.held.with(|held| {
-            let Some(held) = held else {
-                return Vec::new();
-            };
-            let mut owners = vec![Owner::You];
-            let mut shared = admin;
-            for entry in held.entries.iter().filter(|entry| self.holds(entry)) {
-                let owner = Owner::of(&entry.layer);
-                if owner == Owner::Shared {
-                    shared = true;
-                } else if !owners.contains(&owner) {
-                    owners.push(owner);
-                }
-            }
-            if shared {
-                owners.insert(0, Owner::Shared);
-            }
-            owners
-        })
-    }
-}
-
-/// What the list picks: a delegation of the shared configuration, or a product's own of
-/// its table's owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Picked {
-    Entry(entries::Key),
-    Own(HostName, Owner),
+    table: Memo<DelegationTable>,
 }
 
 #[component]
 pub fn Delegations() -> impl IntoView {
     let held = expect_context::<Held>();
-    let editor = super::configuration::editor("delegations", "delegation", Readiness::Attention);
+    let editor = super::configuration::editor(entries::Section::Delegations);
     // Each product that makes a delegation of its own, once, as the server offers them.
     let declared = Memo::new(move |_| {
         held.offered.with(|offered| {
@@ -120,93 +69,78 @@ fn Listed(
     let held = expect_context::<Held>();
     let owns = declared.into_iter().map(|(product, badge, declared)| {
         let named = Named::Product(product.clone());
+        let followed = live::follow(held.link, move || {
+            Some(Configuring(named.clone(), TheirSkills::Hidden))
+        });
+        let section = declared.section.clone();
+        let table = Memo::new(move |_| {
+            let shows = Shows {
+                only: None,
+                tab: configured.tab.get(),
+            };
+            followed.held.with(|held| match held {
+                Some(held) => shows.delegation(held, &section),
+                None => DelegationTable::default(),
+            })
+        });
         Own {
-            product,
+            host: product,
             badge,
             declared,
-            followed: live::follow(held.link, move || {
-                Some(Configuring(named.clone(), TheirSkills::Hidden))
-            }),
+            followed,
+            table,
         }
     });
     let owns = Vec::from_iter(owns);
     let owns = StoredValue::new(owns);
     let own = RwSignal::new(None::<(HostName, Owner)>);
-    Effect::new(move |_| {
-        configured.tab.track();
-        own.set(None);
-    });
-    let picked = Memo::new(move |_| match own.get() {
-        Some((product, owner)) => Some(Picked::Own(product, owner)),
-        None => editor.picked().map(Picked::Entry),
-    });
     let rows = Signal::derive(move || {
-        let shows = Shows {
-            only: None,
-            tab: configured.tab.get(),
-        };
-        let admin = configured.admin.get();
-        let mut rows = Vec::from_iter(
-            editor
-                .rows()
-                .into_iter()
-                .map(|row| row.keyed(Picked::Entry)),
-        );
-        // Of each owner it shows, each product's that it writes any of, or whose first row
-        // the account may add.
-        owns.with_value(|owns| {
-            for own in owns {
-                let listed = own
-                    .owners(admin)
-                    .into_iter()
-                    .filter(|owner| shows.holds(owner));
-                rows.extend(listed.map(|owner| ListItem {
-                    badge: own.badge.clone(),
-                    owner: Some(owner.words()),
-                    ..ListItem::new(
-                        Picked::Own(own.product.clone(), owner),
-                        own.declared.name.as_str(),
-                    )
-                }));
-            }
-        });
+        let mut rows = Vec::new();
+        for product in &*owns.read_value() {
+            rows.extend(product.table.read().rows.keys().map(|owner| ListItem {
+                badge: product.badge.clone(),
+                owner: Some(owner.words()),
+                ..ListItem::new(
+                    (product.host.clone(), owner.clone()),
+                    product.declared.name.as_str(),
+                )
+            }));
+        }
         rows
     });
-    let plus = Signal::derive(move || {
-        editor.plus().map(|label| Plus {
-            label,
-            on_add: Callback::new(move |()| {
-                own.set(None);
-                editor.add();
-            }),
+    let create = Signal::derive(move || {
+        let mut buttons = Vec::new();
+        for product in &*owns.read_value() {
+            for &layer in &product.table.read().adds {
+                let host = product.host.clone();
+                let scope = match layer {
+                    Layer::User => "personal",
+                    Layer::System => "shared",
+                };
+                buttons.push(Plus {
+                    label: format!("Add {scope} {}", product.declared.name),
+                    on_add: Callback::new(move |()| {
+                        own.set(Some((host.clone(), Owner::in_layer(layer))));
+                    }),
+                });
+            }
+        }
+        buttons
+    });
+    let failure = Signal::derive(move || {
+        owns.read_value().iter().find_map(|own| {
+            own.followed
+                .refused
+                .with(|refused| refused.as_ref().map(ToString::to_string))
         })
     });
-    let pick = move |key: Picked| match key {
-        Picked::Own(product, owner) => own.set(Some((product, owner))),
-        Picked::Entry(key) => {
-            own.set(None);
-            editor.pick(key);
-        }
+    let pane = move || {
+        let (product, owner) = own.get_untracked()?;
+        let product =
+            owns.with_value(|owns| owns.iter().find(|own| own.host == product).cloned())?;
+        Some(view! { <OwnPane own=product owner selected=own/> })
     };
-    let begun = Memo::new(move |_| editor.begun());
-    let list = move || {
-        view! { <SettingsList placeholder=editor.placeholder() rows=rows plus=plus selected=picked on_pick=pick/> }
-    };
-    view! {
-        <ListBeside list=list>
-            {move || {
-                begun.get();
-                match picked.get() {
-                    Some(Picked::Own(product, owner)) => {
-                        let found = owns.with_value(|owns| owns.iter().find(|own| own.product == product).cloned());
-                        found.map(|own| view! { <OwnPane own owner/> }.into_any())
-                    }
-                    Some(Picked::Entry(_)) => Some(view! { <SettingsPane editor/> }.into_any()),
-                    None => None,
-                }
-            }}
-        </ListBeside>
-    }
+    view! { <SettingsListPane editor after=rows more=create extra=own pane failure/> }
 }
 
 /// A product's delegation as `owner` writes its table: its name, the model it starts on and
@@ -214,7 +148,7 @@ fn Listed(
 /// account's own, the deletion that leaves it to the system's. A save changes the rows
 /// changed alone, each over its row as first changed.
 #[component]
-fn OwnPane(own: Own, owner: Owner) -> impl IntoView {
+fn OwnPane(own: Own, owner: Owner, selected: RwSignal<Option<(HostName, Owner)>>) -> impl IntoView {
     let configured = expect_context::<Configured>();
     let admin = configured.admin.get_untracked();
     let writes = owner.writes(admin);
@@ -222,7 +156,7 @@ fn OwnPane(own: Own, owner: Owner) -> impl IntoView {
     // what it reads of another's is drawn.
     let layer = owner.layer().filter(|_| writes).unwrap_or(Layer::User);
     let section = own.declared.section.clone();
-    let named = Named::Product(own.product.clone());
+    let named = Named::Product(own.host.clone());
     // What the layer may write of the product's settings: the layer's own, else the
     // account's, by which what an account reads of the system's is drawn.
     let shape = RwSignal::new(None::<Shape>);
@@ -238,17 +172,31 @@ fn OwnPane(own: Own, owner: Owner) -> impl IntoView {
         });
     }
     let held = Memo::new({
-        let (own, owner) = (own.clone(), owner.clone());
-        move |_| own.entries(&owner)
+        let owner = owner.clone();
+        move |_| {
+            own.table
+                .with(|table| table.rows.get(&owner).cloned().unwrap_or_default())
+        }
     });
-    let editor = ValueEditor::new(named, Signal::stored(layer), held, |_| true);
+    let saved = Memo::new(move |_| held.with(|rows| !rows.is_empty()));
+    // An empty draft was deliberately opened. Only a transition to empty means the
+    // delegation was removed. Show the shared one again if the tab lists it.
+    let product = own.host.clone();
+    Effect::new(move |before| {
+        let present = saved.get();
+        if before == Some(true) && !present {
+            let shared = own.table.read_untracked().rows.contains_key(&Owner::Shared);
+            selected.set(shared.then(|| (product.clone(), Owner::Shared)));
+        }
+        present
+    });
     // The table as it is shown: as the layer writes it with what was changed, or, read and
     // not written, as the account reads it.
     let document = {
         let section = section.clone();
-        move || {
+        move |draft: &entries::ValuesDraft| {
             let table = match writes {
-                true => editor.draft.with(|draft| draft.table(&section)),
+                true => draft.table(&section),
                 false => held.with(|held| {
                     let shown = held.iter().filter_map(|entry| {
                         let Row::Entry { name, .. } = &entry.row else {
@@ -275,14 +223,15 @@ fn OwnPane(own: Own, owner: Owner) -> impl IntoView {
         }
     });
     let name = own.declared.name.as_str().to_owned();
-    let rows = Memo::new({
+    let editor = ValueEditor::new(named, layer, held, |_| true, {
         let (section, name) = (section.clone(), name.clone());
-        move |_| {
+        move |draft| {
             let shape = shape.read();
             let Some(Shape::Record(record)) = shape.as_ref() else {
                 return Vec::new();
             };
-            let table = settings::setting(record, section.as_str(), &document(), &offered.read());
+            let table =
+                settings::setting(record, section.as_str(), &document(draft), &offered.read());
             let fixed = |key: &str, label: &str, text: String| Setting {
                 path: vec![key.to_owned()],
                 label: label.to_owned(),
@@ -301,6 +250,7 @@ fn OwnPane(own: Own, owner: Owner) -> impl IntoView {
             ];
             // The table reads as a delegation's children, each added as a child.
             rows.extend(table.map(|mut table| {
+                draft.show_names(&mut table);
                 if let Control::Table { called, .. } = &mut table.control {
                     *called = Some("child".to_owned());
                 }
@@ -319,9 +269,10 @@ fn OwnPane(own: Own, owner: Owner) -> impl IntoView {
             started.with(|started| {
                 let left_out = started.iter().flat_map(|started| &started.left_out);
                 let placed = left_out.map(|left_out| left_out.path(section.as_str()));
-                placed
-                    .map(|path| (path, NOT_CONFIGURED.to_owned()))
-                    .collect::<Vec<_>>()
+                let mut notes = editor.draft.with(entries::ValuesDraft::name_errors);
+                notes.extend(editor.notes());
+                notes.extend(placed.map(|path| (path, NOT_CONFIGURED.to_owned())));
+                notes
             })
         }
     });
@@ -336,31 +287,42 @@ fn OwnPane(own: Own, owner: Owner) -> impl IntoView {
                 .unwrap_or(Ok(()))
         })
     });
-    let delete = move |()| {
-        editor.draft.update(entries::ValuesDraft::clear);
-        editor.save();
-    };
     let status = Signal::derive(move || {
         refused
             .get()
             .or_else(|| editor.refused())
             .map(|said| (Glyph::Failed, said))
     });
-    view! {
-        <section data-pane=name.clone() class="settings-pane">
+    let title = name.clone();
+    let header = move || {
+        let saved = saved.get();
+        let tag = if saved {
+            owner.words()
+        } else {
+            format!("New · {}", owner.words())
+        };
+        view! {
             <SettingsPaneHeader
-                title=name.clone()
+                title=title.clone()
                 status=status
-                tag=(!writes).then(|| owner.words())
+                tag=tag
                 dirty=editor.dirty()
-                deletable=writes && owner == Owner::You
+                save_disabled=editor.blocked()
+                deletable=saved && owner == Owner::You
                 on_save=move |()| editor.save()
                 on_revert=move |()| editor.revert()
-                on_delete=delete
+                on_delete=move |()| editor.delete()
+                refused=editor.removal
+                deleting=editor.deleting
             />
+        }
+    };
+    view! {
+        <section data-pane=name.clone() class="settings-pane">
+            {header}
             {editor.stale()}
             <div class="settings-pane-rows">
-                <SettingRows key=name.clone() rows=rows notes=notes read_only=!writes on_edit=on_edit/>
+                <SettingRows key=name.clone() rows=editor.rows notes=notes read_only=!writes on_edit=on_edit/>
             </div>
         </section>
     }

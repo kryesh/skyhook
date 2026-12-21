@@ -1,23 +1,29 @@
-/* Tabs: on a narrow screen the strip keeps one line and scrolls sideways. */
+/* Closable tabs keep one line and scroll sideways at any width; other strips do so on narrow screens. */
 .tabs {
-  box-sizing: border-box; width: 100%; min-width: 0; border-bottom: 1px solid var(--sk-hairline);
+  box-sizing: border-box; width: 100%; min-width: 0; box-shadow: inset 0 -1px var(--sk-hairline);
   font-family: var(--sk-font-body); font-size: var(--sk-text-tab); line-height: var(--sk-leading-body); color: var(--sk-ink);
 }
 .tabs-panel { background: var(--sk-panel); }
-.tabs-sub { border-bottom: 0; }
-.tabs-strip { display: flex; flex-wrap: var(--sk-wrap); overflow-x: var(--sk-scroll); align-items: center; gap: 0 2px; }
+.tabs-sub { box-shadow: none; }
+.tabs-strip { display: flex; flex-wrap: var(--sk-wrap); overflow-x: var(--sk-scroll); align-items: center; gap: 0 10px; }
+.tabs-scroll { flex-wrap: nowrap; overflow-x: auto; }
 .tabs-sub .tabs-strip { gap: 3px; }
 .tabs-tab {
-  flex: none; display: inline-flex; align-items: center; gap: 4px; height: var(--sk-h-tab); padding: 0 8px;
-  border: 0; border-radius: 0; background: transparent; font-family: inherit; font-size: inherit; font-weight: 400;
-  line-height: inherit; white-space: nowrap; color: var(--sk-ink-2); text-decoration: none; cursor: pointer;
+  flex: none; display: inline-flex; align-items: center; gap: 6px; height: var(--sk-h-tab); padding: 0 6px;
+  border: 0; border-radius: 0; background: transparent; font-family: inherit; font-size: inherit; font-weight: 510;
+  line-height: inherit; white-space: nowrap; color: var(--sk-ink-muted); text-decoration: none; cursor: pointer;
 }
-.tabs-on { box-shadow: inset 0 -2px 0 var(--sk-accent); font-weight: 600; color: var(--sk-accent); }
+.tabs-tab:hover, .tabs-on { color: var(--sk-ink); }
+.tabs-on { box-shadow: inset 0 -2px var(--sk-focus); }
 .tabs-sub .tabs-tab { height: var(--sk-h-row); padding: 0 7px; border-radius: var(--sk-radius-control); color: var(--sk-ink-muted); }
-.tabs-sub .tabs-on { box-shadow: none; background: var(--sk-panel); color: var(--sk-ink); font-weight: var(--sk-weight-selected); }
-.tabs-count { font-family: var(--sk-font-mono); font-size: var(--sk-text-caption); font-weight: 400; color: var(--sk-ink-muted); }
-.tabs-sub .tabs-count { padding: 0 3px; border-radius: var(--sk-radius-tag); background: var(--sk-chip); font-size: var(--sk-text-label); color: var(--sk-ink-2); }
-.tabs-count.tabs-live { color: var(--sk-accent); }
+.tabs-sub .tabs-on { box-shadow: none; background: var(--sk-current); color: var(--sk-ink); font-weight: var(--sk-weight-selected); }
+.tabs-count {
+  padding: 0 5px; border-radius: var(--sk-radius-tag); background: var(--sk-chip); color: var(--sk-ink-2);
+  font-weight: 520; font-size: var(--sk-text-caption); font-variant-numeric: tabular-nums;
+}
+.tabs-on .tabs-count, .tabs-count.tabs-live { background: var(--sk-current); color: var(--sk-accent); }
 .tabs-note { font-size: var(--sk-text-caption); font-weight: 400; color: var(--sk-ink-muted); }
 .tabs-divider { flex: none; width: 1px; height: 18px; margin: 0 4px; background: var(--sk-edge); }
-.tabs-close { flex: none; display: flex; margin-left: -5px; }
+.tabs-closable { flex: none; max-width: 100%; display: flex; align-items: center; gap: 5px; }
+.tabs-closable .tabs-tab { flex-shrink: 1; min-width: 0; overflow: hidden; }
+.tabs-close { flex: none; display: flex; }

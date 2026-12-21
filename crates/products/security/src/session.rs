@@ -735,8 +735,7 @@ mod tests {
     /// its cursor once.
     #[tokio::test]
     async fn a_child_is_told_of_changes_to_its_begun_work() {
-        let fixture = Fixture::new(capabilities([])).await;
-        let files = fixture.files().await;
+        let (fixture, files) = Fixture::with_files(capabilities([]), builder).await;
         let session = &fixture.session;
         let store = Store::of_session(session.store().extension()).unwrap();
         let root = session.root_agent().clone();
@@ -751,6 +750,7 @@ mod tests {
                     id: stream,
                     title: None,
                     body: Some(text("socket to inflate")),
+                    ahead: None,
                     steps: None,
                 }));
             worker.upsert(&root, &renamed).unwrap();
@@ -941,7 +941,7 @@ mod tests {
         use crate::store::tests::component;
         use skyhook_display::product::page::{RecordKey, SectionKey, Toggle};
 
-        let fixture = Fixture::new(capabilities([])).await;
+        let fixture = Fixture::built(capabilities([]), Default::default(), builder).await;
         let session = &fixture.session;
         let host = host();
         let store = Store::of_session(session.store().extension()).unwrap();
@@ -993,8 +993,7 @@ mod tests {
         let children = Arc::new(provider.clone());
         let harness = |root: &Path| harness_on(root, children);
         let agents = capabilities([skyhook_display::tool::policy::Capability::Agents]);
-        let fixture = Fixture::built(agents, harness).await;
-        let files = fixture.files().await;
+        let (fixture, files) = Fixture::with_files(agents, harness).await;
         let session = &fixture.session;
         let host = host();
         let store = Store::of_session(session.store().extension()).unwrap();

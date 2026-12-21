@@ -132,12 +132,11 @@ pub struct InteractiveRequest<A> {
     pub(crate) options: A,
 }
 
-/// Refuse a non-terminal, configure `product` for `request` as `mode` says, its UI
-/// state in `state_file`, then run the terminal with `look` until the user quits.
+/// Refuse a non-terminal, configure `product` for `request` as `mode` says,
+/// then run the terminal with `look` until the user quits.
 pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
     product: &P,
     request: InteractiveRequest<impl ProductArgs<P::Launch>>,
-    state_file: &str,
     look: Look,
     mode: &Mode,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -161,7 +160,6 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
         mut lost,
         unopened,
     } = opened.await?;
-    let (prefs, unreadable) = crate::state::Prefs::load(&workspace, state_file);
     theme::install(look);
     let name = profile.host.clone();
     let sessions = launched.inspect_err(|_| unshown(&name, &warnings))?;
@@ -173,7 +171,16 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
     let choice = named.clone();
     let mut signals = StopRequests::watch(Asked::TERMINAL)?;
     let started = async {
-        let drafts = app::Drafts::ask(&sessions, &name, blocked, (rooting, &workspace)).await;
+        let errors = tx.clone();
+        let failed = move |error| {
+            let _ = errors.send(app::Work::Toast(format!(
+                "Could not save preferences: {error}"
+            )));
+        };
+        let (drafts, (prefs, unreadable)) = tokio::join!(
+            app::Drafts::ask(&sessions, &name, blocked, (rooting.clone(), &workspace)),
+            crate::state::Prefs::load(&sessions, &workspace, &name, &rooting, failed),
+        );
         let drafts = drafts.map_err(|refusal| unopened(&name, refusal))?;
         let start = StartOn::offered(&drafts.catalog().catalog, choice, explicit.as_ref())?;
         let observation = match request.resume {
@@ -184,22 +191,12 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
             }
             None => None,
         };
-        let saved = prefs.saved.borrow().clone();
-        let selection = (saved.choice.as_ref(), saved.mode.as_ref());
         let (prefs, workspace) = (std::rc::Rc::new(prefs), workspace.into());
-        let mut app = App::new(
-            observation,
-            sessions.clone(),
-            workspace,
-            selection,
-            prefs,
-            drafts,
-            tx,
-        );
+        let mut app = App::new(observation, sessions.clone(), workspace, prefs, drafts, tx);
         app.start_on(start);
-        Ok::<_, Box<dyn std::error::Error>>(app)
+        Ok::<_, Box<dyn std::error::Error>>((app, unreadable))
     };
-    let mut app = match signals.unless(started).await {
+    let (mut app, unreadable) = match signals.unless(started).await {
         Ok(Ok(app)) => app,
         left => {
             // What this process roots stops as it leaves; a view of a session rooted

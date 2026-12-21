@@ -161,6 +161,11 @@ impl ToolExecutor {
             target,
             fields,
         } = split_envelope(spec, &tool, &mut arguments)?;
+        if tool.job_role() == skyhook_display::job::JobRole::Agent
+            && let Some(name) = &launch.name
+        {
+            self.shared.jobs.check_child_name(&agent, name)?;
+        }
         let (location, site) = self.site(&tool, target).map_err(|error| {
             error.or(
                 PartialContext::new(Operation::Lookup, Subject::argument([TARGET]))
@@ -898,13 +903,17 @@ pub(super) mod tests {
                     }
                 }
             };
-            // How listing every job shows the latest, but for its id.
+            // How a listing shows the latest job, but for its id.
             let latest = async || {
-                let jobs = executor.jobs().list(&runtime.agent).await.unwrap();
-                let job = jobs.into_iter().max_by_key(|job| job.id)?;
+                let (mut jobs, _) = executor
+                    .jobs()
+                    .newest(&runtime.agent, vec![], 1)
+                    .await
+                    .unwrap();
+                let job = jobs.pop()?;
                 let mut view = job.metadata_view(executor.diagnostic_viewer()).into_value();
                 view.as_object_mut()?.remove("id");
-                Some(view.to_string())
+                Some(view)
             };
             let not_found = |result: &Result<bool, (Value, Cause)>| {
                 matches!(
@@ -929,7 +938,11 @@ pub(super) mod tests {
             for (tool, arguments, made, kind) in &calls {
                 let _ = std::fs::remove_dir_all(made);
                 let _ = std::fs::remove_file(made);
-                let (missing, missing_job) = (call(tool, arguments).await, latest().await);
+                let missing = call(tool, arguments).await;
+                let missing_job = match outside {
+                    Some(PolicyDecision::Allow { .. }) => None,
+                    _ => latest().await,
+                };
                 match kind {
                     Made::File => std::fs::write(made, "outside").unwrap(),
                     Made::Directory => std::fs::create_dir(made).unwrap(),

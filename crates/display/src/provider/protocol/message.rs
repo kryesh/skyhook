@@ -121,6 +121,16 @@ pub struct TextBlock {
     pub text: String,
 }
 
+impl TextBlock {
+    /// The identity carried by deltas for this block, independent of arrival order.
+    pub fn reference(&self, item: &ItemId) -> BlockRef {
+        BlockRef {
+            item: item.clone(),
+            block: self.id.clone(),
+        }
+    }
+}
+
 /// The visible reply an assistant response projects: its text blocks concatenated,
 /// with a whitespace-only projection normalized to none.
 ///

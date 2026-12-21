@@ -150,7 +150,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::skills::tests::fixture;
+    use crate::tests::fixture;
 
     /// An account's effective instruction text is the system's and then the account's,
     /// once if the two say the same, as the command line gives a user's `AGENTS.md` and

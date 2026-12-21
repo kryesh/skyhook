@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::draft::Starter;
+
 use skyhook_display::{
     Chats, Filter, SortKey, ViewerFacts, identity::SessionId, product::Presentation,
 };
@@ -24,6 +26,13 @@ pub struct Collection {
 }
 
 impl Collection {
+    fn starter(&self) -> Starter {
+        match self.presentation {
+            Presentation::Workbench => Starter::Session,
+            Presentation::Chat => Starter::Chat,
+        }
+    }
+
     pub fn filter(&self) -> Filter {
         Filter {
             chats: match self.presentation {
@@ -42,16 +51,16 @@ impl Collection {
     }
 
     /// The fields the list shows and sorts by, in column order.
-    pub fn columns(&self) -> impl Iterator<Item = (&'static str, SortKey)> {
+    pub fn columns(&self) -> impl Iterator<Item = SortKey> {
         [
-            ("title", SortKey::Title),
-            ("product", SortKey::Product),
-            ("place", SortKey::Place),
-            ("state", SortKey::State),
-            ("last", SortKey::LastActive),
+            SortKey::Title,
+            SortKey::Product,
+            SortKey::Place,
+            SortKey::State,
+            SortKey::LastActive,
         ]
         .into_iter()
-        .filter(|(_, key)| self.shows(*key))
+        .filter(|key| self.shows(*key))
     }
 
     pub fn untitled(&self) -> String {
@@ -90,6 +99,36 @@ pub const CHATS: &Collection = &Collection {
     presentation: Presentation::Chat,
 };
 
+/// Which composer can take focus when a person explicitly selects a destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compose {
+    Session(Detail),
+    Draft(Starter),
+}
+
+impl Compose {
+    pub fn at(path: &str) -> Option<Self> {
+        let (place, item) = path.split_once('/')?;
+        let collection = [SESSIONS, CHATS]
+            .into_iter()
+            .find(|list| list.path == place)?;
+        if path == collection.create.href {
+            return Some(Self::Draft(collection.starter()));
+        }
+        Some(Self::Session(Detail {
+            presentation: collection.presentation,
+            id: item.parse().ok()?,
+        }))
+    }
+
+    pub fn detail(self) -> Option<Detail> {
+        match self {
+            Self::Session(detail) => Some(detail),
+            Self::Draft(_) => None,
+        }
+    }
+}
+
 /// The conversation an item opens, under the list its product belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Detail {
@@ -103,17 +142,6 @@ impl Detail {
             Presentation::Workbench => SESSIONS,
             Presentation::Chat => CHATS,
         }
-    }
-
-    pub fn at(path: &str) -> Option<Self> {
-        let (place, id) = path.split_once('/')?;
-        let collection = [SESSIONS, CHATS]
-            .into_iter()
-            .find(|list| list.path == place)?;
-        Some(Self {
-            presentation: collection.presentation,
-            id: id.parse().ok()?,
-        })
     }
 }
 
@@ -137,18 +165,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_detail_address_names_its_product_collection_and_id() {
+    fn composer_paths_distinguish_collections_drafts_and_sessions() {
         let id = SessionId::from_bytes([7; 16]);
-        for (presentation, path) in [
-            (Presentation::Workbench, "sessions"),
-            (Presentation::Chat, "chats"),
+        for (presentation, path, starter) in [
+            (Presentation::Workbench, "sessions", Starter::Session),
+            (Presentation::Chat, "chats", Starter::Chat),
         ] {
             let detail = Detail { id, presentation };
             let address = format!("{path}/{id}");
             assert_eq!(detail.to_string(), address);
-            assert_eq!(Detail::at(&address), Some(detail));
-            assert_eq!(Detail::at(&format!("{path}/new")), None);
+            assert_eq!(Compose::at(&address), Some(Compose::Session(detail)));
+            assert_eq!(
+                Compose::at(&format!("{path}/new")),
+                Some(Compose::Draft(starter))
+            );
+            assert_eq!(Compose::at(path), None);
         }
-        assert_eq!(Detail::at(&format!("machines/{id}")), None);
+        assert_eq!(Compose::at(&format!("machines/{id}")), None);
     }
 }

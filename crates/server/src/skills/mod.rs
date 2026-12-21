@@ -172,7 +172,7 @@ impl Told {
     /// The paths as the directory's files are listed, however a request spelled them.
     fn files<const N: usize>(name: Directory, root: &Path, paths: [&Path; N]) -> Self {
         let listed = paths.map(|path| {
-            let within = path.strip_prefix(root).unwrap_or(path);
+            let within = path.trim_prefix(root);
             let names = within.iter().map(OsStr::to_string_lossy);
             Vec::from_iter(names).join("/")
         });
@@ -1057,20 +1057,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         account::{Caller, tests::caller},
-        config::tests::caught_up,
+        config::tests::{Subscriber, catch_up},
         sessions::tests::{Hosted, SPEAKS, directory, registered, tether},
-        tests::{bounded, server, until},
+        tests::{bounded, fixture, until},
         turns::tests::holders,
     };
-
-    /// A server with the admin `root` and the user `alice`, and the caller of each.
-    pub(crate) async fn fixture() -> (tempfile::TempDir, Server, Caller, Caller) {
-        let data = tempfile::tempdir().unwrap();
-        let server = server(data.path(), "http://skyhook.example", None).await;
-        let root = caller(&server.accounts, "root").await;
-        let alice = caller(&server.accounts, "alice").await;
-        (data, server, root, alice)
-    }
 
     /// Write the skill `name` with `instructions` into the skills directory `skills`, as
     /// an admin does by hand.
@@ -1506,17 +1497,11 @@ pub(crate) mod tests {
             directories.push(held);
         }
         let (user, admin) = (hosted.connect("alice").await, hosted.connect("root").await);
-        let mut followers = Vec::new();
         let terminals = terminals.iter().map(|terminal| &terminal.sessions);
         let asking = [&user, &admin].into_iter().chain(terminals);
-        let asking = asking.map(|sessions| (sessions, TheirSkills::Shown));
-        for (sessions, theirs) in asking.chain([(&admin, TheirSkills::Hidden)]) {
-            let skyhook::display::Sessions::Remote(remote) = sessions else {
-                unreachable!("a display connection is remote");
-            };
-            let following = remote.subscribe_configuration(Named::Config, theirs);
-            followers.push(((remote, theirs), bounded(following).await.unwrap()));
-        }
+        let asking = asking.map(|sessions| Subscriber::new(sessions, TheirSkills::Shown));
+        let hidden = Subscriber::new(&admin, TheirSkills::Hidden);
+        let mut followers = futures_util::future::join_all(asking.chain([hidden])).await;
         let server = &hosted.app;
         let (layers, notices) = (&server.layers, &server.links.notices);
         let root = caller(&hosted.app.accounts, "root").await;
@@ -1526,26 +1511,19 @@ pub(crate) mod tests {
             let put = server.put_skill_file(caller, at, None, bytes.as_bytes());
             put.await.unwrap();
         };
-        macro_rules! caught {
-            () => {
-                for (remote, following) in &mut followers {
-                    caught_up(*remote, following).await;
-                }
-            };
-        }
         put(
             &root,
             at(Layer::System, "review", INSTRUCTIONS_FILE),
             "# Review\n\nChecks",
         )
         .await;
-        caught!();
+        catch_up(&mut followers).await;
         put(&root, at(Layer::System, "review", "notes.md"), "notes").await;
-        caught!();
+        catch_up(&mut followers).await;
         put(&root, at(Layer::System, "draft", "notes.md"), "draft").await;
-        caught!();
-        let skipped = |(_, (holds, _)): &(_, (Configuration, _))| {
-            held(holds, Layer::System, "draft").map(|draft| draft.state.clone())
+        catch_up(&mut followers).await;
+        let skipped = |subscriber: &Subscriber| {
+            held(&subscriber.held, Layer::System, "draft").map(|draft| draft.state.clone())
         };
         let skipped = Vec::from_iter(followers.iter().map(skipped));
         let none = SkillState::Skipped(Skip::NoInstructions);
@@ -1557,17 +1535,17 @@ pub(crate) mod tests {
         )
         .await;
         put(&alice, at(Layer::User, "aside", "notes.md"), "aside").await;
-        caught!();
-        let (own, _) = &followers[0].1;
+        catch_up(&mut followers).await;
+        let own = &followers[0].held;
         assert!(
             held(own, Layer::User, "review")
                 .unwrap()
                 .replaces(&own.skills)
         );
-        let alices = "alice".parse().unwrap();
-        let holds = |followers: &[(_, (Configuration, _))], name| {
-            let place = (Layer::User, Some(&alices), name);
-            let held = |(_, (holds, _)): &(_, (Configuration, _))| theirs(holds, place).is_some();
+        let alices = &alice.account.name;
+        let holds = |followers: &[Subscriber], name| {
+            let place = (Layer::User, Some(alices), name);
+            let held = |subscriber: &Subscriber| theirs(&subscriber.held, place).is_some();
             Vec::from_iter(followers.iter().map(held))
         };
         assert_eq!(
@@ -1577,7 +1555,7 @@ pub(crate) mod tests {
         assert_eq!(holds(&followers, "aside"), [false; 5]);
         // Read afresh, as on an account's deletion, each reads what it asked for.
         notices.reread_admins();
-        caught!();
+        catch_up(&mut followers).await;
         assert_eq!(
             holds(&followers, "review"),
             [false, true, false, false, false]
@@ -1590,21 +1568,21 @@ pub(crate) mod tests {
             Some(Expected::Any),
         );
         moved.await.unwrap();
-        caught!();
+        catch_up(&mut followers).await;
         put(
             &root,
             at(Layer::System, "draft", INSTRUCTIONS_FILE),
             "# Draft\n\nDrafts",
         )
         .await;
-        caught!();
+        catch_up(&mut followers).await;
         let renamed = server.rename_skill(
             &alice,
             (Layer::User, named("review")),
             "mine".parse().unwrap(),
         );
         renamed.await.unwrap();
-        caught!();
+        catch_up(&mut followers).await;
         // A skill made no skill by hand is read so by the next change through the API,
         // which an account's reader is told it reads no more.
         let review = hosted.data.join("skills/review");
@@ -1615,18 +1593,17 @@ pub(crate) mod tests {
         .unwrap();
         let deleted = server.delete_skill_file(&root, at(Layer::System, "review", "refs"), None);
         deleted.await.unwrap();
-        caught!();
-        assert!(held(&followers[0].1.0, Layer::System, "review").is_none());
+        catch_up(&mut followers).await;
+        assert!(held(&followers[0].held, Layer::System, "review").is_none());
         let deleted = server.delete_skill(&root, (Layer::System, named("draft")));
         deleted.await.unwrap();
-        caught!();
-        let kept = Vec::from_iter(followers[1].1.0.skills.iter().map(|skill| skill.place()));
-        let alice = Some(&alices);
+        catch_up(&mut followers).await;
+        let kept = Vec::from_iter(followers[1].held.skills.iter().map(|skill| skill.place()));
         assert_eq!(
             kept,
             [
                 (Layer::System, None, "review"),
-                (Layer::User, alice, "mine")
+                (Layer::User, Some(alices), "mine")
             ]
         );
 
@@ -1654,7 +1631,7 @@ pub(crate) mod tests {
                 }
             });
             futures_util::future::join_all(changes).await;
-            caught!();
+            catch_up(&mut followers).await;
         }
         // A change of a directory waits for the change of it before, and one of another
         // directory is made meanwhile.
@@ -1667,9 +1644,9 @@ pub(crate) mod tests {
             drop(turn);
         };
         tokio::join!(last, beside);
-        caught!();
+        catch_up(&mut followers).await;
         let notes = |name| {
-            let directory = held(&followers[1].1.0, Layer::System, name).unwrap();
+            let directory = held(&followers[1].held, Layer::System, name).unwrap();
             let notes = directory.files.iter().find(|file| file.path == "notes.md");
             notes.unwrap().bytes
         };
@@ -1682,9 +1659,9 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&refs).unwrap();
         mode(&refs, 0o000);
         put(&root, at(Layer::System, "one", "notes.md"), "shut").await;
-        caught!();
-        for (_, (holds, _)) in &followers {
-            let one = held(holds, Layer::System, "one").unwrap();
+        catch_up(&mut followers).await;
+        for subscriber in &followers {
+            let one = held(&subscriber.held, Layer::System, "one").unwrap();
             std::assert_matches!(
                 (&one.state, one.files.len()),
                 (SkillState::Unlisted { .. }, 0)
@@ -1693,11 +1670,11 @@ pub(crate) mod tests {
         mode(&refs, 0o700);
         let deleted = server.delete_skill_file(&root, at(Layer::System, "one", "refs"), None);
         deleted.await.unwrap();
-        caught!();
-        let one = held(&followers[0].1.0, Layer::System, "one").unwrap();
+        catch_up(&mut followers).await;
+        let one = held(&followers[0].held, Layer::System, "one").unwrap();
         assert!(matches!(one.state, SkillState::Usable { .. }));
 
-        let alice = caller(&hosted.app.accounts, "alice").await.account.id;
+        let alice = alice.account.id;
         assert!(notices.shows_their_skills(alice));
         followers.remove(1);
         until(async || (!notices.shows_their_skills(alice)).then_some(())).await;

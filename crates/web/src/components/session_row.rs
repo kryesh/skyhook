@@ -1,25 +1,22 @@
 //! A session's row in a list: its state's mark, its title, its product's badge and its
-//! state in words, or when it was last active; in the rail its line under its title, in a
+//! state in words, or when it was last active; in the rail one short line, in a
 //! compact list all on one line, each ruled off from the one above. A list of them keeps
 //! each row's element by its session, and draws a row again only as its own line changes;
 //! what is said of the time is read where it is drawn.
 
-use leptos::{either::EitherOf3, prelude::*};
+use leptos::{either::Either, prelude::*};
 
 use crate::listing::{Line, Standing};
 
-use super::{Glyph, Icon, IconName, ProductBadge, StateGlyph, Tone};
+use super::{Glyph, ProductBadge, StateGlyph};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Density {
-    /// Two lines, as the rail lists them.
+    /// One line with an abbreviated time, as the rail lists them.
     #[default]
     Rail,
     /// One line, ruled off from the one above, as a page lists them.
     Compact,
-    /// Two lines at a touch's height, ruled off from the one above, when it was last
-    /// active at its end and where it leads after that, as a phone lists them.
-    Phone,
 }
 
 /// What a row says beside its title.
@@ -71,7 +68,6 @@ pub fn SessionRow(
     let words = Memo::new(move |_| shown.with(|shown| shown.words(now.get())));
     let when = Memo::new(move |_| shown.with(|shown| shown.when(now.get())));
     let short = Memo::new(move |_| shown.with(|shown| shown.short(now.get())));
-    let answer = Memo::new(move |_| line.with(|line| line.answer().map(str::to_owned)));
     let standing = Memo::new(move |_| shown.with(|shown| shown.standing));
     let badge = Memo::new(move |_| line.with(|line| line.badge.clone()));
     let mark = move || {
@@ -89,7 +85,6 @@ pub fn SessionRow(
         let density = match density {
             Density::Rail => "session-row session-row-rail",
             Density::Compact => "session-row session-row-compact",
-            Density::Phone => "session-row session-row-phone",
         };
         let current = if current.get() {
             " session-row-current"
@@ -99,17 +94,13 @@ pub fn SessionRow(
         format!("{density} {}{current}", ink(standing.get()))
     };
     let row = match density {
-        Density::Rail => EitherOf3::A(view! {
-            <span class="session-row-mark">{mark}</span>
-            <span class="session-row-lines">
-                <span class="session-row-title">{title}</span>
-                <span class="session-row-line">
-                    {badge}
-                    <span class="session-row-meta">{move || if by_state { words.get() } else { when.get() }}</span>
-                </span>
-            </span>
+        Density::Rail => Either::Left(view! {
+            {mark}
+            <span class="session-row-title">{title}</span>
+            {badge}
+            <time>{short}</time>
         }),
-        Density::Compact => EitherOf3::B(view! {
+        Density::Compact => Either::Right(view! {
             {mark}
             <span class="session-row-title">{title}</span>
             {badge}
@@ -117,25 +108,11 @@ pub fn SessionRow(
             {by_state.then(|| view! { <span class="session-row-words">{words}</span> })}
             <span class="session-row-when">{when}</span>
         }),
-        Density::Phone => EitherOf3::C(view! {
-            <StateGlyph glyph=Signal::derive(move || glyph(standing.get())) size=11/>
-            <span class="session-row-lines">
-                <span class="session-row-title">{title}</span>
-                <span class="session-row-line">
-                    {badge}
-                    {move || match answer.get() {
-                        Some(answer) => view! { <span class="session-row-meta session-row-answer">{answer}</span> }.into_any(),
-                        None => view! { <span class="session-row-meta session-row-words">{words}</span> }.into_any(),
-                    }}
-                </span>
-            </span>
-            <span class="session-row-short">{short}</span>
-            <Icon icon=IconName::ChevronRight size=10 tone=Tone::Muted/>
-        }),
     };
     view! {
         <a
             href=href
+            title=move || (density == Density::Rail).then(|| format!("{} · {}", title.get(), words.get()))
             aria-current=move || current.get().then_some("page")
             data-sk-hover=move || (!current.get()).to_string()
             class=class

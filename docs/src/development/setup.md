@@ -48,7 +48,7 @@ Podman.
 - `just image` builds the [server image](../guide/server.md#the-image) and the
   [daemon image](../guide/daemon.md#running-it-in-a-container) and tags them `skyhook-server`
   and `skyhook-daemon` in the machine's image store, each with the workspace's version from
-  `Cargo.toml`, such as `skyhook-server:0.8.2`, and with `latest`. It passes `--load`, so the
+  `Cargo.toml`, such as `skyhook-server:0.8.3`, and with `latest`. It passes `--load`, so the
   images reach the image store whichever Buildx builder makes them; Podman, which always
   stores what it builds, accepts the option from 3.4. No recipe pushes an image anywhere.
   The daemon image sets `SKYHOOK_AUTO_UPDATE=false`: replace the image to update the daemon.
@@ -76,8 +76,10 @@ platform installs the toolchain and compiles the daemons again.
 The first build compiles V8 from source, taking several CPU-hours. The image build keeps the
 result until the `v8` version in `Cargo.lock`, the `Dockerfile`'s V8 steps or the pinned
 toolchain changes, so a source change rebuilds only what is compiled from this repository. To
-upgrade V8, bump `v8` in `crates/skyhook/Cargo.toml` and run `cargo update -p v8`; the build
-stops with the clang version that V8 needs if the pinned toolchain's is older.
+upgrade V8, bump `v8` in `crates/skyhook/Cargo.toml`, run `cargo update -p v8` and set
+`GN_REVISION` in the `Dockerfile` to the `gn_version` revision in the new crate's `v8/DEPS`.
+Check that V8 builds with the builder's clang, which follows Rust's LLVM major. Chromium's
+own clang pin is not a minimum version for a system clang build.
 
 What the image build keeps is its intermediate layers, about 25 GB, which stay in the image
 store after the images are made; removing them makes the next build compile everything again, V8
@@ -114,10 +116,10 @@ Run these commands from the repository root:
 | `just setup` | Install the Rust-side tooling and the shims', the daemons' and the browser's targets for debug work, and name the other tools that are missing. |
 | `just build` | Debug builds of everything: `build-cli`, `build-server`, `build-shims`, `build-daemons` and `build-web`; requires Zig, Trunk and npm. |
 | `just build-cli` | Debug builds of both applications; they read `target/shims` live at runtime. |
-| `just build-server` | A debug build of the server; it reads `target/web` once, as it starts. |
+| `just build-server` | A debug build of the server; it reads `target/web` on each page load. |
 | `just build-shims` | Cross-compile debug shims for every Linux and Windows target into `target/shims`; requires Zig. |
 | `just build-daemons` | Cross-compile debug daemons for every Linux and Windows target into `target/daemons`; requires Zig. |
-| `just build-web` | A debug build of the web client into `target/web`, which a debug server reads once, as it starts; requires Trunk and npm. |
+| `just build-web` | Build only the debug web client into `target/web`; requires Trunk and npm. Refresh the page to use it. |
 | `just run [args]`, `just run-security [args]` | Run a debug application with your own configuration. |
 | `just run-server [args]` | Run a debug server on `http://127.0.0.1:8080` by default, with a first admin `admin` whose password is `admin`. Build missing web, shim and daemon artifacts first. |
 | `just run-daemon` | Connect a debug daemon to that server as a machine of its first admin's own. Enrol it on first use. |
@@ -154,8 +156,9 @@ replaced. State outlives `cargo clean`.
 - `just run-server` keeps accounts, configuration and provider sign-ins in `server/`. It reuses the
   staged web client and every staged worker, including release builds. A missing web build needs
   npm and Trunk; missing workers need Zig. `SKYHOOK_SHIMS_DIR` and `SKYHOOK_DAEMONS_DIR` select
-  your own artifacts instead. To refresh after changes, run `just build-web`, `just build-shims`
-  or `just build-daemons`, then restart the server.
+  your own artifacts instead. After web UI changes, run `just build-web` in another
+  terminal and refresh the browser. After worker changes, run `just build-shims` or
+  `just build-daemons`, then restart the server.
 - Start the server first, then run `just run-daemon` or `just run-tether` in another terminal.
   They use `SKYHOOK_SERVER` if set, otherwise the same [public URL](../guide/server.md#running-it)
   as `just run-server` given the same environment. The daemon's `daemon/config.yaml` starts with
@@ -172,9 +175,8 @@ replaced. State outlives `cargo clean`.
 A plain `cargo build` builds the two applications; pass `-p skyhook-shim` to build the shim.
 Shims are only ever built by the shim recipes; an application built without them reports
 an explicit missing-shim error when asked to connect to a remote target. The web client is
-built only by the web recipes. A debug server reads `target/web` once, as it starts, so restart
-it after `just build-web`; one started without a client serves no page and says so in its log.
-A release server cannot be built without it.
+built only by the web recipes. A debug server started without a client says so in its log and
+serves no page until you build one. A release server cannot be built without it.
 
 ## Verification
 

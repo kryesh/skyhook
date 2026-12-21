@@ -1,5 +1,22 @@
 /* Sparkline */
-.sparkline { flex: none; display: block; }
-.sparkline-history { stroke: var(--sk-ink-muted); }
-.sparkline-latest { stroke: var(--sk-meter); }
-.sparkline-point { fill: var(--sk-meter); }
+.sparkline { min-width: 0; margin: 6px 4px 0 34px; font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
+.sparkline-plot { position: relative; height: 84px; cursor: crosshair; }
+.sparkline-plot > * { position: absolute; pointer-events: none; }
+.sparkline-plot svg { width: 100%; height: 100%; inset: 0; overflow: visible; }
+.sparkline-cpu { color: var(--sk-link); }
+.sparkline-memory { color: var(--sk-info); }
+.sparkline-grid { width: 100%; border-top: 1px dashed var(--sk-edge); }
+.sparkline-grid span { position: absolute; right: calc(100% + 7px); transform: translateY(-55%); }
+.sparkline-axis { display: flex; justify-content: space-between; margin-top: 5px; }
+.sparkline-marker { height: 100%; width: 1px; }
+.sparkline-inspecting { background: var(--sk-ink-muted); }
+.sparkline-dot {
+  position: absolute; transform: translate(-50%, -50%); width: 7px; height: 7px; border: 1px solid var(--sk-base);
+  border-radius: 50%; background: currentColor;
+}
+.sparkline-sample {
+  position: absolute; left: 8px; top: 0; padding: 5px 8px; background: var(--sk-panel); border: 1px solid var(--sk-edge);
+  border-radius: var(--sk-radius-card); color: var(--sk-ink); white-space: nowrap;
+}
+.sparkline-end { left: auto; right: 8px; }
+@container machines (max-width: 620px) { .sparkline-plot { height: 70px; } }

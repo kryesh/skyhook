@@ -20,8 +20,10 @@ function format(value) {
   }
 }
 
-export function createConsole(log) {
+export function createConsole(write) {
+  const line = values => values.map(format).join(" ");
   return Object.freeze({
-    log(...values) { log(values.map(format).join(" ")); },
+    log(...values) { write(line(values), false); },
+    error(...values) { write(line(values), true); },
   });
 }

@@ -8,10 +8,11 @@ use leptos::prelude::*;
 use serde_json::Value;
 
 use super::{
-    Button, Cell, Choose, Column, Content, DataTable, Glyph, IconName, Notes, OnEdit, Opt, Placed,
-    Row, SectionLabel, Select, SettingRows, Size, Sorted, Tag, Tone, Variant, Width, by_place,
+    Button, Cell, Choose, Column, Content, DataTable, FieldNote, Glyph, IconName, Notes, OnEdit,
+    Opt, Placed, Row, SectionLabel, Select, SettingRows, Size, Sorted, Tag, Tone, Variant, Width,
+    by_place,
     setting_controls::adding,
-    setting_rows::{Drawn, Held, field},
+    setting_rows::{Drawn, Held, Place, field},
 };
 use crate::table::SortKey;
 
@@ -43,9 +44,6 @@ fn sort_key(entry: &TableEntry, column: usize) -> Option<SortKey> {
         _ => SortKey::Text(setting.words()),
     })
 }
-
-/// The select's own option, which names no override's place.
-const OFFER: &str = "offer";
 
 /// What an entry sets beyond its columns.
 fn changed(entry: &TableEntry) -> Vec<&Setting> {
@@ -221,20 +219,20 @@ pub fn SettingTable(
     };
     // The table's columns are the schema's, drawn again only were it to change them; each
     // sorts, by the column the person last asked for.
-    let sorted = RwSignal::new(None::<Sorted>);
+    let sorted = RwSignal::new(None::<Sorted<String>>);
     let table = move || {
         // A name chosen among those offered takes the width of its choice.
         let chosen = keys.with(Option::is_some);
-        let mut heads: Vec<Column> = (columns.get().iter())
+        let mut heads: Vec<Column<String>> = (columns.get().into_iter())
             .map(|head| {
                 let width = match (head.fit, chosen) {
                     (Fit::Name, true) => Width::Px(188),
-                    _ => width(head),
+                    _ => width(&head),
                 };
-                Column::new(head.key.clone(), head.label.clone(), width).sorts()
+                Column::new(head.label, width).sorts(head.key)
             })
             .collect();
-        heads.push(Column::new("overrides", "Overrides", Width::Px(100)).sorts());
+        heads.push(Column::new("Overrides", Width::Px(100)).sorts("overrides".to_owned()));
         let rows = rows(group.clone(), heads.len() - 1);
         view! { <DataTable key=group.clone() columns=heads rows=rows choose=Choose::Radio group=group.clone() sort=sorted on_sort=move |next| sorted.set(Some(next))/> }
     };
@@ -265,13 +263,14 @@ fn draw_cell(
     }
     let names = (drawn == Drawn::Name && keys.with_untracked(Option::is_some))
         .then(|| Signal::derive(move || keys.get().unwrap_or_default()));
-    field(drawn, &held, Size::Row, Signal::stored(false), names)
+    field(drawn, &held, Place::Cell(names))
 }
 
 /// A cell of any of a choice of names: each name checked as a tag with its remove button,
 /// then the select that checks one more.
 fn checked_cell(held: &Held) -> impl IntoView + use<> {
     let id = held.id.clone();
+    let note = held.note;
     let put = held.put();
     let options = held.reading(|kind| match kind {
         Kind::Checks { options } => Some(options.clone()),
@@ -313,29 +312,29 @@ fn checked_cell(held: &Held) -> impl IntoView + use<> {
         }
     };
     let unchecked = Signal::derive(move || {
-        let mut offered = vec![Opt::new("", "Add")];
         options.with(|options| {
-            let left = options.iter().filter(|(_, on)| !*on);
-            offered.extend(
-                left.map(|(option, _)| Opt::new(option.name.clone(), option.label.clone())),
-            );
-        });
-        offered
+            options
+                .iter()
+                .filter(|(_, on)| !*on)
+                .map(|(option, _)| Opt::new(option.name.clone(), option.label.clone()))
+                .collect::<Vec<_>>()
+        })
     });
     view! {
         <span id=id class="setting-table-checked">
             {tags}
-            {move || (unchecked.with(Vec::len) > 1).then(|| {
+            {move || (!unchecked.with(Vec::is_empty)).then(|| {
                 let put = put.clone();
                 view! {
                     <Select
                         options=unchecked
-                        value=Signal::stored(String::new())
+                        placeholder="Add"
                         size=Size::Row
-                        on_change=move |name: String| if !name.is_empty() { put(written(&name, true)) }
+                        on_change=move |name: String| put(written(&name, true))
                     />
                 }
             })}
+            {move || note.get().map(|text| view! { <FieldNote text error=true/> })}
         </span>
     }
 }
@@ -384,17 +383,14 @@ fn EntryPanel(
         });
         groups
     });
-    // An option is the override at its place among the entry's.
     let offered = Signal::derive(move || {
-        // What the select offers to do, not a choice left out: it reads as its words.
-        let mut options = vec![Opt::new(OFFER, "Override a setting")];
+        let mut options = Vec::new();
         entry.with(|entry| {
-            for (index, (group, row)) in entry.iter().flat_map(|entry| &entry.overrides).enumerate()
-            {
+            for (group, row) in entry.iter().flat_map(|entry| &entry.overrides) {
                 if !shown(row) {
                     options.push(Opt {
                         group: group.clone(),
-                        ..Opt::new(index.to_string(), row.label.clone())
+                        ..Opt::new(tail(row), row.label.clone())
                     });
                 }
             }
@@ -440,16 +436,9 @@ fn EntryPanel(
                 <span class="setting-table-panel-offer">
                     <Select
                         options=offered
-                        value=Signal::stored(OFFER.to_owned())
+                        placeholder="Override a setting"
                         size=Size::Toolbar
-                        on_change=move |picked: String| {
-                            let row = picked.parse::<usize>().ok().and_then(|index| {
-                                entry.with_untracked(|entry| entry.as_ref()?.overrides.get(index).map(|(_, row)| tail(row)))
-                            });
-                            if let Some(path) = row {
-                                opened.update(|opened| opened.push(path));
-                            }
-                        }
+                        on_change=move |path| opened.update(|opened| opened.push(path))
                     />
                 </span>
                 <Button label=Signal::derive(move || format!("Remove {}", called.get())) variant=Variant::Neutral size=Size::Toolbar on_press=remove/>

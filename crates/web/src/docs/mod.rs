@@ -134,9 +134,8 @@ impl Place {
     /// none where it names none of the docs.
     pub fn route(self, path: &str, base: &str) -> Option<String> {
         let path = path
-            .strip_prefix(base.trim_end_matches('/'))
-            .unwrap_or(path);
-        let path = path.trim_matches('/');
+            .trim_prefix(base.trim_end_matches('/'))
+            .trim_matches('/');
         match self {
             Self::Client if path == "docs" => Some(String::new()),
             Self::Client => path.strip_prefix("docs/").map(str::to_owned),

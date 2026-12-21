@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::NamedEnum;
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, Hash, NamedEnum, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Os {
     Linux,
@@ -31,7 +31,7 @@ impl Os {
 }
 
 /// `uname -m` aliases parse to the canonical spelling.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, Hash, NamedEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Arch {
     #[serde(alias = "amd64")]
@@ -41,7 +41,7 @@ pub enum Arch {
 }
 
 /// A machine's operating system and architecture.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub struct Platform {
     pub os: Os,
     pub arch: Arch,

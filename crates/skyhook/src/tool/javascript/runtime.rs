@@ -11,6 +11,7 @@ use super::{
     engine::MemoryLimits,
     errors::{JsError, javascript_error},
     isolate::{self, Host},
+    result::script_output,
     source::{FILENAME, MAX_SOURCE_BYTES, SubmittedSource},
 };
 
@@ -31,30 +32,74 @@ use skyhook_media::ImageRef;
 use skyhook_tools::diagnostic::PartialContext;
 use skyhook_tools::{
     diagnostic::FailureSite,
-    output::{FieldPointer, OutputWriter, TextCaptureField},
+    output::{FieldPointer, OutputContext, OutputWriter, TextCaptureField},
 };
 
-type Console = Arc<std::sync::Mutex<OutputWriter>>;
+struct ConsoleWriters {
+    context: OutputContext,
+    log: OutputWriter,
+    stderr: Option<OutputWriter>,
+}
 
-/// The console capture: lines are kept as the script logs them and written out each
-/// time it waits or the console closes, so a loop that logs costs no write per line.
-pub(super) struct ScriptConsole(Console);
+/// Lines are kept as the script logs them and written out each time it waits or
+/// the console closes, so a loop that logs costs no write per line.
+#[derive(Clone)]
+pub(super) struct ScriptConsole(Arc<std::sync::Mutex<ConsoleWriters>>);
 
 impl ScriptConsole {
-    /// Keeps a line, or says why the console cannot take it.
-    pub(super) fn log(&mut self, line: &str) -> Result<(), String> {
+    pub(super) fn log(&mut self, line: &str, stderr: bool) -> Result<(), String> {
         let mut console = self.0.lock().expect("console lock poisoned");
-        // Buffered: a full chunk is written out at once, the rest when the script waits.
-        let written = writeln!(console, "{line}");
-        written.map_err(|failure| {
-            let failure = failure.into();
-            console_failure(failure, Operation::WriteCapture, Effects::OutputIncomplete).to_string()
-        })
+        let failure = |error: std::io::Error, operation| {
+            console_failure(error.into(), operation, Effects::OutputIncomplete).to_string()
+        };
+        let writer = if !stderr {
+            &mut console.log
+        } else if let Some(writer) = &mut console.stderr {
+            writer
+        } else {
+            // The isolate has its own thread. Reserve a second capture only on first use.
+            let capture = console.context.text_capture(TextCaptureField::Stderr);
+            let capture = tokio::runtime::Handle::current()
+                .block_on(capture)
+                .map_err(|error| failure(error, Operation::CreateCapture))?;
+            console.stderr.insert(capture.open())
+        };
+        writeln!(writer, "{line}").map_err(|error| failure(error, Operation::WriteCapture))
     }
 
-    /// A failure is the console's own to report at its next line or its close.
+    /// Each writer reports its own failure at its next line or its close.
     pub(super) fn flush(&mut self) {
-        let _ = self.0.lock().expect("console lock poisoned").flush();
+        let mut console = self.0.lock().expect("console lock poisoned");
+        let _ = console.log.flush();
+        if let Some(stderr) = &mut console.stderr {
+            let _ = stderr.flush();
+        }
+    }
+
+    /// Close both writers before settlement, keeping each capture even if the other failed.
+    async fn close(self, output: &HostOutput) -> (Vec<CompletedCapture>, Option<std::io::Error>) {
+        let console = Arc::into_inner(self.0)
+            .expect("the script released its console")
+            .into_inner()
+            .expect("console lock poisoned");
+        let mut failure = None;
+        let finished =
+            [Some(console.log), console.stderr].map(|writer| match writer?.close_nonempty() {
+                Ok(finished) => finished,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    None
+                }
+            });
+        let captures = console
+            .context
+            .settle()
+            .await
+            .and_then(|()| output.selected(finished.into_iter().flatten()));
+        match captures {
+            Ok(captures) => (captures, failure),
+            Err(error) => (Vec::new(), Some(error)),
+        }
     }
 }
 
@@ -66,60 +111,49 @@ pub(crate) async fn evaluate_captured(
     limits: MemoryLimits,
 ) -> Result<ToolOutput, ToolError> {
     let output = HostOutput::new(context.jobs(), context.job()).await;
-    let capture = (output.context().text_capture(TextCaptureField::Console)).await;
-    let capture = capture.map_err(|error| {
-        console_failure(error.into(), Operation::CreateCapture, Effects::NotStarted)
-            .with_result(super::result::script_output(Value::Null, None, None))
-    })?;
-    let console = Arc::new(std::sync::Mutex::new(capture.open()));
+    let captures = output.context();
+    let log = captures
+        .text_capture(TextCaptureField::Console)
+        .await
+        .map_err(|error| {
+            console_failure(error.into(), Operation::CreateCapture, Effects::NotStarted)
+                .with_result(script_output(Value::Null, None))
+        })?;
+    let console = ScriptConsole(Arc::new(std::sync::Mutex::new(ConsoleWriters {
+        context: captures,
+        log: log.open(),
+        stderr: None,
+    })));
     let result = evaluate_inner(source, executor, context, console.clone(), limits).await;
-    let finished = close(console, &output).await;
-    finish_evaluation(result, finished)
-}
-
-/// Closes the console, a capture only when written to, once the script lets go of it.
-async fn close(console: Console, output: &HostOutput) -> std::io::Result<Option<CompletedCapture>> {
-    let finished = Arc::into_inner(console)
-        .expect("the script released its console")
-        .into_inner()
-        .expect("console lock poisoned")
-        .close_nonempty()?;
-    output.context().settle().await?;
-    Ok(output.selected(finished)?.pop())
+    let (captures, failure) = console.close(&output).await;
+    finish_evaluation(result, captures, failure)
 }
 
 fn finish_evaluation(
     result: Result<ToolOutput, ToolError>,
-    console: std::io::Result<Option<CompletedCapture>>,
+    captures: Vec<CompletedCapture>,
+    failure: Option<std::io::Error>,
 ) -> Result<ToolOutput, ToolError> {
-    match (result, console) {
-        (Ok(mut output), Ok(console)) => {
-            let result = super::result::script_output(output.value, None, console);
-            output.value = result.value;
-            output.captures.extend(result.captures);
-            Ok(output)
-        }
-        (Err(error), Ok(console)) => {
-            let (diagnostic, mut output) = error.into_facts();
-            if let Some(output) = &mut output {
-                output.captures.extend(console);
+    match result {
+        Ok(output) => {
+            let output = output.with_captures(captures);
+            match failure {
+                None => Ok(output),
+                Some(error) => Err(console_failure(
+                    error.into(),
+                    Operation::FinishCapture,
+                    Effects::OutputIncomplete,
+                )
+                .with_result(output)),
             }
-            Err(ToolError::from_facts(diagnostic, output))
         }
-        (Ok(output), Err(error)) => Err(console_failure(
-            error.into(),
-            Operation::FinishCapture,
-            Effects::OutputIncomplete,
-        )
-        .with_result(
-            super::result::script_output(output.value, None, None)
-                .with_images(output.images)
-                .with_presented(output.presented),
-        )),
-        (Err(error), Err(_)) => {
-            // Keep the primary outcome and summary, recording the incomplete output.
+        Err(error) => {
             let (mut diagnostic, output) = error.into_facts();
-            diagnostic.context = diagnostic.context.effects(Effects::OutputIncomplete);
+            if failure.is_some() {
+                // Keep the primary outcome and summary, recording the incomplete output.
+                diagnostic.context = diagnostic.context.effects(Effects::OutputIncomplete);
+            }
+            let output = output.map(|output| output.with_captures(captures));
             Err(ToolError::from_facts(diagnostic, output))
         }
     }
@@ -135,7 +169,7 @@ async fn evaluate_inner(
     source: String,
     executor: ToolExecutor,
     context: ToolContext,
-    console: Console,
+    console: ScriptConsole,
     limits: MemoryLimits,
 ) -> Result<ToolOutput, ToolError> {
     if source.len() > MAX_SOURCE_BYTES {
@@ -164,7 +198,7 @@ async fn evaluate_inner(
         }
     };
     let stop = context.cancellation_token().child_token();
-    let host = Host::new(request, ScriptConsole(console), limits, stop);
+    let host = Host::new(request, console, limits, stop);
     let (result, mut calls) = isolate::run(source, config, host).await;
     if context.is_cancelled() {
         // Cancellation terminates JavaScript and ends the calls in flight. The
@@ -184,7 +218,7 @@ async fn evaluate_inner(
     let mut images = std::mem::take(&mut *images.lock().await);
     images.sort();
     images.dedup();
-    Ok(ToolOutput::new(value)
+    Ok(script_output(value, None)
         .with_images(images)
         .with_presented(presented.into_iter().collect()))
 }
@@ -293,8 +327,7 @@ mod tests {
     use crate::tool::catalog::ToolOptions;
     use crate::tool::javascript::bridge::Failure;
     use crate::tool::javascript::tests::{
-        Echo, LIMITS, echo_runtime, evaluate, evaluate_wrapper, evaluate_wrapper_envelope, plain,
-        test_runtime,
+        Echo, TestScope, evaluate_wrapper, evaluate_wrapper_envelope,
     };
     use skyhook_base::failure::IoKind;
     use skyhook_display::job::JobState;
@@ -302,12 +335,14 @@ mod tests {
 
     #[tokio::test]
     async fn local_source_and_sleep_limits_fail_before_user_effects() {
+        let scope = TestScope::plain().await;
         let oversized = " ".repeat(MAX_SOURCE_BYTES + 1);
-        let diagnostic = plain(&oversized).await.unwrap_err().diagnostic();
+        let diagnostic = scope.evaluate(&oversized).await.unwrap_err().diagnostic();
         assert_eq!(diagnostic.context.operation, Operation::Validate);
         assert_eq!(diagnostic.context.effects, Effects::NotStarted);
-        let output = plain(
-            r#"
+        let output = scope
+            .evaluate(
+                r#"
             function rejects(call) {
                 try { call(); } catch (error) { return error instanceof TypeError; }
                 return false;
@@ -316,9 +351,9 @@ mod tests {
             return [-1, NaN, Infinity, Number.MAX_VALUE, "10"].every(ms => rejects(() => sleep(ms)))
                 && [setTimeout, setInterval].every(set => rejects(() => set(() => {}, 1e22)));
         "#,
-        )
-        .await
-        .unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(output.value["value"], true);
     }
 
@@ -346,11 +381,11 @@ mod tests {
                 }),
             )
             .unwrap();
-        let (_scope, executor, context) = test_runtime(builder).await;
+        let scope = TestScope::new(builder).await;
         // Two equivalent builders must execute independently; reusing one must not execute again.
         let source = "const x=tool.echo({value:'a'}); return [x,x,tool.echo({value:'a'})];";
         // Each call waits for the other, so only overlapping calls finish.
-        let output = bounded(evaluate(source, executor, context)).await.unwrap();
+        let output = bounded(scope.evaluate(source)).await.unwrap();
         let responses = output.value["value"].as_array().unwrap();
         assert_eq!(responses.len(), 3);
         for response in responses {
@@ -384,11 +419,11 @@ mod tests {
                 }),
             )
             .unwrap();
-        let (_scope, executor, context) = test_runtime(builder).await;
+        let scope = TestScope::new(builder).await;
         let source = "const full = await tool.streams({value:'x'});
 const extracted = (await tool.streams({value:'y'})).result;
 return {full, extracted};";
-        let presented = evaluate(source, executor, context).await.unwrap().presented;
+        let presented = scope.evaluate(source).await.unwrap().presented;
         let fields = [
             "/result/value/extracted/stdout",
             "/result/value/full/result/stdout",
@@ -439,8 +474,10 @@ return {full, extracted};";
                 }),
             )
             .unwrap();
-        let (_scope, executor, context) = test_runtime(builder).await;
-        let unavailable = executor
+        let scope = TestScope::new(builder).await;
+        let context = &scope.context;
+        let unavailable = scope
+            .executor
             .create(
                 InvocationKind::Script,
                 context.agent().clone(),
@@ -464,9 +501,7 @@ const deniedResponse = await tool.deny({value:"x"});
 const imported = await import("skyhook:tools").then(() => true, () => false);
 return {visible: typeof tool.script, imported, deniedResponse};
 "#;
-        let output = evaluate(source, executor.clone(), context.clone())
-            .await
-            .unwrap();
+        let output = scope.evaluate(source).await.unwrap();
         let value = &output.value["value"];
         assert_eq!(value["visible"], "undefined");
         assert_eq!(value["imported"], false);
@@ -481,13 +516,10 @@ return {visible: typeof tool.script, imported, deniedResponse};
                 .unwrap()
                 .contains("user reason")
         );
-        let error = evaluate(
-            "(await tool.deny({value:'x'})).unwrap();",
-            executor,
-            context,
-        )
-        .await
-        .unwrap_err();
+        let error = scope
+            .evaluate("(await tool.deny({value:'x'})).unwrap();")
+            .await
+            .unwrap_err();
         let (diagnostic, Some(output)) = error.into_parts() else {
             panic!("expected nested failure details")
         };
@@ -503,6 +535,7 @@ return {visible: typeof tool.script, imported, deniedResponse};
 
     #[tokio::test]
     async fn script_failures_report_submitted_source_positions_only() {
+        let scope = TestScope::echo().await;
         for (source, expected) in [
             (
                 "throw new TypeError('boom');",
@@ -531,8 +564,7 @@ return {visible: typeof tool.script, imported, deniedResponse};
                 "TypeError: tool.echo argument has a symbol at $.value.a.b.c.d.e.f at line 2:6",
             ),
         ] {
-            let (_scope, executor, context) = echo_runtime().await;
-            let failed = evaluate(source, executor, context).await;
+            let failed = scope.evaluate(source).await;
             let (diagnostic, _) = failed.unwrap_err().into_parts();
             assert_eq!(diagnostic.context.effects, Effects::Unknown, "{source}");
             assert_eq!(
@@ -545,7 +577,7 @@ return {visible: typeof tool.script, imported, deniedResponse};
         // only an exception's own stack is filtered.
         let source = "const error = new Error('outer', {cause:new Error('inner')}); \
                       error.output = {stack:'data'}; throw error;";
-        let (_, Some(output)) = plain(source).await.unwrap_err().into_parts() else {
+        let (_, Some(output)) = scope.evaluate(source).await.unwrap_err().into_parts() else {
             panic!("expected JavaScript failure output");
         };
         assert_eq!(
@@ -554,7 +586,8 @@ return {visible: typeof tool.script, imported, deniedResponse};
                    "stack":"    at line 1:41"}})
         );
         // A returned value that does not convert keeps what did.
-        let (_, Some(output)) = plain("return {kept: 1, nested: {stdout: () => 0}};")
+        let (_, Some(output)) = scope
+            .evaluate("return {kept: 1, nested: {stdout: () => 0}};")
             .await
             .unwrap_err()
             .into_parts()
@@ -580,30 +613,69 @@ return {visible: typeof tool.script, imported, deniedResponse};
 
     #[tokio::test]
     async fn console_replaces_unpaired_surrogates() {
-        let output = plain(r"console.log('\uD800', new Error('\uDC00')); return 1;")
+        let scope = TestScope::plain().await;
+        let saved = scope.executor.jobs().output(scope.context.job()).await;
+        let _output = scope
+            .evaluate(r"console.log('\uD800', new Error('\uDC00')); return 1;")
             .await
             .unwrap();
+        let console = saved.test_bytes("/result/console").unwrap();
+        assert_eq!(console, "\u{fffd} \u{fffd}\n    at line 1:23\n".as_bytes());
+    }
+
+    /// The script reads its own diagnostics while running. Later writes show up
+    /// on the saved page, not in the snapshot it returned, even past the spill limit.
+    #[tokio::test]
+    async fn script_stderr_pages_while_running_and_after_completion() {
+        let runtime = TestRuntime::new().await.spilling_past(4096);
+        let (executor, _slot) =
+            crate::tests::tool_executor(runtime.jobs.clone(), runtime.root.path());
+        let agent = &runtime.agent;
+        let source = r#"
+            const job = await receive();
+            console.error("x".repeat(4096));
+            console.log("progress");
+            console.error("warning", {n:1});
+            const live = await tool.jobs({job, field:"/result/stderr", start:2});
+            console.error("done");
+            return live.presentation.preview.lines;
+        "#;
+        let job = script(&executor, agent, source.into(), true).await.job;
+        runtime.jobs.send(job, json!(job)).await.unwrap();
+        bounded(runtime.jobs.wait(job, true)).await.unwrap();
+        let whole = executor
+            .run_model(agent, "jobs", json!({"job":job}))
+            .await
+            .unwrap();
+        let view = whole.output.value;
+        assert_eq!(view["state"], "completed", "{view}");
+        let warning = r#"warning {"n":1}"#;
+        assert_eq!(view["result"]["value"], json!([warning]));
+        assert_eq!(view["result"]["console"], "progress\n");
+        let args = json!({"job":job, "field":"/result/stderr", "start":2});
+        let page = executor
+            .run_model(agent, "jobs", args)
+            .await
+            .unwrap()
+            .output
+            .value;
         assert_eq!(
-            output.value["console"],
-            "\u{fffd} \u{fffd}\n    at line 1:23\n"
+            page["presentation"]["preview"]["lines"],
+            json!([warning, "done"])
         );
     }
 
     #[tokio::test]
     async fn script_capture_initialization_failure_is_host_io_before_javascript() {
-        let (_scope, executor, context) = test_runtime(ToolRegistryBuilder::default()).await;
-        let reserved = HostOutput::new(context.jobs(), context.job()).await;
+        let scope = TestScope::plain().await;
+        let reserved = HostOutput::new(scope.context.jobs(), scope.context.job()).await;
         let _held = (reserved.context().text_capture(TextCaptureField::Console))
             .await
             .unwrap();
-        let error = evaluate_captured(
-            "throw new Error('must not execute');".into(),
-            executor,
-            context,
-            LIMITS,
-        )
-        .await
-        .unwrap_err();
+        let error = scope
+            .evaluate("throw new Error('must not execute');")
+            .await
+            .unwrap_err();
         let diagnostic = error.diagnostic();
         assert_eq!(diagnostic.context.operation, Operation::CreateCapture);
         assert_eq!(diagnostic.context.effects, Effects::NotStarted);
@@ -628,11 +700,11 @@ return {visible: typeof tool.script, imported, deniedResponse};
             incomplete.context.effects = Effects::OutputIncomplete;
             // Check both failed and successful console finalization against the same primary.
             for (console, diagnostic) in [
-                (Err(std::io::ErrorKind::BrokenPipe.into()), &incomplete),
-                (Ok(None), &expected),
+                (Some(std::io::ErrorKind::BrokenPipe.into()), &incomplete),
+                (None, &expected),
             ] {
                 let primary = ToolError::from_diagnostic(expected.clone(), expected_output.clone());
-                let (actual, output) = finish_evaluation(Err(primary), console)
+                let (actual, output) = finish_evaluation(Err(primary), Vec::new(), console)
                     .unwrap_err()
                     .into_parts();
                 assert_eq!(&actual, diagnostic);
@@ -643,8 +715,9 @@ return {visible: typeof tool.script, imported, deniedResponse};
             }
         }
         let (diagnostic, output) = finish_evaluation(
-            Ok(ToolOutput::new(json!({"computed": 42}))),
-            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            Ok(script_output(json!({"computed": 42}), None)),
+            Vec::new(),
+            Some(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
         )
         .unwrap_err()
         .into_parts();
@@ -1168,7 +1241,7 @@ return {waits: tool.echo({value: "waits"}), nested: (async () => ({releases: too
         assert_eq!(entries.get("symlinks"), None, "{entries}");
         assert_eq!(listed.output.value.get("state"), None);
         let quiet = script(&executor, &runtime.agent, "return 1;".into(), false).await;
-        assert_eq!(quiet.output.value["result"].get("console"), None);
+        assert_eq!(quiet.output.value["result"], json!({"value":1}));
         let listing = executor
             .run_model(&runtime.agent, "jobs", json!({"all":true}))
             .await
@@ -1182,11 +1255,11 @@ const failed = await tool.read({{path:"missing"}});
 const {{state}} = direct;
 let pooled;
 for await (const {{value}} of new WorkPool(1).run([() => tool.read({{path:"listed"}})])) pooled = value.state;
-const {{console}} = (await tool.jobs({{job:{}}})).result;
+const {{console, stderr}} = (await tool.jobs({{job:{}}})).result;
 const listing = (await tool.jobs({{all:true}})).result;
 return {{
   direct, inspected,
-  read:[direct.result.entries.symlinks, console, listing.older],
+  read:[direct.result.entries.symlinks, console, stderr, listing.older],
   states:[direct.state, direct["state"], state, pooled, inspected.state, failed.state],
   members:[Object.hasOwn(direct, "state"), Object.keys(direct).includes("state"), "state" in {{...direct}}],
   encoded:JSON.parse(JSON.stringify(direct)),
@@ -1198,7 +1271,7 @@ return {{
             .await
             .output;
         let value = &output.value["result"]["value"];
-        assert_eq!(value["read"], json!([[], "", 0]));
+        assert_eq!(value["read"], json!([[], "", "", 0]));
         let states = [
             "completed",
             "completed",
@@ -1223,20 +1296,24 @@ return {{
             let question = serde_json::from_value(question.clone());
             async move { Ok::<skyhook_display::agent::Question, _>(question.unwrap()) }
         });
-        let options = ToolOptions::default().result::<skyhook_display::agent::Question>();
+        // A handwritten description still gives scripts the schema's absence rules.
+        let options = ToolOptions::default()
+            .result::<skyhook_display::agent::Question>()
+            .result_docs(crate::tool::catalog::ResultDocs::Described);
         builder
             .register("question", "question", options, asked)
             .unwrap();
-        let (_scope, flagged, context) = test_runtime(builder).await;
+        let flagged = TestScope::new(builder).await;
         let direct = flagged
-            .run_model(context.agent(), "question", json!({"value":""}))
+            .executor
+            .run_model(flagged.context.agent(), "question", json!({"value":""}))
             .await
             .unwrap();
         assert_eq!(direct.output.value["result"].get("multiple"), None);
         let source =
             "const {multiple, options:[{recommended}]} = (await tool.question({value:''})).result;
 return [multiple, recommended];";
-        let flags = evaluate(source, flagged, context).await.unwrap();
+        let flags = flagged.evaluate(source).await.unwrap();
         assert_eq!(flags.value["value"], json!([false, false]));
         // An inspected result fills from its own invocation's schema, here a JobView
         // rather than the listing the `jobs` tool declares, and only when shown whole.
@@ -1365,6 +1442,7 @@ return view;",
         let source = r#"
             await tool.read({path:"image.png"});
             console.log("console survives the deliberate image-discard policy");
+            console.error("diagnostic");
             throw new Error("failed after receiving an image");
         "#;
         let failed = script(&executor, &runtime.agent, source.into(), false).await;
@@ -1378,6 +1456,7 @@ return view;",
             value["result"]["console"],
             "console survives the deliberate image-discard policy\n"
         );
+        assert_eq!(value["result"]["stderr"], "diagnostic\n");
         assert!(failed.output.images.is_empty());
         assert!(
             runtime

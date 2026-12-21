@@ -158,8 +158,8 @@ completed remote jobs.
 
 ## Script result presentation
 
-The enclosing script's `.result` is `{value, console?, failure?}`; silent scripts have no
-`console`. Ordinary tools have no console field. Existing JobViews such as
+The enclosing script's `.result` is `{value, console?, stderr?, failure?}`. `console.log` and
+`console.error` are captured separately; each unused field is omitted. Existing JobViews such as
 `tool.jobs({job})` reads are not wrapped again.
 
 Presentation never changes the full saved return value. Default script output retrieval returns
@@ -201,11 +201,12 @@ jobs({job:42, field:"/result/stdout", query:"$.items[?@.status.phase == 'Failed'
 ```
 
 `field` is a JSON Pointer: `/result/content` selects a file's content, `/result/stdout` and
-`/result/stderr` select process streams. For scripts, `/result/console` selects captured console
-text and `/result/value` selects the JavaScript return; append pointer segments for nested data,
-for example `/result/value/items`. The empty pointer `""` selects the whole saved output, the
-members of `{"result": ...}`. `limit` is 1–1000 lines, values, or matches (default 100). Output
-inspection returns immediately; it does not wait for new output.
+`/result/stderr` select process streams. For scripts, `/result/console` selects `console.log`
+text, `/result/stderr` selects `console.error` text and `/result/value` selects the JavaScript
+return. Append pointer segments for nested data, for example `/result/value/items`. The empty
+pointer `""` selects the whole saved output, the members of `{"result": ...}`. `limit` is 1–1000
+lines, values, or matches (default 100). Output inspection returns immediately; it does not wait
+for new output.
 
 ### Text pages
 
@@ -276,7 +277,7 @@ is the exception: the result gives you its path instead.
 | --- | --- |
 | `fetch` body over 4 MiB not saved to `save_to` | A new file on the target that fetched it; the result names it as `body: {kind: "file", path, bytes}` ([HTTP](http.md)) |
 | `exec` `stdout` or `stderr` over 4 MiB | A new file on the target that ran the command, holding the whole stream as text |
-| `search` matches, `glob` paths, script `console` and returned values, MCP text, over 4 MiB | A new file on the session host |
+| `search` matches, `glob` paths, script `console`, `stderr` and returned values, MCP text, over 4 MiB | A new file on the session host |
 | `read` of more than 4 MiB of text, even if the file was smaller when opened | A new file on the target that read it, holding the original text |
 
 On a standalone host or execution target, spills go under `~/.cache/skyhook/spill/<session id>/`

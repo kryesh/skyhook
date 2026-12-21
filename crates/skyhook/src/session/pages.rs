@@ -4,7 +4,7 @@
 //! their ordinals (counted from the observation's `entries`) skips those a page holds
 //! and misses none.
 
-use super::{SessionError, SessionStore, db};
+use super::{CoreState, SessionError, SessionStore, db};
 use skyhook_base::job::JobId;
 use skyhook_base::path::TargetPath;
 use skyhook_display::Edit;
@@ -22,8 +22,11 @@ impl SessionStore {
         limit: usize,
     ) -> Result<TranscriptPage, SessionError> {
         let (session, agent) = (self.id(), agent.clone());
-        let read = move |db: &crate::db::Db| db::transcript(db, session, &agent, page, limit);
-        self.snapshot(move |db| Ok(read(db)?)).await
+        let mut page = self
+            .snapshot(move |db| Ok(db::transcript(db, session, &agent, page, limit)?))
+            .await?;
+        self.settle_transcript(&mut page);
+        Ok(page)
     }
 
     /// Up to `limit` consecutive entries of `agent`'s transcript from the entry `record`
@@ -36,8 +39,20 @@ impl SessionStore {
         limit: usize,
     ) -> Result<(Page<u64>, TranscriptPage), SessionError> {
         let (session, agent) = (self.id(), agent.clone());
-        let read = move |db: &crate::db::Db| db::transcript_at(db, session, &agent, record, limit);
-        self.snapshot(move |db| Ok(read(db)?)).await
+        let (page, mut read) = self
+            .snapshot(move |db| Ok(db::transcript_at(db, session, &agent, record, limit)?))
+            .await?;
+        self.settle_transcript(&mut read);
+        Ok((page, read))
+    }
+
+    fn settle_transcript(&self, page: &mut TranscriptPage) {
+        // Requests are sequential within one agent's transcript.
+        if let Some(request) = page.facts.requests.values_mut().next_back()
+            && let Some(at) = self.read(CoreState::stopped_at)
+        {
+            request.stop(at);
+        }
     }
 
     /// Every agent the session started.
@@ -82,7 +97,7 @@ impl SessionStore {
     }
 
     /// Up to `limit` of `agent`'s requests at `sorted`'s page, in its order, each as
-    /// the journal leaves it, and the boundary to continue from if more follow.
+    /// observed, and the boundary to continue from if more follow.
     pub async fn requests(
         &self,
         agent: &AgentId,
@@ -90,8 +105,12 @@ impl SessionStore {
         limit: usize,
     ) -> Result<(Vec<RequestRow>, Option<RequestAt>), SessionError> {
         let agent = agent.clone();
-        self.snapshot(move |db| Ok(db::requests(db, &agent, sorted, limit)?))
-            .await
+        let store = self.clone();
+        self.snapshot(move |db| {
+            let stopped = store.read(CoreState::stopped_at);
+            Ok(db::requests(db, &agent, sorted, limit, stopped)?)
+        })
+        .await
     }
 }
 
@@ -103,10 +122,11 @@ impl super::Journal {
         owner: &AgentId,
         sorted: SortedPage<JobColumn, JobAt>,
         limit: usize,
+        stopped: Option<i64>,
     ) -> Result<(Vec<JobId>, Option<JobAt>), SessionError> {
         Ok(self
             .reads
-            .read(|db| db::root_jobs(db, owner, sorted, limit))?)
+            .read(|db| db::root_jobs(db, owner, sorted, limit, stopped))?)
     }
 
     /// Up to `limit` of `parent`'s children.
@@ -140,6 +160,81 @@ mod tests {
     use super::*;
     use crate::tests::TestRuntime;
     use skyhook_display::session::{RuntimeEvent, SessionEvent};
+
+    /// Reopening before activation must show the same interruption as the closing
+    /// update, even in a child's own history and at a sorted page boundary.
+    #[tokio::test]
+    async fn viewing_pages_settle_the_work_left_open_at_close() {
+        use crate::session::tests::{attempt, child_started, job_created, profile, requested};
+        use skyhook_display::job::{JobRole, JobTransition};
+        use skyhook_display::session::{ModelPurpose, SortedStart};
+        use skyhook_display::{Direction, SortedRow};
+
+        let TestRuntime {
+            root, store, agent, ..
+        } = TestRuntime::new().await;
+        let job = JobId::new(1).unwrap();
+        let append = async |event| store.append(agent.clone(), event).await.unwrap();
+        append(job_created(job, JobRole::Agent)).await;
+        for state in [JobTransition::Pending, JobTransition::Running] {
+            append(SessionEvent::JobStateChanged { job, state }).await;
+        }
+        let child = agent.child(1);
+        let location =
+            skyhook_tools::target::ExecutionLocation::root(crate::tests::text(root.path()));
+        let append = async |event| store.append(child.clone(), event).await.unwrap().sequence;
+        append(child_started(Some(job), location)).await;
+        let context = crate::tests::model_context(ModelPurpose::Agent, profile());
+        let context = append(SessionEvent::ModelContext { context }).await;
+        let first = append(requested(context)).await.request();
+        let last = append(requested(context)).await.request();
+        append(attempt(last, 1)).await;
+        let mut closed = store.observe().snapshot;
+        closed.apply(closed.closing());
+        store.close().await.unwrap();
+        let viewing = SessionStore::open(
+            &root.path().join("sessions"),
+            store.id(),
+            store.host(),
+            crate::session::Schema::JOURNAL,
+        )
+        .await
+        .unwrap();
+        let jobs = crate::job::JobManager::new(viewing.clone());
+        let expected = [closed.jobs[&job].clone()];
+        assert_eq!(jobs.views(vec![job]).await.unwrap(), expected);
+        let direction = Direction::Descending;
+        let by_time = SortedPage {
+            start: SortedStart::First(JobColumn::Took(i64::MAX)),
+            direction,
+        };
+        let (roots, _) = jobs.roots(agent, by_time, 1).await.unwrap();
+        assert_eq!(roots, expected);
+        let transcript = viewing.transcript(&child, Page::Last, 4).await.unwrap();
+        let requests = transcript.facts.requests;
+        assert_eq!(requests.get(&last), closed.requests.get(last));
+        let mut order = [
+            (first, requests[&first].clone()),
+            (last, requests[&last].clone()),
+        ];
+        for column in [RequestColumn::State, RequestColumn::Took] {
+            for direction in [Direction::Ascending, Direction::Descending] {
+                let read = async |start| {
+                    let page = SortedPage { start, direction };
+                    viewing.requests(&child, page, 1).await.unwrap()
+                };
+                order.sort_by(|a, b| {
+                    RequestRow::compare(&a.position(column), &b.position(column), direction)
+                });
+                let (rows, next) = read(SortedStart::First(column)).await;
+                let at = next.unwrap();
+                assert_eq!(at, order[0].position(column));
+                let (rest, next) = read(SortedStart::After(at)).await;
+                assert!(next.is_none());
+                assert_eq!([rows, rest].concat(), order);
+            }
+        }
+    }
 
     /// A page read after observing holds every entry the observation counted, and the
     /// updates after it carry each later one: a host placing updates by ordinal, counted

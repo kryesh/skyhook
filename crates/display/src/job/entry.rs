@@ -30,6 +30,16 @@ pub enum RunTiming {
 }
 
 impl RunTiming {
+    /// Elapsed or finished milliseconds, even if the clock stepped back.
+    pub fn duration(self, now: i64) -> Option<i64> {
+        let (since, until) = match self {
+            Self::Unstarted => return None,
+            Self::Since(since) => (since, now),
+            Self::Took { since, until } => (since, until),
+        };
+        Some(until.saturating_sub(since).max(0))
+    }
+
     /// The timing once the job entered `state` at `at`.
     pub fn after(self, state: JobState, at: i64) -> Self {
         match (state, self) {

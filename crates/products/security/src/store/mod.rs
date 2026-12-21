@@ -268,6 +268,7 @@ impl Store {
 pub(crate) mod tests {
     use std::sync::Arc;
 
+    use serde_json::{Value, from_value, json};
     use skyhook::{
         agent::{HarnessConfig, SessionHandle},
         provider::{Provider, ProviderContext, ResponseStream},
@@ -349,10 +350,13 @@ pub(crate) mod tests {
         sessions: &std::path::Path,
         provider: Arc<dyn Provider>,
     ) -> HarnessConfig {
-        let profile: skyhook_display::provider::model::ModelProfile = skyhook_config::yaml::parse(
-            "{model: test, reasoning: null, max_context: 32000, max_output: 1000}",
-        )
-        .unwrap();
+        let profile = skyhook_display::provider::model::ModelProfile::new(
+            "test".parse().unwrap(),
+            None,
+            32_000_u64.try_into().unwrap(),
+            1_000_u64.try_into().unwrap(),
+            false,
+        );
         let product = skyhook::product::Product::profile(&crate::product::Security);
         let model: skyhook_display::provider::model::ModelRef = "test/test".parse().unwrap();
         let entry = skyhook::provider::ModelEntry { profile, provider };
@@ -441,7 +445,7 @@ pub(crate) mod tests {
 
     /// What a session of the embedded modes, nothing blocked, can work.
     pub(crate) fn workable() -> Workable {
-        workable_blocking(CapabilitySet::empty())
+        Workable::of(&crate::modes::modes())
     }
 
     /// What a session of the product's own modes blocking `blocked` can work.
@@ -457,11 +461,6 @@ pub(crate) mod tests {
 
     /// A new run whose session can work what its embedded modes can.
     pub(crate) fn fixture() -> (Session, Store, AgentId) {
-        fixture_working(&workable())
-    }
-
-    /// A new run whose session can work `workable`.
-    pub(crate) fn fixture_working(workable: &Workable) -> (Session, Store, AgentId) {
         let directory = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -478,7 +477,7 @@ pub(crate) mod tests {
         });
         let store = Store::of(handle.store().extension().unwrap());
         store
-            .open_run(Some(RunOptions::default()), workable)
+            .open_run(Some(RunOptions::default()), &workable())
             .unwrap();
         let actor = handle.root_agent().clone();
         let session = Session {
@@ -496,6 +495,24 @@ pub(crate) mod tests {
         })
     }
 
+    fn create<I: KindId>(store: &Store, actor: &AgentId, node: NewNode) -> I {
+        upserted(store.upsert(actor, &Upsert::Create(node)).unwrap())
+    }
+
+    /// Let the store's edit parser fill in the omitted fields, just as for a real edit.
+    pub(crate) fn edit<I: KindId>(
+        store: &Store,
+        actor: &AgentId,
+        id: I,
+        mut fields: Value,
+    ) -> Result<()> {
+        let node: NodeId = id.into();
+        fields["kind"] = json!(I::KIND);
+        fields["id"] = json!(node);
+        store.upsert(actor, &Upsert::Edit(from_value(fields).unwrap()))?;
+        Ok(())
+    }
+
     /// Title `title` with the fixture's body.
     fn titled(title: &str) -> NewText {
         NewText {
@@ -504,22 +521,37 @@ pub(crate) mod tests {
         }
     }
 
-    /// A component owning `<name>/lib.c` and the interface `<name>-api`, receiving no external
-    /// input.
+    /// A component in scope owning `<name>/lib.c` and the interface `<name>-api`, receiving no
+    /// external input.
     pub(crate) fn component(store: &Store, actor: &AgentId, name: &str) -> ComponentId {
+        component_at(
+            store,
+            actor,
+            name,
+            false,
+            &format!("{name}/lib.c"),
+            &format!("{name}-api"),
+        )
+    }
+
+    pub(in crate::store) fn component_at(
+        store: &Store,
+        actor: &AgentId,
+        name: &str,
+        input: bool,
+        file: &str,
+        interface: &str,
+    ) -> ComponentId {
         let NewText { title, body } = titled(name);
         let new = NewComponent {
             title,
             body,
-            input: false,
-            files: Listed::of([text(&format!("{name}/lib.c"))]),
-            interfaces: Listed::of([format!("{name}-api").parse().unwrap()]),
+            input,
+            in_scope: true,
+            files: Listed::of([text(file)]),
+            interfaces: Listed::of([interface.parse().unwrap()]),
         };
-        upserted(
-            store
-                .upsert(actor, &Upsert::Create(NewNode::Component(new)))
-                .unwrap(),
-        )
+        create(store, actor, NewNode::Component(new))
     }
 
     /// A path reading an input state of its own in code, stepping through `through` in order.
@@ -546,33 +578,51 @@ pub(crate) mod tests {
         through: &[ComponentId],
         at: Location,
     ) -> PathId {
-        let NewText { title, body } = titled(name);
-        let new = NewPath {
-            title,
-            body,
-            steps: Listed::of(steps(through.iter().map(|component| (*component, "calls")))),
-        };
-        let path = upserted(
-            store
-                .upsert(actor, &Upsert::Create(NewNode::Path(new)))
-                .unwrap(),
-        );
-        let NewText { title, body } = titled(name);
-        let detail = NewState::Input(NewInput {
-            title,
-            body,
-            location: at.clone(),
-            trust: Trust::Untrusted,
-        });
-        let input = upserted(
-            store
-                .upsert(actor, &Upsert::Create(NewNode::State(detail)))
-                .unwrap(),
-        );
+        let path = route(store, actor, name, through, None);
+        let input = input_state(store, actor, name, at.clone(), Trust::Untrusted);
         store
             .relink(actor, &[access(path, input, Access::Read, at)], &[])
             .unwrap();
         path
+    }
+
+    /// A path without any reads, optionally locating the first step.
+    pub(in crate::store) fn route(
+        store: &Store,
+        actor: &AgentId,
+        name: &str,
+        through: &[ComponentId],
+        entry: Option<Location>,
+    ) -> PathId {
+        let NewText { title, body } = titled(name);
+        let mut steps = steps(through.iter().map(|component| (*component, "calls")));
+        if let Some(first) = steps.first_mut() {
+            first.location = entry;
+        }
+        let new = NewPath {
+            title,
+            body,
+            steps: Listed::of(steps),
+            ahead: Listed::default(),
+        };
+        create(store, actor, NewNode::Path(new))
+    }
+
+    pub(in crate::store) fn input_state(
+        store: &Store,
+        actor: &AgentId,
+        name: &str,
+        location: Location,
+        trust: Trust,
+    ) -> StateId {
+        let NewText { title, body } = titled(name);
+        let input = NewInput {
+            title,
+            body,
+            location,
+            trust,
+        };
+        create(store, actor, NewNode::State(NewState::Input(input)))
     }
 
     /// Steps through each component, with its note.
@@ -598,6 +648,7 @@ pub(crate) mod tests {
             title: None,
             body: None,
             steps: Some(Listed::of(steps(through.iter().copied()))),
+            ahead: None,
         };
         store
             .upsert(actor, &Upsert::Edit(NodeEdit::Path(edit)))
@@ -606,8 +657,7 @@ pub(crate) mod tests {
 
     /// A state the target keeps, of `scope`.
     pub(crate) fn state(store: &Store, actor: &AgentId, scope: fn(NewText) -> NewState) -> StateId {
-        let change = Upsert::Create(NewNode::State(scope(titled("decoder state"))));
-        upserted(store.upsert(actor, &change).unwrap())
+        create(store, actor, NewNode::State(scope(titled("decoder state"))))
     }
 
     /// Path `path`'s `access` of `state` at `at`.
@@ -669,8 +719,7 @@ pub(crate) mod tests {
             scope,
             location: None,
         };
-        let change = Upsert::Create(NewNode::Premise(new));
-        upserted(store.upsert(actor, &change).unwrap())
+        create(store, actor, NewNode::Premise(new))
     }
 
     pub(crate) fn flaw(store: &Store, actor: &AgentId, component: ComponentId) -> FlawId {
@@ -691,8 +740,7 @@ pub(crate) mod tests {
             location,
             cwe: None,
         };
-        let change = Upsert::Create(NewNode::Flaw(new));
-        upserted(store.upsert(actor, &change).unwrap())
+        create(store, actor, NewNode::Flaw(new))
     }
 
     pub(crate) fn candidate(
@@ -708,8 +756,7 @@ pub(crate) mod tests {
             actions: vec![path].try_into().unwrap(),
             chain: flaws.to_vec().try_into().unwrap(),
         };
-        let change = Upsert::Create(NewNode::Candidate(new));
-        upserted(store.upsert(actor, &change).unwrap())
+        create(store, actor, NewNode::Candidate(new))
     }
 
     /// A candidate of one flaw along a path through the flaw's component.
@@ -770,6 +817,11 @@ pub(crate) mod tests {
             stored(db, sql, params![id], |row| Ok(row.get(0)?))
         }))
         .unwrap();
+        review_at(store, id, &vector, verdict);
+    }
+
+    /// Score and judge `id` in the same review.
+    pub(crate) fn review_at(store: &Store, id: CandidateId, vector: &str, verdict: Verdict) {
         within(store, &Begin::Review(Listed::of([id])), |agent| {
             let vector = vector.parse().unwrap();
             store.assess(agent, id, vector, &text("scored")).unwrap();
@@ -820,8 +872,7 @@ pub(crate) mod tests {
     /// A new scenario assessed high and validated.
     pub(crate) fn validated(store: &Store, actor: &AgentId, name: &str) -> Scenario {
         let scenario = scenario(store, actor, name);
-        assess(store, scenario.candidate, HIGH);
-        verdict(store, scenario.candidate, Verdict::Validated);
+        review_at(store, scenario.candidate, HIGH, Verdict::Validated);
         scenario
     }
 

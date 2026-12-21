@@ -342,8 +342,11 @@ impl OpenSessions {
         let id = open.facts.id;
         // Told as soon as it shut, as its journal's lock was let go: whoever saw that
         // may at once reuse what hosted it.
-        open.host
-            .closed(id, &open.facts.catalog.profile.host, open.place);
+        open.host.closed(
+            id,
+            &open.facts.catalog.profile.host,
+            open.facts.catalog.place,
+        );
         let closed = open.closed().await;
         open.host.listed(id, closed, Held::Free);
         let here = self.state().here.remove(&id);

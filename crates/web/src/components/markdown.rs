@@ -261,11 +261,11 @@ fn table(
             Column {
                 right: alignments.get(at) == Some(&Align::Right),
                 heading: Some(draw.into()),
-                ..Column::new(at.to_string(), title, Width::Fr(share.clamp(1.0, 2.5))).sorts()
+                ..Column::new(title, Width::Fr(share.clamp(1.0, 2.5))).sorts(at)
             }
         })
         .collect::<Vec<_>>();
-    let sort = RwSignal::new(None::<Sorted>);
+    let sort = RwSignal::new(None::<Sorted<usize>>);
     view! {
         <div class="markdown-block">
             <DataTable

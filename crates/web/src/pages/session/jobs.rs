@@ -1,8 +1,6 @@
-//! The jobs of the agent watched that nest under no parent: those running now, as the
-//! session holds them, or all of them, a table its source pages in the order its reader
-//! sorts it by, each row kept as the session moves its job, a new one leading where the
-//! table reads newest first. A row opens onto where its job ran and its output, followed
-//! while the row is open; a job still going is cancelled once its reader confirms it.
+//! The watched agent's jobs: running families from the observation or a paged list of
+//! roots, both showing each script's calls below it in issue order. Opening a row follows
+//! that job's output and leaves its calls in place.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,46 +8,51 @@ use std::sync::Arc;
 use leptos::prelude::*;
 use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
-use skyhook_display::interaction::Asked;
-use skyhook_display::job::{JobEnvelope, RunTiming};
-use skyhook_display::remote::Viewer;
-use skyhook_display::session::{SessionEvent, SortedPage, SortedStart};
-use skyhook_display::words::Precision;
-use skyhook_display::{JobAt, JobColumn, JobRows, Refusal};
+use skyhook_display::job::{JobEnvelope, JobState};
+use skyhook_display::session::SessionEvent;
+use skyhook_display::{Direction, JobHeading};
 
 use crate::components::{
-    Action, Button, Cell, Column, Confirm, Content, DataTable, Detail, Frame, KeyValue, Pair, Row,
-    Segment, Segmented, Size, Sorted, Span, Tone, Variant, Width, by_key,
+    CallPages, Cell, Column, Content, DataTable, Detail, Frame, MoreCalls, Row, Segment, Segmented,
+    Sorted, Span, Tone, Width, by_key,
 };
-use crate::conversation::tools::{RowState, ToolRow};
-use crate::page::Tasks;
-use crate::table::{Direction, SortKey};
-use crate::workbench::jobs::{listed, running, said};
+use crate::conversation::Time;
+use crate::conversation::tools::{JobLine, ToolRow};
+use crate::workbench::jobs::{Families, Line, Running, listed};
 
 use super::output::ToolDetails;
-use super::paged::{Batch, Paged, Source};
+use super::paged::Paged;
 use super::{Live, Shown};
 
 /// What the Jobs table and the inspector show from the same observation, without paging.
 #[derive(Clone, Copy)]
 pub struct Active {
+    pub(super) families: Memo<Running>,
     pub running: Memo<Vec<JobEnvelope>>,
     pub approving: Memo<HashSet<JobId>>,
 }
 
 impl Active {
     pub fn new(live: Live, watched: Memo<Option<AgentId>>) -> Self {
-        let running = Memo::new(move |_| {
+        let families = Memo::new(move |_| {
             let Some(agent) = watched.get() else {
-                return Vec::new();
+                return Running::default();
             };
             live.observed.track();
             live.events.track();
             live.snapshot.with_untracked(|snapshot| {
                 snapshot
+                    .as_ref()
+                    .map(|live| Running::new(live, &agent))
+                    .unwrap_or_default()
+            })
+        });
+        // The inspector lists only the roots that are themselves running.
+        let running = Memo::new(move |_| {
+            families.with(|held| {
+                held.roots
                     .iter()
-                    .flat_map(|snapshot| snapshot.jobs.values())
-                    .filter(|job| listed(job, &agent) && running(job))
+                    .filter(|job| job.running())
                     .cloned()
                     .collect()
             })
@@ -59,22 +62,22 @@ impl Active {
             live.observed.track();
             live.events.track();
             live.snapshot.with_untracked(|snapshot| {
-                (snapshot
+                snapshot
                     .iter()
-                    .flat_map(|snapshot| snapshot.views.prompts.values()))
-                .filter_map(|asked| match &**asked {
-                    Asked::Approval(request) => Some(request.job),
-                    Asked::Questions { .. } => None,
-                })
-                .collect::<HashSet<_>>()
+                    .flat_map(|snapshot| snapshot.views.approval_jobs())
+                    .collect::<HashSet<_>>()
             })
         });
-        Self { running, approving }
+        Self {
+            families,
+            running,
+            approving,
+        }
     }
 }
 
 /// Which jobs the table holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Filter {
     Running,
     All,
@@ -84,9 +87,7 @@ enum Filter {
 #[derive(Clone, Copy)]
 pub struct Choice {
     filter: RwSignal<Filter>,
-    sort: RwSignal<Sorted>,
-    /// A job to show open among all of them, once its row is read.
-    shown: RwSignal<Option<JobId>>,
+    sort: RwSignal<Sorted<JobHeading>>,
 }
 
 impl Choice {
@@ -94,62 +95,10 @@ impl Choice {
         Self {
             filter: RwSignal::new(Filter::All),
             sort: RwSignal::new(Sorted {
-                column: JobColumn::Number.to_string(),
+                column: JobHeading::Number,
                 direction: Direction::Descending,
             }),
-            shown: RwSignal::new(None),
         }
-    }
-
-    /// Show `job` open among all of them.
-    pub fn reveal(&self, job: JobId) {
-        self.filter.set(Filter::All);
-        self.shown.set(Some(job));
-    }
-}
-
-/// An agent's list of jobs in an order.
-#[derive(Clone, PartialEq)]
-struct Jobs {
-    agent: AgentId,
-    column: JobColumn,
-    direction: Direction,
-}
-
-impl Source for Jobs {
-    type Row = JobEnvelope;
-
-    fn newest_first(&self) -> bool {
-        self.column == JobColumn::Number && self.direction == Direction::Descending
-    }
-
-    fn frontier(&self, live: &super::Live) -> Option<JobId> {
-        live.snapshot.with_untracked(|snapshot| {
-            snapshot
-                .as_ref()?
-                .jobs
-                .values()
-                .rfind(|job| listed(job, &self.agent))
-                .map(|job| job.id)
-        })
-    }
-
-    fn read(
-        &self,
-        viewer: Viewer,
-        after: Option<JobAt>,
-        count: usize,
-    ) -> impl Future<Output = Result<Batch<JobEnvelope>, Refusal>> + 'static {
-        let start = after.map_or(SortedStart::First(self.column), SortedStart::After);
-        let rows = JobRows {
-            agent: self.agent.clone(),
-            sorted: SortedPage {
-                start,
-                direction: self.direction,
-            },
-            count,
-        };
-        async move { viewer.call(rows).await }
     }
 }
 
@@ -158,24 +107,43 @@ pub fn JobsView() -> impl IntoView {
     let shown = expect_context::<Shown>();
     let live = shown.live;
     let choice = shown.bench.jobs;
-    let (paged, list) = Paged::agent(shown, super::AgentTab::Jobs, move |agent| {
-        if choice.filter.get() != Filter::All {
-            return None;
-        }
-        let sort = choice.sort.get();
-        Some(Jobs {
-            agent,
-            column: sort.column.parse().ok()?,
-            direction: sort.direction,
+    let families = shown.active_jobs.families;
+    // The timer text keeps ticking; the order changes only with the data or sort.
+    let instant = Memo::new(move |_| {
+        choice.sort.track();
+        families.track();
+        live.observed.track();
+        shown.watched.track();
+        js_sys::Date::now() as i64
+    });
+    let (paged, list) = Paged::<JobEnvelope>::agent(shown, super::AgentTab::Jobs, move || {
+        (choice.filter.get() == Filter::All).then(|| {
+            let sort = choice.sort.get();
+            Sorted {
+                column: sort.column.at(instant.get_untracked()),
+                direction: sort.direction,
+            }
         })
     });
-    paged.follow(move |source, snapshot, record| {
+    Effect::new(move |_| {
+        if choice.sort.get().column == JobHeading::Took
+            && choice.filter.get() == Filter::All
+            && paged.between_pages()
+        {
+            let now = instant.get();
+            paged.held.maybe_update(|held| {
+                held.as_mut()
+                    .is_some_and(|list| list.elapsed(now, &families.read()))
+            });
+        }
+    });
+    paged.follow(move |agent, snapshot, record| {
         let take = |job: &JobEnvelope| {
-            if listed(job, &source.agent) {
+            if listed(job, agent) {
                 paged.moved(job.clone());
             }
         };
-        match record.map(|record| &record.event) {
+        match record.map(|(record, _)| &record.event) {
             Some(
                 SessionEvent::JobCreated { job, .. }
                 | SessionEvent::JobStateChanged { job, .. }
@@ -190,30 +158,33 @@ pub fn JobsView() -> impl IntoView {
             _ => {}
         }
     });
-    let running_jobs = shown.active_jobs.running;
-    let tasks = Tasks::here();
-    let cancelling = RwSignal::new(None::<JobId>);
-    let refused = RwSignal::new(None::<String>);
-    // A job as the session holds it, else as its list read it.
-    let job_of = move |id: JobId| {
-        Signal::derive(move || {
-            let held = live
-                .snapshot
-                .with(|snapshot| snapshot.as_ref()?.jobs.get(&id).cloned());
-            held.or_else(|| paged.held.with(|held| held.as_ref()?.get(id).cloned()))
+    let approving = shown.active_jobs.approving;
+    // Live state first, then a paged root or a call held by the shared window.
+    let row_of = move |id: JobId| {
+        let job = Memo::new(move |_| {
+            live.observed.track();
+            live.events.track();
+            let snapshot = live.snapshot.read_untracked();
+            let snapshot = snapshot.as_ref()?;
+            snapshot
+                .jobs
+                .get(&id)
+                .cloned()
+                .or_else(|| paged.held.with(|held| held.as_ref()?.get(id).cloned()))
+                .or_else(|| {
+                    live.windows
+                        .with(|windows| windows.current()?.job(snapshot, id).cloned())
+                })
+        });
+        Memo::new(move |_| {
+            job.with(|job| {
+                job.as_ref()
+                    .map(|job| ToolRow::job(job, 0, approving.with(|ids| ids.contains(&job.id))))
+            })
         })
     };
     // Each open row's detail is one drawing for as long as the row stays open.
     let open = RwSignal::new(HashMap::<JobId, Detail>::new());
-    // Job ids are session-wide. Only a drawn row runs the view and follows output.
-    Effect::watch(
-        move || shown.watched.get(),
-        move |_, _, _| {
-            choice.shown.set(None);
-            cancelling.set(None);
-        },
-        false,
-    );
     let toggle = move |id: JobId, to: bool| {
         open.update(|open| {
             if !to {
@@ -222,59 +193,93 @@ pub fn JobsView() -> impl IntoView {
             }
             open.entry(id).or_insert_with(|| {
                 Detail::View(Arc::new(ViewFn::from(move || {
-                    view! { <JobDetail job=job_of(id) on_cancel=Callback::new(move |()| {
-                        refused.set(None);
-                        cancelling.set(Some(id));
-                    })/> }
+                    view! { <ToolDetails row=row_of(id)/> }
                 })))
             });
         })
     };
-    // A job asked to be shown opens once its row is read, the pages after the first read
-    // until one holds it.
-    Effect::new(move |_| {
-        let Some(job) = choice.shown.get() else {
-            return;
+    let filter = choice.filter;
+    let lines = Memo::new(move |_| {
+        live.events.track();
+        live.observed.track();
+        let snapshot = live.snapshot.read_untracked();
+        let (Some(snapshot), Some(agent)) = (snapshot.as_ref(), list.agent.get()) else {
+            return Vec::new();
         };
-        let read = paged.held.with(|held| {
-            let held = held.as_ref()?;
-            Some((held.get(job).is_some(), held.next.is_some()))
-        });
-        match read {
-            Some((true, _)) => {
-                toggle(job, true);
-                choice.shown.set(None);
-                crate::components::reveal_row("jobs", job.get().to_string());
+        match filter.get() {
+            Filter::Running => {
+                let active = families.read();
+                let sort = choice.sort.get();
+                let roots = active.sorted(sort.column.at(instant.get()), sort.direction);
+                Families::Running(&active).rows(snapshot, roots)
             }
-            Some((false, true)) => paged.more(),
-            Some((false, false)) => choice.shown.set(None),
-            None => {}
+            Filter::All => {
+                let held = paged.held.read();
+                let windows = live.windows.read();
+                let (Some(held), Some(window)) = (held.as_ref(), windows.current()) else {
+                    return Vec::new();
+                };
+                let roots = held.rows().filter(|job| job.agent == agent);
+                Families::All(window).rows(snapshot, roots)
+            }
         }
     });
-    let filter = choice.filter;
-    let approving = shown.active_jobs.approving;
+    // A root page can name more scripts than it brings child pages for. Ask for
+    // their first pages together; a continuation belongs to its own script alone.
+    let unread = Memo::new(move |_| {
+        lines.with(|lines| {
+            lines
+                .iter()
+                .filter_map(|line| match line {
+                    Line::More {
+                        parent,
+                        after: None,
+                        ..
+                    } => Some(*parent),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    Effect::new(move |_| {
+        let unread = unread.get();
+        if !unread.is_empty() {
+            live.more_calls(unread.into_iter().map(|parent| (parent, None)));
+        }
+    });
     let items = move || {
         let open = open.read();
-        let approving = approving.get();
-        let jobs = match filter.get() {
-            Filter::Running if list.agent.with(Option::is_some) => running_jobs.get(),
-            Filter::Running => Vec::new(),
-            Filter::All => paged
-                .held
-                .with(|held| held.iter().flat_map(|held| held.rows()).cloned().collect()),
-        };
-        (jobs.into_iter())
-            .map(|job| {
-                let opened = open.get(&job.id).cloned();
-                let asked = approving.contains(&job.id);
-                (job, opened, asked)
-            })
-            .collect::<Vec<_>>()
+        let approving = approving.read();
+        lines.with(|lines| {
+            lines
+                .iter()
+                .map(|line| {
+                    let (detail, asked) = match line {
+                        Line::Job { job, .. } => {
+                            (open.get(&job.id).cloned(), approving.contains(&job.id))
+                        }
+                        Line::More { .. } => (None, false),
+                    };
+                    (line.clone(), detail, asked)
+                })
+                .collect::<Vec<_>>()
+        })
     };
+    let pages = live.call_pages();
     let rows = by_key(
         items,
-        |(job, ..)| job.id.to_string(),
-        move |(job, detail, asked)| job_row(job, *asked, detail.clone(), toggle, shown),
+        |(line, ..)| match line {
+            Line::Job { job, .. } => job.id.to_string(),
+            Line::More { parent, .. } => format!("more-{parent}"),
+        },
+        move |(line, detail, asked)| match line {
+            Line::Job { job, indent } => job_row(job, *indent, *asked, detail.clone(), toggle),
+            Line::More {
+                parent,
+                indent,
+                after,
+            } => more_row((*parent, *after), *indent, pages),
+        },
     );
     let counts = Memo::new(move |_| {
         let agent = shown.watched.get()?;
@@ -288,7 +293,7 @@ pub fn JobsView() -> impl IntoView {
                     .map_or(0, |tally| tally.roots),
             )
         })?;
-        let running = running_jobs.with(Vec::len);
+        let running = families.with(|held| held.roots.len());
         Some((running as u64, total))
     });
     let filters = Signal::derive(move || {
@@ -296,118 +301,110 @@ pub fn JobsView() -> impl IntoView {
         vec![
             Segment {
                 count: Some(running),
-                ..Segment::new("running", "Running")
+                ..Segment::new(Filter::Running, "Running")
             },
             Segment {
                 count: Some(total),
-                ..Segment::new("all", "All")
+                ..Segment::new(Filter::All, "All")
             },
         ]
     });
-    let columns = vec![
-        Column::new(JobColumn::Number.as_str(), "No.", Width::Px(52)).sorts(),
-        Column::new(JobColumn::Tool.as_str(), "Tool", Width::Px(64)).sorts(),
-        Column::new("job", "Job", Width::Fr(1.0)),
-        Column {
-            right: true,
-            ..Column::new(JobColumn::State.as_str(), "State", Width::Px(132)).sorts()
-        },
-        Column {
-            right: true,
-            ..Column::new(JobColumn::Took.as_str(), "Time", Width::Px(60)).sorts()
-        },
-    ];
-    let cancel = move |()| {
-        if let Some(job) = cancelling.get_untracked() {
-            let done = move || cancelling.set(None);
-            shown.cancels.cancel(live, tasks, job, refused, done);
-        }
-    };
-    // Asked only while the job can still be cancelled: one that ends closes it.
-    let asked = Memo::new(move |_| {
-        let job = cancelling.get()?;
-        let envelope = job_of(job).get().filter(|job| !job.state.is_terminal())?;
-        let row = ToolRow::job(&envelope, 0, std::iter::empty());
-        Some((job, format!("{} {}", row.tool, row.text)))
+    // Leave the deepest tool name the same room as an unindented one.
+    let tool_width = Memo::new(move |_| {
+        let widest = lines.with(|lines| {
+            lines
+                .iter()
+                .filter_map(|line| match line {
+                    Line::Job { indent, .. } => Some(inset(*indent)),
+                    Line::More { .. } => None,
+                })
+                .max()
+        });
+        56 + widest.unwrap_or(0)
     });
+    // Waiting says what the job needs. Reserve room for those longer labels only
+    // while the table shows one, and keep the same tracks across all rows.
+    let state_width = Memo::new(move |_| {
+        let approving = approving.read();
+        let waiting = lines.with(|lines| {
+            lines.iter().any(|line| match line {
+                Line::Job { job, .. } => job.status(approving.contains(&job.id)).waiting.is_some(),
+                Line::More { .. } => false,
+            })
+        });
+        if waiting { 148 } else { 78 }
+    });
+    let columns = vec![
+        Column::new("No.", Width::Px(44)).sorts(JobHeading::Number),
+        Column::new("Tool", Width::Live(tool_width)).sorts(JobHeading::Tool),
+        Column::new("Time", Width::Px(78)).sorts(JobHeading::Took),
+        Column::new("State", Width::Live(state_width)).sorts(JobHeading::State),
+        Column::new("Job", Width::Fr(1.0)),
+    ];
     view! {
         <div class="session-list" node_ref=list.node on:scroll=move |_| list.scrolled()>
             <div class="session-list-filters">
                 <Segmented
                     options=filters
-                    value=Signal::derive(move || match filter.get() {
-                        Filter::Running => "running".to_owned(),
-                        Filter::All => "all".to_owned(),
-                    })
-                    on_change=move |value: String| filter.set(if value == "running" { Filter::Running } else { Filter::All })
+                    value=filter
+                    on_change=move |value| filter.set(value)
                 />
             </div>
             <div class="session-list-table">
-                {move || {
-                    let sourced = filter.get() == Filter::All;
-                    view! {
-                        <DataTable
-                            columns=columns.clone()
-                            rows=rows
-                            key="jobs"
-                            on:scroll=move |_| list.scrolled()
-                            frame=Frame::List
-                            dense=true
-                            sourced=sourced
-                            sort=Signal::derive(move || Some(choice.sort.get()))
-                            on_sort=move |sorted: Sorted| choice.sort.set(sorted)
-                        />
-                    }
-                }}
-                {paged.footer("session-list-more", move |_| counts.get().map_or(0, |(_, total)| total))}
-            </div>
-            {move || asked.get().map(|(job, what)| view! {
-                <Confirm
-                    title=format!("Cancel job {job}?")
-                    text=what
-                    confirm="Cancel job"
-                    id="job-cancel"
-                    refused=refused
-                    on_confirm=cancel
-                    on_cancel=move |()| cancelling.set(None)
+                <DataTable
+                    columns=columns
+                    rows=rows
+                    key="jobs"
+                    on:scroll=move |_| list.scrolled()
+                    frame=Frame::List
+                    head=true
+                    dense=true
+                    gap=6
+                    sourced=true
+                    footer=move || paged.footer()
+                    sort=choice.sort
+                    on_sort=move |sorted| choice.sort.set(sorted)
                 />
-            })}
+            </div>
         </div>
     }
 }
 
-/// Approval changes redraw the affected rows, not every update to the snapshot.
-pub(super) fn tool_row(live: Live, job: &JobEnvelope, asked: bool) -> ToolRow {
-    if !asked {
-        return ToolRow::job(job, 0, std::iter::empty());
-    }
-    live.snapshot.with_untracked(|snapshot| {
-        let prompts = snapshot
-            .iter()
-            .flat_map(|snapshot| snapshot.views.prompts.values());
-        ToolRow::job(job, 0, prompts.map(|asked| &**asked))
-    })
+fn inset(indent: usize) -> u32 {
+    indent as u32 * 16
 }
 
-/// A job's row: its number under its state's mark, its tool, what it ran and where, a
-/// mark of a job launched in the background, what its state says and how long it took.
+fn more_row(page: (JobId, Option<JobId>), indent: usize, pages: CallPages) -> Row {
+    let more = Cell {
+        indent: inset(indent),
+        span: 5,
+        ..Cell::of(Content::view(move || view! { <MoreCalls page pages/> }))
+    };
+    Row::new(format!("more-{}", page.0), vec![more])
+}
+
+/// The summary follows the aligned facts so it can use all the remaining space.
 fn job_row(
     job: &JobEnvelope,
+    indent: usize,
     asked: bool,
     detail: Option<Detail>,
     toggle: impl Fn(JobId, bool) + Send + Sync + 'static,
-    shown: Shown,
 ) -> Row {
-    let row = tool_row(shown.live, job, asked);
+    let row = JobLine::new(job, asked);
+    let said = row.status.label();
     let id = job.id;
     let number = id.get();
-    let tone = row.state.tone();
+    let tone = row.tone();
     let mut what = Vec::new();
-    if let Some(target) = &row.target {
+    if let Some(target) = &row.summary.target {
         what.push(Span::new(format!("@{target} ")).mono().tone(Tone::Accent));
     }
-    let faded = row.state == RowState::Stopped;
-    what.push(Span::new(row.text.clone()).mono().tone(if faded {
+    let faded = matches!(
+        row.status.state,
+        JobState::Cancelled | JobState::Interrupted
+    );
+    what.push(Span::new(row.summary.subject.text()).mono().tone(if faded {
         Tone::Second
     } else {
         Tone::Current
@@ -416,35 +413,25 @@ fn job_row(
     if job.spec.background {
         what = what.tag("Background", crate::components::TagTone::Neutral);
     }
-    let said = said(job, &row);
-    let state_key = SortKey::Text(job.state.word().to_owned());
-    let took_tone = match row.ran {
-        crate::conversation::tools::Ran::Since(_) => Tone::Accent,
+    let took_tone = match row.timing {
+        skyhook_display::job::RunTiming::Since(_) => Tone::Accent,
         _ => Tone::Muted,
     };
-    let took = Cell::text(
-        row.ran
-            .time()
-            .map(|time| Span::time(time).mono().tone(took_tone)),
-    );
-    let took_key = match job.timing {
-        RunTiming::Took { since, until } => Some(SortKey::Number((until - since) as f64)),
-        _ => None,
-    };
-    let mut number_cell = Cell::text([Span::new(number.to_string()).mono().tone(Tone::Muted)])
-        .sorted(SortKey::Number(number as f64));
+    let took =
+        Cell::text(Time::of_run(row.timing).map(|time| Span::time(time).mono().tone(took_tone)));
+    let mut number_cell = Cell::text([Span::new(number.to_string()).mono().tone(Tone::Muted)]);
     if let Content::Text { glyph, .. } = &mut number_cell.content {
-        *glyph = Some(row.state.glyph());
+        *glyph = Some(row.glyph());
     }
-    let mut took = took;
-    took.sort = took_key;
     let cells = vec![
         number_cell,
-        Cell::text([Span::new(row.tool.clone()).mono().strong().tone(Tone::Info)])
-            .sorted(SortKey::Text(row.tool.clone())),
-        what,
-        Cell::text([Span::new(said).mono().tone(tone)]).sorted(state_key),
+        Cell {
+            indent: inset(indent),
+            ..Cell::text([Span::new(&job.spec.tool).mono().strong().tone(Tone::Info)])
+        },
         took,
+        Cell::text([Span::new(said).mono().tone(tone)]),
+        what,
     ];
     Row {
         open: detail.is_some(),
@@ -452,94 +439,5 @@ fn job_row(
         opens: true,
         on_toggle: Some(Callback::new(move |to| toggle(id, to))),
         ..Row::new(number.to_string(), cells)
-    }
-}
-
-/// What an open job's row shows: where it ran, following its output and cancelling it while
-/// it goes, and its output.
-#[component]
-fn JobDetail(job: Signal<Option<JobEnvelope>>, on_cancel: Callback<()>) -> impl IntoView {
-    let held = expect_context::<crate::pages::shell::Held>();
-    let machine = Memo::new(move |_| {
-        held.shown(|row| match &row.site {
-            skyhook_display::Site::Machine { name, .. } => name.clone(),
-            skyhook_display::Site::Client { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .flatten()
-    });
-    let envelope = Memo::new(move |_| job.get());
-    let row = Memo::new(move |_| {
-        envelope.with(|job| {
-            job.as_ref()
-                .map(|job| ToolRow::job(job, 0, std::iter::empty()))
-        })
-    });
-    let follow = RwSignal::new(true);
-    // An ended job has nothing more to follow: its output is read whole once.
-    let ended = Memo::new(move |_| {
-        envelope.with(|job| job.as_ref().is_some_and(|job| job.state.is_terminal()))
-    });
-    let followed = Signal::derive(move || follow.get() || ended.get());
-    let going = Memo::new(move |_| {
-        envelope.with(|job| job.as_ref().is_some_and(|job| !job.state.is_terminal()))
-    });
-    let facts = Memo::new(move |_| {
-        let row = row.get()?;
-        let started = match row.ran {
-            crate::conversation::tools::Ran::Since(since)
-            | crate::conversation::tools::Ran::Took { since, .. } => Some(since),
-            crate::conversation::tools::Ran::Unstarted => None,
-        };
-        let mut facts = Vec::new();
-        if let Some(since) = started {
-            facts.push(Pair::new(
-                "Started",
-                [Span::new(crate::page::local_time(
-                    since,
-                    Precision::Seconds,
-                ))],
-            ));
-        }
-        if let Some((workspace, target)) = row.place {
-            let host = target.or_else(|| machine.get());
-            // A fetch reaches out from where it ran, rather than working in a directory there.
-            match (skyhook_display::tool::hints::reaches(&row.tool), host) {
-                (true, Some(host)) => facts.push(Pair::new("From", [Span::new(host)])),
-                (true, None) => {}
-                (false, host) => {
-                    let mut on = Vec::new();
-                    if let Some(host) = host {
-                        on.push(Span::new(host));
-                        on.push(Span::new(" in ").tone(Tone::Muted));
-                    }
-                    on.push(Span::new(workspace).mono());
-                    facts.push(Pair::new("On", on));
-                }
-            }
-        }
-        Some(facts)
-    });
-    view! {
-        <div class="session-job">
-            {move || facts.get().map(|facts| view! { <KeyValue rows=facts inline=true/> })}
-            {move || going.get().then(|| view! {
-                <span class="session-job-actions">
-                    <Button
-                        label="Follow"
-                        variant=Variant::Neutral
-                        size=Size::Row
-                        pressed=Signal::derive(move || Some(follow.get()))
-                        on_press=move |()| follow.update(|follow| *follow = !*follow)
-                    />
-                    {Action {
-                        on_press: Some(on_cancel),
-                        ..Action::new("Cancel job", Variant::Danger)
-                    }
-                    .button(Size::Row)}
-                </span>
-            })}
-            <ToolDetails row=row followed=followed/>
-        </div>
     }
 }

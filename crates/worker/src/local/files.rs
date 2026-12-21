@@ -8,8 +8,8 @@ use tokio::fs;
 
 use crate::fs::{CommitMode, Contents, FileKind, PermissionPolicy, StagedFile, spill::SpillName};
 use crate::op::{
-    Content, CreateDirs, Events, Extent, FsError, Input, Never, Read, ReadEnd, ReadEvent, ReadMode,
-    Remove, RemoveKind, SpilledStream, Subdirectories, Write, Written,
+    Content, CreateDir, CreateDirs, Events, Extent, FsError, Input, Never, Read, ReadEnd,
+    ReadEvent, ReadMode, Remove, RemoveKind, Rename, SpilledStream, Subdirectories, Write, Written,
 };
 use skyhook_base::{
     failure::{Effects, Failure, Fault, IoKind, Operation, OsError, Subject},
@@ -501,6 +501,32 @@ async fn directories(
         })
     });
     made.await.map_err(|unprivate| failed(unprivate.into()))
+}
+
+impl crate::op::Operation for Rename {
+    type On = crate::local::Local;
+    type Event = Never;
+    type End = ();
+    type Error = Failure;
+
+    async fn perform(self, _: &super::Local, _: Events<Never>) -> Result<(), Failure> {
+        skyhook_base::blocking(move || crate::fs::rename(&self.path, &self.to)).await
+    }
+}
+
+impl crate::op::Operation for CreateDir {
+    type On = crate::local::Local;
+    type Event = Never;
+    type End = ();
+    type Error = Failure;
+
+    async fn perform(self, _: &super::Local, _: Events<Never>) -> Result<(), Failure> {
+        skyhook_base::blocking(move || {
+            std::fs::create_dir(self.path.native())
+                .map_err(|error| Failure::unchanged(Operation::Create, &self.path, error))
+        })
+        .await
+    }
 }
 
 impl crate::op::Operation for CreateDirs {

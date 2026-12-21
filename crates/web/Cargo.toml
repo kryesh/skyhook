@@ -34,6 +34,7 @@ skyhook-media.workspace = true
 skyhook-root.workspace = true
 skyhook-tools.workspace = true
 thiserror.workspace = true
+url.workspace = true
 
 # The reading of the documentation the library embeds, by the crate's own `markdown` and
 # `docs`.
@@ -71,7 +72,10 @@ web-sys = { version = "0.3", features = [
     "File",
     "FontFaceSet",
     "FileList",
+    "FocusOptions",
     "HtmlInputElement",
+    "Selection",
+    "VisualViewport",
     "IntersectionObserver",
     "IntersectionObserverEntry",
     "IntersectionObserverInit",

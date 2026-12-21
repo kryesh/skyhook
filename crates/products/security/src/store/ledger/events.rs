@@ -17,6 +17,7 @@ use serde::Serialize;
 use skyhook::db::{Db, Sql, enum_column, params};
 use skyhook_display::identity::SessionId;
 
+use crate::store::ledger::fold;
 use crate::store::*;
 
 /// How one write bears on each node it names, the strongest effect kept: marks the rule
@@ -25,6 +26,10 @@ use crate::store::*;
 pub(in crate::store) struct Marks {
     carried: BTreeMap<NodeId, EventEffect>,
     alone: BTreeMap<NodeId, EventEffect>,
+    /// The nodes whose searchable text the write changed.
+    text: BTreeMap<NodeId, SearchParts>,
+    /// What it altered that its event names no node for.
+    altered: fold::Altered,
 }
 
 fn strongest(marks: &mut BTreeMap<NodeId, EventEffect>, node: NodeId, effect: EventEffect) {
@@ -46,6 +51,50 @@ impl Marks {
     /// Mark `node` standing for its own work alone, carried nowhere.
     pub(in crate::store) fn alone(&mut self, node: impl Into<NodeId>) {
         strongest(&mut self.alone, node.into(), EventEffect::Standing);
+    }
+
+    /// Declare that the write changed the texts a search reads of `node`. A merge changes
+    /// both the node giving up its texts and the survivor taking them.
+    pub(in crate::store) fn text(&mut self, node: impl Into<NodeId>, parts: SearchParts) {
+        self.text
+            .entry(node.into())
+            .and_modify(|held| held.include(parts))
+            .or_insert(parts);
+    }
+
+    /// The path stepped through `component` before its steps were replaced.
+    pub(in crate::store) fn stepped(&mut self, component: impl Into<NodeId>) {
+        self.altered.stepped.insert(component.into());
+    }
+
+    /// Input state `state` is about to leave the location it holds.
+    pub(in crate::store) fn vacates(&mut self, db: &Db, state: impl Into<NodeId>) -> Result<()> {
+        let held = "SELECT location FROM input_state WHERE state=?1";
+        let held = optional(db, held, params![state.into()], |row| {
+            Ok(LocationId(row.get(0)?))
+        })?;
+        self.altered.vacated.extend(held);
+        Ok(())
+    }
+
+    /// The check of `state` is about to rest on other premises, or on none.
+    pub(in crate::store) fn releases(&mut self, db: &Db, state: impl Into<NodeId>) -> Result<()> {
+        let held = "SELECT premise FROM state_premise WHERE state=?1";
+        let held = rows(db, held, params![state.into()], |row| {
+            Ok(NodeId(row.get(0)?))
+        })?;
+        self.altered.released.extend(held);
+        Ok(())
+    }
+
+    /// `path` was created, given other steps, retracted, restored or merged.
+    pub(in crate::store) fn rerouted(&mut self, path: impl Into<NodeId>) {
+        self.altered.rerouted.insert(path.into());
+    }
+
+    /// `component` entered the scope or left it.
+    pub(in crate::store) fn rescoped(&mut self, component: impl Into<NodeId>) {
+        self.altered.rescoped.insert(component.into());
     }
 
     /// Mark alone the check of each state `path` accesses, as recording or removing those
@@ -89,7 +138,7 @@ impl Marks {
 
     /// Every mark, with what the carried ones carry along the graph as it stands after the
     /// write.
-    fn propagated(mut self, db: &Db) -> Result<BTreeMap<NodeId, EventEffect>> {
+    fn propagated(mut self, db: &Db) -> Result<(BTreeMap<NodeId, EventEffect>, fold::Altered)> {
         self.carry(
             db,
             "SELECT fp.flaw,'standing' FROM json_each(?1) j JOIN flaw_premise fp ON \
@@ -107,7 +156,7 @@ impl Marks {
         for (node, effect) in self.alone {
             strongest(&mut self.carried, node, effect);
         }
-        Ok(self.carried)
+        Ok((self.carried, self.altered))
     }
 }
 
@@ -226,16 +275,29 @@ pub(in crate::store) fn audit<T>(
         ),
         params![event, agent],
     )?;
-    crate::store::ledger::bearing::record_work(db, event, kind)?;
     let (written, marks) = write(event)?;
-    let marks = marks.propagated(db)?;
-    for (node, effect) in &marks {
+    let text: Vec<_> = marks
+        .text
+        .iter()
+        .map(|(&node, &parts)| (node, parts))
+        .collect();
+    crate::store::reads::reindex(db, &text)?;
+    let (marks, altered) = marks.propagated(db)?;
+    if marks.len() > 1 {
+        // A single bound map keeps the statement independent of fanout. Only the binding is
+        // JSON; each key and value becomes a typed column of the log.
+        let batch = serde_json::to_string(&marks).map_err(|error| corrupt(error.to_string()))?;
+        db.execute(
+            "INSERT INTO event_node(event,node,kind,effect) SELECT ?1,key,?2,value FROM json_each(?3)",
+            params![event, kind, batch],
+        )?;
+    } else if let Some((&node, &effect)) = marks.first_key_value() {
         db.execute(
             "INSERT INTO event_node(event,node,kind,effect) VALUES (?1,?2,?3,?4)",
-            params![event, *node, kind, *effect],
+            params![event, node, kind, effect],
         )?;
     }
-    crate::store::ledger::bearing::record(db, event, kind, &marks)?;
+    fold::apply(db, event, kind, &altered)?;
     Ok(written)
 }
 
@@ -436,8 +498,8 @@ mod tests {
     use super::*;
     use crate::store::tests::{
         HIGH, access, assess, begun, check, child_agent, component, decide, fixture, last_event,
-        location, marks, path, premise, restep, scenario, state, sweep, test, text, validated,
-        verdict,
+        location, marks, path, premise, restep, review_at, scenario, state, sweep, test, text,
+        validated,
     };
 
     /// A write's effects flow premise → flaw/path and state → path → candidate: a flaw edit
@@ -674,8 +736,7 @@ mod tests {
         );
         decide(&store, held, PremiseStatus::Holds);
         let settle = || {
-            assess(&store, first.candidate, HIGH);
-            verdict(&store, first.candidate, Verdict::Validated);
+            review_at(&store, first.candidate, HIGH, Verdict::Validated);
             store
                 .report(&actor, first.flaw, &text("overflow"), &text("report"))
                 .unwrap()

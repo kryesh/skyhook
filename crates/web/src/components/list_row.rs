@@ -1,13 +1,8 @@
-//! One flat row of a hairline list: one choice of several, a setting that switches, a line
-//! with a button at its end, or an option of a list a text box completes from, each with
-//! its name, its mark, its product's badge, what it says of itself and a tag. Wide, its
-//! detail follows its name on one line, giving way before the name does; narrow, under it.
+//! A list row with an optional detail, tag and control.
 
 use leptos::{either::EitherOf5, prelude::*};
 
-use super::{
-    Badge, Button, Icon, IconName, ProductBadge, Size, Switch, Tag, TagTone, Tone, Variant,
-};
+use super::{Button, Icon, IconName, Size, Switch, Tag, TagTone, Variant};
 
 /// What a row is beside its words.
 #[derive(Clone)]
@@ -43,10 +38,6 @@ pub enum RowControl {
 pub fn ListRow(
     #[prop(into)] title: Signal<String>,
     #[prop(optional, into)] detail: Signal<String>,
-    /// A mark before the title saying what kind of entry it is.
-    #[prop(optional, into)]
-    icon: Signal<Option<IconName>>,
-    #[prop(optional, into)] badge: Signal<Option<Badge>>,
     #[prop(optional, into)] tag: Signal<Option<(String, TagTone)>>,
     /// The title is a name a machine gave, in the mono face a step under the words beside it.
     #[prop(optional)]
@@ -58,15 +49,11 @@ pub fn ListRow(
 ) -> impl IntoView {
     let words = view! {
         <span class="list-row-words">
-            <span class="list-row-head">
-                {move || icon.get().map(|icon| view! { <Icon icon=icon size=12 tone=Tone::Second/> })}
-                <span class="list-row-title" class:list-row-mono=mono>{title}</span>
-                {move || badge.get().map(|badge| view! { <ProductBadge badge/> })}
-            </span>
+            <span class="list-row-title" class:list-row-mono=mono>{title}</span>
             {move || {
                 let detail = detail.get();
                 (!detail.is_empty()).then(|| view! {
-                    <span class="list-row-detail"><span class="list-row-dot">" · "</span>{detail}</span>
+                    <span class="list-row-detail">{detail}</span>
                 })
             }}
         </span>
@@ -102,14 +89,15 @@ pub fn ListRow(
             <div class="list-row list-row-line" class:list-row-ruled=ruled class:list-row-disabled=disabled>
                 {words}
                 {tag}
-                <Switch on=on disabled=disabled on_toggle=on_toggle/>
+                <Switch name=title on=on disabled=disabled on_toggle=on_toggle/>
             </div>
         }),
         RowControl::Button { label, on_press } => EitherOf5::C(view! {
             <div class="list-row list-row-line" class:list-row-ruled=ruled>
                 {words}
                 {tag}
-                <Button label=label variant=Variant::Neutral size=Size::Row on_press=on_press/>
+                <Button label=label.clone() variant=Variant::Neutral size=Size::Row on_press=on_press
+                    attr:aria-label=move || format!("{label}: {}", title.get())/>
             </div>
         }),
         RowControl::Option {

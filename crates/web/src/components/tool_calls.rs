@@ -1,45 +1,50 @@
-//! A run of tool calls in one frame, a row each: its state's mark, its tool, the target it
-//! runs on and what it ran, then how it went and how long it took. A row opens onto the
-//! facts of its run, the way to its job among its agent's jobs where its holder lists them
-//! and the job nests under no other,
-//! what its call was asked, and what its holder shows of its output. The calls a script made
-//! are rows under the script's, a level in, as many as its holder holds, more read as where
-//! they are left comes into view. Its holder owns which rows are open; each row is drawn once
-//! for as long as the run holds it, as it now stands.
+//! Each tool gets a line. Opening it mounts its details and follows its output. A script's
+//! calls stay visible under its line whether or not its details are open.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use leptos::{html, prelude::*};
+use leptos::prelude::*;
 use skyhook_base::job::JobId;
-use skyhook_display::job::Nested;
-use skyhook_display::words::Precision;
-use wasm_bindgen::{JsCast, closure::Closure};
-use web_sys::{IntersectionObserver, IntersectionObserverEntry, IntersectionObserverInit};
+use skyhook_display::job::{JobState, Nested};
+use skyhook_display::tool::hints::Subject;
 
-use crate::conversation::Under;
-use crate::conversation::tools::{Ran, RowKey, RowState, ToolRow};
+use crate::conversation::tools::{JobLine, RowKey, ToolRow};
+use crate::conversation::{Time, Under};
+use crate::workbench::counted;
 
-use super::{Button, Disclosure, Glyph, Size, Span, Tone, Variant};
+use super::{Disclosure, DisclosureStyle, Glyph, ScrollMore, Span, Tone};
 
-impl RowState {
-    pub fn glyph(self) -> Glyph {
-        match self {
-            Self::Queued => Glyph::Pending,
-            Self::Running => Glyph::Working,
-            Self::Waiting(_) => Glyph::Needs,
-            Self::Done => Glyph::Done,
-            Self::Failed => Glyph::Failed,
-            Self::Stopped => Glyph::Cancelled,
+/// The same continuation can be visible in the transcript and in Jobs.
+#[derive(Clone, Copy)]
+pub struct CallPages {
+    pub observed: ReadSignal<u64>,
+    pub read: Callback<(JobId, Option<JobId>)>,
+    pub failed: Callback<(JobId, Option<JobId>), bool>,
+}
+
+impl JobLine {
+    pub fn glyph(&self) -> Glyph {
+        if self.status.waiting.is_some() {
+            return Glyph::Needs;
+        }
+        match self.status.state {
+            JobState::Queued | JobState::Pending => Glyph::Pending,
+            JobState::Running => Glyph::Working,
+            JobState::WaitingInput => Glyph::Needs,
+            JobState::Completed => Glyph::Done,
+            JobState::Failed => Glyph::Failed,
+            JobState::Cancelled => Glyph::Cancelled,
+            JobState::Interrupted => Glyph::Paused,
         }
     }
 
-    pub fn tone(self) -> Tone {
-        match self {
-            Self::Running => Tone::Accent,
-            Self::Waiting(_) => Tone::Warn,
-            Self::Failed => Tone::Bad,
-            Self::Queued | Self::Done | Self::Stopped => Tone::Muted,
+    pub fn tone(&self) -> Tone {
+        match self.status.state {
+            _ if self.status.waiting.is_some() => Tone::Warn,
+            JobState::Running => Tone::Accent,
+            JobState::Failed => Tone::Bad,
+            _ => Tone::Muted,
         }
     }
 }
@@ -49,18 +54,13 @@ pub fn ToolCalls(
     #[prop(into)] rows: Signal<Vec<ToolRow>>,
     #[prop(into)] open: Signal<Vec<RowKey>>,
     #[prop(into)] on_toggle: Callback<(RowKey, bool)>,
-    /// What an open row shows under its facts, as the row now stands.
+    /// The details of an open row, as the row now stands.
     #[prop(into)]
     panel: Callback<Memo<Option<ToolRow>>, AnyView>,
     /// What shows under the row of the job a script runs.
     #[prop(into)]
     under: Callback<JobId, Memo<Vec<Under>>>,
-    /// Told to read more of the calls of the script with this job.
-    #[prop(into)]
-    on_more: Callback<JobId>,
-    /// Told to show a row's job where its agent's jobs are listed; none where none are.
-    #[prop(optional, into)]
-    jobs: Signal<Option<Callback<JobId>>>,
+    pages: CallPages,
 ) -> impl IntoView {
     let keys = Memo::new(move |_| {
         rows.with(|rows| rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>())
@@ -76,214 +76,193 @@ pub fn ToolCalls(
         open,
         on_toggle,
         panel,
-        jobs,
+        under,
+        pages,
     };
     view! {
         <div class="tool-calls">
-            <For each=move || keys.get() key=|key| key.clone() let:key>
+            <For each=move || keys.get() key=Clone::clone let:key>
                 {
-                    let job = match key {
-                        RowKey::Job(job) => Some(job),
-                        RowKey::Call(..) => None,
-                    };
                     let row = Memo::new(move |_| by_key.with(|rows| rows.get(&key).cloned()));
-                    view! {
-                        <ToolCallRow row=row drawn=drawn/>
-                        {job.map(|job| view! { <UnderRows under=under.run(job) drawn=drawn on_more=on_more/> })}
-                    }
+                    tool_row(row, drawn, None)
                 }
             </For>
         </div>
     }
 }
 
-/// What every row of a frame is drawn with.
 #[derive(Clone, Copy)]
 struct Drawn {
     open: Signal<Vec<RowKey>>,
     on_toggle: Callback<(RowKey, bool)>,
     panel: Callback<Memo<Option<ToolRow>>, AnyView>,
-    jobs: Signal<Option<Callback<JobId>>>,
+    under: Callback<JobId, Memo<Vec<Under>>>,
+    pages: CallPages,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum UnderKey {
     Row(RowKey),
-    More(JobId, Option<JobId>),
+    More(Option<JobId>),
 }
 
-/// The rows under a script's row, each drawn once while it shows there. Each row holds a
-/// signal of its own, told only as its own row changes: a change of one of a script's calls
-/// wakes that call's row, however many there are. A script's calls nest under it, so no
-/// list of its agent's jobs holds them.
-#[component]
-fn UnderRows(under: Memo<Vec<Under>>, drawn: Drawn, on_more: Callback<JobId>) -> impl IntoView {
-    let drawn = Drawn {
-        jobs: Signal::stored(None),
-        ..drawn
-    };
-    let held = StoredValue::new_local(HashMap::<RowKey, ArcRwSignal<Arc<ToolRow>>>::new());
-    let keys = Memo::new(move |_| {
-        under.with(|under| {
-            held.update_value(|held| {
-                for under in under {
-                    let Under::Row(row) = under else { continue };
-                    match held.get(&row.key) {
-                        // A row that stands is the same row: telling it apart costs nothing.
-                        Some(cell) if Arc::ptr_eq(&cell.get_untracked(), row) => {}
-                        Some(cell) => cell.set(row.clone()),
-                        None => drop(held.insert(row.key.clone(), ArcRwSignal::new(row.clone()))),
-                    }
+/// One index for the whole tree. A change to a call updates only its row, and a new page
+/// only the order under its parent. Each script's last key asks for its next page.
+#[derive(Clone, Copy)]
+struct Calls {
+    held: StoredValue<HashMap<RowKey, ArcRwSignal<Arc<ToolRow>>>>,
+    keys: Memo<HashMap<JobId, Vec<UnderKey>>>,
+}
+
+impl Calls {
+    fn new(under: Memo<Vec<Under>>) -> Self {
+        let held = StoredValue::new(HashMap::<RowKey, ArcRwSignal<Arc<ToolRow>>>::new());
+        let keys = Memo::new(move |_| {
+            let mut keys = HashMap::<JobId, Vec<UnderKey>>::new();
+            under.with(|under| {
+                let mut held = held.write_value();
+                for item in under {
+                    let (parent, key) = match item {
+                        Under::Row(parent, row) => {
+                            match held.get(&row.key) {
+                                Some(cell) if Arc::ptr_eq(&cell.get_untracked(), row) => {}
+                                Some(cell) => cell.set(row.clone()),
+                                None => drop(
+                                    held.insert(row.key.clone(), ArcRwSignal::new(row.clone())),
+                                ),
+                            }
+                            (*parent, UnderKey::Row(row.key.clone()))
+                        }
+                        Under::More(parent, after) => (*parent, UnderKey::More(*after)),
+                    };
+                    keys.entry(parent).or_default().push(key);
                 }
             });
-            (under.iter())
-                .map(|under| match under {
-                    Under::Row(row) => UnderKey::Row(row.key.clone()),
-                    Under::More(parent, after) => UnderKey::More(*parent, *after),
-                })
-                .collect::<Vec<_>>()
+            keys
+        });
+        Self { held, keys }
+    }
+
+    fn children(self, parent: JobId) -> Memo<Vec<UnderKey>> {
+        Memo::new(move |_| {
+            self.keys
+                .with(|keys| keys.get(&parent).cloned().unwrap_or_default())
         })
-    });
-    view! {
-        <For each=move || keys.get() key=Clone::clone let:key>
-            {match key {
-                UnderKey::Row(key) => {
-                    let cell = held.with_value(|held| held.get(&key).cloned());
-                    let row = Memo::new(move |_| cell.as_ref().map(|cell| (*cell.get()).clone()));
-                    view! { <ToolCallRow row=row drawn=drawn/> }.into_any()
-                }
-                UnderKey::More(parent, _) => view! { <MoreCalls parent=parent on_more=on_more/> }.into_any(),
-            }}
-        </For>
+    }
+
+    fn child(self, key: UnderKey, parent: JobId, drawn: Drawn) -> AnyView {
+        match key {
+            UnderKey::Row(key) => {
+                let cell = self.held.with_value(|held| held.get(&key).cloned());
+                let row = Memo::new(move |_| cell.as_ref().map(|cell| (*cell.get()).clone()));
+                tool_row(row, drawn, Some(self))
+            }
+            UnderKey::More(after) => {
+                view! { <MoreCalls page=(parent, after) pages=drawn.pages/> }.into_any()
+            }
+        }
     }
 }
 
 /// Where a script's calls are left to read, which asks for them as it comes near the view.
 /// Drawn anew after each page, so a page that leaves it in view asks for the next.
 #[component]
-fn MoreCalls(parent: JobId, on_more: Callback<JobId>) -> impl IntoView {
-    let place = NodeRef::<html::Div>::new();
-    place.on_load(move |element| {
-        let seen = Closure::<dyn Fn(js_sys::Array)>::new(move |entries: js_sys::Array| {
-            let near = (entries.iter()).any(|entry| {
-                entry
-                    .dyn_into::<IntersectionObserverEntry>()
-                    .is_ok_and(|entry| entry.is_intersecting())
-            });
-            if near {
-                on_more.run(parent);
-            }
-        });
-        let near = IntersectionObserverInit::new();
-        near.set_root_margin("400px");
-        if let Ok(observer) =
-            IntersectionObserver::new_with_options(seen.as_ref().unchecked_ref(), &near)
-        {
-            observer.observe(&element);
-            // The callback lives as long as the observer that calls it, which the place's
-            // end disconnects.
-            let held = StoredValue::new_local((observer, seen));
-            on_cleanup(move || held.with_value(|(observer, _)| observer.disconnect()));
+pub fn MoreCalls(page: (JobId, Option<JobId>), pages: CallPages) -> impl IntoView {
+    let failed = Memo::new(move |_| pages.failed.run(page));
+    view! {
+        <ScrollMore label=format!("Retry loading calls from job {}", page.0)
+            failed=Signal::derive(move || {
+                // Observing again cancels outstanding reads without moving the marker.
+                pages.observed.track();
+                failed.get()
+            })
+            on_more=move |()| pages.read.run(page)/>
+    }
+}
+
+fn summary(row: &ToolRow) -> Vec<Span> {
+    let summary = &row.line.summary;
+    let mut spans = vec![Span::new(&row.tool).tone(Tone::Info)];
+    if let Some(target) = &summary.target {
+        spans.push(Span::new(format!(" @{target}")).tone(Tone::Accent));
+    }
+    let (directory, subject) = summary.subject.first_line();
+    if summary.subject != Subject::Script && !(directory.is_empty() && subject.is_empty()) {
+        spans.push(Span::new(" "));
+        if !directory.is_empty() {
+            spans.push(Span::new(directory).mono().tone(Tone::Muted));
         }
-    });
-    view! { <div node_ref=place class="tool-calls-more"></div> }
+        spans.push(Span::new(subject).mono());
+    }
+    spans
 }
 
-/// The facts of a row's run: when it started, how its result says it went, and where it ran.
-fn facts(row: Option<ToolRow>) -> impl IntoView {
-    let row = row?;
-    let started = match row.ran {
-        Ran::Since(since) | Ran::Took { since, .. } => Some(since),
-        Ran::Unstarted => None,
-    };
-    let started = started.map(|since| {
-        format!(
-            "Started {}",
-            crate::page::local_time(since, Precision::Seconds)
-        )
-    });
-    let place = row.place.map(|(workspace, target)| match target {
-        Some(target) => format!("In {workspace} on {target}"),
-        None => format!("In {workspace}"),
-    });
-    let facts = [started, row.outcome, place].into_iter().flatten();
-    Some(
-        facts
-            .map(|fact| view! { <span>{fact}</span> })
-            .collect_view(),
-    )
+fn call_count(keys: &[UnderKey]) -> String {
+    match keys.last() {
+        Some(UnderKey::More(None)) => "Calls".to_owned(),
+        Some(UnderKey::More(Some(_))) => format!("{}+ calls", keys.len() - 1),
+        _ => counted(keys.len() as u64, "call", "calls"),
+    }
 }
 
-#[component]
-fn ToolCallRow(row: Memo<Option<ToolRow>>, drawn: Drawn) -> impl IntoView {
-    let Drawn {
-        open,
-        on_toggle,
-        panel,
-        jobs,
-    } = drawn;
-    let key = row.with_untracked(|row| row.as_ref().map(|row| row.key.clone()));
-    let Some(key) = key else {
+fn tool_row(row: Memo<Option<ToolRow>>, drawn: Drawn, calls: Option<Calls>) -> AnyView {
+    let Some((key, depth, script)) = row.with_untracked(|row| {
+        let row = row.as_ref()?;
+        Some((
+            row.key.clone(),
+            row.depth,
+            row.line.summary.subject == Subject::Script,
+        ))
+    }) else {
         return ().into_any();
     };
     let id = format!("tool-row-{}", super::slug(&format!("{key:?}")));
-    let is_open = {
-        let key = key.clone();
-        Signal::derive(move || open.with(|open| open.contains(&key)))
+    let summary =
+        Signal::derive(move || row.with(|row| row.as_ref().map(summary).unwrap_or_default()));
+    let glyph = Memo::new(move |_| row.with(|row| Some(row.as_ref()?.line.glyph())));
+    let children = match key {
+        RowKey::Job(parent) if script && Nested::at(depth).children => {
+            let calls = calls.unwrap_or_else(|| Calls::new(drawn.under.run(parent)));
+            Some((parent, calls, calls.children(parent)))
+        }
+        _ => None,
     };
-    let summary = Signal::derive(move || {
-        row.with(|row| {
-            let Some(row) = row else { return Vec::new() };
-            let mut spans = vec![Span::new(row.tool.clone()).tone(Tone::Info)];
-            if let Some(target) = &row.target {
-                spans.push(Span::new(format!(" @{target}")).tone(Tone::Accent));
-            }
-            spans.push(Span::new(format!("  {}", row.text)));
-            spans
-        })
-    });
+    // Only this row's choice should remount its details and restart its subscription.
+    let held = key.clone();
+    let open = Memo::new(move |_| drawn.open.with(|open| open.contains(&held)));
+    let toggle = move |show| drawn.on_toggle.run((key.clone(), show));
     let meta = Memo::new(move |_| {
         row.with(|row| {
             let Some(row) = row else { return Vec::new() };
-            let tone = row.state.tone();
-            let took = row.ran.time();
             let mut spans = Vec::new();
-            if let Some(note) = &row.note {
-                let joined = if took.is_some() { " · " } else { "" };
-                spans.push(Span {
-                    wide: true,
-                    ..Span::new(format!("{note}{joined}")).tone(tone)
-                });
+            if let Some(note) = row.note() {
+                spans.push(Span::new(note).tone(row.line.tone()));
+            } else if let Some((_, _, keys)) = children {
+                spans.push(Span::new(keys.with(|keys| call_count(keys))).tone(Tone::Muted));
             }
-            spans.extend(took.map(|took| Span::time(took).tone(tone)));
+            if let Some(time) = Time::of_run(row.line.timing) {
+                spans.push(Span::time(time).tone(row.line.tone()));
+            }
             spans
         })
     });
-    let glyph = Memo::new(move |_| row.with(|row| row.as_ref().map(|row| row.state.glyph())));
-    // A row's place under the row it shows under never changes.
-    let depth = row.with_untracked(|row| row.as_ref().map_or(0, |row| row.depth));
-    let depth = (depth > 0).then(|| Nested::at(depth).indent.to_string());
-    let toggle = {
-        let key = key.clone();
-        Callback::new(move |open: bool| on_toggle.run((key.clone(), open)))
-    };
+    let children = children.map(|(parent, calls, keys)| {
+        let indent = Nested::at(depth + 1).indent > Nested::at(depth).indent;
+        view! {
+            <div class="tool-calls-children" class:tool-calls-indent=indent>
+                <For each=move || keys.get() key=Clone::clone let:key>
+                    {calls.child(key, parent, drawn)}
+                </For>
+            </div>
+        }
+    });
     view! {
-        <div class="tool-calls-row" style:--tool-calls-depth=depth>
-            <Disclosure open=is_open summary=summary meta=meta glyph=glyph controls=id.clone() mono=true panel=true size=Size::Form on_toggle=toggle/>
-            {move || is_open.get().then(|| view! {
-                <div id=id.clone() class="tool-calls-body">
-                    <div class="tool-calls-facts">
-                        {move || facts(row.get())}
-                        {move || jobs.get().zip(row.with(|row| row.as_ref()?.job_id())).map(|(jobs, job)| view! {
-                            <span class="tool-calls-jobs">
-                                <Button label="Open in Jobs" variant=Variant::Text size=Size::Row on_press=move |()| jobs.run(job)/>
-                            </span>
-                        })}
-                    </div>
-                    {panel.run(row)}
-                </div>
+        <div>
+            <Disclosure open=open summary=summary meta=meta glyph=glyph controls=id.clone() style=DisclosureStyle::Compact on_toggle=toggle/>
+            {move || open.get().then(|| view! {
+                <div id=id.clone() class="tool-calls-body">{drawn.panel.run(row)}</div>
             })}
+            {children}
         </div>
-    }
-    .into_any()
+    }.into_any()
 }

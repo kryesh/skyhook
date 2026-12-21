@@ -19,7 +19,7 @@ still applies. The runtime adds:
   `TypeError` as `sleep` rather than firing early. Timers due at the same time run in the order
   they were set. Pending timers do not keep the script alive. An exception a timer or
   `queueMicrotask` callback throws, or a rejection of the promise an async one returns, is
-  written to the console as `Uncaught …` without ending the script;
+  written to `/result/console` as `Uncaught …` without ending the script;
 - `TextEncoder` and `TextDecoder`, for UTF-8 only: encoding writes an unpaired surrogate as U+FFFD,
   and a decoder for any other label throws a `RangeError`. `{fatal: true}` makes malformed input a
   `TypeError`, and `ignoreBOM` keeps a leading byte-order mark; `{stream: true}` is not supported;
@@ -179,14 +179,15 @@ the runtime's own.
 
 ## Script results and failures
 
-Every script result payload is `{value: <JavaScript return>, console?: <captured text>, failure?: <details>}`.
-Scripts without a return have `value: null`, silent scripts have no `console`, and `failure` is
-absent unless a failure has details. In a script JobView, the payload is at `/result` and its return is at
-`/result/value`; logs are at `/result/console`.
+A script's `/result` is `{value, console?, stderr?, failure?}`. `/result/value` holds the
+JavaScript return, or `null` without a return. `failure` is absent unless a failure has details.
 
-`console.log(...values)` captures space-separated text, formatting objects as JSON. A running
-script's captured text can be inspected with
-`tool.jobs({job: scriptJobId, field: "/result/console"})`. These inspections read the currently
+`console.log(...values)` writes to `/result/console` and `console.error(...values)` to
+`/result/stderr`. Both write a line of space-separated text, formatting objects as JSON.
+Each field is omitted if unused. Logging a diagnostic does not fail the script.
+
+Inspect either field while the script runs or after it finishes, for example with
+`tool.jobs({job: scriptJobId, field: "/result/stderr"})`. Inspections read the currently
 available output; they do not subscribe to future writes or wait for script completion.
 
 There is no fixed console-capture size cap. Disk capacity and I/O failures still apply.
@@ -194,9 +195,9 @@ Automatic previews can shorten displayed output without discarding captured outp
 [paging, search, or queries](job-output.md#paging-searching-and-querying) to inspect more. The **16 MiB limit applies to JavaScript
 source**, not console capture.
 
-On a script execution failure, the saved script payload is `{value, console?: <captured text>, failure?: <details>}`,
-where `value` is `null` unless only the returned value's conversion failed;
-the enclosing JobView is `failed` and carries its `error`: the thrown error's message and stack,
+On a script execution failure, both captures are kept. `value` is `null` unless only the
+returned value's conversion failed. The enclosing JobView is `failed` and carries its `error`
+(not copied to `stderr`): the thrown error's message and stack,
 or the JSON of any other thrown value. The message leads with the error's name unless it is
 plain `Error`. Stack frames are `line L:C` positions in the submitted body's own
 lines and columns, or `end of source` for a syntax error where input ended early; frames outside

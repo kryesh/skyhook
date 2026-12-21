@@ -1,22 +1,24 @@
-//! The session's workspace on its root: its tree, a directory at a time as its reader opens
-//! them, each file marked as it differs under the base its reader chose, only what differs
-//! where its reader asks, names that begin with a dot where its reader asks, and files found
-//! by name; beside it the files its reader opened, the one shown in the editor with its lines
-//! barred as they differ.
+//! The workspace tree and editor, each marking changes against `HEAD`. The tree reads a
+//! directory at a time, can include hidden names and finds files by name. The editor
+//! marks changed lines in the gutter.
+
+use std::collections::{HashMap, HashSet};
 
 use leptos::prelude::*;
-use skyhook_display::Base;
+use skyhook_base::path::TargetPath;
+use skyhook_display::WorkspaceEdit;
 use skyhook_display::code::Language;
-use skyhook_display::words::Precision;
 use skyhook_root::Difference;
 
 use crate::components::{
-    Bar, Button, Check, CheckKind, CodeEditor, Field, Kept, ListBeside, Mark, Notice, NoticeTone,
-    Segment, Segmented, Size, StaleNotice, Tab, Tabs, Tone, TreeRow, Variant,
+    Bar, Button, Check, CheckKind, CodeEditor, Drawn, Field, FileView, Kept, ListBeside,
+    ListLayout, Mark, Naming, Size, Tab, Tabs, TreeEditState, TreeEdits, TreeRow, Variant,
 };
-use crate::opens::{Read as FileRead, Refused};
 use crate::workbench::changes::{LineMark, marks};
-use crate::workbench::files::{Kind, Shown as TreeShown, absolute, hidden, lines, relative};
+use crate::workbench::files::{
+    Kind, Line, Shown as TreeShown, absolute, ancestors, directory_marks, hidden, holds, lines,
+    relative,
+};
 
 use super::Shown;
 use super::workspace::{Asked, Workspace, root};
@@ -29,31 +31,10 @@ pub fn FilesView(workspace: Workspace, on_changes: Callback<String>) -> impl Int
         workspace.open_file(root.get_untracked().as_deref(), path)
     });
     view! {
-        <ListBeside list=move || view! { <FileTree workspace=workspace root=root on_open=open/> } width=260 handle=true>
+        <ListBeside list=move || view! { <FileTree workspace=workspace root=root on_open=open/> } layout=ListLayout::Stack(260)>
             <FileEditor workspace=workspace root=root on_changes=on_changes/>
         </ListBeside>
     }
-}
-
-/// How a file differs from `HEAD`, as the tree marks it under `base`: a file the session
-/// wrote that `HEAD` does not hold is one it added.
-pub fn shown_mark(mark: skyhook_root::Mark, base: Base) -> Mark {
-    match (base, mark) {
-        (Base::Session, skyhook_root::Mark::Untracked) => Mark::Added,
-        (_, mark) => mark.into(),
-    }
-}
-
-/// What a change's mark stands for under `base`.
-fn mark_title(mark: Mark, base: Base) -> Option<String> {
-    let words = match (base, mark) {
-        (Base::Head, _) => return None,
-        (Base::Session, Mark::Modified) => "Modified by this session",
-        (Base::Session, Mark::Added) => "Added by this session",
-        (Base::Session, Mark::Deleted) => "Deleted by this session",
-        (Base::Session, Mark::Untracked) => "Not tracked",
-    };
-    Some(words.to_owned())
 }
 
 #[component]
@@ -81,165 +62,224 @@ fn FileTree(
             .into_iter()
             .for_each(|dir| workspace.list(dir, Asked::Row));
     });
-    // Only what differs asked for, or all again: each directory shown is listed again,
-    // shown as it was until its answer comes; one not shown is let go.
-    Effect::new(move |before: Option<bool>| {
-        let changed = workspace.changed.get();
-        if before.is_some_and(|before| before != changed)
-            && let Some(root) = root.get_untracked()
-        {
-            let mut dirs = workspace.open.get_untracked();
-            dirs.insert(root);
-            workspace.tops.with_untracked(|tops| {
-                workspace.listings.update(|listings| {
-                    dirs.extend(
-                        tops.iter()
-                            .filter(|dir| listings.contains_key(*dir))
-                            .cloned(),
-                    );
-                    listings.retain(|dir, _| dirs.contains(dir));
-                });
-            });
-            for dir in dirs {
-                workspace.list(dir, Asked::Row);
-            }
-        }
-        changed
-    });
     Effect::new(move |_| {
         workspace.find.track();
-        if let Some(root) = root.get_untracked() {
+        if let Some(root) = root.get()
+            && workspace.readable()
+        {
             workspace.search(root);
         }
     });
-    let changes = Memo::new(move |_| workspace.diffed(<[_]>::len).unwrap_or(0) as u64);
-    let unsaved = Memo::new(move |_| workspace.opens.with(|opens| opens.kept()));
+    let editable = Memo::new(move |_| workspace.readable() && root.with(Option::is_some));
+    let edits = workspace_edits(workspace, root);
     let rows = Memo::new(move |_| {
         let Some(root) = root.get() else {
             return Vec::new();
         };
-        let base = workspace.base.get();
-        let deleted = |path: &str| {
-            base == Base::Head
-                || workspace.differs(path)
-                || unsaved.with(|paths| paths.iter().any(|key| key == path))
-        };
+        let show_hidden = workspace.hidden.get();
+        if let Some(found) = workspace.found.read().as_ref() {
+            return found
+                .paths
+                .iter()
+                .filter_map(|path| {
+                    let quiet = path.split('/').any(hidden);
+                    (show_hidden || !quiet).then(|| Line {
+                        path: absolute(&root, path),
+                        name: path.clone(),
+                        depth: 0,
+                        kind: Kind::File,
+                        mark: None,
+                        quiet,
+                    })
+                })
+                .collect();
+        }
         let open = workspace.open.read();
         let tops = workspace.tops.read();
         let shown = TreeShown {
             open: &open,
-            hidden: workspace.hidden.get(),
-            deleted: &deleted,
+            hidden: show_hidden,
             tops: &tops,
         };
         workspace
             .listings
             .with(|listings| lines(&root, listings, &shown))
     });
-    let found = Memo::new(move |_| {
-        let hidden_shown = workspace.hidden.get();
-        workspace.found.get().map(|mut found| {
-            found
-                .paths
-                .retain(|path| hidden_shown || !path.split('/').any(hidden));
-            found
-        })
-    });
-    let shown_path = Memo::new(move |_| {
+    let more = move || {
+        workspace
+            .found
+            .with(|found| found.as_ref().is_some_and(|found| found.more))
+    };
+    let selected = Memo::new(move |_| {
         workspace
             .opens
             .with(|opens| opens.shown().map(|open| open.key.clone()))
     });
-    let row = move |path: String| {
-        let current = {
-            let path = path.clone();
-            Memo::new(move |_| shown_path.with(|shown| shown.as_deref() == Some(path.as_str())))
-        };
-        let marked = Memo::new(move |_| {
-            if unsaved.with(|paths| paths.contains(&path)) {
-                return Some((Mark::Modified, Some("Unsaved".to_owned())));
-            }
-            let base = workspace.base.get();
-            workspace.file(&path, |file| {
-                let mark = shown_mark(file.mark, base);
-                (mark, mark_title(mark, base))
-            })
-        });
-        let change = Signal::derive(move || marked.get().map(|(mark, _)| mark));
-        let title = Signal::derive(move || marked.get().and_then(|(_, title)| title));
-        (current, change, title)
-    };
-    let filters = Signal::derive(move || {
-        vec![
-            Segment::new("all", "All"),
-            Segment {
-                count: Some(changes.get()),
-                ..Segment::new("changed", "Changed")
-            },
-        ]
+    let drafts = Memo::new(move |_| workspace.opens.with(|opens| opens.kept()));
+    let unsaved = Memo::new(move |_| {
+        drafts.with(|paths| {
+            paths
+                .iter()
+                .flat_map(|path| ancestors(path).map(str::to_owned))
+                .collect::<HashSet<_>>()
+        })
     });
-    let unreadable = Signal::derive(move || !workspace.readable());
+    let folders = Memo::new(move |_| {
+        workspace
+            .diffed(|files| {
+                directory_marks(files.iter().map(|file| (file.path.as_str(), file.mark)))
+            })
+            .unwrap_or_default()
+    });
+    let controls = move || {
+        if !editable.get() {
+            return None;
+        }
+        let root = root.get()?;
+        Some(view! {
+            <span class="file-tree-add">
+                {edits.additions(root).into_iter().map(|action| action.button(Size::Row)).collect_view()}
+            </span>
+        })
+    };
+    let tree = move || {
+        let edits = editable.get().then_some(edits);
+        let adding = edits
+            .zip(root.get())
+            .map(|(edits, root)| edits.adding(root, 0));
+        let parts = RowParts {
+            workspace,
+            selected,
+            unsaved,
+            folders,
+            edits,
+            on_open,
+        };
+        view! {
+            {adding}
+            <For each=move || rows.get() key=Clone::clone let:line>
+                {tree_row(parts, line)}
+            </For>
+            {move || more().then(|| view! { <div class="file-tree-cut">"More matches not shown."</div> })}
+        }
+    };
     view! {
         <nav class="file-tree">
             <div class="file-tree-head">
-                <Field input_type="search" placeholder="Find a file" value=workspace.find size=Size::Row disabled=unreadable on_change=move |text: String| workspace.find.set(text)/>
-                {move || ((changes.get() > 0 || workspace.changed.get()) && workspace.readable()).then(|| view! {
-                    <Segmented
-                        options=filters
-                        value=Signal::derive(move || if workspace.changed.get() { "changed" } else { "all" }.to_owned())
-                        size=Size::Row
-                        fill=true
-                        on_change=move |value: String| workspace.changed.set(value == "changed")
-                    />
-                })}
-                <Check kind=CheckKind::Box checked=workspace.hidden label="Hidden files" on_toggle=move |to: bool| workspace.hidden.set(to)/>
+                <Field input_type="search" placeholder="Find a file" value=workspace.find size=Size::Row disabled=Signal::derive(move || !workspace.readable()) on_change=move |text: String| workspace.find.set(text)/>
+                <div class="file-tree-options">
+                    <Check kind=CheckKind::Box checked=workspace.hidden label="Hidden files" on_toggle=move |to: bool| workspace.hidden.set(to)/>
+                    {controls}
+                </div>
             </div>
-            <div class="file-tree-rows">
-                {move || match found.get() {
-                    Some(found) => view! {
-                        {found.paths.into_iter().map(|path| {
-                            let full = absolute(&root.get_untracked().unwrap_or_default(), &path);
-                            let (current, change, title) = row(full.clone());
-                            view! {
-                                <div data-path=full.clone() class="file-tree-row">
-                                    <TreeRow
-                                        title=path
-                                        mono=true
-                                        marked=current
-                                        current=Signal::derive(move || current.get().then_some("page"))
-                                        change=change
-                                        change_title=title
-                                        on_open=Some(Callback::new({
-                                            let full = full.clone();
-                                            move |()| on_open.run(full.clone())
-                                        }))
-                                    />
-                                </div>
-                            }
-                        }).collect_view()}
-                        {found.more.then(|| view! { <div class="file-tree-cut">"More matches not shown."</div> })}
-                    }
-                    .into_any(),
-                    None => view! {
-                        <For each=move || rows.get() key=Clone::clone let:line>
-                            {tree_row(workspace, line, row, on_open)}
-                        </For>
-                    }
-                    .into_any(),
-                }}
-            </div>
+            <div class="file-tree-rows">{tree}</div>
         </nav>
     }
 }
 
-/// The row of the tree `line` is.
-fn tree_row(
+fn workspace_edits(workspace: Workspace, root: Memo<Option<String>>) -> TreeEdits<String> {
+    let state = TreeEditState::<String>::new();
+    let TreeEditState {
+        naming,
+        misnamed,
+        deleting,
+        removal,
+    } = state;
+    let pending = StoredValue::new(false);
+    let named = Callback::new(move |(given, name): (Naming<String>, String)| {
+        let Some(root) = root.get_untracked() else {
+            return;
+        };
+        if pending.get_value() {
+            return;
+        }
+        if matches!(name.as_str(), "." | "..") || name.contains(['/', '\\']) {
+            return misnamed.set(Some("Enter a file or folder name.".to_owned()));
+        }
+        let within = |dir: &str| TargetPath::new(format!("{dir}/{name}"));
+        let edit = match &given {
+            Naming::Row(from) => {
+                let Some((dir, _)) = from.rsplit_once('/') else {
+                    return;
+                };
+                let to = within(dir);
+                if workspace.opens.with_untracked(|opens| {
+                    opens
+                        .files()
+                        .iter()
+                        .any(|file| holds(to.as_str(), &file.key))
+                }) {
+                    return misnamed.set(Some(format!("{name} is already open.")));
+                }
+                WorkspaceEdit::Rename {
+                    path: TargetPath::new(from),
+                    to,
+                }
+            }
+            Naming::File(dir) => WorkspaceEdit::CreateFile { path: within(dir) },
+            Naming::Folder(dir) => WorkspaceEdit::CreateFolder { path: within(dir) },
+            Naming::Root(never) => match *never {},
+        };
+        pending.set_value(true);
+        workspace.edit(root, edit, move |result| {
+            pending.try_set_value(false);
+            if naming.try_get_untracked().flatten() == Some(given) {
+                match result {
+                    Ok(()) => naming.set(None),
+                    Err(said) => misnamed.set(Some(said)),
+                }
+            }
+        });
+    });
+    let remove = Callback::new(move |path: String| {
+        let Some(root) = root.get_untracked() else {
+            return;
+        };
+        if pending.get_value() {
+            return;
+        }
+        pending.set_value(true);
+        removal.set(None);
+        let edit = WorkspaceEdit::Delete {
+            path: TargetPath::new(&path),
+        };
+        workspace.edit(root, edit, move |result| {
+            pending.try_set_value(false);
+            if deleting.try_get_untracked().flatten() == Some(path) {
+                match result {
+                    Ok(()) => deleting.set(None),
+                    Err(said) => removal.set(Some(said)),
+                }
+            }
+        });
+    });
+    TreeEdits {
+        state,
+        named,
+        remove,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowParts {
     workspace: Workspace,
-    line: crate::workbench::files::Line,
-    row: impl Fn(String) -> (Memo<bool>, Signal<Option<Mark>>, Signal<Option<String>>),
+    selected: Memo<Option<String>>,
+    unsaved: Memo<HashSet<String>>,
+    folders: Memo<HashMap<String, skyhook_root::Mark>>,
+    edits: Option<TreeEdits<String>>,
     on_open: Callback<String>,
-) -> AnyView {
-    let path = line.path.clone();
+}
+
+fn tree_row(parts: RowParts, line: Line) -> AnyView {
+    let RowParts {
+        workspace,
+        selected,
+        unsaved,
+        folders,
+        edits,
+        on_open,
+    } = parts;
+    let path = line.path;
     let depth = usize::from(line.depth);
     let (folder, deleted) = match &line.kind {
         Kind::Cut => {
@@ -253,42 +293,62 @@ fn tree_row(
         Kind::Deleted { directory } => (*directory, true),
     };
     let link = matches!(line.kind, Kind::Link { .. });
-    let listed = {
-        let path = path.clone();
-        Signal::derive(move || {
+    let at = StoredValue::new(path.clone());
+    let listed = Signal::derive(move || {
+        at.with_value(|path| {
             workspace
                 .listings
-                .with(|held| matches!(held.get(&path), Some(Ok(_))))
-        })
-    };
-    let open = {
-        let path = path.clone();
-        Signal::derive(move || workspace.open.with(|open| open.contains(&path)))
-    };
-    let toggle = {
-        let path = path.clone();
-        Callback::new(move |to: bool| match to {
-            true => workspace.expand(vec![path.clone()], Asked::Row),
-            false => workspace.open.update(|open| {
-                open.remove(&path);
-            }),
-        })
-    };
-    // What `HEAD` holds and the workspace does not is shown, and opens nothing.
-    let pick = (!deleted).then(|| {
-        let path = path.clone();
-        Callback::new(move |()| match folder {
-            true => toggle.run(!open.get_untracked()),
-            false => on_open.run(path.clone()),
+                .with(|held| matches!(held.get(path), Some(Ok(_))))
         })
     });
-    let (current, change, title) = row(path.clone());
+    let open = Signal::derive(move || {
+        at.with_value(|path| workspace.open.with(|open| open.contains(path)))
+    });
+    let toggle = Callback::new(move |to: bool| match to {
+        true => workspace.expand(vec![at.get_value()], Asked::Row),
+        false => workspace.open.update(|open| {
+            at.with_value(|path| open.remove(path));
+        }),
+    });
+    // What `HEAD` holds and the workspace does not is shown, and opens nothing.
+    let pick = (!deleted).then(|| {
+        Callback::new(move |()| match folder {
+            true => toggle.run(!open.get_untracked()),
+            false => on_open.run(at.get_value()),
+        })
+    });
+    let current = Memo::new(move |_| {
+        at.with_value(|path| selected.with(|shown| shown.as_ref() == Some(path)))
+    });
+    let dirty =
+        Signal::derive(move || at.with_value(|path| unsaved.with(|paths| paths.contains(path))));
+    let change = Memo::new(move |_| {
+        at.with_value(|path| {
+            if deleted {
+                return Some(Mark::Deleted);
+            }
+            workspace
+                .file(path, |file| file.mark)
+                .filter(|mark| !folder || *mark != skyhook_root::Mark::Deleted)
+                .or_else(|| folders.with(|marks| marks.get(path).copied()))
+                .or(line.mark)
+                .map(Mark::from)
+        })
+    });
     let directory = Signal::derive(move || folder && (!link || listed.get()));
     let branch = Signal::derive(move || directory.get() && !deleted);
+    let edits = edits.filter(|_| !deleted).map(|edits| {
+        let title = if folder && !link {
+            format!("Delete {} and all its contents?", line.name)
+        } else {
+            format!("Delete {}?", line.name)
+        };
+        edits.row(path.clone(), depth, branch, Signal::stored(title))
+    });
     view! {
-        <div data-path=path.clone() class="file-tree-row">
+        <div data-path=path class="file-tree-row">
             <TreeRow
-                title=line.name.clone()
+                title=line.name
                 depth=depth
                 branch=branch
                 open=open
@@ -298,7 +358,8 @@ fn tree_row(
                 marked=current
                 current=Signal::derive(move || current.get().then_some("page"))
                 change=change
-                change_title=title
+                unsaved=dirty
+                edits=edits
                 on_open=pick
                 on_toggle=Some(toggle)
             />
@@ -321,14 +382,13 @@ fn FileEditor(
         Memo::new(move |_| opens.with(|opens| opens.shown().map(|open| open.key.clone())));
     let held = Memo::new(move |_| opens.with(|opens| opens.tabs()));
     let tabs = Signal::derive(move || {
-        let base = workspace.base.get();
         held.get()
             .into_iter()
             .map(|path| {
                 let name = path.rsplit('/').next().unwrap_or_default().to_owned();
                 let close = path.clone();
                 Tab {
-                    mark: workspace.file(&path, |file| shown_mark(file.mark, base)),
+                    mark: workspace.file(&path, |file| file.mark.into()),
                     on_close: Some(Callback::new(move |()| {
                         opens.update(|opens| opens.close(&close));
                     })),
@@ -342,7 +402,7 @@ fn FileEditor(
             {move || (held.with(Vec::len) > 1).then(|| view! {
                 <Tabs
                     tabs=tabs
-                    active=Signal::derive(move || shown_path.get().unwrap_or_default())
+                    active=shown_path
                     on_pick=move |path: String| workspace.open_file(root.get_untracked().as_deref(), path)
                 />
             })}
@@ -356,15 +416,6 @@ fn FileEditor(
             </For>
         </section>
     }
-}
-
-/// How the file shown is drawn: in the editor, as far as it is read, or why not.
-#[derive(Clone, Debug, PartialEq)]
-enum Drawn {
-    Loading,
-    Editor,
-    Bytes(u64),
-    Failed(String),
 }
 
 /// The file at `path` in the editor: its text as read and typed, or why it is not shown as
@@ -383,43 +434,19 @@ fn OpenFile(
         None => path.clone(),
     };
     let named = named.replace('/', " / ");
-    let drawn = Memo::new(move |_| {
-        file.with_value(|path| {
-            opens.with(|opens| match opens.get(path).map(|open| &open.read) {
-                Some(FileRead::Text(..) | FileRead::Partial { .. }) => Drawn::Editor,
-                Some(FileRead::Bytes(bytes)) => Drawn::Bytes(*bytes),
-                Some(FileRead::Failed(said)) => Drawn::Failed(said.clone()),
-                Some(FileRead::Loading) | None => Drawn::Loading,
-            })
-        })
-    });
-    let held = move |read: fn(&crate::opens::Open<String, [u8; 32]>) -> bool| {
-        file.with_value(|path| opens.with(|opens| opens.get(path).is_some_and(read)))
-    };
-    let partial = Memo::new(move |_| held(|open| matches!(open.read, FileRead::Partial { .. })));
-    // Held as it last was, and told on only as it moves: typing in another file costs this
-    // one a comparison of its text, and nothing reaches its editor.
-    let text = Memo::new_owning(move |held: Option<String>| {
-        file.with_value(|path| {
-            opens.with(|opens| {
-                let now = opens.get(path).map(|open| open.text()).unwrap_or_default();
-                match held {
-                    Some(held) if *held == *now => (held, false),
-                    _ => (now.into_owned(), true),
-                }
-            })
-        })
-    });
-    let edited = Memo::new(move |_| held(|open| open.dirty()));
-    let saving = Memo::new(move |_| held(|open| open.saving()));
-    let refusal = Memo::new(move |_| {
-        file.with_value(|path| opens.with(|opens| opens.get(path)?.refused.clone()))
-    });
-    let saved_at = {
-        let path = path.clone();
-        Memo::new(move |_| workspace.saved.with(|saved| saved.get(&path).copied()))
-    };
     let readable = Memo::new(move |_| workspace.readable());
+    let saved_at = Signal::derive(move || {
+        file.with_value(|path| workspace.saved.with(|saved| saved.get(path).copied()))
+    });
+    let editor = FileView::new(
+        file,
+        opens,
+        readable,
+        saved_at,
+        move |path, reading| workspace.read_file(path, reading),
+        move |sent| workspace.save(sent),
+    );
+    let partial = editor.partial;
     let differs = Memo::new(move |_| file.with_value(|path| workspace.differs(path)));
     let bars = Memo::new(move |_| {
         file.with_value(|path| {
@@ -429,16 +456,12 @@ fn OpenFile(
                 };
                 marks(hunks)
                     .into_iter()
-                    .map(|(line, mark)| {
-                        let (tone, title) = match mark {
-                            LineMark::Added => (Tone::Good, "Added"),
-                            LineMark::Modified => (Tone::Accent, "Modified"),
-                        };
-                        Bar {
-                            line,
-                            tone,
-                            title: title.to_owned(),
-                        }
+                    .map(|(line, mark)| Bar {
+                        line,
+                        mark: match mark {
+                            LineMark::Added => Mark::Added,
+                            LineMark::Modified => Mark::Modified,
+                        },
                     })
                     .collect()
             })
@@ -466,47 +489,6 @@ fn OpenFile(
             }
         }
     };
-    let foot = move || {
-        let said = match (edited.get(), saved_at.get()) {
-            (true, _) => "Unsaved".to_owned(),
-            (false, Some(at)) => format!(
-                "Saved at {}",
-                crate::page::local_time(at, Precision::Minutes)
-            ),
-            (false, None) => String::new(),
-        };
-        let edited = edited.get();
-        let offered = readable.get() && !partial.get();
-        view! {
-            <span class="file-editor-saved">{said}</span>
-            {(edited && offered).then(|| view! { <Button label="Revert" variant=Variant::Neutral size=Size::Row on_press=move |()| workspace.revert()/> })}
-            {offered.then(|| view! {
-                <Button
-                    label="Save"
-                    variant=if edited { Variant::Primary } else { Variant::Neutral }
-                    size=Size::Row
-                    disabled=saving
-                    on_press=move |()| workspace.save(false)
-                />
-            })}
-        }
-    };
-    let notice = move || {
-        refusal.get().map(|refusal| match refusal {
-            Refused::Changed => view! {
-                <StaleNotice
-                    said=Refused::Changed.said()
-                    offered=readable.get()
-                    on_overwrite=move |()| workspace.save(true)
-                    on_reload=move |()| workspace.revert()
-                />
-            }
-            .into_any(),
-            Refused::Said(said) => {
-                view! { <Notice tone=NoticeTone::Bad lines=vec![said]/> }.into_any()
-            }
-        })
-    };
     let language = Language::file(&path);
     let line = {
         let path = path.clone();
@@ -519,7 +501,6 @@ fn OpenFile(
             })
         })
     };
-    let typed = move |next: String| file.with_value(|path| workspace.typed(path, next));
     // A line beyond the pages read is gone to as they are read, the next asked for until it
     // is held or the file is read to its end.
     let went = Callback::new(move |went: bool| match went || !partial.get_untracked() {
@@ -527,20 +508,18 @@ fn OpenFile(
         false => more.run(false),
     });
     view! {
-        {notice}
-        {move || match drawn.get() {
+        {move || match editor.drawn.get() {
             Drawn::Editor => view! {
                 <CodeEditor
                     path=Some(named.clone())
                     language=language.clone()
-                    cursor=true
+                    file=editor.controls
                     readonly=partial
-                    text=text
+                    text=editor.text
                     marks=bars
                     head=ChildrenFn::to_children(head.clone())
-                    foot=ChildrenFn::to_children(foot)
                     on_end=Callback::new(move |()| more.run(false))
-                    on_change=typed
+                    on_change=editor.typed
                     line=line
                     on_line=went
                 />

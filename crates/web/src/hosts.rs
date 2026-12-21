@@ -1,13 +1,18 @@
 //! The machines and tethered clients an account manages, as the settings show them: which
-//! is picked, by the address that names it; a machine's general settings as the rows of a
+//! is picked, with or without an address naming it; a machine's general settings as the rows of a
 //! form, and what saving them changes; and what revoking or deleting one says it does.
+
+use std::collections::HashSet;
 
 use serde::Serialize;
 use skyhook_base::enums::NamedEnum as _;
-use skyhook_display::{Client, ClientId, HostId, Machine, MachineId, PeerStatus, Visibility};
+use skyhook_base::host::{Arch, Os, Platform};
+use skyhook_display::{
+    Client, ClientId, FilterCounts, HostId, Hosts, Machine, MachineId, PeerStatus, Visibility,
+};
 
-use crate::entries::Owner;
-use crate::listing::host::Host;
+use crate::entries::{Owner, Shows, Tab};
+use crate::listing::host::{Host, attached};
 use crate::settings::{Choice, Control, Edit, Setting, State};
 
 /// What the machines page shows beside its list.
@@ -28,6 +33,10 @@ impl Pick {
         }
     }
 
+    pub fn href(self) -> String {
+        format!("settings/machines/{}", self.path())
+    }
+
     /// What the path under `settings/machines/` names, where it names anything.
     pub fn parse(path: &str) -> Option<Self> {
         if path == "connect" {
@@ -40,6 +49,158 @@ impl Pick {
             "c" => Some(Self::Host(HostId::Client(ClientId(id)))),
             _ => None,
         }
+    }
+}
+
+/// Every peer the account can see, in the display inventory's HostId order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Inventory {
+    rows: Vec<HostLine>,
+    server: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostLine {
+    pub host: Host,
+    pub owner: Owner,
+    pub status: PeerStatus,
+}
+
+impl HostLine {
+    pub fn key_of(host: HostId) -> String {
+        Pick::Host(host).path()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Filter {
+    shows: Shows,
+    sought: String,
+}
+
+impl Filter {
+    pub fn new(tab: Tab, search: &str) -> Self {
+        Self {
+            shows: Shows { only: None, tab },
+            sought: search.trim().to_lowercase(),
+        }
+    }
+
+    fn includes(&self, line: &HostLine) -> bool {
+        self.shows.holds(&line.owner)
+            && (self.sought.is_empty()
+                || line.host.name.to_lowercase().contains(&self.sought)
+                || line.owner.words().to_lowercase().contains(&self.sought))
+    }
+}
+
+impl Inventory {
+    pub fn of(hosts: &Hosts, account: &str, counts: Option<&FilterCounts>) -> Self {
+        let sessions = |host| counts.map_or(0, |counts| counts.on(host));
+        let machines = hosts.machines.iter().map(|machine| HostLine {
+            host: Host::machine(machine, sessions(HostId::Machine(machine.id))),
+            owner: Owner::of_machine(&machine.owner, account),
+            status: machine.status,
+        });
+        let clients = hosts.clients.iter().map(|client| HostLine {
+            host: Host::client(client, sessions(HostId::Client(client.id))),
+            owner: Owner::of_account(&client.account, account),
+            status: client.status,
+        });
+        Self {
+            rows: machines.chain(clients).collect(),
+            server: counts.map(|counts| counts.server),
+        }
+    }
+
+    pub fn visible<'a>(&'a self, filter: &'a Filter) -> impl Iterator<Item = &'a HostLine> {
+        self.rows.iter().filter(|line| filter.includes(line))
+    }
+
+    pub fn server(&self, filter: &Filter) -> Option<u32> {
+        self.server
+            .filter(|_| filter.shows.tab == Tab::All && filter.sought.is_empty())
+    }
+
+    /// The bare page starts with a visible peer. Filtering the list doesn't
+    /// replace its editor; removing the peer lets another take its place.
+    pub fn implicit(&self, previous: Option<Pick>, filter: &Filter) -> Option<Pick> {
+        previous
+            .filter(|&pick| self.selected(pick).is_some())
+            .or_else(|| {
+                self.visible(filter)
+                    .next()
+                    .map(|line| Pick::Host(line.host.id))
+            })
+    }
+
+    pub fn selected(&self, pick: Pick) -> Option<&HostLine> {
+        let Pick::Host(id) = pick else { return None };
+        self.rows
+            .binary_search_by_key(&id, |line| line.host.id)
+            .ok()
+            .map(|at| &self.rows[at])
+    }
+
+    pub fn needs_daemons(&self) -> bool {
+        self.rows.iter().any(|line| line.host.outdated.is_some())
+    }
+}
+
+/// The enrolment pane waits for a new machine of the chosen owner. A rename
+/// or reconnection of an existing machine doesn't finish enrolment.
+pub struct Waiting(HashSet<MachineId>);
+
+impl Waiting {
+    pub fn from_hosts(hosts: &Hosts) -> Self {
+        Self(hosts.machines.iter().map(|machine| machine.id).collect())
+    }
+
+    pub fn enrolled(&self, hosts: &Hosts, account: &str, owner: &Owner) -> Option<MachineId> {
+        hosts
+            .machines
+            .iter()
+            .find(|machine| {
+                !self.0.contains(&machine.id)
+                    && machine.status == PeerStatus::Enrolled
+                    && Owner::of_machine(&machine.owner, account) == *owner
+            })
+            .map(|machine| machine.id)
+    }
+}
+
+/// Download choices in display order. An empty or
+/// unavailable inventory leaves enrolment independent of downloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Downloads {
+    platforms: Vec<Platform>,
+    default: Platform,
+}
+
+impl Downloads {
+    pub fn offered(daemons: Option<&[Platform]>) -> Option<Self> {
+        let mut platforms = daemons?.to_vec();
+        let common = Platform {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let default = if platforms.contains(&common) {
+            common
+        } else {
+            *platforms.first()?
+        };
+        platforms.sort_by_key(|platform| (platform.os.as_str(), platform.arch != Arch::X86_64));
+        Some(Self { platforms, default })
+    }
+
+    pub fn platforms(&self) -> &[Platform] {
+        &self.platforms
+    }
+
+    pub fn selection(&self, chosen: Option<Platform>) -> Platform {
+        chosen
+            .filter(|platform| self.platforms.contains(platform))
+            .unwrap_or(self.default)
     }
 }
 
@@ -102,6 +263,17 @@ fn workspace_of(machine: &Machine) -> Option<String> {
     (machine.workspace.as_ref()).map(|at| at.as_str().to_owned())
 }
 
+fn row(key: &str, label: &str, control: Control) -> Setting {
+    Setting {
+        path: vec![key.to_owned()],
+        label: label.to_owned(),
+        state: State::Set,
+        nullable: false,
+        required: false,
+        control,
+    }
+}
+
 impl Changed {
     /// Make `edit` of the setting at `key`.
     pub fn edit(&mut self, key: &str, edit: Edit) {
@@ -155,55 +327,38 @@ impl Changed {
 
     /// The rows of `machine`'s general settings, each as changed here, else as the machine
     /// holds it, edited where the account manages it, with whom it is granted to where an
-    /// admin is told; its platform, when it connected and where its load is shown, in words.
+    /// admin is told; its platform and when it connected, in words.
     pub fn rows(
         &self,
         machine: &Machine,
         manages: bool,
         platform: String,
         connected: String,
-        load: String,
     ) -> Vec<Setting> {
-        let row = |key: &str, label: &str, control: Control| Setting {
-            path: vec![key.to_owned()],
-            label: label.to_owned(),
-            state: State::Set,
-            nullable: false,
-            required: false,
-            control,
-        };
-        let fixed = |key: &str, label: &str, words: String| row(key, label, Control::fixed(words));
         let mut rows = Vec::new();
         if manages {
-            rows.push(row(
-                NAME,
-                "Name",
-                Control::Text {
-                    text: self.name.clone().unwrap_or_else(|| machine.name.clone()),
-                    placeholder: None,
-                    number: false,
-                    writing: skyhook_base::decode::Writing::Machine,
-                },
-            ));
-            let workspace = (self.workspace.clone())
+            let text = |text, placeholder| Control::Text {
+                text,
+                placeholder,
+                number: false,
+                writing: skyhook_base::decode::Writing::Machine,
+            };
+            let name = self.name.as_ref().unwrap_or(&machine.name);
+            rows.push(row(NAME, "Name", text(name.clone(), None)));
+            let workspace = self
+                .workspace
+                .clone()
                 .unwrap_or_else(|| workspace_of(machine))
                 .unwrap_or_default();
+            let state = if workspace.is_empty() {
+                State::Left
+            } else {
+                State::Set
+            };
+            let directory = text(workspace, Some("Home directory".to_owned()));
             rows.push(Setting {
-                state: if workspace.is_empty() {
-                    State::Left
-                } else {
-                    State::Set
-                },
-                ..row(
-                    WORKSPACE,
-                    "Starts in",
-                    Control::Text {
-                        text: workspace,
-                        placeholder: Some("Home directory".to_owned()),
-                        number: false,
-                        writing: skyhook_base::decode::Writing::Machine,
-                    },
-                )
+                state,
+                ..row(WORKSPACE, "Starts in", directory)
             });
             let options = [
                 (Visibility::Visible, "Visible"),
@@ -224,7 +379,11 @@ impl Changed {
                     left: String::new(),
                 },
             ));
-            if let Some(grants) = &machine.grants {
+            // Only an admin manages a system machine. An empty list still offers Add;
+            // no list means the server did not grant access to this control.
+            if machine.owner == skyhook_display::MachineOwner::System
+                && let Some(grants) = &machine.grants
+            {
                 let items = (grants.iter()).map(|name| crate::settings::Item {
                     kind: None,
                     text: name.clone(),
@@ -241,22 +400,14 @@ impl Changed {
                 ));
             }
         }
-        rows.push(fixed("key", "Key", machine.key.clone()));
-        rows.push(fixed("platform", "Platform", platform));
+        rows.push(row("key", "Key", Control::fixed(machine.key.clone())));
+        rows.push(row("platform", "Platform", Control::fixed(platform)));
         rows.push(row(
             "connected",
             "Connected",
             Control::Fixed {
                 text: connected,
-                beneath: Host::machine(machine, 0).attached(),
-            },
-        ));
-        rows.push(row(
-            "load",
-            "Load and workspaces",
-            Control::Link {
-                text: "Machines".to_owned(),
-                href: load,
+                beneath: attached(machine.terminals.len()),
             },
         ));
         rows
@@ -265,14 +416,6 @@ impl Changed {
 
 /// The rows of a tethered client's general settings: its name and key.
 pub fn client_rows(client: &Client, terminals: Vec<(String, String)>) -> Vec<Setting> {
-    let fixed = |key: &str, label: &str, words: String| Setting {
-        path: vec![key.to_owned()],
-        label: label.to_owned(),
-        state: State::Set,
-        nullable: false,
-        required: false,
-        control: Control::fixed(words),
-    };
     // Each terminal connected now, by when it connected, beside the directory it serves.
     let terminals = match terminals.is_empty() {
         true => Control::fixed("Not connected".to_owned()),
@@ -286,12 +429,9 @@ pub fn client_rows(client: &Client, terminals: Vec<(String, String)>) -> Vec<Set
         },
     };
     vec![
-        fixed("name", "Name", client.name.clone()),
-        fixed("key", "Key", client.key.clone()),
-        Setting {
-            control: terminals,
-            ..fixed("terminals", "Terminals", String::new())
-        },
+        row(NAME, "Name", Control::fixed(client.name.clone())),
+        row("key", "Key", Control::fixed(client.key.clone())),
+        row("terminals", "Terminals", terminals),
     ]
 }
 
@@ -319,7 +459,92 @@ pub fn revoking(status: PeerStatus, sessions: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::listing::host::tests::machine;
+    use crate::listing::host::tests::{client, machine};
+    use skyhook_display::{HostDelta, HostsPush, MachineOwner};
+
+    #[test]
+    fn filtering_preserves_the_selected_peer_until_it_leaves_the_inventory() {
+        let system = machine(true, PeerStatus::Enrolled, false);
+        let mine = Machine {
+            id: MachineId(2),
+            name: "office".to_owned(),
+            owner: MachineOwner::Account("ann".parse().unwrap()),
+            ..system.clone()
+        };
+        let shared = HostId::Machine(system.id);
+        let personal = HostId::Machine(mine.id);
+        let tethered = HostId::Client(ClientId(3));
+        let mut hosts = Hosts {
+            machines: vec![system, mine],
+            clients: vec![client(3, "build-1", "bob")],
+        };
+        let rows = Inventory::of(&hosts, "ann", None);
+        let all = Filter::new(Tab::All, "");
+        let first = rows.implicit(None, &all);
+        assert_eq!(first, Some(Pick::Host(shared)));
+        for filter in [
+            Filter::new(Tab::Mine, ""),
+            Filter::new(Tab::All, " Office "),
+        ] {
+            assert_eq!(
+                rows.visible(&filter)
+                    .map(|line| line.host.id)
+                    .collect::<Vec<_>>(),
+                [personal]
+            );
+            assert_eq!(rows.implicit(None, &filter), Some(Pick::Host(personal)));
+            assert_eq!(rows.implicit(first, &filter), first);
+        }
+        let none = Filter::new(Tab::All, "nomatch");
+        assert_eq!(rows.implicit(None, &none), None);
+        assert_eq!(rows.implicit(first, &none), first);
+        assert_eq!(
+            rows.selected(Pick::Host(tethered)).unwrap().host.id,
+            tethered
+        );
+        assert!(rows.selected(Pick::Connect).is_none());
+        hosts.apply(HostsPush::Changed(vec![HostDelta::Removed(shared)]));
+        let remaining = Inventory::of(&hosts, "ann", None);
+        assert!(remaining.selected(Pick::Host(shared)).is_none());
+        assert_eq!(remaining.implicit(first, &none), None);
+        assert_eq!(remaining.implicit(first, &all), Some(Pick::Host(personal)));
+    }
+
+    #[test]
+    fn enrolment_waits_for_a_new_machine_of_the_chosen_owner() {
+        let mut hosts = Hosts {
+            machines: vec![machine(false, PeerStatus::Enrolled, false)],
+            clients: vec![],
+        };
+        let waiting = Waiting::from_hosts(&hosts);
+        hosts.machines[0].connected = Some(10);
+        let mine = Machine {
+            id: MachineId(2),
+            owner: MachineOwner::Account("ann".parse().unwrap()),
+            ..machine(true, PeerStatus::Enrolled, false)
+        };
+        hosts.machines.push(mine);
+        assert_eq!(waiting.enrolled(&hosts, "ann", &Owner::Shared), None);
+        assert_eq!(
+            waiting.enrolled(&hosts, "ann", &Owner::You),
+            Some(MachineId(2))
+        );
+    }
+
+    #[test]
+    fn downloads_offer_only_available_platforms() {
+        assert_eq!(Downloads::offered(None), None);
+        assert_eq!(Downloads::offered(Some(&[])), None);
+        let linux = Platform::parse("linux-x86_64").unwrap();
+        let windows = Platform::parse("windows-x86_64").unwrap();
+        let downloads = Downloads::offered(Some(&[windows, linux])).unwrap();
+        assert_eq!(downloads.selection(None), linux);
+        assert_eq!(downloads.selection(Some(windows)), windows);
+        let arm = Platform::parse("linux-aarch64").unwrap();
+        let changed = Downloads::offered(Some(&[windows, arm])).unwrap();
+        assert_eq!(changed.selection(Some(linux)), windows);
+        assert_eq!(changed.platforms(), [arm, windows]);
+    }
 
     #[test]
     fn a_system_machines_page_excludes_rows_of_same_named_account_machines() {
@@ -334,6 +559,35 @@ mod tests {
         );
         mine.status = PeerStatus::Revoked;
         assert!(shadowed(&system, &[mine], "alice").is_empty());
+    }
+
+    #[test]
+    fn a_system_machines_grant_list_is_editable_only_by_an_admin() {
+        let mut held = machine(true, PeerStatus::Enrolled, false);
+        let accounts = |machine: &Machine, owner: Owner, admin| {
+            let rows = Changed::default().rows(
+                machine,
+                manages(&owner, admin),
+                String::new(),
+                String::new(),
+            );
+            rows.into_iter().find_map(|row| match row.control {
+                Control::List { items, .. } => {
+                    Some(items.into_iter().map(|item| item.text).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+        };
+        held.grants = Some(vec!["alice".to_owned(), "bob".to_owned()]);
+        assert_eq!(
+            accounts(&held, Owner::Shared, true).unwrap(),
+            ["alice", "bob"]
+        );
+        assert_eq!(accounts(&held, Owner::Shared, false), None);
+        held.grants = Some(Vec::new());
+        assert_eq!(accounts(&held, Owner::Shared, true), Some(Vec::new()));
+        held.owner = skyhook_display::MachineOwner::Account("alice".parse().unwrap());
+        assert_eq!(accounts(&held, Owner::You, true), None);
     }
 
     /// A save sends what the person changed alone, an emptied workspace as none: a setting

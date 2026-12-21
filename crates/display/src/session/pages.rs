@@ -94,12 +94,13 @@ pub struct TranscriptPage {
 /// read extend it through [`PageFacts::observe`].
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PageFacts {
-    /// The requests its records make or answer, as their rows hold them.
+    /// Requests made, answered or superseded here, and any earlier request whose
+    /// latest phase began on this page.
     pub requests: BTreeMap<RequestSeq, RequestRecord>,
     /// Each assistant message's request, and when the turn it answers began.
     pub answers: HashMap<MessageSeq, Answer>,
-    /// The result that answered each call its assistant messages made, by message and
-    /// call id.
+    /// Results for calls made on this page, and results on this page answering
+    /// earlier calls without jobs, by assistant message and call id.
     pub results: HashMap<(MessageSeq, String), ToolResult>,
     /// The calls its assistant messages made that started a job, whose card shows them.
     pub admitted: HashSet<(MessageSeq, String)>,
@@ -362,16 +363,9 @@ impl AgentOutline {
         }
     }
 
-    /// Whether the root's recorded mode can still be sent implicitly. A wider
-    /// definition requires a fresh choice even though its name hasn't changed.
-    pub fn keeps_mode(&self, catalog: &crate::Catalog) -> bool {
-        self.mode.as_ref().is_none_or(|mode| {
-            catalog.modes.get(mode).is_some_and(|entry| {
-                entry
-                    .root_grants
-                    .mode_additions(&self.capabilities)
-                    .is_none()
-            })
+    pub fn mode_status(&self, catalog: &crate::Catalog) -> crate::ModeStatus {
+        self.mode.as_ref().map_or(crate::ModeStatus::Ready, |mode| {
+            catalog.mode_status(mode, Some(&self.capabilities))
         })
     }
 

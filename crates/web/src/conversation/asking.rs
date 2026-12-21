@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use skyhook_display::agent::{Question, QuestionAnswer, QuestionReply, Written};
+use skyhook_display::agent::{Question, QuestionAnswer, QuestionPicks, QuestionReply, Written};
 use skyhook_display::identity::AgentId;
 use skyhook_display::interaction::{Asked, PromptId};
 use skyhook_display::tool::policy::{
@@ -183,6 +183,17 @@ impl Questions {
         })
     }
 
+    /// The card can send as soon as one whole batch has answers.
+    pub fn ready(&self, answers: &Answers) -> bool {
+        self.batches.iter().any(|batch| {
+            batch.questions.iter().all(|question| {
+                answers
+                    .get(&(batch.prompt, question.header.to_string()))
+                    .is_some_and(Chosen::answered)
+            })
+        })
+    }
+
     /// The answers of each batch every question of which `answers` holds, as the session
     /// takes them: one reply a batch.
     pub fn replies(&self, answers: &Answers) -> Vec<(PromptId, QuestionReply)> {
@@ -232,7 +243,7 @@ pub fn questions<'a>(
 /// wrote, an answer of their own or a comment on what they picked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chosen {
-    pub picked: Vec<usize>,
+    pub picked: QuestionPicks,
     pub written: String,
 }
 
@@ -240,34 +251,13 @@ pub struct Chosen {
 pub type Answers = BTreeMap<(PromptId, String), Chosen>;
 
 impl Chosen {
+    pub fn answered(&self) -> bool {
+        self.picked.answered(&self.written)
+    }
+
     /// The answer it gives `question`, what was written commenting on what is picked.
     pub fn reply(&self, question: &Question) -> Option<QuestionAnswer> {
         QuestionAnswer::chosen(question, &self.picked, &self.written, Written::Comment)
-    }
-
-    /// Press the option at `at`: one picked is taken back, so with nothing picked what is
-    /// written is the answer; another is picked beside those picked where the question
-    /// takes several answers (`multiple`), else in their place.
-    pub fn press(&mut self, at: usize, multiple: bool) {
-        match self.picked.contains(&at) {
-            true => self.picked.retain(|picked| *picked != at),
-            false if multiple => self.picked.push(at),
-            false => self.picked = vec![at],
-        }
-    }
-
-    /// What it is before a person chooses anything of `question`: its recommended
-    /// option, or its first where it takes one answer.
-    pub fn preset(question: &Question) -> Self {
-        let recommended = question
-            .options
-            .iter()
-            .position(|option| option.recommended);
-        let first = (!question.multiple && !question.options.is_empty()).then_some(0);
-        Self {
-            picked: recommended.or(first).into_iter().collect(),
-            written: String::new(),
-        }
     }
 }
 
@@ -446,43 +436,37 @@ mod tests {
         assert_eq!(shape, [(root.clone(), 3, 2), (child, 1, 1)]);
         let card = &merged[0];
         let mut answers = Answers::new();
-        let preset = |header: &str| {
-            let (_, question) = card
-                .each()
-                .find(|(_, q)| q.header.as_str() == header)
-                .unwrap();
-            Chosen::preset(question)
-        };
-        answers.insert((PromptId(1), "Build".into()), preset("Build"));
+        let mut build = Chosen::default();
+        build.picked.toggle(1, false);
+        answers.insert((PromptId(1), "Build".into()), build);
+        let roll = (PromptId(1), "Roll".to_owned());
+        let held = answers.entry(roll.clone()).or_default();
+        held.picked.toggle(0, false);
+        held.picked.toggle(0, false);
+        assert!(!card.ready(&answers));
         assert_eq!(card.replies(&answers), [], "a batch half answered");
-        // The option preset is pressed again, taken back, so what is written is the answer.
-        let mut roll = preset("Roll");
-        roll.press(0, false);
-        roll.written = "  my own  ".into();
-        answers.insert((PromptId(1), "Roll".into()), roll);
-        let mut pick = preset("Pick");
-        for at in [0, 1, 1] {
-            pick.press(at, true);
-        }
+        answers.get_mut(&roll).unwrap().written = "  my own  ".into();
+        assert!(card.ready(&answers));
+        let first = (
+            PromptId(1),
+            QuestionReply::from([
+                (header("Build"), QuestionAnswer::Text("b".into())),
+                (header("Roll"), QuestionAnswer::Text("  my own  ".into())),
+            ]),
+        );
+        assert_eq!(card.replies(&answers), std::slice::from_ref(&first));
+
+        let mut pick = Chosen::default();
+        pick.picked.toggle(0, true);
+        pick.picked.toggle(1, true);
         pick.written = "both".into();
         answers.insert((PromptId(3), "Pick".into()), pick);
-        let replies = card.replies(&answers);
-        let build = &replies[0].1[&header("Build")];
-        let roll = &replies[0].1[&header("Roll")];
-        let pick = &replies[1].1[&header("Pick")];
-        assert_eq!(
-            (replies[0].0, build, roll),
-            (
-                PromptId(1),
-                &QuestionAnswer::Text("b".into()),
-                &QuestionAnswer::Text("  my own  ".into())
-            )
-        );
         let both = QuestionAnswer::SelectedCommented {
             answers: vec!["a".into(), "b".into()],
             comment: "both".into(),
         };
-        assert_eq!((replies[1].0, pick), (PromptId(3), &both));
         assert_eq!(said(&both), "a, b · both");
+        let second = (PromptId(3), QuestionReply::from([(header("Pick"), both)]));
+        assert_eq!(card.replies(&answers), [first, second]);
     }
 }

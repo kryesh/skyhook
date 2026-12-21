@@ -1,6 +1,24 @@
 /* SessionTable */
 .session-table {
+  container-type: inline-size;
   box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column;
   font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body);
-  color: var(--sk-ink); background: var(--sk-base);
+  font-variant-numeric: tabular-nums; color: var(--sk-ink); background: var(--sk-base);
+}
+
+/* With just title, state and activity left, stack the first two in the same
+   keyed row. Keep both the row and column checks and all three headings. */
+@container (max-width: 500px) {
+  .session-table .data-table-table { min-width: 0; }
+  .session-table .data-table-head {
+    grid-template-columns: 20px minmax(0, 1fr) 58px 86px;
+  }
+  .session-table .data-table-row {
+    grid-template-columns: 20px minmax(0, 1fr) 86px;
+    grid-template-rows: auto auto; grid-auto-flow: column;
+    min-height: 48px; border-top: 1px solid var(--sk-hairline);
+  }
+  .session-table .data-table-row :is(.data-table-chooser, .data-table-end) { grid-row: span 2; }
+  .session-table .data-table-cell + .data-table-cell { font-size: var(--sk-text-caption); }
+  .session-table .data-table-cell + .data-table-cell:not(.data-table-end) { padding-left: 15px; }
 }

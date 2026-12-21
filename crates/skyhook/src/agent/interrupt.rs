@@ -23,7 +23,15 @@ impl Submitted {
                 state.agents.submit(root, command, redirect);
                 Vec::new()
             }
-            Self::Queued { inputs, .. } => state.agents.queue_batch(root, inputs, redirect),
+            Self::Queued {
+                inputs, accepted, ..
+            } => {
+                let rows = state.agents.queue_batch(root, inputs, redirect);
+                if let Some(accepted) = accepted {
+                    state.defer(accepted);
+                }
+                rows
+            }
             Self::Released => Vec::new(),
         }
     }
@@ -1006,7 +1014,7 @@ mod tests {
         assert_eq!(turn(&session, &child), Turn::Idle, "it took a delivery");
         assert_eq!(requests.lock().unwrap().len(), 3);
         assert!(session.store().observe().snapshot.continuable());
-        let continued = bounded(session.continuation(Selection::default()))
+        let continued = bounded(session.continuation(Selection::default(), None))
             .await
             .unwrap();
         assert!(!continued.is_empty());

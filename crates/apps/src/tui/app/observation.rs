@@ -531,9 +531,9 @@ mod tests {
             }
         }
         for superseded in [false, true] {
-            let (_root, mut app) = draft_fixture().await;
             let extension = std::sync::Arc::new(UnreadableScope);
-            let (_model, _kept) = play(&mut app, crate::tests::CONFIG, None, extension).await;
+            let (_root, mut app, _model, _kept) =
+                played_draft(crate::tests::CONFIG, None, extension).await;
             let mut work = capture_work(&mut app);
             app.submit("first".into());
             app.work(next_lifecycle(&mut work).await);

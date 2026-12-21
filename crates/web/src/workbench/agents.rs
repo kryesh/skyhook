@@ -4,7 +4,7 @@ use skyhook_base::job::JobId;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::AgentMessage;
-use skyhook_display::session::{AgentDisplayState, WaitReason};
+use skyhook_display::session::AgentDisplayState;
 use skyhook_display::session::{
     EventRecord, JobEvent, Message, ObservationSnapshot, Outlines, SessionEvent, UserPart,
 };
@@ -70,10 +70,7 @@ pub fn tree<'a>(
             let mut asking = false;
             while let Some((_, (_, standing))) = agents.next_if(below) {
                 hidden += 1;
-                asking |= matches!(
-                    standing,
-                    AgentDisplayState::Waiting(WaitReason::Input | WaitReason::Permission)
-                );
+                asking |= standing.needs_you();
             }
             Fold::Closed { hidden, asking }
         } else {
@@ -235,9 +232,10 @@ pub fn mcp_servers(
 /// What `agent` has done so far, each count it has any of: its requests, the jobs that ran
 /// a tool for it and the agents it started, as `4 requests · 2 commands · 1 child`.
 pub fn so_far(agent: &AgentId, snapshot: &ObservationSnapshot, outlines: &Outlines) -> String {
-    let requests = (snapshot.requests.latest(agent))
-        .and_then(|latest| snapshot.requests.get(latest))
-        .map_or(0, |request| request.number.0.get());
+    let requests = snapshot
+        .requests
+        .latest_number(agent)
+        .map_or(0, |number| number.0.get());
     let commands = snapshot
         .views
         .jobs
@@ -269,6 +267,7 @@ pub fn cancel_words(started: usize) -> &'static str {
 mod tests {
     use super::*;
     use crate::conversation::tests;
+    use skyhook_display::session::WaitReason;
     use skyhook_display::session::{AgentOutline, AgentSummary, AgentsPage};
     use skyhook_display::session::{JobTally, RecordSeq};
     use skyhook_display::tool::policy::Capability;

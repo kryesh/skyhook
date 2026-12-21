@@ -104,6 +104,7 @@ impl Error {
             Self::NoMethod => (StatusCode::METHOD_NOT_ALLOWED, Kind::NoMethod),
             Self::NoAccount(_) => (StatusCode::NOT_FOUND, Kind::NoAccount),
             Self::NoSignIn => (StatusCode::NOT_FOUND, Kind::NoSignIn),
+            Self::UnresolvedWorkspace => (StatusCode::UNPROCESSABLE_ENTITY, Kind::Request),
             Self::NoPeer(Peer::Machine, _) => (StatusCode::NOT_FOUND, Kind::NoMachine),
             Self::NoPeer(Peer::Client, _) => (StatusCode::NOT_FOUND, Kind::NoClient),
             Self::NoSession(_) => (StatusCode::NOT_FOUND, Kind::NoSession),

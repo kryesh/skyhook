@@ -13,8 +13,8 @@ mod todo;
 
 pub use agent_state::Turns;
 pub use content::{
-    HostCursor, HostEvent, HostView, JobEvent, Message, NegativeCursor, RuntimeState, StateJob,
-    StateJobKind, UserPart, ViewNamesKind,
+    EventSource, HostCursor, HostEvent, HostView, JobEvent, Message, NegativeCursor, RuntimeState,
+    Sender, StateJob, StateJobKind, UserBlock, UserPart, ViewNamesKind,
 };
 pub use content::{
     JOB_EVENTS, JobEventKind, MessageRole, PENDING_RESPONSE, STATE, Tag, UserPartKind, cell,
@@ -45,7 +45,8 @@ pub use pages::{
 };
 pub use phase::{JournalFailure, SessionPhase};
 pub use requests::{
-    Fact, FailureRun, RequestFailure, RequestNumber, RequestPhase, RequestRecord, ResidentLedger,
+    Fact, FailedAttempts, FailureRun, RequestFailure, RequestNumber, RequestPhase, RequestRecord,
+    RequestStatus, ResidentLedger,
 };
 pub use status::{AgentDisplayState, WaitReason};
 pub use summary::{

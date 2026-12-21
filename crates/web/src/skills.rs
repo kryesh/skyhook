@@ -10,7 +10,7 @@ use crate::entries::Owner;
 
 use skyhook_display::config::Revision;
 
-use crate::opens::{Read, Reading, Version};
+use crate::opens::{Change, Read, Reading, SaveMode};
 use skyhook_display::config::skill::{
     INSTRUCTIONS_FILE, InvalidSkillName, SkillDirectory, SkillName, Skip, names_within,
 };
@@ -267,7 +267,7 @@ pub fn lines(
 }
 
 /// The skill directory `node` names in `skills`.
-fn directory<'a>(skills: &'a [SkillDirectory], node: &Node) -> Option<&'a SkillDirectory> {
+pub fn directory<'a>(skills: &'a [SkillDirectory], node: &Node) -> Option<&'a SkillDirectory> {
     (skills.iter()).find(|skill| Owner::of_skill(skill) == node.owner && skill.name == node.skill)
 }
 
@@ -352,32 +352,49 @@ pub fn fix(skip: &Skip) -> Fix {
 /// description is written in.
 pub const INSTRUCTIONS: &str = "---\ndescription: \n---\n";
 
-/// The files open in the skills: the one shown, and each other that holds what was typed,
-/// a save under way or a refusal, by the file it is, each saved over the revision it was read
-/// at, none where it is not saved yet.
-pub type Opens = crate::opens::Opens<Node, Option<Revision>>;
+pub(crate) fn if_match(revision: &Revision) -> (&'static str, String) {
+    ("If-Match", format!("\"{}\"", revision.as_str()))
+}
 
-/// A skill file's revision, none until its first save.
-impl Version for Option<Revision> {
-    fn stored(&self) -> bool {
-        self.is_some()
+impl SaveMode<Revision> {
+    /// The skill file API checks this condition when publishing the upload.
+    pub fn header(&self) -> Option<(&'static str, String)> {
+        match self {
+            Self::Create => Some(("If-None-Match", "*".into())),
+            Self::Update(revision) => Some(if_match(revision)),
+            Self::Overwrite => None,
+        }
+    }
+}
+
+/// The skills' tabs and any closed files still holding typing, a save or a refusal.
+pub type Opens = crate::opens::Opens<Node, Revision>;
+
+impl Opens {
+    /// Open a skill file in a tab. Supply the initial text of a new file only on its
+    /// first read: picking the tab or reopening a closed draft must not reset it.
+    pub fn skill_tab(&mut self, node: Node, fresh: bool) -> Option<Reading> {
+        let instructions = node.instructions();
+        let reading = self.tab(node)?;
+        if !fresh {
+            return Some(reading);
+        }
+        let text = if instructions { INSTRUCTIONS } else { "" };
+        self.read(reading, Read::Text(text.to_owned(), None));
+        None
+    }
+
+    /// Deleting a directory also closes the tabs inside it. Keep the other files and
+    /// show the last remaining tab if the one being edited went away.
+    pub fn deleted(&mut self, node: &Node) {
+        self.forget(|held| node.holds(held));
     }
 }
 
 /// Mark each open file whose revision `skills` hold is other than the one it was read at as
 /// changed elsewhere. Answers the reads to ask for now.
 pub fn follow(opens: &mut Opens, skills: &[SkillDirectory]) -> Vec<(Node, Reading)> {
-    let changed: Vec<Node> = (opens.files().iter())
-        .filter(|open| match (&open.read, revision(skills, &open.key)) {
-            (Read::Text(_, read), Some(now)) => read.as_ref() != Some(&now),
-            _ => false,
-        })
-        .map(|open| open.key.clone())
-        .collect();
-    changed
-        .iter()
-        .flat_map(|node| opens.changed(node))
-        .collect()
+    opens.changes(|node| revision(skills, node).map(Change::At))
 }
 
 #[cfg(test)]
@@ -387,6 +404,7 @@ mod tests {
     use skyhook_display::config::skill::{SkillFile, SkillState};
 
     use super::*;
+    use crate::opens::Refused;
 
     fn file(path: &str) -> SkillFile {
         SkillFile {
@@ -591,6 +609,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_new_skill_keeps_its_drafts_across_tabs_and_layers() {
+        let skill = Node::skill(Owner::You, "review");
+        let instructions = skill.within(INSTRUCTIONS_FILE);
+        let script = skill.within("scripts/check.py");
+        let shared = Node::skill(Owner::Shared, "review").within(INSTRUCTIONS_FILE);
+        let mut opens = Opens::default();
+        let reading = opens.skill_tab(shared.clone(), false).unwrap();
+        opens.skill_tab(instructions.clone(), true);
+        assert_eq!(opens.shown().unwrap().text(), INSTRUCTIONS);
+        let controls = opens.shown().unwrap().controls();
+        assert!(controls.save() && !controls.revert);
+        opens.typed(&instructions, "discard".to_owned());
+        assert!(opens.shown().unwrap().controls().revert);
+        assert_eq!(opens.revert(&instructions), None);
+        assert_eq!(opens.shown().unwrap().text(), INSTRUCTIONS);
+        opens.typed(&instructions, "mine".to_owned());
+        opens.skill_tab(script.clone(), true);
+        opens.typed(&script, "check()".to_owned());
+        opens.read(
+            reading,
+            Read::Text("shared".to_owned(), Some(Revision::new("1".to_owned()))),
+        );
+        opens.close(&instructions);
+        opens.skill_tab(instructions.clone(), true);
+        let sent = opens.save(&instructions, false).unwrap();
+        assert_eq!(sent.text, "mine");
+        assert_eq!(sent.mode.header(), Some(("If-None-Match", "*".into())));
+        // Another viewer created these instructions first. Only Overwrite can replace them.
+        assert_eq!(opens.settle(sent, Err(Refused::Changed)), None);
+        let sent = opens.save(&instructions, true).unwrap();
+        assert_eq!(sent.text, "mine");
+        assert_eq!(sent.mode.header(), None);
+        opens.skill_tab(script, true);
+        opens.settle(sent, Ok(Revision::new("2".to_owned())));
+        assert_eq!(opens.shown().unwrap().text(), "check()");
+        opens.deleted(&skill);
+        assert_eq!(opens.tabs(), [shared]);
+        assert_eq!(opens.shown().unwrap().text(), "shared");
+    }
+
     /// An open file changed elsewhere, as the skills hold its revision, is read again; one
     /// at the revision it was read at, or saved at, is not.
     #[test]
@@ -614,17 +673,36 @@ mod tests {
             )]
         };
         let mut opens = Opens::default();
-        let reading = opens.open(node.clone(), None).unwrap();
+        let reading = opens.skill_tab(node.clone(), false).unwrap();
         opens.read(reading, Read::Text("one".to_owned(), Some(revision("1"))));
         assert!(follow(&mut opens, &skills_at("1")).is_empty());
         opens.typed(&node, "two".to_owned());
-        let sent = opens.save().unwrap();
-        opens.saved(sent, Some(revision("2")));
+        let sent = opens.save(&node, false).unwrap();
+        // Either order of our own write and its notification needs no read.
+        assert!(follow(&mut opens, &skills_at("2")).is_empty());
+        assert_eq!(opens.settle(sent, Ok(revision("2"))), None);
         assert!(follow(&mut opens, &skills_at("2")).is_empty());
         let again = follow(&mut opens, &skills_at("3"));
-        assert_eq!(
-            again.into_iter().map(|(node, _)| node).collect::<Vec<_>>(),
-            [node]
+        assert_eq!(again.len(), 1);
+        opens.read(again[0].1, Read::Text("three".into(), Some(revision("3"))));
+
+        // Undo during a save, then a peer revision and a stale refusal. The
+        // answer belongs to this file even after switching tabs.
+        opens.typed(&node, "ours".into());
+        let sent = opens.save(&node, false).unwrap();
+        assert_eq!(sent.mode.header(), Some(("If-Match", "\"3\"".into())));
+        assert_eq!(opens.typed(&node, "three".into()), None);
+        assert!(follow(&mut opens, &skills_at("4")).is_empty());
+        opens.skill_tab(
+            Node::skill(Owner::You, "other").within(INSTRUCTIONS_FILE),
+            true,
         );
+        let (key, reading) = opens.settle(sent, Err(Refused::Changed)).unwrap();
+        assert_eq!(key, node);
+        let controls = opens.get(&node).unwrap().controls();
+        assert!(!controls.save() && !controls.overwrite() && !controls.revert);
+        opens.read(reading, Read::Text("theirs".into(), Some(revision("4"))));
+        assert_eq!(opens.get(&node).unwrap().text(), "theirs");
+        assert_eq!(opens.shown().unwrap().text(), INSTRUCTIONS);
     }
 }

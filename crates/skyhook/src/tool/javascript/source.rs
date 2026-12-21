@@ -80,14 +80,16 @@ impl SubmittedSource {
 mod tests {
     use std::assert_matches;
 
-    use crate::tool::javascript::tests::plain;
+    use crate::tool::javascript::tests::TestScope;
     use skyhook_base::failure::{Effects, Operation};
     use skyhook_tools::diagnostic::Cause;
 
     #[tokio::test]
     async fn syntax_errors_report_body_positions() {
+        let scope = TestScope::plain().await;
         // Input that closes the wrapper runs before the body, not at compilation.
-        let diagnostic = plain("}); throw new Error('escaped'); (0, async () => {")
+        let diagnostic = scope
+            .evaluate("}); throw new Error('escaped'); (0, async () => {")
             .await
             .unwrap_err()
             .diagnostic();
@@ -99,7 +101,7 @@ mod tests {
             ("if (true) {", "end of source"),
             ("return 1; }", "end of source"),
         ] {
-            let diagnostic = plain(source).await.unwrap_err().diagnostic();
+            let diagnostic = scope.evaluate(source).await.unwrap_err().diagnostic();
             assert_eq!(diagnostic.context.operation, Operation::Validate);
             assert_eq!(diagnostic.context.effects, Effects::NotStarted);
             assert_matches!(&diagnostic.cause, Cause::Message(message)
@@ -117,7 +119,7 @@ mod tests {
                 "Unmatched '}': the body closes before its end",
             ),
         ] {
-            let diagnostic = plain(source).await.unwrap_err().diagnostic();
+            let diagnostic = scope.evaluate(source).await.unwrap_err().diagnostic();
             let expected = format!("SyntaxError: {message} at end of source");
             assert_eq!(diagnostic.cause, Cause::Message(expected), "{source}");
         }

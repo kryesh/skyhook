@@ -10,7 +10,6 @@ use std::{io, path::Path};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const ABOUT: &str = "Programmable coding-agent harness";
-const STATE: &str = "state.json";
 
 fn main() {
     let profile = Skyhook.profile();
@@ -47,7 +46,7 @@ fn main() {
             }
             Invocation::Interactive(session) => exit_on(
                 name,
-                tui::run(&Skyhook, session, STATE, tui::Look::SKYHOOK, &mode).await,
+                tui::run(&Skyhook, session, tui::Look::SKYHOOK, &mode).await,
             ),
         }
     });

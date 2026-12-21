@@ -63,8 +63,7 @@ impl Asks {
     }
 
     /// Needs you brings back dismissed questions too, not just the visible card.
-    pub fn toggle(self) {
-        let open = !untrack(|| self.expanded());
+    pub fn set_expanded(self, open: bool) {
         self.hidden.update(HashSet::clear);
         self.raised.set(open);
     }
@@ -109,7 +108,7 @@ pub struct Pending {
     /// Includes dismissed questions and prompts put aside.
     pub any: Memo<bool>,
     approvals: Memo<Vec<(PromptId, AgentId, Approval)>>,
-    card: Memo<Option<Questions>>,
+    pub(super) card: Memo<Option<Questions>>,
 }
 
 impl Pending {
@@ -132,11 +131,10 @@ impl Pending {
         // A fresh round of prompts opens even if the last one was put aside.
         Effect::new(move |_| {
             if !any.get() {
-                asks.hidden.update(HashSet::clear);
+                asks.set_expanded(true);
                 asks.answers.update(Answers::clear);
                 asks.reasons.update(HashMap::clear);
                 asks.refusals.update(HashMap::clear);
-                asks.raised.set(true);
                 asks.at.set(0);
                 asks.question.set(0);
                 asks.reviewing.set(false);
@@ -397,8 +395,7 @@ pub fn PromptSheet() -> impl IntoView {
     let shown = expect_context::<Shown>();
     let held = expect_context::<Held>();
     let (asks, pending) = (shown.asks, shown.pending);
-    // The server lists only sessions that need a person.
-    let needing = held.lines(held.needs);
+    let needing = expect_context::<crate::pages::shell::Navigation>().needs;
     let next = Signal::derive(move || {
         needing.with(|lines| {
             lines

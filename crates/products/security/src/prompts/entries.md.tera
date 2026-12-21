@@ -9,5 +9,6 @@ body naming the entries you see reaching it, for your parent to link.
 
 Record nothing else, except a candidate if you see one and context evidence on a component for
 what you could not resolve there, such as dynamic registration or generated dispatch. Reply with
-the path and state IDs, the input states you left unlinked, then what you could not resolve. A
+the path and state IDs, the input states you left unlinked, the files no component owns, then
+what you could not resolve. A
 group without entries or states replies `none`.

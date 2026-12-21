@@ -42,7 +42,7 @@ pub fn SettingsListRow(
                 class:settings-list-row-unnamed=unnamed
                 on:click=move |_| on_pick.run(())
             >
-                <span class="settings-list-row-name" class:settings-list-row-mono=!unnamed>{name}</span>
+                <span class="settings-list-row-name" class:settings-list-row-mono=!unnamed>{name.clone()}</span>
                 {badge.map(|badge| view! { <ProductBadge badge/> })}
                 <span class="settings-list-row-gap"></span>
                 {note.map(|(text, tone)| view! { <Tag text=text tone=tone/> })}
@@ -55,7 +55,7 @@ pub fn SettingsListRow(
             </button>
             {switch.map(|Switched { on, on_toggle }| view! {
                 <span class="settings-list-row-switch">
-                    <Switch on=on on_toggle=on_toggle/>
+                    <Switch name=name on=on on_toggle=on_toggle/>
                 </span>
             })}
         </div>

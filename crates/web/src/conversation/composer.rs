@@ -2,7 +2,7 @@
 //! what its box says before anything is typed; whether a message holds anything to send;
 //! and the root's usage under it.
 use skyhook_display::provider::protocol::UsageTotals;
-use skyhook_display::session::{AgentActivity, ContextUsage, ObservedActivity};
+use skyhook_display::session::{AgentActivity, ObservedActivity};
 use skyhook_media::Attachment;
 
 use skyhook_display::words::{count, input};
@@ -12,12 +12,39 @@ use skyhook_display::words::{count, input};
 #[derive(Default)]
 pub struct Attachments {
     pub files: Vec<Attachment>,
+    /// A read failure belongs to this message, not to a send or queue operation.
+    refused: Option<String>,
     reading: usize,
+    /// While a new session opens, later files append after this prefix.
+    submitted: usize,
 }
 
 impl Attachments {
+    pub fn submit(&mut self) {
+        self.submitted = self.files.len();
+    }
+
+    pub fn remove(&mut self, at: usize) {
+        self.files.remove(at);
+        if at < self.submitted {
+            self.submitted -= 1;
+        }
+    }
+
+    pub fn accepted(&mut self) {
+        self.files.drain(..std::mem::take(&mut self.submitted));
+    }
+
     pub fn begin(&mut self) {
+        self.refused = None;
         self.reading += 1;
+    }
+
+    pub fn read(&mut self, result: Result<Attachment, String>) {
+        match result {
+            Ok(file) => self.files.push(file),
+            Err(error) => self.refused = Some(error),
+        }
     }
 
     pub fn finish(&mut self) {
@@ -27,6 +54,15 @@ impl Attachments {
     pub fn ready(&self) -> Option<&[Attachment]> {
         (self.reading == 0).then_some(&self.files)
     }
+}
+
+/// File errors and a refused submission can both need attention at once.
+pub fn notes(attachments: &Attachments, refused: Option<String>) -> Vec<String> {
+    [attachments.refused.clone(), refused]
+        .into_iter()
+        .flatten()
+        .filter(|note| !note.is_empty())
+        .collect()
 }
 
 /// Interrupt belongs to the running turn, even while Save replaces Queue.
@@ -93,20 +129,9 @@ pub fn blank(text: &str, attached: &[Attachment]) -> bool {
     text.trim().is_empty() && attached.is_empty()
 }
 
-/// `8.4k out · 200k (31.2k) · 42% (54k / 128k)`: what the root's
-/// requests reported, and its context as the last of them left it.
-pub fn usage(totals: &UsageTotals, context: Option<&ContextUsage>) -> String {
-    let mut line = format!("{} out · {}", count(totals.output_tokens), input(totals));
-    if let Some(context) = context
-        && let Some(share) = context.share()
-    {
-        line.push_str(&format!(
-            " · {share} ({} / {})",
-            count(context.tokens),
-            count(context.capacity)
-        ));
-    }
-    line
+/// Output, input and uncached input reported by the root's requests.
+pub fn usage(totals: &UsageTotals) -> String {
+    format!("{} · {}", count(totals.output_tokens), input(totals))
 }
 
 #[cfg(test)]
@@ -152,21 +177,41 @@ mod tests {
         assert!(sendable(&attachments));
         attachments.begin();
         attachments.begin();
-        attachments.files.push(Attachment::Text {
+        attachments.read(Ok(Attachment::Text {
             file: None,
             content: "first".into(),
-        });
+        }));
         assert!(!sendable(&attachments));
-        // A second selection finishes while the first still has files to read.
+        // A second selection fails while the first still has files to read.
+        attachments.read(Err("unreadable".into()));
         attachments.finish();
         assert!(!sendable(&attachments));
-        attachments.files.push(Attachment::Text {
+        attachments.read(Ok(Attachment::Text {
             file: None,
             content: "last".into(),
-        });
+        }));
         attachments.finish();
         assert_eq!(attachments.ready().unwrap().len(), 2);
         assert!(sendable(&attachments));
+        let refused = Some("not sent".to_owned());
+        assert_eq!(
+            notes(&attachments, refused.clone()),
+            ["unreadable", "not sent"]
+        );
+        attachments.submit();
+        attachments.begin();
+        assert_eq!(notes(&attachments, refused), ["not sent"]);
+        // The opening answers while a later selection is still being read.
+        attachments.remove(0);
+        let later = Attachment::Text {
+            file: None,
+            content: "later".into(),
+        };
+        attachments.read(Ok(later.clone()));
+        attachments.accepted();
+        assert!(attachments.ready().is_none());
+        attachments.finish();
+        assert_eq!(attachments.ready().unwrap(), [later]);
     }
 
     /// A busy root queues a message; a stopped root runs it after what it holds,

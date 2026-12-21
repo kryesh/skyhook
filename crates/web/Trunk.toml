@@ -1,4 +1,4 @@
-# The web client, built into target/web, which the server embeds. The server writes the base
+# The web client, built into target/web, which a release server embeds. The server writes the base
 # and the build into index.html and serves every other file under assets/<build>/, so Trunk
 # injects nothing and names files as they are.
 [build]

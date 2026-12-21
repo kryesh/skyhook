@@ -5,8 +5,9 @@ mod naming;
 mod result;
 
 use super::manager::McpManager;
-use crate::tool::catalog::ToolPlacement;
-use crate::tool::catalog::{Admitted, Invocation, RegistryError, ToolOptions};
+use crate::tool::catalog::{
+    Admitted, Invocation, RegistryError, ResultDocs, ToolOptions, ToolPlacement,
+};
 use crate::{
     session::SessionStore,
     tool::{ToolContext, ToolRegistryBuilder},
@@ -41,6 +42,8 @@ pub fn register(
         let options = ToolOptions::new(discovered.capabilities.clone())
             .requires(Capability::Mcp)
             .external_schema()
+            .output_schema(result::SCHEMA.clone())
+            .result_docs(ResultDocs::Described)
             .background()
             .placement(ToolPlacement::Host)
             .permission_resource(ResourceId::mcp(server, tool.name.as_ref()));
@@ -70,7 +73,7 @@ pub fn register(
                     let result = manager.call(&server, &upstream_name, arguments, cancellation);
                     map_result(result.await?, &store).await
                 });
-                Ok(Admitted::host(invocation).with_result_schema(result::schema()))
+                Ok(Admitted::host(invocation))
             })
         {
             let error = match error {
@@ -108,7 +111,7 @@ for line in sys.stdin:
         result = {'protocolVersion':req['params']['protocolVersion'],'capabilities':{'tools':{}},'serverInfo':{'name':'adapter-test','version':'1'}}
     elif method == 'tools/list':
         result = {'tools':[
-          {'name':'native','inputSchema':{'type':'object','properties':{'count':{'type':'integer','minimum':1,'default':1},'title':{'type':'string'},'format':{'type':'string'},'$schema':{'type':'string'}},'required':['count'],'additionalProperties':False}},
+          {'name':'native','description':'Echo the arguments.','inputSchema':{'type':'object','properties':{'count':{'type':'integer','minimum':1,'default':1},'title':{'type':'string'},'format':{'type':'string'},'$schema':{'type':'string'}},'required':['count'],'additionalProperties':False}},
           {'name':'open','inputSchema':{'type':'object'}},
           {'name':'invalid','inputSchema':{'type':'array'}}]}
     elif method == 'tools/call':
@@ -184,7 +187,9 @@ for line in sys.stdin:
             json!([{"type":"text","text":native_input},{"type":"text","text":"plain"}])
         );
         let surface = executor.surface_for_agent(&runtime.agent);
-        assert!(surface.get(native).unwrap().result_schema.is_none());
+        let definitions = crate::tool::catalog::definitions(&surface);
+        let definition = definitions.iter().find(|tool| tool.name == native).unwrap();
+        assert_eq!(definition.description, "Echo the arguments.");
         let wrapped = json!({"bg":"upstream","target":"upstream"});
         let input = json!({ "arguments": wrapped });
         let output = executor.execute(agent(), open, input, None).await;

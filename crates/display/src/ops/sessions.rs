@@ -64,9 +64,17 @@ pub enum Held {
 impl Site {
     /// The host its root works on, while there is one.
     pub fn host(&self) -> Option<crate::HostId> {
+        self.workspace().map(|(host, _)| host)
+    }
+
+    pub(crate) fn workspace(&self) -> Option<(crate::HostId, &str)> {
         match self {
-            Self::Machine { machine, .. } => Some(crate::HostId::Machine(*machine)),
-            Self::Client { client, .. } => Some(crate::HostId::Client(*client)),
+            Self::Machine {
+                machine, workspace, ..
+            } => Some((crate::HostId::Machine(*machine), workspace.as_str())),
+            Self::Client {
+                client, workspace, ..
+            } => Some((crate::HostId::Client(*client), workspace)),
             Self::Own | Self::Scratch | Self::Deleted(_) => None,
         }
     }
@@ -126,55 +134,6 @@ pub struct Stats {
 #[derive(Serialize, Deserialize)]
 pub struct StatsList;
 
-/// The workspaces the sessions of the front end's account were last rooted in on
-/// `machine`, the newest first, for a new session there to start from: a page of them,
-/// the first, or the one that goes on `after` the page before.
-#[derive(Serialize, Deserialize)]
-pub struct Workspaces {
-    pub machine: MachineId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<WorkspacesAfter>,
-}
-
-/// A page of [`Workspaces`]: the workspaces, how many there are in all, and where the next
-/// page goes on from, while there is one.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspacesPage {
-    pub workspaces: Vec<TargetPath>,
-    pub total: u32,
-    pub next: Option<WorkspacesAfter>,
-}
-
-impl WorkspacesPage {
-    /// Add `page`, asked for after `after`, where it goes on from what this holds: a first
-    /// page to none, a later one to the page whose next it was asked from, but for a
-    /// workspace this holds already, which sessions changed between the pages may answer
-    /// again. Any other, a page answered twice or for a list since begun again, is not added.
-    pub fn add(&mut self, after: Option<WorkspacesAfter>, page: WorkspacesPage) {
-        let goes_on = match after {
-            Some(_) => self.next == after,
-            None => self.next.is_none() && self.workspaces.is_empty(),
-        };
-        if goes_on {
-            for workspace in page.workspaces {
-                if !self.workspaces.contains(&workspace) {
-                    self.workspaces.push(workspace);
-                }
-            }
-            self.total = page.total;
-            self.next = page.next;
-        }
-    }
-}
-
-/// Where a page of [`Workspaces`] goes on from, as its host answered it: after the
-/// workspace whose newest session was created at `created` and recorded at `recorded`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspacesAfter {
-    pub created: i64,
-    pub recorded: i64,
-}
-
 /// The directories in `dir` on `machine` that `beginning` matches, by name, for a new
 /// session of `product` there to be rooted in: asked of a machine the front end may root
 /// one on, as its launch there would be, and listed there as the user its daemon runs as,
@@ -225,28 +184,5 @@ mod tests {
                 (name, path)
             );
         }
-    }
-
-    /// A page of workspaces is added where it goes on from what is held: a first page to
-    /// none, the next to the page it was asked after, without a workspace held already; a
-    /// page answered twice, or after the list began again, adds nothing.
-    #[test]
-    fn a_page_of_workspaces_goes_on_from_the_page_it_was_asked_after() {
-        let after = |created| WorkspacesAfter {
-            created,
-            recorded: created,
-        };
-        let page = |names: &[&str], next| WorkspacesPage {
-            workspaces: names.iter().map(|name| TargetPath::new(*name)).collect(),
-            total: 3,
-            next,
-        };
-        let mut held = WorkspacesPage::default();
-        held.add(None, page(&["/a", "/b"], Some(after(2))));
-        held.add(None, page(&["/a", "/b"], Some(after(2))));
-        held.add(Some(after(9)), page(&["/x"], None));
-        held.add(Some(after(2)), page(&["/b", "/c"], None));
-        held.add(Some(after(2)), page(&["/c"], None));
-        assert_eq!(held, page(&["/a", "/b", "/c"], None));
     }
 }

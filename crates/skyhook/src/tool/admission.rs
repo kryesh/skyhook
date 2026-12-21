@@ -151,18 +151,24 @@ pub(crate) fn path_permission(
 pub(crate) fn changes(arguments: Vec<PathArgument<'_>>) -> Vec<FileChange> {
     let change = |(path, kind): (&TargetPath, PathKind)| FileChange {
         path: path.clone(),
-        kind: match kind {
-            PathKind::Removable => ChangeKind::Removed,
-            PathKind::Existing
-            | PathKind::Writable
-            | PathKind::WorkingDirectory
-            | PathKind::Workspace => ChangeKind::Written,
-        },
+        kind: change_kind(kind),
     };
     (arguments.iter())
         .filter_map(PathArgument::written)
         .map(change)
         .collect()
+}
+
+/// How changes to a path used this way appear in the journal.
+pub(super) fn change_kind(kind: PathKind) -> ChangeKind {
+    match kind {
+        PathKind::Removable => ChangeKind::Removed,
+        PathKind::Existing
+        | PathKind::NewEntry
+        | PathKind::Writable
+        | PathKind::WorkingDirectory
+        | PathKind::Workspace => ChangeKind::Written,
+    }
 }
 
 /// The capability an access to a path needs.

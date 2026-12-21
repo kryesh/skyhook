@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use indexmap::IndexMap;
 use libsql::Row;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -370,13 +371,12 @@ impl Store {
         self.write(|db| {
             let agent = agent_row(db, actor)?;
             let (mut bases, mut held) = (Vec::<(NodeId, EventId)>::new(), None);
-            let mut seen = Vec::with_capacity(subjects.len());
+            let mut seen = IndexMap::with_capacity(subjects.len());
             for id in subjects {
                 let (node, basis) = basis(db, phase, id)?;
-                if seen.contains(&node) {
+                if seen.insert(node, basis).is_some() {
                     continue;
                 }
-                seen.push(node);
                 let holder = optional(db, HELD, params![agent, phase, node], |row| {
                     Ok(TaskId(row.get(0)?))
                 })?;
@@ -393,8 +393,9 @@ impl Store {
             )?
             .ok_or(Error::TaskNeedsJob)?;
             let (mut changed, mut proposals) = (Vec::new(), Vec::new());
+            let mut read = crate::store::work::changes::Read::default();
             let (mut premises, mut owned, mut leftover) = (Vec::new(), Vec::new(), Vec::new());
-            for node in &seen {
+            for (node, basis) in &seen {
                 if phase == Phase::Inventory {
                     owned.extend(queues::owned(db, *node)?);
                     leftover.extend(queues::leftover(db, *node)?);
@@ -421,12 +422,10 @@ impl Store {
                     params![phase, *node],
                     |row| Ok(row.get::<Option<i64>>(0)?.map(EventId)),
                 )?;
-                if let Some(previous) = previous {
+                // No event of its bearing is newer than the basis its work rests on now.
+                if let Some(previous) = previous.filter(|previous| basis > previous) {
                     let events = crate::store::work::changes::noticed(db, phase, *node, previous)?;
-                    let events = events.into_iter().collect();
-                    changed.extend(crate::store::work::changes::digest(
-                        db, phase, *node, &events,
-                    )?);
+                    changed.extend(read.digest(db, phase, *node, &events)?);
                 }
             }
             let begun = |task| {
@@ -612,7 +611,7 @@ mod tests {
     use super::*;
     use crate::store::tests::{
         HIGH, NONE, assess, begun, child_agent, child_of, end_job, fixture, last_event, premise,
-        scenario, state, text, verdict, within,
+        review_at, scenario, state, text, within,
     };
 
     /// `begin` logs each subject at the latest event its phase reads, a merged one as the node
@@ -921,8 +920,7 @@ mod tests {
     fn a_review_begins_with_its_assessment_and_verdict_proposals() {
         let (_session, store, actor) = fixture();
         let id = scenario(&store, &actor, "decoder").candidate;
-        assess(&store, id, HIGH);
-        verdict(&store, id, Verdict::Validated);
+        review_at(&store, id, HIGH, Verdict::Validated);
         (store.assess(&actor, id, NONE.parse().unwrap(), &text("no impact"))).unwrap();
         (store.verdict(&actor, id, Verdict::Disproved, &text("refuted"))).unwrap();
         let (reviewer, _) = child_agent(&store, JobState::Running);

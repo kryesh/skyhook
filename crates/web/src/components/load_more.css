@@ -4,3 +4,7 @@
   background: var(--sk-panel); border: 0; border-top: 1px solid var(--sk-hairline);
   font-family: var(--sk-font-body); font-size: var(--sk-text-caption); color: var(--sk-ink-muted); cursor: pointer;
 }
+
+/* The viewport's root margin can't reach through a nested scroll container. */
+.scroll-more { position: relative; min-height: 1px; }
+.scroll-more-place { position: absolute; inset: var(--scroll-more-start, 0) 0 0; pointer-events: none; }

@@ -1,0 +1,105 @@
+/* The centered and anchored switchers share one search field, list and cursor. */
+.switcher-frame {
+  position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; background: color-mix(in srgb, var(--sk-scrim) 15%, transparent);
+}
+.switcher {
+  display: flex; flex-direction: column; box-sizing: border-box; overflow: hidden;
+  width: 380px; max-width: calc(100% - 24px); max-height: calc(100% - 32px);
+  background: var(--sk-panel); color: var(--sk-ink); border: 1px solid var(--sk-edge);
+  border-radius: var(--sk-radius-frame); box-shadow: 0 14px 42px var(--sk-scrim);
+  font: var(--sk-text-form)/var(--sk-leading-body) var(--sk-font-body);
+}
+.switcher[data-kind="workspace"], .switcher[data-kind="session"] { width: 520px; }
+.switcher[data-kind="agent"] { width: 600px; container: agents / inline-size; }
+.switcher:has([role="option"]:nth-child(9)) { width: min(720px, 100%); }
+.switcher:has([role="option"]:nth-child(13)) { width: 100%; }
+
+.switcher button { background: none; border: 0; padding: 0; text-align: left; }
+.switcher-filter {
+  display: flex; flex: none; align-items: center; gap: var(--sk-pad-toolbar); color: var(--sk-ink-muted);
+  height: calc(var(--sk-h-form) + 14px); padding: 0 var(--sk-pad-form); border-bottom: 1px solid var(--sk-edge);
+}
+.switcher-filter svg { flex: none; width: var(--sk-icon-form); height: var(--sk-icon-form); }
+.switcher-filter:focus-within svg { color: var(--sk-accent); }
+.switcher-filter input {
+  background: none; font: inherit; border: 0; outline: none; flex: 1; min-width: 0; padding: 0;
+  caret-color: var(--sk-accent); color: var(--sk-ink); text-overflow: ellipsis;
+}
+.switcher-filter input::placeholder { color: var(--sk-ink-muted); }
+.switcher-filter button { align-self: stretch; }
+.switcher-filter kbd {
+  font: var(--sk-text-caption) var(--sk-font-body); padding: 2px 5px;
+  border: 1px solid var(--sk-edge); border-radius: var(--sk-radius-control);
+}
+.switcher-filter button:hover { color: var(--sk-ink); }
+.switcher [role="listbox"] {
+  position: relative; padding: 5px; overflow: auto; overscroll-behavior: contain; min-height: 0;
+}
+.switcher [role="option"] {
+  display: flex; align-items: center; gap: var(--sk-pad-toolbar); width: 100%; min-width: 0;
+  padding: 7px var(--sk-pad-toolbar); min-height: calc(var(--sk-h-form) + 6px); font-weight: 480;
+  border-radius: var(--sk-radius-control); color: var(--sk-ink-2);
+}
+.switcher[data-kind="session"] [role="option"] { min-height: var(--sk-h-table); padding-block: 5px; }
+.switcher-label, .switcher-label small {
+  display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.switcher-label { flex: 1; min-width: 0; }
+.switcher-label small, .switcher time { color: var(--sk-ink-muted); font-size: var(--sk-text-caption); font-weight: 420; }
+.switcher[data-kind="workspace"] small { font-family: var(--sk-font-mono); }
+.switcher [role="status"] { margin: var(--sk-pad-form); color: var(--sk-ink-muted); text-align: center; }
+.switcher .switcher-pinned {
+  position: sticky; top: 0; z-index: 1; grid-column: 1 / -1; background: var(--sk-panel);
+  box-shadow: 0 -5px var(--sk-panel); border-bottom: 1px solid var(--sk-edge);
+}
+.switcher [aria-selected="true"] { background: var(--sk-accent-dim); color: var(--sk-ink-strong); }
+.switcher [aria-selected="true"] small { color: var(--sk-ink-2); }
+.switcher[data-kind="agent"] [role="option"] { min-height: var(--sk-h-tab); font-size: var(--sk-text-toolbar); padding: 0; }
+.switcher[data-kind="agent"] [aria-current] { box-shadow: inset 2px 0 var(--sk-accent); }
+
+/* Keep tree rows together. Other long lists read down, then across, so Down and
+   PageDown still visit each item in order, including after the search narrows it. */
+@supports (grid-template-rows: repeat(round(up, 1, 1), auto)) {
+  .switcher-frame:not(.switcher-local) .switcher:not([data-kind="agent"]) [role="listbox"] {
+    --pinned: 0;
+    --choices: calc(var(--switcher-count) - var(--pinned));
+    --columns: clamp(1, round(up, var(--choices) / 12, 1), var(--capacity, 1));
+    --rows: max(1, round(up, var(--choices) / var(--columns), 1) + var(--pinned));
+    display: grid; grid-auto-flow: column; column-gap: var(--sk-pad-toolbar);
+    grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); grid-template-rows: repeat(var(--rows), max-content);
+  }
+  .switcher-frame:not(.switcher-local) .switcher:not([data-kind="agent"]) [role="listbox"]:has(.switcher-pinned:not([hidden])) {
+    --pinned: 1;
+  }
+  @container sk-screen (min-width: 680px) { .switcher { --capacity: 2; } }
+  @container sk-screen (min-width: 1000px) { .switcher { --capacity: 3; } }
+  @container sk-screen (min-width: 1320px) { .switcher { --capacity: 4; } }
+  @supports (grid-template-columns: repeat(round(down, 100cqw / 320px, 1), 1fr)) {
+    .switcher-frame:not(.switcher-local) .switcher {
+      --capacity: max(1, round(down, (100cqw - 24px) / 320px, 1));
+    }
+    .switcher-frame:not(.switcher-local) .switcher:not([data-kind="agent"]) [role="listbox"] {
+      --per-column: max(1, round(down, (100cqh - 90px) / 50px, 1) - var(--pinned));
+      --columns: clamp(1, round(up, var(--choices) / var(--per-column), 1), var(--capacity));
+    }
+  }
+}
+
+/* Only the floating panel takes clicks, not the empty space above or below it. */
+.switcher-local { inset: auto; pointer-events: none; width: 268px; background: none; }
+.switcher-local:has([data-kind="workspace"]) { width: 296px; }
+.switcher-local:has([data-kind="session"]) { width: 328px; }
+.switcher-local:has([data-kind="agent"]) { width: 450px; }
+.switcher-local .switcher {
+  pointer-events: auto; width: 100%; max-width: 100%; max-height: min(392px, 100% - 8px);
+  box-shadow: 0 9px 24px var(--sk-scrim);
+}
+.switcher-local .switcher-filter { height: calc(var(--sk-h-form) + 6px); }
+.switcher-local .switcher:not([data-kind="agent"]) [role="option"] {
+  min-height: var(--sk-h-form); padding-block: 5px; font-size: var(--sk-text-toolbar);
+}
+@media (max-width: 600px), (pointer: coarse) {
+  .switcher-filter input { font-size: var(--sk-text-heading); }
+  .switcher-frame .switcher [role="option"], .switcher-frame .switcher-filter { min-height: var(--sk-h-touch); }
+}

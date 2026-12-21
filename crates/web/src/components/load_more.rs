@@ -1,21 +1,13 @@
-//! What asks for more of a list than is shown; its words come from the counts, so they never
-//! disagree with what is left to show. Nothing is drawn once all is shown.
+//! Asking for the next page, explicitly or by scrolling to the end of a list.
 
-use leptos::{either::EitherOf3, prelude::*};
+use leptos::{either::Either, html, prelude::*};
+use wasm_bindgen::{JsCast, closure::Closure};
+use web_sys::{IntersectionObserver, IntersectionObserverEntry, IntersectionObserverInit};
 
 use super::{Button, Size, Variant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MoreKind {
-    Earlier,
-    More,
-    Older(&'static str),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MoreVariant {
-    #[default]
-    Button,
     Bar,
     Link,
 }
@@ -24,38 +16,72 @@ pub enum MoreVariant {
 pub fn LoadMore(
     shown: u64,
     total: u64,
-    kind: MoreKind,
-    #[prop(optional)] variant: MoreVariant,
+    variant: MoreVariant,
     #[prop(into)] on_more: Callback<()>,
 ) -> impl IntoView {
-    let left = total.saturating_sub(shown);
-    if left == 0 {
+    if shown >= total {
         return None;
     }
-    let text = match kind {
-        MoreKind::More => "Show more".to_owned(),
-        MoreKind::Older(noun) => {
-            let plural = if left == 1 { "" } else { "s" };
-            format!("{left} older {noun}{plural}")
-        }
-        MoreKind::Earlier => format!("Show {left} earlier"),
-    };
     Some(match variant {
-        MoreVariant::Button => EitherOf3::A(view! {
-            <Button label=text variant=Variant::Neutral size=Size::Toolbar on_press=on_more/>
-        }),
-        MoreVariant::Bar => EitherOf3::B(view! {
+        MoreVariant::Bar => Either::Left(view! {
             <button
                 type="button"
                 data-sk-hover="true"
                 class="load-more-bar"
                 on:click=move |_| on_more.run(())
             >
-                {text}
+                "Show more"
             </button>
         }),
-        MoreVariant::Link => EitherOf3::C(view! {
-            <Button label=text variant=Variant::Text size=Size::Row on_press=on_more/>
+        MoreVariant::Link => Either::Right(view! {
+            <Button label="Show more" variant=Variant::Text size=Size::Row on_press=on_more/>
         }),
     })
+}
+
+/// Mount at the end of each page. If it still fits, the new marker asks again.
+#[component]
+pub fn ScrollMore(
+    #[prop(into)] label: Signal<String>,
+    #[prop(into)] failed: Signal<bool>,
+    #[prop(into)] on_more: Callback<()>,
+) -> impl IntoView {
+    let unsupported = RwSignal::new(false);
+    let visible = RwSignal::new(false);
+    Effect::new(move |_| {
+        if visible.get() && !failed.get() {
+            on_more.run(());
+        }
+    });
+    let place = NodeRef::<html::Div>::new();
+    place.on_load(move |element| {
+        let seen = Closure::<dyn Fn(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            if let Some(entry) = entries.iter().next_back()
+                && let Ok(entry) = entry.dyn_into::<IntersectionObserverEntry>()
+            {
+                visible.try_set(entry.is_intersecting());
+            }
+        });
+        let near = IntersectionObserverInit::new();
+        near.set_root_margin("400px");
+        if let Ok(observer) =
+            IntersectionObserver::new_with_options(seen.as_ref().unchecked_ref(), &near)
+        {
+            observer.observe(&element);
+            // The callback lives as long as the observer that calls it, which the place's
+            // end disconnects.
+            let held = StoredValue::new_local((observer, seen));
+            on_cleanup(move || held.with_value(|(observer, _)| observer.disconnect()));
+        } else {
+            unsupported.set(true);
+        }
+    });
+    view! {
+        <div class="scroll-more" aria-live="polite">
+            <div node_ref=place class="scroll-more-place"></div>
+            {move || (failed.get() || unsupported.get()).then(|| view! {
+                <Button label size=Size::Row variant=Variant::Text on_press=on_more/>
+            })}
+        </div>
+    }
 }

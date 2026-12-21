@@ -2,44 +2,96 @@
 
 use crate::store::*;
 
-/// What `$phase`'s result on node `$n`, recorded by event `$event`, stands on: the basis of the
-/// task of `$phase` on it the result was recorded within. A result recorded outside one stands on
-/// nothing, so its phase owes it.
+/// The work event `$event` was recorded within on node `$n` in phase `$phase`, an SQL
+/// expression, as rows `wks.basis`: the basis each task of the event's work on the node began
+/// on. A task on a node merged away by then is on the node it lived on at the event too: the one
+/// the latest merge retargeting it before then pointed it at. A merge is within none: it retires
+/// one node into another, which work on the survivor rests on whoever made it. `any`: whether the
+/// event was within work of `$phase` on any node, which the tasks' own nodes settle alone.
+///
+/// The `CROSS JOIN`s keep each lookup on its key: sessions hold no planner statistics.
+macro_rules! work {
+    (@unmerged $event:expr) => {
+        concat!(
+            "(SELECT wke.kind FROM event wke WHERE wke.id=",
+            $event,
+            ")!='merged'"
+        )
+    };
+    (any $phase:expr, $event:expr) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM event_task wkt CROSS JOIN task_node wkn ON wkn.task=wkt.task \
+             WHERE wkt.event=",
+            $event,
+            " AND wkn.phase=",
+            $phase,
+            " AND ",
+            $crate::store::ledger::standing::work!(@unmerged $event),
+            ")"
+        )
+    };
+    ($phase:expr, $event:expr, $n:expr) => {
+        concat!(
+            "FROM (SELECT wkn.basis FROM event_task wkt CROSS JOIN task_node wkn ON \
+             wkn.task=wkt.task AND wkn.node=",
+            $n,
+            " WHERE wkt.event=",
+            $event,
+            " AND wkn.phase=",
+            $phase,
+            " UNION ALL SELECT wkn.basis FROM node_merge wkm CROSS JOIN event_task wkt ON \
+             wkt.event=",
+            $event,
+            " CROSS JOIN task_node wkn ON wkn.task=wkt.task AND wkn.node=wkm.node WHERE \
+             wkm.survivor=",
+            $n,
+            " AND wkm.event<",
+            $event,
+            " AND wkn.phase=",
+            $phase,
+            " AND wkm.event=(SELECT max(wkr.event) FROM node_merge wkr WHERE wkr.node=wkm.node \
+             AND wkr.event<",
+            $event,
+            ")) wks WHERE ",
+            $crate::store::ledger::standing::work!(@unmerged $event)
+        )
+    };
+}
+pub(in crate::store) use work;
+
+/// What `$phase`'s result on node `$n`, recorded by event `$event`, stands on: the latest basis
+/// of the work of `$phase` on it the result was recorded within ([`work`]). A result recorded
+/// outside one stands on nothing, so its phase owes it.
 macro_rules! stamp {
     ($phase:tt, $event:expr, $n:expr) => {
         concat!(
-            "(SELECT wk.basis FROM event_work wk WHERE wk.event=",
-            $event,
-            " AND wk.phase='",
-            $phase,
-            "' AND wk.node=",
-            $n,
+            "(SELECT max(wks.basis) ",
+            $crate::store::ledger::standing::work!(concat!("'", $phase, "'"), $event, $n),
             ")"
         )
     };
 }
 pub(in crate::store) use stamp;
 
-/// Event `$event` was recorded within a task of `$phase` on node `$n`.
+/// Event `$event` was recorded within a task of `$phase` on node `$n` ([`work`]). `@` takes the
+/// phase as an SQL expression.
 macro_rules! owns {
-    ($phase:tt, $event:expr, $n:expr) => {
+    (@ $phase:expr, $event:expr, $n:expr) => {
         concat!(
-            "EXISTS (SELECT 1 FROM event_work ow WHERE ow.event=",
-            $event,
-            " AND ow.phase='",
-            $phase,
-            "' AND ow.node=",
-            $n,
+            "EXISTS (SELECT 1 ",
+            $crate::store::ledger::standing::work!($phase, $event, $n),
             ")"
         )
+    };
+    ($phase:tt, $event:expr, $n:expr) => {
+        $crate::store::ledger::standing::owns!(@ concat!("'", $phase, "'"), $event, $n)
     };
 }
 pub(in crate::store) use owns;
 
-/// The event of the latest result in `$table` on node `$n`, by its column `$column`, that
-/// `$counts` holds for, a condition on its event `x.event`.
-macro_rules! standing {
-    ($table:literal, $column:literal, $n:expr, $counts:expr) => {
+/// The event of the latest result in `$table` on node `$n` that the work owning it recorded.
+macro_rules! owned {
+    ($table:literal, $column:literal, $n:expr) => {
         concat!(
             "(SELECT x.event FROM ",
             $table,
@@ -47,18 +99,8 @@ macro_rules! standing {
             $column,
             "=",
             $n,
-            " AND ",
-            $counts,
-            " ORDER BY x.event DESC LIMIT 1)"
+            " AND x.owned ORDER BY x.event DESC LIMIT 1)"
         )
-    };
-}
-pub(in crate::store) use standing;
-
-/// The event of the latest result in `$table` on node `$n` that the work owning it recorded.
-macro_rules! owned {
-    ($table:literal, $column:literal, $n:expr) => {
-        $crate::store::ledger::standing::standing!($table, $column, $n, "x.owned")
     };
 }
 pub(in crate::store) use owned;
@@ -155,34 +197,37 @@ pub(in crate::store) use disputed;
 /// within its own settle: the arm of its settle's bearing on what it rests on, as a statement.
 macro_rules! undermined {
     ($p:expr) => {
-        $crate::store::ledger::bearing::bearing!(@last "settle", $p;
-            each $crate::store::ledger::bearing::bearing!(@rests $p), $crate::store::ledger::bearing::bearing!(@rests))
+        $crate::store::ledger::bearing::bearing!(@arms "settle", $p, last)
     };
 }
 pub(in crate::store) use undermined;
 
 /// The latest material edit of node `$n`, a merge into it included, but those made within a
 /// task of `$phase`, which decides it, and the merge retiring it, which leaves its standing as
-/// it stood. `own` keeps a candidate's own edits and merges alone: those changing no flaw or
-/// path, the only nodes that carry a change to a candidate.
+/// it stood: kept beside the phase's basis on the node. A review's are its candidate's own
+/// edits and merges alone: those changing no flaw or path, the only nodes that carry a change
+/// to a candidate. `derived`, as the node's own events give it, newest first.
 macro_rules! edited {
-    ($phase:tt, $n:expr) => {
-        $crate::store::ledger::standing::edited!(@ $phase, $n, "")
-    };
-    (own $phase:tt, $n:expr) => {
-        $crate::store::ledger::standing::edited!(@ $phase, $n,
+    (derived "review", $n:expr) => {
+        $crate::store::ledger::standing::edited!(@ "review", $n,
             " AND NOT EXISTS (SELECT 1 FROM event_node oc JOIN node ok ON ok.id=oc.node WHERE \
              oc.event=eb.event AND oc.effect='changed' AND ok.kind IN ('flaw','path'))")
+    };
+    (derived $phase:tt, $n:expr) => {
+        $crate::store::ledger::standing::edited!(@ $phase, $n, "")
     };
     (@ $phase:tt, $n:expr, $own:expr) => {
         concat!(
             "(SELECT eb.event FROM ",
             $crate::store::ledger::bearing::bearing!(@stored $phase, $n),
-            " AND eb.role='edits' AND eb.event IS NOT ",
+            " AND br.role='edits' AND eb.event IS NOT ",
             $crate::store::ledger::bearing::retirement!($n),
             $own,
             " ORDER BY eb.event DESC LIMIT 1)"
         )
+    };
+    ($phase:tt, $n:expr) => {
+        concat!("(", $crate::store::ledger::bearing::bearing!(@kept "edited", $phase, $n), ")")
     };
 }
 pub(in crate::store) use edited;

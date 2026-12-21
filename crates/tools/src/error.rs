@@ -20,16 +20,16 @@ struct Facts<O> {
 }
 
 /// Admission never produces partial output.
-pub type AdmissionError = OperationError<std::convert::Infallible>;
+pub type AdmissionError = OperationError<!>;
 
 impl<O> From<io::Error> for OperationError<O> {
     fn from(error: io::Error) -> Self {
         Self::io(error)
     }
 }
-impl<O> From<std::convert::Infallible> for OperationError<O> {
-    fn from(never: std::convert::Infallible) -> Self {
-        match never {}
+impl<O> From<!> for OperationError<O> {
+    fn from(never: !) -> Self {
+        never
     }
 }
 /// A regular file that could not be opened, read or removed.
@@ -68,11 +68,7 @@ impl<C> From<AdmissionError> for OperationError<crate::output::Output<C>> {
 impl AdmissionError {
     /// As the failure of a call of any output, which has none.
     pub fn widen<O>(self) -> OperationError<O> {
-        let Facts { diagnostic, output } = *self.0;
-        OperationError(Box::new(Facts {
-            diagnostic,
-            output: output.map(|never| match never {}),
-        }))
+        OperationError::from_facts(self.0.diagnostic, None)
     }
 }
 impl<O: std::fmt::Debug> std::error::Error for OperationError<O> {}

@@ -88,7 +88,7 @@ impl Connector {
         };
         let identity = |username, password: crate::secret::Secret| sspi::AuthIdentity {
             username,
-            password: String::from(password.as_str()).into(),
+            password: password.as_str().into(),
         };
         let method = match auth {
             Auth::Basic { user, password } => {

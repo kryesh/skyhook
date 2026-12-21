@@ -176,6 +176,8 @@ fn accessed(marks: &mut Marks, edited: bool, path: PathId, state: StateId) {
         true => {
             marks.alone(path);
             marks.alone(state);
+            marks.text(path, SearchParts::Sites);
+            marks.text(state, SearchParts::Sites);
         }
         false => {
             marks.mark(path, EventEffect::Concerns);
@@ -271,6 +273,8 @@ fn absorb(db: &Db, event: EventId, from: NodeId, into: NodeId, marks: &mut Marks
     }
     marks.mark(from, EventEffect::Changed);
     marks.mark(into, EventEffect::Changed);
+    marks.text(from, SearchParts::Both);
+    marks.text(into, SearchParts::Both);
     Ok(())
 }
 
@@ -365,6 +369,12 @@ fn fold(
                     db.execute(move_all, params![from, into])?;
                 }
             }
+            // The survivor holds the duplicate's files and steps, so its place in the scope too.
+            db.execute(
+                "UPDATE component SET in_scope=1 WHERE node=?2 AND (SELECT in_scope FROM \
+                 component WHERE node=?1)",
+                params![from, into],
+            )?;
             let edges = [
                 repoint!("path_step", "component", "path"),
                 repoint!("flaw", "component", "node"),
@@ -381,6 +391,8 @@ fn fold(
                 repoint!("flaw_state", "state", "flaw", duplicates),
             ];
             repoint(db, &edges, from, into, marks)?;
+            marks.vacates(db, from)?;
+            marks.releases(db, from)?;
             for sql in [
                 "DELETE FROM input_state WHERE state=?1",
                 "DELETE FROM state_premise WHERE state=?1",
@@ -392,6 +404,8 @@ fn fold(
         }
         NodeKind::Path => {
             marks.accesses(db, PathId::of(from))?;
+            marks.rerouted(from);
+            marks.rerouted(into);
             let edges = [
                 repoint!("path_state", "path", "NULL", duplicates),
                 repoint!("path_premise", "path", "premise", duplicates),
@@ -503,18 +517,20 @@ impl Store {
 mod tests {
     use std::assert_matches;
 
+    use serde_json::json;
+
     use super::*;
     use crate::store::tests::{
-        HIGH, assess, begun, candidate, component, daemon, decide, end_job, fixture, flaw,
-        last_event, marks, path, path_from, premise, restep, scenario, text, upserted, verdict,
+        HIGH, begun, candidate, component, daemon, decide, edit, end_job, fixture, flaw,
+        last_event, marks, path, path_from, premise, restep, review_at, scenario, text, upserted,
     };
     use crate::store::work::queues::tests::queued;
 
-    fn steps(store: &Store, path: PathId) -> Vec<(u32, ComponentId)> {
+    fn steps(store: &Store, path: PathId) -> Vec<(i64, ComponentId)> {
         let NodeView::Path(view) = store.node(path.into()).unwrap() else {
             panic!("a path")
         };
-        (view.steps.iter())
+        (view.ahead.iter().chain(&view.steps))
             .map(|step| (step.position, ComponentId(step.component.id.0)))
             .collect()
     }
@@ -533,9 +549,11 @@ mod tests {
         view.actions.iter().map(|action| action.path.id).collect()
     }
 
-    /// A path's steps and a candidate's chain are set whole, in order at positions 0..n-1: the
-    /// components joining or leaving the steps are concerned, and the same steps again only
-    /// concern the path. A chain holds each flaw once, and a candidate's root is its first flaw.
+    /// A path's steps and a candidate's chain are set whole, in order at positions 0..n-1, a
+    /// path's steps ahead of its entry before 0, each list kept where an edit gives only the
+    /// other: the components joining or leaving the steps are concerned, and the same steps
+    /// again only concern the path. A chain holds each flaw once, and a candidate's root is its
+    /// first flaw.
     #[test]
     fn ordered_lists_are_set_whole() {
         let (_session, store, actor) = fixture();
@@ -553,8 +571,18 @@ mod tests {
             [(route.into(), concerns)],
             "the same steps are restated"
         );
+        let ahead = json!({"ahead": [
+            {"component": b, "note": "accepts"},
+            {"component": b, "note": "routes"}
+        ]});
+        edit(&store, &actor, route, ahead).unwrap();
+        assert_eq!(
+            steps(&store, route),
+            [(-2, b), (-1, b), (0, c), (1, a), (2, b), (3, a)]
+        );
+        assert_eq!(effects(), [(route.into(), changed)]);
         restep(&store, &actor, route, &[(b, "calls")]);
-        assert_eq!(steps(&store, route), [(0, b)]);
+        assert_eq!(steps(&store, route), [(-2, b), (-1, b), (0, b)]);
         assert_eq!(
             effects(),
             [
@@ -566,6 +594,15 @@ mod tests {
 
         let [first, second, third] = [(); 3].map(|_| flaw(&store, &actor, a));
         let id = candidate(&store, &actor, route, &[third, first, second, first]);
+        let NodeView::Candidate(view) = store.node(id.into()).unwrap() else {
+            panic!("a candidate")
+        };
+        let action = &view.actions[0];
+        assert_eq!(action.ahead[0].note, "accepts");
+        assert_eq!(action.ahead[1].note, "routes");
+        assert_eq!(action.steps[0].position, 0);
+        edit(&store, &actor, route, json!({"ahead": []})).unwrap();
+        assert_eq!(steps(&store, route), [(0, b)]);
         assert_eq!(chain(&store, id), [third, first, second]);
         let rooted = |root| {
             let query = ListQuery::Candidate {
@@ -807,8 +844,7 @@ mod tests {
         let [merged, survivor, first, kept] =
             [(); 4].map(|_| premise(&store, &actor, PremiseScope::Code));
         decide(&store, merged, PremiseStatus::Holds);
-        assess(&store, one.candidate, HIGH);
-        verdict(&store, one.candidate, Verdict::Validated);
+        review_at(&store, one.candidate, HIGH, Verdict::Validated);
         let note = text("duplicate");
         let merges = [
             Merge {
@@ -895,8 +931,7 @@ mod tests {
         end_job(&store, settle);
         assert_eq!(premise(survivor), (PremiseStatus::Holds, false));
         decide(&store, survivor, PremiseStatus::Fails);
-        assess(&store, four, HIGH);
-        verdict(&store, four, Verdict::Disproved);
+        review_at(&store, four, HIGH, Verdict::Disproved);
         assert_eq!(premise(kept), (PremiseStatus::Holds, false));
         assert_eq!(candidate(last), (true, true, false));
     }

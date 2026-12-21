@@ -1,5 +1,7 @@
 //! The session journal's database: its schema, connections and shared writer.
 
+use std::sync::{Mutex, MutexGuard, TryLockError};
+
 use libsql::{Row, Value};
 
 use crate::{
@@ -53,7 +55,7 @@ pub(super) use resident::{Opening, agent, opening};
 pub(super) use summary::{
     blocked, candidate, counters, host, origin, root_mode, root_prompt, summary, title,
 };
-pub(super) use wal::Log;
+pub(super) use wal::{COPY_PAUSE, Copies, Log};
 
 /// Store `bytes` under `digest`, their digest, once.
 pub(super) fn insert_blob(db: &Db, digest: BlobDigest, bytes: &[u8]) -> DbResult<()> {
@@ -119,8 +121,11 @@ sql_text!(
 /// tables pass a few MiB, and each miss is a read from the file.
 const PAGE_CACHE: &str = "PRAGMA cache_size = -32768;";
 
+/// The writer never checkpoints inside a commit: its session copies the log into the
+/// database when the writer is idle (see [`Copies`]).
 pub(super) fn configure_writer(db: &Db) -> DbResult<()> {
     db.configure_writer()?;
+    db.batch("PRAGMA wal_autocheckpoint = 0;")?;
     db.batch(PAGE_CACHE)
 }
 
@@ -167,7 +172,7 @@ pub(super) fn close_writes(db: &Db) -> DbResult<()> {
 /// BEGIN through COMMIT, so none observes another's open transaction.
 #[derive(Clone)]
 pub(crate) struct SharedDb {
-    db: std::sync::Arc<std::sync::Mutex<Db>>,
+    db: std::sync::Arc<Mutex<Db>>,
     log: std::sync::Arc<Log>,
 }
 
@@ -190,26 +195,41 @@ impl From<WriteError> for DbError {
 impl SharedDb {
     pub(super) fn new(db: Db, log: std::sync::Arc<Log>) -> Self {
         Self {
-            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            db: std::sync::Arc::new(Mutex::new(db)),
             log,
+        }
+    }
+
+    fn connection(&self) -> &Mutex<Db> {
+        #[cfg(debug_assertions)]
+        super::core::assert_connection_first();
+        &self.db
+    }
+
+    pub(super) fn lock(&self) -> MutexGuard<'_, Db> {
+        self.connection()
+            .lock()
+            .unwrap_or_else(|error| self.recover(error.into_inner()))
+    }
+
+    fn try_lock(&self) -> Option<MutexGuard<'_, Db>> {
+        match self.connection().try_lock() {
+            Ok(db) => Some(db),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(error)) => Some(self.recover(error.into_inner())),
         }
     }
 
     /// A holder that panicked may have left a transaction open; roll it back so
     /// later statements cannot join it.
-    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, Db> {
-        #[cfg(debug_assertions)]
-        super::core::assert_connection_first();
-        self.db.lock().unwrap_or_else(|poisoned| {
-            self.db.clear_poison();
-            let db = poisoned.into_inner();
-            let _ = db.rollback();
-            db
-        })
+    fn recover<'a>(&self, db: MutexGuard<'a, Db>) -> MutexGuard<'a, Db> {
+        self.db.clear_poison();
+        let _ = db.rollback();
+        db
     }
 
     /// Run `work` in one immediate transaction and commit it. What it commits becomes
-    /// durable with the next sync, and the log it grew is checkpointed as it grows.
+    /// durable with the next sync.
     pub(super) fn write<T, E: From<DbError>>(
         &self,
         work: impl FnOnce(&Db) -> Result<T, E>,
@@ -323,7 +343,7 @@ mod tests {
             &mut self,
             events: Vec<(AgentId, SessionEvent)>,
         ) -> Result<Vec<RecordSeq>, super::DbError> {
-            self.commit_defining(events, &[])
+            self.commit_defining(events, &[], None)
         }
 
         /// [`commit`](Self::commit) `events` with the definitions of `defined` they pin.
@@ -331,6 +351,7 @@ mod tests {
             &mut self,
             events: Vec<(AgentId, SessionEvent)>,
             defined: &[crate::target::TargetDefinition],
+            state_todos: Option<crate::session::todo::StateTodos>,
         ) -> Result<Vec<RecordSeq>, super::DbError> {
             let first = self.records.len() as u64 + 1;
             let records: Vec<_> = events
@@ -348,7 +369,7 @@ mod tests {
             let (db, encoder) = (&self.db, &mut self.encoder);
             let (mut requests, mut agents) = (self.requests.clone(), self.agents.clone());
             let result = db.transaction(|| {
-                encoder.records(db, &records, defined, &Schema::JOURNAL)?;
+                encoder.records(db, &records, defined, state_todos, &Schema::JOURNAL)?;
                 for record in &records {
                     agents.apply(record, &mut requests);
                 }
@@ -571,8 +592,17 @@ mod tests {
         let saved = "INSERT INTO user_part_job_event_path (part, position, ordinal, path) \
                      VALUES (?1 + 1000, 0, 0, '/w/a')";
         let title = "INSERT INTO title (entry, source, text) VALUES (?1, 'user', 'stray')";
-        let cases: [(EntryKind, &[&str]); 8] = [
+        let cases: [(EntryKind, &[&str]); 9] = [
             (EntryKind::AgentCompleted, &[title]),
+            (
+                EntryKind::MessageCommitted,
+                &[
+                    "INSERT INTO message (id, role) VALUES (?1 + 1000, 'state')",
+                    "INSERT INTO message_state (message, time, location_target, location_workspace, todos) \
+                     VALUES (?1 + 1000, 0, (SELECT min(id) FROM target), '/w', ?1)",
+                    commit,
+                ],
+            ),
             (
                 EntryKind::AgentFailed,
                 &[

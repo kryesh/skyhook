@@ -245,9 +245,9 @@ pub(super) fn decode_with_agents(
         })
     })?;
     contract::events(&mut events, [starts, modes, models, contexts])?;
-    let mut todos = message::entry_todos(&events)?;
+    let mut todos = message::editions(db, &events.scope, Owner::Column("entry"))?;
     if commits || requests {
-        let messages = Messages::referenced(&events)?;
+        let messages = Messages::referenced(&events, &todos)?;
         if requests {
             requests::events(&mut events, &messages, &mut todos)?;
         }

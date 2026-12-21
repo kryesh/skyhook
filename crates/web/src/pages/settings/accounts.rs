@@ -6,7 +6,6 @@
 use std::{collections::HashMap, sync::Arc};
 
 use leptos::prelude::*;
-use skyhook_base::enums::NamedEnum as _;
 use skyhook_display::accounts::{Access, AccountRecord, Role};
 use skyhook_display::words::Precision;
 
@@ -71,17 +70,8 @@ struct Views {
     actions: Arc<ViewFn>,
 }
 
-fn role_options() -> Vec<Opt> {
-    [Role::Admin, Role::User]
-        .map(|role| Opt::new(role.as_str(), words(role)))
-        .to_vec()
-}
-
-fn words(role: Role) -> &'static str {
-    match role {
-        Role::Admin => "Admin",
-        Role::User => "User",
-    }
+fn role_options() -> Vec<Opt<Role>> {
+    vec![Opt::new(Role::Admin, "Admin"), Opt::new(Role::User, "User")]
 }
 
 impl Views {
@@ -114,20 +104,15 @@ fn role_view(name: String, table: Table) -> ViewFn {
         });
         let refused = RwSignal::new(None::<String>);
         let value = Signal::derive(move || {
-            let role = asked
+            asked
                 .get()
-                .or_else(|| held.with(|held| held.map(|(role, ..)| role)));
-            role.map(|role| role.as_str().to_owned())
-                .unwrap_or_default()
+                .or_else(|| held.with(|held| held.map(|(role, ..)| role)))
         });
         let disabled =
             Signal::derive(move || !held.with(|held| held.is_some_and(|(_, offered, _)| offered)));
         let change = {
             let name = name.clone();
-            move |picked: String| {
-                let Some(role) = Role::parse(&picked) else {
-                    return;
-                };
+            move |role| {
                 asked.set(Some(role));
                 refused.set(None);
                 let name = name.clone();
@@ -373,13 +358,9 @@ impl Draft {
                 <Select
                     id="all-accounts-new-role"
                     options=role_options()
-                    value=Signal::derive(move || self.role.get().as_str().to_owned())
+                    value=self.role
                     size=Size::Row
-                    on_change=move |picked: String| {
-                        if let Some(role) = Role::parse(&picked) {
-                            self.role.set(role);
-                        }
-                    }
+                    on_change=move |role| self.role.set(role)
                 />
             }
         }));
@@ -389,7 +370,7 @@ impl Draft {
                     id="all-accounts-new-password"
                     control=Control::Secret
                     value=self.password
-                    asks="Optional"
+                    placeholder="Optional"
                     size=Size::Row
                     on_change=move |next| self.password.set(next)
                 />
@@ -464,16 +445,16 @@ fn row(record: &AccountRecord, table: Table, views: &Views) -> Row {
 #[component]
 pub fn AllAccounts(
     records: Memo<Vec<AccountRecord>>,
-    server: api::Server,
+    passwords: bool,
+    roles_follow_oidc: bool,
     own: String,
     hosts: Followed<AllHosts>,
 ) -> impl IntoView {
-    let passwords = server.sign_in.password();
     let table = Table {
         records,
         own: StoredValue::new(own),
         passwords,
-        roles_follow_oidc: server.held.is_some_and(|held| held.roles_follow_oidc),
+        roles_follow_oidc,
         open: RwSignal::new(None),
         hosts,
         tasks: page::Tasks::here(),
@@ -520,24 +501,26 @@ pub fn AllAccounts(
         },
         |_, _| true,
     );
-    let sort = RwSignal::new(Some(Sorted {
-        column: "created".to_owned(),
-        direction: Direction::Ascending,
-    }));
     let mut columns = vec![
-        Column::new("account", "Account", Width::Fr(2.0)).sorts(),
-        Column::new("role", "Role", Width::Px(110)).sorts(),
+        Column::new("Account", Width::Fr(2.0)),
+        Column::new("Role", Width::Px(110)),
     ];
     if passwords {
-        columns.push(Column::new("password", "Password", Width::Fr(1.2)).sorts());
+        columns.push(Column::new("Password", Width::Fr(1.2)));
     }
+    let created = columns.len();
     columns.push(Column {
         priority: 1,
-        ..Column::new("created", "Created", Width::Px(80)).sorts()
+        ..Column::new("Created", Width::Px(80))
     });
+    let sort = RwSignal::new(Sorted {
+        column: created,
+        direction: Direction::Ascending,
+    });
+    let mut columns = Column::indexed(columns);
     columns.push(Column {
         right: true,
-        ..Column::new("actions", "", Width::Px(if passwords { 190 } else { 80 }))
+        ..Column::new("", Width::Px(if passwords { 190 } else { 80 }))
     });
     let add = passwords.then(|| Action {
         icon: Some(IconName::Plus),
@@ -566,7 +549,7 @@ pub fn AllAccounts(
                 columns=columns
                 rows=rows
                 sort=sort
-                on_sort=move |sorted| sort.set(Some(sorted))
+                on_sort=move |sorted| sort.set(sorted)
             />
             {move || asked.get().map(|open| match open {
                 Open::Delete(name) => delete_view(name, table).into_any(),

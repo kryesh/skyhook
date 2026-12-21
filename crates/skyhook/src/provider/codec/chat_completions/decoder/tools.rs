@@ -219,7 +219,7 @@ impl Decoder {
                         Block::Omitted => continue,
                         Block::Text(text) => (b"t", [text, "", ""]),
                         Block::Reasoning(text) => (b"r", [text, "", ""]),
-                        Block::Native { object, shape } => (b"r", [shape.text(object), "", ""]),
+                        Block::Native(native) => (b"r", [native.text(), "", ""]),
                         Block::Tool(tool) => (b"c", [&tool.id, &tool.name, &tool.arguments]),
                     };
                     hasher.update(tag);

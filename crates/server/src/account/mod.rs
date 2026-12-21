@@ -532,14 +532,30 @@ pub(crate) mod tests {
         )
     }
 
-    /// A new account whose password is its name. The hash kept of it is made at next
-    /// to no cost, and a hash is checked at the cost it carries, so signing in to the
-    /// account waits for no hashing.
+    /// A new account whose password is its name, checked at the cost its hash carries.
+    pub(crate) fn insert(db: &Db, name: AccountName, role: Role) -> Result<Account, Error> {
+        let made = Made::Local(Some(Box::new(password::tests::cheap(name.as_str()))));
+        Account::insert(db, name, role, made)
+    }
+
     pub(crate) async fn account(accounts: &Accounts, name: &str, role: Role) -> Account {
-        let made = Made::Local(Some(Box::new(password::tests::cheap(name))));
         let name = self::name(name);
-        let insert = move |db: &Db| Account::insert(db, name, role, made);
-        accounts.db.write(insert).await.unwrap()
+        accounts
+            .db
+            .write(move |db| insert(db, name, role))
+            .await
+            .unwrap()
+    }
+
+    impl Accounts {
+        /// Look up a fixture account without creating a sign-in.
+        pub(crate) async fn named(&self, account: &str) -> Account {
+            let name = name(account);
+            self.db
+                .read(move |db| Account::named(db, &name))
+                .await
+                .unwrap()
+        }
     }
 
     /// The caller of a new sign-in to the [`account`] named `name`.

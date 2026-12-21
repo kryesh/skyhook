@@ -3,11 +3,11 @@
 
 use leptos::prelude::*;
 
-use super::{Badge, Glyph, Icon, IconName, ProductBadge, Size, StateGlyph};
+use super::{Glyph, Icon, IconName, Size, StateGlyph};
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Segment {
-    pub value: String,
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment<K> {
+    pub value: K,
     pub label: String,
     pub count: Option<u64>,
     pub glyph: Option<Glyph>,
@@ -16,24 +16,26 @@ pub struct Segment {
     pub icon_only: bool,
     /// Its words in the warning tone, and as a pill its edge.
     pub warn: bool,
-    /// The badge of the product it is, after its words.
-    pub badge: Option<Badge>,
 }
 
-impl Segment {
-    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+impl<K> Segment<K> {
+    pub fn new(value: K, label: impl Into<String>) -> Self {
         Self {
-            value: value.into(),
+            value,
             label: label.into(),
-            ..Self::default()
+            count: None,
+            glyph: None,
+            icon: None,
+            icon_only: false,
+            warn: false,
         }
     }
 }
 
 #[component]
-pub fn Segmented(
-    #[prop(into)] options: Signal<Vec<Segment>>,
-    #[prop(into)] value: Signal<String>,
+pub fn Segmented<K: Clone + Eq + std::hash::Hash + Send + Sync + 'static>(
+    #[prop(into)] options: Signal<Vec<Segment<K>>>,
+    #[prop(into)] value: MaybeProp<K>,
     /// Pills, each with its own edge, rather than segments sharing one.
     #[prop(optional)]
     pills: bool,
@@ -42,7 +44,7 @@ pub fn Segmented(
     /// The segments share the width it is given.
     #[prop(optional)]
     fill: bool,
-    #[prop(into)] on_change: Callback<String>,
+    #[prop(into)] on_change: Callback<K>,
 ) -> impl IntoView {
     let class = format!(
         "segmented segmented-{}{}{}{}",
@@ -53,31 +55,21 @@ pub fn Segmented(
     );
     // Each segment is drawn once for as long as its value is offered, its words and count
     // read as they now stand.
-    let values = Memo::new(move |_| {
-        options.with(|options| {
-            options
-                .iter()
-                .map(|segment| segment.value.clone())
-                .collect::<Vec<_>>()
-        })
-    });
+    let options = Memo::new(move |_| options.get());
     let segments = view! {
-        <For each=move || values.get() key=Clone::clone let:own_value>
+        <ForEnumerate each=move || options.get() key=|segment| segment.value.clone() let(at, initial)>
             {
-                let segment = {
-                    let own_value = own_value.clone();
-                    Memo::new(move |held: Option<&Segment>| {
-                        let now = options.with(|options| options.iter().find(|segment| segment.value == own_value).cloned());
-                        now.or_else(|| held.cloned()).unwrap_or_default()
-                    })
-                };
-                let read = move |pick: fn(&Segment) -> bool| Signal::derive(move || segment.with(pick));
+                let own_value = initial.value.clone();
+                let segment = Memo::new(move |_| {
+                    options.with(|options| options.get(at.get()).unwrap_or(&initial).clone())
+                });
+                let read = move |pick: fn(&Segment<K>) -> bool| Signal::derive(move || segment.with(pick));
                 let icon_only = read(|segment| segment.icon_only && segment.icon.is_some());
                 let warn = read(|segment| segment.warn);
                 let label = Signal::derive(move || segment.with(|segment| segment.label.clone()));
                 let on = {
                     let own_value = own_value.clone();
-                    Signal::derive(move || value.get() == own_value)
+                    Signal::derive(move || value.with(|held| held.as_ref() == Some(&own_value)))
                 };
                 let pick = move |_| on_change.run(own_value.clone());
                 view! {
@@ -96,11 +88,10 @@ pub fn Segmented(
                         {move || segment.with(|segment| segment.icon).map(|icon| view! { <Icon icon=icon size=16/> })}
                         {move || (!icon_only.get()).then(|| view! { <span>{label}</span> })}
                         {move || segment.with(|segment| segment.count).map(|count| view! { <span>{count}</span> })}
-                        {move || segment.with(|segment| segment.badge.clone()).map(|badge| view! { <ProductBadge badge/> })}
                     </button>
                 }
             }
-        </For>
+        </ForEnumerate>
     };
     view! { <div role="group" class=class>{segments}</div> }
 }

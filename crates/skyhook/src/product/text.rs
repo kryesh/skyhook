@@ -12,15 +12,13 @@ pub struct Table<'a> {
 impl Table<'_> {
     pub fn markdown(&self, output: &mut String) {
         let _ = writeln!(output, "| {} |", self.header.join(" | "));
-        let rule: Vec<_> = (0..self.header.len())
-            .map(|column| {
-                if column < self.numeric_from {
-                    "---"
-                } else {
-                    "---:"
-                }
-            })
-            .collect();
+        let rule = Vec::from_fn(self.header.len(), |column| {
+            if column < self.numeric_from {
+                "---"
+            } else {
+                "---:"
+            }
+        });
         let _ = writeln!(output, "| {} |", rule.join(" | "));
         for row in &self.rows {
             let cells: Vec<_> = row.iter().map(|cell| cell.replace('|', "\\|")).collect();

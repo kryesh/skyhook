@@ -7,8 +7,8 @@
 //! reused or is a shared primitive of the design; a screen may hold layout of its own. What
 //! the page shows and what a form holds is decided by its logic, which needs no browser:
 //! `settings`, `entries`, `hosts`, `skills`, `opens`, `table`, `markdown`, `highlight`, `docs`,
-//! `listing`, `draft`, `completion`, `accounts`, `conversation`, `workbench` and `theme` build on
-//! any target and are tested natively.
+//! `listing`, `draft`, `completion`, `switcher`, `accounts`, `conversation`, `workbench` and `theme`
+//! build on any target and are tested natively.
 
 pub mod accounts;
 pub mod completion;
@@ -23,6 +23,7 @@ pub mod markdown;
 pub mod opens;
 pub mod settings;
 pub mod skills;
+pub mod switcher;
 pub mod table;
 pub mod theme;
 pub mod workbench;

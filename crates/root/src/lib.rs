@@ -70,7 +70,7 @@ use std::sync::Arc;
 /// which bumps the worker's own version too, and to an operation only a root serves
 /// or anything one carries. Adding an operation to the set is such a change.
 #[cfg(not(target_family = "wasm"))]
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The operations a root's connection carries: the worker's, and those only a root
 /// serves.
@@ -181,7 +181,7 @@ impl AsRef<Local> for Root {
 #[cfg(not(target_family = "wasm"))]
 impl Root {
     /// Start `operation` here, in this process. Dropping what this returns stops it.
-    pub fn run<O: Wire>(&self, operation: O) -> Running<O, std::convert::Infallible> {
+    pub fn run<O: Wire>(&self, operation: O) -> Running<O, !> {
         skyhook_worker::local::perform(operation, self)
     }
 }

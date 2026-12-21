@@ -1,21 +1,7 @@
 //! What a diff shows of a file: each line of a hunk with its number on each side it is of,
 //! either in one column or paired side by side, a hunk's header, and the marks an editor's
-//! gutter draws for the lines its file changed; and the session's edits, newest first.
-use skyhook_display::Edit;
-use skyhook_display::session::RecordSeq;
+//! gutter draws for the lines its file changed.
 use skyhook_root::{Hunk, Sign};
-
-use super::Keyed;
-
-/// An edit is known by its record, a later one's above an earlier's.
-impl Keyed for Edit {
-    type Key = RecordSeq;
-    type Cursor = RecordSeq;
-
-    fn key(&self) -> RecordSeq {
-        self.at
-    }
-}
 
 /// A line of a hunk as a diff draws it: its number in `HEAD`'s file where it was removed, in
 /// the workspace's where it was added, and in both where both hold it.

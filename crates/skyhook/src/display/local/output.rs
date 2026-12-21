@@ -172,6 +172,20 @@ mod tests {
         }
     }
 
+    async fn start_exec(local: &Viewer, command: String) -> skyhook_base::job::JobId {
+        let mode = ApprovalMode::Allow;
+        bounded(local.call(SetApprovals { mode })).await.unwrap();
+        let mut updates = bounded(local.observe()).await.unwrap().updates;
+        let call = json!({"command": command, "bg": true});
+        let source = format!("return await tool.exec({call});");
+        bounded(local.call(StartScript { source })).await.unwrap();
+        let exec = |event| match event {
+            RuntimeEvent::Job(job) if job.spec.tool == "exec" => Some(job.id),
+            _ => None,
+        };
+        next(&mut updates, exec).await
+    }
+
     /// A viewer following a running command's output, here or across a connection, is
     /// pushed the whole again as it writes, and one following a page of its stdout is
     /// pushed each line it writes after that page, in order, page after page; a hushed
@@ -184,9 +198,6 @@ mod tests {
         let wired = wired(&sessions).await;
         let across = joined(&wired.client, &local).await;
         let local = Viewer::Local(local);
-        let mode = ApprovalMode::Allow;
-        bounded(local.call(SetApprovals { mode })).await.unwrap();
-        let mut updates = bounded(local.observe()).await.unwrap().updates;
         let gate = |name: &str| root.path().join(name).display().to_string();
         let command = format!(
             "printf 'one\\n'; while [ ! -e '{}' ]; do sleep 0.01; done; printf 'two\\nthree\\n'; \
@@ -194,14 +205,7 @@ mod tests {
             gate("next"),
             gate("done")
         );
-        let call = json!({"command": command, "bg": true});
-        let source = format!("return await tool.exec({call});");
-        bounded(local.call(StartScript { source })).await.unwrap();
-        let exec = |event| match event {
-            RuntimeEvent::Job(job) if job.spec.tool == "exec" => Some(job.id),
-            _ => None,
-        };
-        let job = next(&mut updates, exec).await;
+        let job = start_exec(&local, command).await;
         let mut followed = Vec::new();
         for viewer in [&local, &across] {
             let whole = viewer.follow_output(Output::whole(job));
@@ -264,23 +268,13 @@ mod tests {
             crate::display::local::tests::spilling(root.path(), spill.path());
         let session = new(&sessions).await;
         let local = Viewer::Local(session.clone());
-        let mode = ApprovalMode::Allow;
-        bounded(local.call(SetApprovals { mode })).await.unwrap();
-        // 44,445 lines of 100 bytes: more than the session holds of one field.
-        let command = "head -c 4400000 /dev/zero | tr '\\0' x | fold -w 99";
-        let source = format!(
-            "await tool.exec({}); return null;",
-            json!({"command": command})
-        );
-        let mut updates = bounded(local.observe()).await.unwrap().updates;
-        let scripted = bounded(local.call(StartScript { source })).await.unwrap();
-        let exec = |event| match event {
-            RuntimeEvent::Job(job) if job.spec.tool == "exec" => Some(job.id),
-            _ => None,
-        };
-        let job = next(&mut updates, exec).await;
-        let ended = skyhook_display::Outcome { job: scripted.job };
-        bounded(local.call(ended)).await.unwrap();
+        // The 4 MiB held by the session ends four bytes into line 41,944.
+        // Page across that split, with both held and remote pages to follow.
+        let command = format!("yes {} | head -c 4195444", "x".repeat(99));
+        let job = start_exec(&local, command).await;
+        bounded(local.call(skyhook_display::Outcome { job }))
+            .await
+            .unwrap();
         let page = |view: &JobView| -> LinePage {
             let preview = view
                 .presentation
@@ -297,14 +291,15 @@ mod tests {
             unit: Some(PageUnit::Lines),
             offset,
             byte,
-            limit: Some(PageLimit::new::<1000>()),
+            limit: Some(PageLimit::new::<8>()),
             ..Output::whole(job)
         };
-        let (mut at, mut lines) = ((41_000, None, None), 0);
+        let start = (41_931, None, None);
+        let (mut at, mut lines) = (start, 0);
         let last = loop {
             let read = bounded(local.call(from(at))).await.unwrap();
             let page = page(&read.view);
-            assert_eq!(page.total_lines, Some(44_445));
+            assert_eq!(page.total_lines, Some(41_955));
             lines += page.lines().len() - usize::from(at.1.is_some());
             match page.next_start {
                 Some(start) => at = (start, page.next_offset, read.next_byte),
@@ -313,21 +308,19 @@ mod tests {
         };
         let end = "x".repeat(44);
         assert_eq!(
-            (41_000 + lines - 1, last.lines().last().copied()),
-            (44_445, Some(end.as_str()))
+            (start.0 + lines - 1, last.lines().last().copied()),
+            (41_955, Some(end.as_str()))
         );
-        let followed = local.follow_output(from((41_000, None, None)));
+        let followed = local.follow_output(from(start));
         let (first, mut followed) = bounded(followed).await.unwrap();
-        let (mut held, mut page_ended) = (page(&first.view), false);
-        let mut pages = 1;
+        let mut held = page(&first.view);
+        assert!(held.next_start.is_some());
         while held.next_start.is_some() {
             let OutputPush::Followed(read) = bounded(followed.recv()).await.unwrap() else {
                 panic!("a page is followed");
             };
-            (held, page_ended) = (page(&read.view), true);
-            pages += 1;
+            held = page(&read.view);
         }
-        assert!(page_ended && pages > 1);
         assert_eq!(held, last);
 
         let diff = Diff {
@@ -381,14 +374,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let outside = root.path().join("outside");
-        std::fs::write(&outside, "y\n".repeat(30_000)).unwrap();
+        std::fs::write(&outside, "outside").unwrap();
         std::fs::remove_file(kept.path()).unwrap();
         std::os::unix::fs::symlink(&outside, kept.path()).unwrap();
         let gone = "execute failed: saved output for /result/stdout is no longer available";
         let past = Err(skyhook_display::Refusal::Said(gone.into()));
         let read = local.call(from(at)).await.map(drop);
         assert_eq!(read, past);
-        let followed = local.follow_output(from((41_000, None, None)));
+        let followed = local.follow_output(from(start));
         let (_, mut followed) = bounded(followed).await.unwrap();
         let ended = loop {
             match bounded(followed.recv()).await.unwrap() {

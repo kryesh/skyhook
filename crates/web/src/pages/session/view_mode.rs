@@ -7,7 +7,7 @@ use skyhook_display::product::Presentation;
 use crate::components::{IconName, Segment, Segmented};
 use crate::page;
 
-trait Choice: NamedEnum + Default + Send + Sync {
+trait Choice: NamedEnum + Default + Eq + std::hash::Hash + Send + Sync {
     const KEY: &'static str;
     fn button(self) -> (&'static str, IconName);
 
@@ -17,7 +17,7 @@ trait Choice: NamedEnum + Default + Send + Sync {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, NamedEnum)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, NamedEnum)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Width {
     Narrow,
@@ -36,7 +36,7 @@ impl Choice for Width {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, NamedEnum)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, NamedEnum)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Layout {
     Single,
@@ -63,18 +63,15 @@ fn toggle<T: Choice>(current: RwSignal<T>) -> impl IntoView {
             Segment {
                 icon: Some(icon),
                 icon_only: true,
-                ..Segment::new(choice.as_str(), label)
+                ..Segment::new(*choice, label)
             }
         })
         .collect::<Vec<_>>();
-    let value = Signal::derive(move || current.get().as_str().to_owned());
-    let choose = move |value: String| {
-        if let Some(choice) = T::parse(&value) {
-            current.set(choice);
-            page::keep(T::KEY, choice.as_str());
-        }
+    let choose = move |choice: T| {
+        current.set(choice);
+        page::keep(T::KEY, choice.as_str());
     };
-    view! { <Segmented options value on_change=choose/> }
+    view! { <Segmented options value=current on_change=choose/> }
 }
 
 #[derive(Clone, Copy)]

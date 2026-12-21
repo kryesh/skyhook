@@ -53,7 +53,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "net"] }
 tokio-util.workspace = true
 url.workspace = true
-v8 = "152"
+v8 = "158"
 zeroize.workspace = true
 
 [dev-dependencies]

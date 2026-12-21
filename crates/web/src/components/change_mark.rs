@@ -2,6 +2,8 @@
 
 use leptos::prelude::*;
 
+use super::Tone;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mark {
     #[default]
@@ -22,16 +24,15 @@ impl Mark {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn tone(self) -> Tone {
         match self {
-            Self::Modified => "modified",
-            Self::Added => "added",
-            Self::Deleted => "deleted",
-            Self::Untracked => "untracked",
+            Self::Modified => Tone::Warn,
+            Self::Added | Self::Untracked => Tone::Good,
+            Self::Deleted => Tone::Bad,
         }
     }
 
-    fn words(self) -> &'static str {
+    pub fn words(self) -> &'static str {
         match self {
             Self::Modified => "Modified",
             Self::Added => "Added",
@@ -54,16 +55,8 @@ impl From<skyhook_root::Mark> for Mark {
 }
 
 #[component]
-pub fn ChangeMark(
-    #[prop(optional)] mark: Mark,
-    /// What the mark stands for, where the change's own word is not enough.
-    #[prop(optional, into)]
-    title: Option<String>,
-) -> impl IntoView {
-    let title = title.filter(|title| !title.is_empty());
-    let title = title.unwrap_or_else(|| mark.words().to_owned());
-    let class = format!("change-mark change-mark-{}", mark.name());
+pub fn ChangeMark(#[prop(optional)] mark: Mark) -> impl IntoView {
     view! {
-        <span title=title class=class>{mark.letter()}</span>
+        <span title=mark.words() class="change-mark" style:color=mark.tone().ink()>{mark.letter()}</span>
     }
 }

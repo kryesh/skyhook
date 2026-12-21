@@ -7,14 +7,12 @@ use super::*;
 macro_rules! live_candidate {
     ($c:expr) => {
         concat!(
-            "EXISTS (SELECT 1 FROM candidate_core lc WHERE lc.candidate=",
+            "EXISTS (SELECT 1 FROM candidate_held lc WHERE lc.candidate=",
             $c,
-            " AND lc.merged_into IS NULL AND NOT (ifnull(lc.verdict IN ('disproved','excluded'),0) \
-             AND lc.reviewed_current))"
+            " AND lc.live)"
         )
     };
 }
-pub(super) use live_candidate;
 
 /// Flaw `$f` is live: unmerged and suspected, on no unmerged candidate or on a live one.
 macro_rules! live_flaw {
@@ -35,7 +33,6 @@ macro_rules! live_flaw {
         )
     };
 }
-pub(super) use live_flaw;
 
 /// The recursive `above(node)` a `WITH RECURSIVE` opens with: the premises statement `$premises`
 /// selects and every premise resting on one of them at any remove.
@@ -48,12 +45,12 @@ macro_rules! above {
         )
     };
 }
-pub(super) use above;
 
 /// A live flaw depends on premise `$p`, or an unretracted path relies on it, or a recorded
 /// state's check relies on it while it is disputed, or on a premise resting on it at any remove,
-/// and that flaw, path or state is not outside the scope. What only a check rests on stands as
-/// the check recorded it until other work disputes it.
+/// and that flaw, path or state is not outside the scope. A path entering outside the scope
+/// counts while a live candidate starting within it performs the path. What only a check rests
+/// on stands as the check recorded it until other work disputes it.
 macro_rules! relied {
     ($p:expr) => {
         concat!(
@@ -65,9 +62,13 @@ macro_rules! relied {
             " AND NOT ",
             $crate::store::work::scope::flaw_outside!("sf.flaw"),
             ") OR EXISTS (SELECT 1 FROM path_premise sp JOIN path sq ON sq.node=sp.path AND \
-             sq.status!='retracted' WHERE sp.premise=above.node AND NOT ",
+             sq.status!='retracted' WHERE sp.premise=above.node AND (NOT ",
             $crate::store::work::scope::unscoped!("sp.path"),
-            ") OR EXISTS (SELECT 1 FROM state_premise ss JOIN state st ON st.node=ss.state AND \
+            " OR EXISTS (SELECT 1 FROM candidate_action sa WHERE sa.path=sp.path AND ",
+            live_candidate!("sa.candidate"),
+            " AND NOT ",
+            $crate::store::work::scope::candidate_outside!("sa.candidate"),
+            "))) OR EXISTS (SELECT 1 FROM state_premise ss JOIN state st ON st.node=ss.state AND \
              st.status='recorded' JOIN premise_standing sd ON sd.node=ss.premise WHERE \
              ss.premise=above.node AND NOT ",
             $crate::store::work::scope::state_outside!("ss.state"),
@@ -77,7 +78,6 @@ macro_rules! relied {
         )
     };
 }
-pub(super) use relied;
 
 /// Premise `$p` owes a settling look: it is about the code, undecided, disputed since its
 /// decision, or decided while a premise it rests on was decided or disputed since its settle
@@ -100,15 +100,6 @@ macro_rules! settle_owed {
         )
     };
 }
-pub(super) use settle_owed;
-
-/// Premise `$p`'s settling look is owed and not exhausted.
-macro_rules! settle_pending {
-    ($p:expr) => {
-        pending!("settle", $p, settle_owed!($p))
-    };
-}
-pub(super) use settle_pending;
 
 /// Flaw `$f` owes a chain, unless only paths outside the scope reach it: it is suspected,
 /// refuted but disputed since, or confirmed with something it rests on changed since, while it
@@ -133,16 +124,14 @@ macro_rules! chain_owed {
             live_candidate!("cc.candidate"),
             "))) OR (co.status!='refuted' AND EXISTS (SELECT 1 FROM flaw_state cs JOIN state ct ON \
              ct.node=cs.state AND ct.status='recorded' WHERE cs.flaw=co.node) AND (NOT EXISTS \
-             (SELECT 1 FROM task_node cl WHERE cl.phase='chain' AND cl.node=co.node) OR (SELECT \
-             max(cr.event) FROM flaw_state cs JOIN state ct ON ct.node=cs.state AND \
-             ct.status='recorded' JOIN ",
-            // Read each path's accesses together, sharing the distinct events across flaws.
-            "(SELECT DISTINCT ps.state,ps.event FROM path cp CROSS JOIN path_state ps ON \
-             ps.path=cp.node WHERE cp.status!='retracted' AND ps.access='read') cr ON \
-             cr.state=cs.state WHERE cs.flaw=co.node AND NOT ",
+             (SELECT 1 FROM task_node cl WHERE cl.phase='chain' AND cl.node=co.node) OR EXISTS \
+             (SELECT 1 FROM flaw_state cs JOIN state ct ON ct.node=cs.state AND \
+             ct.status='recorded' JOIN path_state cr ON cr.state=cs.state AND cr.access='read' \
+             AND cr.event>(SELECT max(cl.basis) FROM task_node cl WHERE cl.phase='chain' AND \
+             cl.node=co.node) JOIN path cp ON cp.node=cr.path AND cp.status!='retracted' WHERE \
+             cs.flaw=co.node AND NOT ",
             $crate::store::ledger::standing::owns!("chain", "cr.event", "co.node"),
-            ")>(SELECT max(cl.basis) FROM task_node cl WHERE cl.phase='chain' AND \
-             cl.node=co.node)))))"
+            ")))))"
         )
     };
 }
@@ -172,8 +161,8 @@ macro_rules! settle_rank {
             above!(concat!("SELECT ", $p)),
             " SELECT CASE WHEN EXISTS (SELECT 1 FROM above WHERE EXISTS (SELECT 1 FROM (",
             $crate::store::ledger::facts::premise_candidates!("above.node"),
-            ") rc JOIN node rn ON rn.id=rc.candidate AND rn.merged_into IS NULL WHERE ",
-            review_owed!("rc.candidate"),
+            ") rc WHERE ",
+            owing!("review", "rc.candidate"),
             ")) THEN 2 WHEN EXISTS (SELECT 1 FROM above JOIN flaw_premise rf ON \
              rf.premise=above.node WHERE ",
             live_flaw!("rf.flaw"),
@@ -199,20 +188,17 @@ pub(super) const SETTLE: Sql = phase_sql!(
      (SELECT value FROM json_each(?1))",
     concat!(
         "WITH RECURSIVE ",
-        above!("SELECT value FROM json_each(?1)"),
+        above!("SELECT ?1"),
         ",below(node) AS (SELECT node FROM above UNION SELECT sp.premise FROM flaw_premise hp \
-         JOIN flaw_premise sp ON sp.flaw=hp.flaw WHERE hp.premise IN (SELECT value FROM \
-         json_each(?1)) UNION ",
+         JOIN flaw_premise sp ON sp.flaw=hp.flaw WHERE hp.premise=?1 UNION ",
         chain_premises!(in concat!(
             "SELECT hc.candidate FROM (",
-            crate::store::ledger::facts::premise_candidates!("?1->>0"),
+            crate::store::ledger::facts::premise_candidates!("?1"),
             ") hc WHERE ",
             live_candidate!("hc.candidate")
         )),
         " UNION SELECT up.premise FROM flaw_premise up WHERE up.flaw IN (",
-        unit_flaws!(
-            "SELECT flaw FROM flaw_premise WHERE premise IN (SELECT value FROM json_each(?1))"
-        ),
+        unit_flaws!("SELECT flaw FROM flaw_premise WHERE premise=?1"),
         ") UNION SELECT bb.rests_on FROM premise_basis bb JOIN below ON bb.premise=below.node) \
          SELECT node FROM below"
     )
@@ -231,7 +217,7 @@ pub(super) const CHAIN: Sql = phase_sql!(
          rf.node=n.id AND ",
         structure_pending!("rp.path"),
         ") AND NOT EXISTS (SELECT 1 FROM flaw_state rw WHERE rw.flaw=n.id AND (",
-        check_pending!("rw.state"),
+        pending!("check", "rw.state"),
         " OR EXISTS (SELECT 1 FROM path_state rr WHERE rr.state=rw.state AND rr.access='read' \
          AND ",
         structure_pending!("rr.path"),
@@ -239,33 +225,32 @@ pub(super) const CHAIN: Sql = phase_sql!(
     ),
     "SELECT value FROM json_each(?1)",
     concat!(
-        "SELECT value FROM json_each(?1) UNION SELECT hb.flaw FROM candidate_flaw ha JOIN \
-         candidate_flaw hb ON hb.candidate=ha.candidate WHERE ha.flaw IN (SELECT value FROM \
-         json_each(?1)) AND ",
+        "SELECT hb.flaw FROM candidate_flaw ha JOIN candidate_flaw hb ON \
+         hb.candidate=ha.candidate WHERE ha.flaw=?1 AND ",
         live_candidate!("ha.candidate"),
         " UNION SELECT hq.flaw FROM flaw_premise hp JOIN premise hs ON hs.node=hp.premise AND \
-         hs.scope='code' JOIN flaw_premise hq ON hq.premise=hp.premise WHERE hp.flaw IN (SELECT \
-         value FROM json_each(?1)) UNION ",
-        unit_flaws!("SELECT value FROM json_each(?1)")
+         hs.scope='code' JOIN flaw_premise hq ON hq.premise=hp.premise WHERE hp.flaw=?1 UNION ",
+        unit_flaws!("SELECT ?1")
     )
 );
 
 #[cfg(test)]
 mod tests {
+    use skyhook_base::bounded::Bounded;
     use skyhook_display::job::JobState;
 
     use super::*;
     use crate::store::tests::{
         HIGH, access, assess, begun, candidate, check, child_agent, component, decide, end_job,
         fixture, flaw, flaw_at, in_function, judge, last_event, location, marks, path, premise,
-        scenario, state, sweep, text, verdict, within,
+        review_at, scenario, state, sweep, text, verdict, within,
     };
     use crate::store::work::queues::tests::{exhaust, queued};
 
-    /// The offered and ready entries of `phase` in `head`'s bundle, `head` among them.
+    /// The other ready entries in `head`'s bundle.
     fn bundled(store: &Store, phase: Phase, head: impl Into<NodeId>) -> Vec<NodeId> {
         let spent = &Spent::default();
-        let entries = store.read(|db| bundle(db, phase, head.into(), &Ready::read(db, spent)?));
+        let entries = store.read(|db| partners(db, phase, head.into(), &Ready::new(spent)));
         entries
             .unwrap()
             .into_iter()
@@ -318,15 +303,14 @@ mod tests {
         candidate(&store, &actor, held, &[on_chain]);
         let gone = candidate(&store, &actor, held, &[on_disproved]);
         decide(&store, failing, PremiseStatus::Fails);
-        assess(&store, gone, HIGH);
-        verdict(&store, gone, Verdict::Disproved);
+        review_at(&store, gone, HIGH, Verdict::Disproved);
         assert_eq!(
             bundled(&store, Phase::Settle, head),
-            [head, shared, sub, deeper, chained, unit].map(NodeId::from)
+            [shared, sub, deeper, chained, unit].map(NodeId::from)
         );
         assert_eq!(
             bundled(&store, Phase::Settle, deeper),
-            [head, sub, deeper].map(NodeId::from),
+            [head, sub].map(NodeId::from),
             "a sub-claim takes what rests on it"
         );
     }
@@ -539,6 +523,23 @@ mod tests {
         let paged = || queued(&store, Phase::Settle);
         let [beneath, pathed, flawed, waited] = [beneath, pathed, flawed, waited].map(NodeId::from);
         assert_eq!(paged(), [beneath, waited, flawed, pathed]);
+        let page = |running: &[NodeId], after| {
+            store
+                .startable(running, &[], after, Bounded::new::<1>())
+                .unwrap()
+        };
+        let start = Cursor {
+            phase: Phase::Settle,
+            after: 0,
+        };
+        let first = page(&[], Some(start));
+        assert_eq!(first.items[0].entry.node, beneath);
+        assert_eq!(first.items[0].bundle[0].node, waited);
+        let next = page(&[scenario.flaw.into(), loose.into()], first.next);
+        assert_eq!(
+            next.items[0].entry.node, pathed,
+            "both intervening premises wait on running flaws"
+        );
         assess(&store, scenario.candidate, crate::store::tests::NONE);
         assert_eq!(paged(), [beneath, flawed, waited, pathed]);
     }
@@ -781,8 +782,7 @@ mod tests {
         store
             .set_status(&actor, answered, &text("not deployed"))
             .unwrap();
-        assess(&store, held, HIGH);
-        verdict(&store, held, Verdict::Excluded);
+        review_at(&store, held, HIGH, Verdict::Excluded);
         assert_eq!(
             chain(),
             [NodeId::from(loose)],
@@ -901,8 +901,7 @@ mod tests {
         );
         exhaust(&store, &Begin::Chain(Listed::of([loose])));
         let behind = candidate(&store, &actor, scenario.path, &[confirmed, loose]);
-        assess(&store, behind, HIGH);
-        verdict(&store, behind, Verdict::Disproved);
+        review_at(&store, behind, HIGH, Verdict::Disproved);
         assert_eq!(
             chain()[..2],
             [NodeId::from(loose), confirmed.into()],
@@ -1051,11 +1050,10 @@ mod tests {
         candidate(&store, &actor, writer, &[head, held]);
         let gone = candidate(&store, &actor, writer, &[head, disproved]);
         decide(&store, failing, PremiseStatus::Fails);
-        assess(&store, gone, HIGH);
-        verdict(&store, gone, Verdict::Disproved);
+        review_at(&store, gone, HIGH, Verdict::Disproved);
         assert_eq!(
             bundled(&store, Phase::Chain, head),
-            [head, beside, held, sharing].map(NodeId::from)
+            [beside, held, sharing].map(NodeId::from)
         );
         let apart = ["lib.c", "main.c"]
             .map(|file| flaw_at(&store, &actor, decoder, in_function(file, 20, "emit")));
@@ -1064,7 +1062,7 @@ mod tests {
         store.relink(&actor, &links, &[]).unwrap();
         assert_eq!(
             apart.map(|flaw| bundled(&store, Phase::Chain, flaw)),
-            apart.map(|flaw| vec![NodeId::from(flaw)]),
+            [Vec::new(), Vec::new()],
             "a shared deployment premise"
         );
     }

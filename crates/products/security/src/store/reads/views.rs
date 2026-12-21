@@ -109,7 +109,7 @@ pub(crate) struct EvidenceView {
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub(crate) struct Step {
-    pub(crate) position: u32,
+    pub(crate) position: i64,
     pub(crate) component: Ref,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) location: Option<Location>,
@@ -142,6 +142,8 @@ pub(crate) struct ComponentView {
     pub(crate) status: RecordStatus,
     /// It receives external input.
     pub(crate) input: bool,
+    /// It is in the run's scope.
+    pub(crate) in_scope: bool,
     pub(crate) files: Vec<String>,
     pub(crate) interfaces: Vec<InterfaceName>,
     /// The live paths stepping through it.
@@ -153,6 +155,10 @@ pub(crate) struct ComponentView {
 pub(crate) struct PathView {
     #[serde(flatten)]
     pub(crate) head: Head,
+    /// Its steps before the entry.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(transform = skyhook_tools::schema::Absence::List)]
+    pub(crate) ahead: Vec<Step>,
     pub(crate) steps: Vec<Step>,
     /// The states its flow reads or writes.
     pub(crate) states: Vec<AccessRef>,
@@ -312,6 +318,9 @@ pub(crate) struct TestView {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub(crate) struct ActionView {
     pub(crate) path: Ref,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(transform = skyhook_tools::schema::Absence::List)]
+    pub(crate) ahead: Vec<Step>,
     pub(crate) steps: Vec<Step>,
     pub(crate) states: Vec<AccessRef>,
     /// The premises its path relies on.
@@ -344,6 +353,7 @@ pub(crate) struct CandidateView {
     /// verdict.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) settling_test: Option<TestId>,
+    /// The environments recorded for it.
     pub(crate) environments: Vec<EnvironmentView>,
 }
 

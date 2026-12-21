@@ -12,13 +12,14 @@ use skyhook_base::decode::{Layer, Record, Shape};
 use skyhook_display::config::effective::{
     Configuration, EffectiveEntry, EntryLogin, LoginShown, Shown, Signed,
 };
-use skyhook_display::config::row::{Name, Named, Row};
+use skyhook_display::config::row::{Named, Row};
 use skyhook_display::config::skill::TheirSkills;
 
 use crate::api::{self, Failure};
 use crate::components::{Glyph, ListItem, StaleNotice, Switched};
 use crate::entries::{
-    self, Drafts, Item, Key, Kind, Owner, Refused, Saving, Shows, Tab, ValuesDraft,
+    self, Drafts, Feedback, Item, Key, Kind, Owner, Saving, Section, Shows, Tab, ValueAction,
+    ValuesDraft,
 };
 use crate::live::{self, Configuring, Followed, Link};
 use crate::page::Tasks;
@@ -30,8 +31,7 @@ thread_local! {
 }
 
 /// What the settings screens share of the configuration: what is read of it, the schema of
-/// each layer a screen writes, which of their lists' entries the screens show, and the layer
-/// a screen of values writes.
+/// each layer a screen writes, and which entries their lists show.
 #[derive(Clone, Copy)]
 pub struct Configured {
     pub followed: Followed<Configuring>,
@@ -44,8 +44,6 @@ pub struct Configured {
     /// Whether its subscription is shown every other account's skills: asked by the page
     /// that shows them, while it is open.
     pub theirs: RwSignal<TheirSkills>,
-    /// The layer a screen that edits values writes: an admin's choice, else the account's.
-    pub values: RwSignal<Layer>,
     /// Counts the schemas read into `SCHEMAS`, by which what reads one hears of it.
     arrived: RwSignal<u64>,
     asked: StoredValue<Vec<Layer>>,
@@ -56,8 +54,7 @@ pub struct Configured {
 
 impl Configured {
     /// The configuration as `link` reads it for an account, which signed in an admin where
-    /// `admin` says, until the subscription says how it reads it: its lists showing all they
-    /// hold, and a screen of values the system's where it signed in an admin.
+    /// `admin` says, until the subscription says how it reads it: its lists showing all they hold.
     pub fn new(link: Link, admin: ReadSignal<bool>) -> Self {
         let theirs = RwSignal::new(TheirSkills::Hidden);
         let followed = live::follow(link, move || Some(Configuring(Named::Config, theirs.get())));
@@ -66,20 +63,9 @@ impl Configured {
                 .held
                 .with(|held| held.as_ref().map(Configuration::shown).unwrap_or_default())
         });
-        let values = RwSignal::new(if admin.get_untracked() {
-            Layer::System
-        } else {
-            Layer::User
-        });
         let admin = Memo::new(move |_| {
             (followed.held)
                 .with(|held| held.as_ref().map_or_else(|| admin.get(), |held| held.admin))
-        });
-        // An account no admin now writes its own.
-        Effect::new(move |_| {
-            if !admin.get() && values.get_untracked() == Layer::System {
-                values.set(Layer::User);
-            }
         });
         Self {
             followed,
@@ -87,7 +73,6 @@ impl Configured {
             admin,
             tab: RwSignal::new(Tab::default()),
             theirs,
-            values,
             arrived: RwSignal::new(0),
             asked: StoredValue::new(Vec::new()),
             tasks: Tasks::here(),
@@ -156,20 +141,19 @@ impl Configured {
         SCHEMAS.with_borrow(|held| held.iter().any(|(at, _)| *at == layer))
     }
 
-    /// What the value `key` of the top level takes where `layer` leaves it out, as its
-    /// schema says: tracked.
-    pub fn left_out(self, key: &str, layer: Layer) -> Option<serde_json::Value> {
+    /// Project the layer's document without copying its schema into every field.
+    pub fn document<T>(
+        self,
+        layer: Layer,
+        project: impl FnOnce(&Record) -> Option<T>,
+    ) -> Option<T> {
         self.need(layer);
         self.arrived.track();
         SCHEMAS.with_borrow(|held| {
-            let (_, shape) = held.iter().find(|(at, _)| *at == layer)?;
-            let Shape::Record(document) = shape else {
+            let (_, Shape::Record(document)) = held.iter().find(|(at, _)| *at == layer)? else {
                 return None;
             };
-            match &document.field(key)?.left_out {
-                skyhook_base::decode::LeftOut::Default(value) => Some(value.clone()),
-                _ => None,
-            }
+            project(document)
         })
     }
 
@@ -194,67 +178,127 @@ impl Configured {
 #[derive(Clone, Copy)]
 pub struct ValueEditor {
     pub draft: RwSignal<ValuesDraft>,
-    submit: Callback<bool>,
+    pub rows: Memo<Vec<settings::Setting>>,
+    pub deleting: RwSignal<bool>,
+    pub removal: RwSignal<Option<String>>,
+    submit: Callback<ValueAction>,
 }
 
 impl ValueEditor {
     pub fn new(
         named: Named,
-        layer: Signal<Layer>,
+        layer: Layer,
         entries: Memo<Vec<EffectiveEntry>>,
         holds: impl Fn(&Row) -> bool + 'static,
+        draw: impl Fn(&ValuesDraft) -> Vec<settings::Setting> + Send + Sync + 'static,
     ) -> Self {
         let draft = RwSignal::new(ValuesDraft::default());
         crate::page::protect(move || draft.with(ValuesDraft::dirty));
         Effect::new(move |_| {
-            let layer = layer.get();
             entries.with(|held| draft.update(|draft| draft.follow(layer, &holds, held)));
         });
+        let rows = Memo::new(move |_| draft.with(&draw));
+        let deleting = RwSignal::new(false);
+        let removal = RwSignal::new(None);
         let tasks = Tasks::here();
-        let submit = Callback::new(move |overwrite| {
-            let Some(sent) = draft.try_update(|draft| draft.save(overwrite)).flatten() else {
+        let submit = Callback::new(move |action| {
+            let Some(sent) = draft.try_update(|draft| draft.submit(action)).flatten() else {
+                if action == ValueAction::Delete {
+                    deleting.set(false);
+                }
                 return;
             };
             let named = named.clone();
+            let delete = sent.deleting;
+            removal.set(None);
+            deleting.set(delete);
             tasks.spawn(async move {
                 let answer = api::change(&named, sent.layer, &sent.changes)
                     .await
-                    .map_err(|failure| {
-                        let stale = failure.stale();
-                        (failure.said(), stale)
-                    });
-                draft.try_update(|draft| draft.answer(sent, answer));
+                    .map_err(Failure::configuration);
+                let drawn = match &answer {
+                    Err(refusal) if !delete && !refusal.diagnostics.is_empty() => {
+                        rows.try_get_untracked().map(|rows| Form {
+                            rows,
+                            ..Form::default()
+                        })
+                    }
+                    _ => None,
+                };
+                let refused = draft.try_update(|draft| draft.answer(sent, answer, drawn.as_ref()));
+                if delete && let Some(refused) = refused {
+                    if refused.is_none() {
+                        deleting.try_set(false);
+                    }
+                    removal.try_set(refused);
+                }
             });
         });
-        Self { draft, submit }
+        Self {
+            draft,
+            rows,
+            deleting,
+            removal,
+            submit,
+        }
     }
 
     pub fn dirty(self) -> Signal<bool> {
         Signal::derive(move || self.draft.with(ValuesDraft::dirty))
     }
 
+    pub fn blocked(self) -> Signal<bool> {
+        Signal::derive(move || self.draft.with(ValuesDraft::blocked))
+    }
+
     pub fn save(self) {
-        self.submit.run(false);
+        self.submit.run(ValueAction::Save);
+    }
+
+    pub fn delete(self) {
+        self.submit.run(ValueAction::Delete);
     }
 
     pub fn revert(self) {
+        self.deleting.set(false);
         self.draft.update(ValuesDraft::revert);
     }
 
+    pub fn notes(self) -> Vec<(Path, String)> {
+        self.draft.with(|draft| {
+            draft
+                .refused
+                .as_ref()
+                .map(|failure| failure.notes.clone())
+                .unwrap_or_default()
+        })
+    }
+
     pub fn refused(self) -> Option<String> {
-        self.draft.with(|draft| match &draft.refused {
-            Some((said, false)) => Some(said.clone()),
-            _ => None,
+        self.failure(false)
+    }
+
+    fn failure(self, stale: bool) -> Option<String> {
+        self.draft.with(|draft| {
+            let refusal = draft
+                .refused
+                .as_ref()
+                .filter(|failure| failure.stale.is_some() == stale)?;
+            let said = refusal.said.clone()?;
+            if refusal.stale.as_ref().is_some_and(|sent| sent.deleting) {
+                return Some(format!(
+                    "{said}. Overwrite deletes the assignments you confirmed."
+                ));
+            }
+            Some(said)
         })
     }
 
     pub fn stale(self) -> impl IntoView {
         move || {
-            let (said, true) = self.draft.with(|draft| draft.refused.clone())? else {
-                return None;
-            };
+            let said = self.failure(true)?;
             Some(view! {
-                <StaleNotice said=said on_overwrite=move |()| self.submit.run(true) on_reload=move |()| self.draft.update(ValuesDraft::reload)/>
+                <StaleNotice said=said on_overwrite=move |()| self.submit.run(ValueAction::Overwrite) on_reload=move |()| self.draft.update(ValuesDraft::reload)/>
             })
         }
     }
@@ -268,22 +312,11 @@ struct Unswitched {
     stale: Option<(String, bool)>,
 }
 
-/// How a kind's list tells an entry's state: as ready or needing attention, as providers
-/// are; or only where it needs attention.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Readiness {
-    Told,
-    Attention,
-}
-
 #[derive(Clone, Copy)]
 pub struct Editor {
     pub configured: Configured,
     shows: Signal<Shows>,
     kind: StoredValue<Kind>,
-    /// What one of the kind's entries is called, as the plus and a new entry name it.
-    noun: &'static str,
-    readiness: Readiness,
     drafts: RwSignal<Drafts>,
     tasks: Tasks,
     /// The last switch that was refused.
@@ -298,15 +331,9 @@ pub struct Editor {
 }
 
 impl Editor {
-    /// An editor of the entries `kind` names, each called a `noun`, of `only`'s alone
+    /// An editor of the entries `kind` names, of `only`'s alone
     /// where it names an owner, as the tab shown shows them.
-    pub fn new(
-        configured: Configured,
-        only: Option<Owner>,
-        kind: Kind,
-        noun: &'static str,
-        readiness: Readiness,
-    ) -> Self {
+    pub fn new(configured: Configured, only: Option<Owner>, kind: Kind) -> Self {
         let tab = configured.tab;
         let shows = Signal::derive(move || Shows {
             only: only.clone(),
@@ -316,8 +343,6 @@ impl Editor {
             configured,
             shows,
             kind: StoredValue::new(kind),
-            noun,
-            readiness,
             drafts: RwSignal::new(Drafts::default()),
             tasks: Tasks::here(),
             switch_refused: RwSignal::new(None),
@@ -325,50 +350,17 @@ impl Editor {
             deleting: RwSignal::new(false),
             details: RwSignal::new(BTreeMap::new()),
         };
-        crate::page::protect(move || {
-            configured
-                .entries
-                .with(|held| editor.drafts.with(|drafts| drafts.unfinished(held)))
-        });
-        // A draft follows what is read of its row, and one of an entry the list shows no
-        // more is shown no more, what was typed in it kept; the first entry the account
-        // writes is shown once one is read and none is.
+        crate::page::protect(move || editor.drafts.with(Drafts::unfinished));
         Effect::new(move |_| {
             let shows = shows.get();
             let admin = configured.admin.get();
             let ready = editor.ready();
             configured.entries.with(|held| {
-                editor.drafts.update(|drafts| {
-                    let hidden = |key: &Key| match key {
-                        Key::Saved(owner, _) => !shows.holds(owner),
-                        Key::New(..) => false,
-                    };
-                    if drafts.opened().is_some_and(hidden) {
-                        drafts.close(held);
-                    }
-                    drafts.follow(held);
-                });
-                if !ready
-                    || editor
+                editor.kind.with_value(|kind| {
+                    editor
                         .drafts
-                        .with_untracked(|drafts| drafts.opened().is_some())
-                {
-                    return;
-                }
-                // Of the entries it writes, the first written rather than built in; else
-                // the first shown.
-                let first = editor.kind.with_value(|kind| {
-                    let items = entries::items(kind, &shows, held);
-                    let writes = |item: &&Item| {
-                        item.key.owner().writes(admin)
-                            && matches!(item.entry.shown, Shown::Written(_))
-                    };
-                    let first = items.iter().find(writes).or(items.first());
-                    first.map(|item| item.key.clone())
+                        .update(|drafts| drafts.list(kind, &shows, admin, ready, held));
                 });
-                if let Some(first) = first {
-                    editor.drafts.update(|drafts| drafts.pick(first, held));
-                }
             });
         });
         editor
@@ -397,6 +389,10 @@ impl Editor {
         })
     }
 
+    pub fn loading(self) -> bool {
+        self.configured.followed.held.with(Option::is_none) || !self.ready()
+    }
+
     /// What one of `layer`'s entries may hold: tracked.
     fn record(self, layer: Layer) -> Option<Record> {
         self.kind
@@ -415,7 +411,8 @@ impl Editor {
     fn listed(self, table: bool) -> Vec<ListItem<Key>> {
         let shows = self.shows.get();
         let admin = self.configured.admin.get();
-        let logins = (!table).then(|| self.configured.logins());
+        let section = self.section();
+        let logins = (!table).then(|| self.logins());
         let mut rows = self.configured.entries.with(|held| {
             let listed = self
                 .kind
@@ -427,7 +424,7 @@ impl Editor {
                 let glyph = logins
                     .as_ref()
                     .filter(|_| owner.writes(admin))
-                    .and_then(|logins| glyph(&item, self.readiness, logins, Said::Row));
+                    .and_then(|logins| glyph(&item, section, logins, Said::Row));
                 let mut row = ListItem {
                     owner: Some(owner.words()),
                     replaces: item.replaces,
@@ -468,7 +465,7 @@ impl Editor {
     /// read: tracked.
     pub fn plus(self) -> Option<String> {
         let adds = !self.adds().is_empty() && self.ready();
-        adds.then(|| format!("Add a {}", self.noun))
+        adds.then(|| format!("Add a {}", self.section().noun()))
     }
 
     /// The entry shown.
@@ -478,11 +475,11 @@ impl Editor {
 
     /// Which draft is shown, and whether the account is an admin: what draws one is drawn
     /// again for each, and for the same as the account's role changes what it may write.
-    pub fn begun(self) -> (bool, u64) {
+    pub fn begun(self) -> Option<(bool, u64)> {
         let shown = self
             .drafts
-            .with(|drafts| drafts.open().map_or(0, |(_, draft)| draft.id));
-        (self.configured.admin.get(), shown)
+            .with(|drafts| drafts.open().map(|(_, draft)| draft.id))?;
+        Some((self.configured.admin.get(), shown))
     }
 
     pub fn pick(self, key: Key) {
@@ -500,11 +497,9 @@ impl Editor {
             return;
         };
         self.unask();
-        self.configured.entries.with_untracked(|held| {
-            self.drafts.update(|drafts| {
-                self.kind
-                    .with_value(|kind| drafts.add(kind, layer, &record, held));
-            });
+        self.kind.with_value(|kind| {
+            self.drafts
+                .update(|drafts| drafts.add(kind, layer, &record));
         });
     }
 
@@ -537,21 +532,9 @@ impl Editor {
     pub fn read_only(self) -> bool {
         let admin = self.configured.admin.get_untracked();
         self.drafts.with_untracked(|drafts| {
-            let Some((key, draft)) = drafts.open() else {
-                return true;
-            };
-            let owner = key.owner();
-            let Some(row) = &draft.saved else {
-                return !owner.writes(admin);
-            };
-            let written = self.configured.entries.with_untracked(|held| {
-                (held.iter()).any(|entry| {
-                    entry.row == *row
-                        && Owner::of(&entry.layer) == owner
-                        && matches!(entry.shown, Shown::Written(_))
-                })
-            });
-            !owner.writes(admin) || !written
+            self.configured.entries.with_untracked(|held| {
+                !drafts.opened().is_some_and(|key| key.writable(admin, held))
+            })
         })
     }
 
@@ -678,7 +661,7 @@ impl Editor {
     /// Whether the server refused the draft shown as stale.
     fn draft_stale(self) -> bool {
         self.drafts.with_untracked(|drafts| {
-            let refused = drafts.open().and_then(|(_, draft)| draft.refused.as_ref());
+            let refused = drafts.open().and_then(|(_, draft)| draft.refused());
             refused.is_some_and(|refused| refused.stale.is_some())
         })
     }
@@ -689,6 +672,11 @@ impl Editor {
                 .map(|(_, draft)| draft.name.clone())
                 .unwrap_or_default()
         })
+    }
+
+    pub fn saved_name(self) -> Option<String> {
+        self.drafts
+            .with(|drafts| drafts.opened()?.saved_name().map(str::to_owned))
     }
 
     /// What kind of entry the one shown is.
@@ -713,13 +701,20 @@ impl Editor {
         })
     }
 
+    fn logins(self) -> Vec<EntryLogin> {
+        match self.section() {
+            Section::Providers => self.configured.logins(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The state of the entry shown, as its list row tells it.
     pub fn state(self) -> Option<(Glyph, String)> {
         let admin = self.configured.admin.get();
-        let logins = self.configured.logins();
+        let logins = self.logins();
         self.shown(|item| {
             // What is not configured is said at the setting that names it.
-            glyph(item, self.readiness, &logins, Said::Setting)
+            glyph(item, self.section(), &logins, Said::Setting)
                 .filter(|_| item.key.owner().writes(admin))
                 .map(|(glyph, words)| (glyph, words.to_owned()))
         })
@@ -728,7 +723,7 @@ impl Editor {
 
     /// Whether the entry shown signs in and is not signed in.
     pub fn signed_out(self) -> bool {
-        let logins = self.configured.logins();
+        let logins = self.logins();
         self.shown(|item| !signed(item, &logins)).unwrap_or(false)
     }
 
@@ -740,6 +735,10 @@ impl Editor {
                 .collect()
         });
         attention.unwrap_or_default()
+    }
+
+    fn section(self) -> Section {
+        self.kind.with_value(|kind| kind.section)
     }
 
     /// Where the entry shown is, in words: whose it is, its kind and its name.
@@ -755,41 +754,44 @@ impl Editor {
             Owner::You => "yours".to_owned(),
             Owner::Account(account) => account.to_string(),
         };
-        let section = self
-            .kind
-            .with_value(|kind| kind.section.as_str().to_owned());
+        let section = self.section().key();
         format!("{layer} / {section} / {name}")
     }
 
     /// What a new entry is called until it is named.
     pub fn placeholder(self) -> String {
-        format!("New {}", self.noun)
+        format!("New {}", self.section().noun())
     }
 
     /// The draft shown is of an entry not saved yet.
     pub fn unsaved(self) -> bool {
-        (self.drafts).with_untracked(|drafts| {
-            drafts
-                .open()
-                .is_some_and(|(_, draft)| draft.saved.is_none())
+        self.drafts
+            .with_untracked(|drafts| matches!(drafts.opened(), Some(Key::New(..))))
+    }
+
+    pub fn dirty(self) -> bool {
+        self.drafts.with(Drafts::dirty)
+    }
+
+    pub fn name_error(self) -> Option<Unnamed> {
+        self.drafts.with(|drafts| {
+            let (key, draft) = drafts.open()?;
+            self.configured.entries.with(|held| {
+                self.kind
+                    .with_value(|kind| key.destination(&draft.name, kind, held).err())
+            })
         })
     }
 
-    /// The draft shown writes other than what is saved, and has a name it may be saved by.
-    pub fn dirty(self) -> bool {
-        self.drafts.with(|drafts| {
-            let Some((_, draft)) = drafts.open() else {
-                return false;
-            };
-            draft.name.parse::<Name>().is_ok()
-                && self.configured.entries.with(|held| draft.dirty(held))
-        })
+    pub fn saving(self) -> bool {
+        self.drafts
+            .with(|drafts| drafts.open().is_some_and(|(_, draft)| draft.saving()))
     }
 
     /// What the server refused of the last save of the draft shown.
-    pub fn refused(self) -> Option<Refused> {
+    pub fn refused(self) -> Option<Feedback> {
         self.drafts
-            .with(|drafts| drafts.open().and_then(|(_, draft)| draft.refused.clone()))
+            .with(|drafts| drafts.open()?.1.refused().cloned())
     }
 
     /// Make `edit` at `path` of the draft shown.
@@ -799,13 +801,9 @@ impl Editor {
             return Ok(());
         };
         self.configured.entries.with_untracked(|held| {
-            let mut made = Ok(());
-            self.drafts.update(|drafts| {
-                made = self
-                    .kind
-                    .with_value(|kind| drafts.edit(kind, &record, &path, edit, held));
-            });
-            made
+            self.drafts
+                .try_update(|drafts| drafts.edit(&record, &path, edit, held))
+                .unwrap_or(Ok(()))
         })
     }
 
@@ -826,19 +824,17 @@ impl Editor {
         let mut sent = None;
         self.configured.entries.with_untracked(|held| {
             self.drafts.update(|drafts| {
-                sent = self.kind.with_value(|kind| match over {
-                    true => drafts.overwrite(kind, held),
-                    false => drafts.save(kind),
-                });
+                sent = match over {
+                    true => drafts.overwrite(held),
+                    false => self.kind.with_value(|kind| drafts.save(kind, held)),
+                };
             });
         });
         self.send(sent, Some(record));
     }
 
     pub fn delete(self) {
-        let mut sent = None;
-        (self.configured.entries)
-            .with_untracked(|held| self.drafts.update(|drafts| sent = drafts.delete(held)));
+        let sent = self.drafts.try_update(Drafts::delete).flatten();
         if sent.is_none() {
             self.deleting.set(false);
         }
@@ -868,20 +864,7 @@ impl Editor {
                         None
                     }
                     Err(failure) => {
-                        let stale = failure.stale();
-                        let (message, diagnostics) = match failure {
-                            Failure::Refused(refusal) => {
-                                let diagnostics = refusal.diagnostics.into_iter().map(Into::into);
-                                (refusal.message, diagnostics.collect())
-                            }
-                            unreached => (unreached.said(), Vec::new()),
-                        };
-                        drafts.refused(
-                            &saving,
-                            (message, diagnostics, stale),
-                            record.as_ref(),
-                            &held,
-                        )
+                        drafts.refused(&saving, failure.configuration(), record.as_ref(), &held)
                     }
                 }
             });
@@ -929,7 +912,7 @@ enum Said {
 /// or, where its kind tells each entry's readiness, that they can.
 fn glyph(
     item: &Item,
-    readiness: Readiness,
+    section: Section,
     logins: &[EntryLogin],
     said_at: Said,
 ) -> Option<(Glyph, &'static str)> {
@@ -941,11 +924,11 @@ fn glyph(
     let signed = signed(item, logins);
     let said = |said| Some((Glyph::Needs, said));
     let left_out = said_at == Said::Row && !entry.left_out.is_empty();
-    match (fault, !left_out, signed, readiness) {
+    match (fault, !left_out, signed, section) {
         (true, ..) => said("Needs attention"),
         (_, false, ..) => said("Not configured"),
         (_, _, false, _) => said("Not signed in"),
-        (.., Readiness::Told) => Some((Glyph::Done, "Ready")),
-        (.., Readiness::Attention) => None,
+        (.., Section::Providers) => Some((Glyph::Done, "Ready")),
+        _ => None,
     }
 }

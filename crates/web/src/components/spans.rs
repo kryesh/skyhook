@@ -15,8 +15,6 @@ pub struct Span {
     pub mono: bool,
     pub strong: bool,
     pub download: Option<String>,
-    /// Left out on a narrow screen.
-    pub wide: bool,
 }
 
 /// What a span reads: words, or how long something took or has been running.
@@ -99,7 +97,6 @@ pub fn Spans(#[prop(into)] spans: Signal<Vec<Span>>) -> impl IntoView {
                     mono,
                     strong,
                     download,
-                    wide,
                 } = span;
                 match download {
                     Some(href) => Either::Left(view! {
@@ -109,7 +106,6 @@ pub fn Spans(#[prop(into)] spans: Signal<Vec<Span>>) -> impl IntoView {
                             class="spans-link"
                             class:spans-mono=mono
                             class:spans-strong=strong
-                            class:spans-wide=wide
                         >
                             {text}
                         </a>
@@ -119,7 +115,6 @@ pub fn Spans(#[prop(into)] spans: Signal<Vec<Span>>) -> impl IntoView {
                             style:color=tone.ink()
                             class:spans-mono=mono
                             class:spans-strong=strong
-                            class:spans-wide=wide
                         >
                             {text}
                         </span>

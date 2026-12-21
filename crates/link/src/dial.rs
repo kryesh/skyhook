@@ -354,7 +354,6 @@ mod tests {
                 };
                 let protocol = protocol.map(<[u8]>::to_vec);
                 let mut agent = None;
-                #[expect(clippy::result_large_err, reason = "tungstenite's callback signature")]
                 let named = |request: &Request, response| {
                     agent = request.headers().get(header::USER_AGENT).cloned();
                     Ok(response)

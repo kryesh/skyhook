@@ -16,7 +16,7 @@ use tracing_subscriber::{filter::Targets, fmt, layer::SubscriberExt, util::Subsc
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The web client as `target/web` stages it: embedded in a release build, read from there
-/// as the server starts in a debug one.
+/// on each page load in a debug one.
 #[derive(rust_embed::RustEmbed)]
 #[folder = "$SKYHOOK_WEB"]
 #[allow_missing = true]
@@ -114,7 +114,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .with(Security)?
         .with(Chat)?;
     let web =
-        WebClient::from_embedded_assets(Web::iter(), |name| Web::get(name).map(|file| file.data));
+        WebClient::from_embedded_assets(Web::iter, |name| Web::get(name).map(|file| file.data));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

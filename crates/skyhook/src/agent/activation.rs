@@ -1592,7 +1592,12 @@ mod tests {
                 ..test_config(root.path(), &sessions, provider, false)
             })
         };
-        let delegate = tool_call(0, "delegate", "agent", json!({"prompt": "work"}));
+        let delegate = tool_call(
+            0,
+            "delegate",
+            "agent",
+            json!({"prompt": "work", "name": "worker"}),
+        );
         let responses = [
             response(vec![delegate]),
             answer("child done"),
@@ -1606,9 +1611,6 @@ mod tests {
             .await;
         let session = session.unwrap();
         assert_eq!(session.prompt("delegate").await.unwrap(), "root done");
-        let records = session.runtime.store.records();
-        let job = events!(&records, SessionEvent::JobCreated { job, spec, .. } if spec.tool == "agent" => *job)
-            [0];
         let id = session.id();
         shutdown_session(session).await;
 
@@ -1636,7 +1638,12 @@ mod tests {
         while let Ok(event) = updates.try_recv() {
             assert!(!matches!(event.event, RuntimeEvent::Activity { agent, .. } if agent == child));
         }
-        resumed.runtime.jobs.send(job, json!("more")).await.unwrap();
+        let input = json!({"job": "worker", "send": "more"});
+        let executor = resumed.runtime.executor();
+        executor
+            .run_host(&resumed.root, "control", input)
+            .await
+            .unwrap();
         let answered = move |records: &[Arc<skyhook_display::session::EventRecord>]| {
             let answers = records.iter().filter(|record| {
                 matches!(
@@ -1754,7 +1761,7 @@ mod tests {
         let config = test_config_as(host(), Root::Gone(gone), &sessions, provider, false);
         let harness = Harness::new(config).await.unwrap();
         let resumed = harness.resume_session(id).await.unwrap();
-        let records = resumed.runtime.store.records().len();
+        let before = resumed.store().applied();
         let queued = vec![Queued {
             text: "queued".into(),
             ..Default::default()
@@ -1772,7 +1779,7 @@ mod tests {
             let refused = refused.unwrap_err().to_string();
             assert!(refused.contains("its machine was deleted"), "{refused}");
         }
-        assert_eq!(resumed.runtime.store.records().len(), records);
+        assert_eq!(resumed.store().applied(), before);
         shutdown_session(resumed).await;
     }
 

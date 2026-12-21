@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::Value;
 
-use crate::tool::catalog::ToolSurface;
+use super::{ResultDocs, ToolSurface};
 use skyhook_display::tool::DOCUMENTED;
 use skyhook_display::tool::ToolDefinition;
 use skyhook_tools::schema::navigate::{Node, Resolver};
@@ -40,7 +40,12 @@ pub(crate) fn definitions(surface: &ToolSurface) -> Vec<std::sync::Arc<ToolDefin
             .map(|tool| {
                 std::sync::Arc::new(ToolDefinition {
                     name: tool.name.clone(),
-                    description: describe(&tool.description, tool.result_schema.as_deref()),
+                    description: match tool.result_docs {
+                        ResultDocs::Generated => {
+                            describe(&tool.description, tool.result_schema.as_deref())
+                        }
+                        ResultDocs::Described => tool.description.clone(),
+                    },
                     input_schema: tool.input_schema.clone(),
                 })
             })

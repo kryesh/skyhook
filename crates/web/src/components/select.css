@@ -1,5 +1,11 @@
 /* Select */
-.select { padding: 0 7px; }
+.select { display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; text-align: left; }
+.select > .icon { margin-left: auto; color: var(--sk-ink-muted); }
 .select-mono { font-family: var(--sk-font-mono); }
 .select-left { color: var(--sk-ink-muted); }
-.select:disabled { opacity: 0.5; }
+.select:disabled { opacity: 0.5; cursor: default; }
+
+/* The field stays on one line. The list can show the full names and paths. */
+.switcher-local:has(.select-detail) { width: 520px; }
+.switcher .select-option, .switcher .select-option small { white-space: pre-wrap; overflow-wrap: anywhere; }
+.select-detail { font-family: var(--sk-font-mono); }

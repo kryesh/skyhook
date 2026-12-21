@@ -790,11 +790,14 @@ mod tests {
         let next = spawn_prompt(&session, "test:next");
         assert_eq!(tracking.pass(1).await.model.as_str(), "first-model");
         bounded(next).await.unwrap().unwrap();
-        assert!(model_changes(&session).is_empty());
+        assert!(model_changes(&session.store().records()).is_empty());
         bounded(session.activate_on(&model("second")))
             .await
             .unwrap();
-        assert_eq!(model_changes(&session), ["queue-test/second"]);
+        assert_eq!(
+            model_changes(&session.store().records()),
+            ["queue-test/second"]
+        );
         stop(&session).await;
     }
 
@@ -864,7 +867,7 @@ mod tests {
         let row = queued("test:row", vec![], None);
         enqueue_batch(&session, vec![row]).await;
         until_held(&session, &["test:row"]).await;
-        assert_eq!(failures(&session).len(), 1);
+        assert_eq!(failures(&session.store().records()).len(), 1);
         let retried = retry(&session, "queue-test/second");
         let request = tracking.pass(1).await;
         assert_eq!(request.model.as_str(), "second-model");
@@ -1085,7 +1088,7 @@ mod tests {
                 .await
                 .unwrap();
             let named = session.continuing(&model_choice("test"), &look).unwrap();
-            let resumed = bounded(session.continuation(named)).await.unwrap();
+            let resumed = bounded(session.continuation(named, None)).await.unwrap();
             assert!(resumed.answer.is_none() && resumed.applied);
             provider.request(2).await;
             let waiting = &session.store().observe().snapshot.activity[&session.root];

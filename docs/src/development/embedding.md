@@ -508,19 +508,47 @@ file as its name.
   it unless its opening says otherwise (`default`, which only a host's own layers turn `Off`;
   `default_mcp()` collects those `On`). Beside it the draft holds the `choice` the launch
   selected for a new session's root, a `ModelChoice` of a delegation or a model, the
-  `preselected` choice a form starts from, if the catalog lists any, the configured `default_mode`
+  `preselected` fallback for a form, if the catalog lists any, the configured `default_mode`
   and the product's scope `form`. It holds no provider settings. Across a connection the call is
   `Draft`, and a remote
   client's `filled` form is applied to each catalog it answers.
-- `call(List { query })`, a page of the saved sessions (`ListPage`): its rows, with a first
-  page how many of the sessions its search finds are in each `StateGroup` whatever its
-  filter (`FilterCounts`; a page after a cursor carries none), and the `Cursor` the next
-  page starts after while any row is left. A `ListQuery` names a filter (the groups it
-  holds, `Groups`, at least one; a host, or every one; one session, or every one; and which
-  sessions of a product presented as a chat it holds, `Chats`: as any other, none, only
-  those asking beside every other session, or chats alone), a `Search` (text, with no
-  control character, that a title or a session's first prompt holds, in any ASCII case),
-  where it starts (`Start::First` in an `Order`, a `SortKey` and a direction, or
+- On a remote connection, `subscribe_selection(PreferencesFor { product, place })` gives
+  the account's last `Option<Selection>` here (a `ModelChoice` and `ModeName`), then its
+  replacements. `subscribe_recent()` follows the account's recent choices across all
+  products and places (`RecentPush::apply`). `Catalog::by_recency` orders the listed
+  choices by that list, then catalog order, without duplicates. `DraftCatalog::defaults`
+  checks the last selection's model or delegation and mode independently. Use these
+  defaults for untouched drafts, never over explicit picks or a resumed selection.
+- A serving host can register `local::Sessions::on_selection` once. It receives the
+  product, resolved place and selection as an attended session accepts its first
+  message, queues a batch with a named selection or continues the root. Hand the
+  selection to the writer without blocking the session. On reopen, supply `rooted`
+  in `Resumed::Reopened` unless opening only for history.
+- `call(Sidebar)` reads the terminal sidebar setting and `call(SetSidebar(shown))`
+  changes it. The host methods `subscribe_selection`, `subscribe_recent`, `sidebar`
+  and `set_sidebar` default to `Refusal::NoAccount`.
+- `call(List { query })`, a page of saved sessions (`ListPage`): its rows and, if any
+  remain, the `Cursor` the next page starts after. Only the first page carries
+  `FilterCounts` by state, by host and for the server's own places. `ListQuery::uncounted()`
+  omits counts from that page and from subscription updates.
+
+  Three choices in `ListQuery` narrow both rows and counts:
+
+  - `Search` matches a title or first prompt in any ASCII case and accepts no control
+    characters.
+  - `Filter.chats` treats chats like other sessions (`Chats::Shown`), hides them (`Hidden`),
+    includes only chats awaiting an answer alongside non-chat sessions (`OnlyAsking`), or
+    lists chats alone (`Only`).
+  - `Filter.workspace` defaults to `None` (no restriction). Set it to
+    `Some(WorkspaceScope::Host { host, path })` for an exact directory on one machine or
+    client by id, or `Some(WorkspaceScope::Other)` for sessions without a host, including
+    those whose host was deleted. To match a row's workspace, use
+    `Some(WorkspaceScope::of(&row.site))`.
+
+  The remaining filters narrow only the rows: `groups` (`Groups` holds at least one
+  `StateGroup`), `host` (an `OnHost`, even when `OnHost::Workspace` names a directory
+  on a machine) and `session` (one session by id). The query also specifies where it
+  starts (`Start::First` in an `Order`, a `SortKey` and a direction, or
   `Start::After` a cursor, in that page's order) and how many rows a page holds at most
   (`PageRows`, at least one; `PageRows::EVERY` every row). The groups are `NeedsYou`, a
   session asking what nobody has answered, then `Working`, `Stopped` and `Idle` by its
@@ -611,12 +639,13 @@ file as its name.
   the delegation where they changed, and `Lagged`, all of it afresh. `Configuration::apply`
   applies them, each entry in its place. A host that keeps no accounts refuses it
   (`Host::subscribe_configuration`).
-- `call(Workspaces { machine, after })`, the workspaces the front end's sessions on that
-  machine were rooted in, each once, for a new session to start from. The newest session's
-  workspace comes first; of sessions created in the same millisecond the one recorded later
-  comes first. A `WorkspacesPage` holds its `workspaces`, the `total` there are, and `next`,
-  which a later call names as `after` to go on from it, none past the last. No workspaces
-  where the host links no machine or the front end roots nothing on one.
+- `subscribe_saved_workspaces()` on a connection's `remote::Sessions`, the signed-in
+  account's `SavedWorkspace` rows, and a `SavedWorkspacesSubscription` whose `recv` yields
+  each `WorkspacePush`. `SavedWorkspace::apply` keeps the rows in order through saves,
+  title changes, forgetting a directory and peer deletion, replacing them after lag.
+  `call(SaveWorkspace { host, path, title })` returns the resolved row. A missing title
+  leaves an existing one in place; `Some(None)` clears it. `call(ForgetWorkspace { host,
+  path })` forgets that exact saved directory. Neither changes the host or any session.
 - `call(Account::Configuration { product, workspace })`, the configuration a new session of
   the product launches with for the front end's account, with what the workspace `workspace`,
   where one is named, sets of it on the machine its sessions are rooted on, as
@@ -661,7 +690,7 @@ file as its name.
 own `catalog` (that of the launch that opened it, its product among it, its modes without
 what it blocks, renewed only as it is opened again, and none of a draft's starting values:
 its root runs on the model and mode its outline names). Each mode's `root_grants` reflect
-this session's ceiling and remaining depth. `AgentOutline::keeps_mode` checks whether the
+this session's ceiling and remaining depth. `AgentOutline::mode_status` checks whether the
 root's recorded mode can still be used implicitly. The facts also give attendance, what
 the session blocks (`blocked`, as its opening named or its journal holds on reopen),
 and the titles of the product's views. Where the host opened it without a root to run on, `read_only` says why
@@ -1014,10 +1043,12 @@ omitted one retains the active model, delegation or mode. A delegation is what t
 tool offers for children; switching it rebuilds the root's tools under the prompt it holds, and
 the agents already running, and those they start, keep what they were offered. Naming the
 delegation the root already runs in keeps the model it runs on. A front end preselects a root by
-`AgentOutline::choice`, which preserves a missing delegation. `AgentOutline::keeps_mode`
-says whether the front end can send the recorded mode without a fresh choice. A product
-with a `Fixed` root offers only its default mode. A mode change applies to the root at the
-boundary that consumes it, not retroactively to children it already started.
+`AgentOutline::choice`, which preserves a missing delegation. `AgentOutline::mode_status`
+distinguishes a mode that can still be sent (`Ready`) from one that is missing
+(`Unavailable`) or needs a fresh choice (`Reselect`). For an explicit pick, check
+`Catalog::mode_status` with no prior grants. A product with a `Fixed` root offers only
+its default mode. A mode change applies to the root at the boundary that consumes it,
+not retroactively to children it already started.
 
 A reopened session uses the current harness's modes and capability ceiling. Its observation's
 `warnings` identify redefined or removed modes. Viewing the session or activating it with
@@ -1327,8 +1358,7 @@ over ended.
 History is read in pages after observing, through the handle's `store()` (a `SessionStore`) and
 `jobs()` (a `JobManager`), each in one snapshot of the journal. A front end reads them through
 its viewer: `Outline` is `agents()` with the jobs that own those agents; `JobViews(ids)`
-returns the jobs those IDs name, in ID order. `JobRows { agent, sorted, count }` returns
-one sorted page of root jobs with its continuation. Neither reads children. `Replies(job)`
+returns the jobs those IDs name in ID order, without their children. `Replies(job)`
 returns what a child told its owner in delivery order, each with when it was committed.
 `Load { agent, want, page, list }` reads an agent's history (`Want::Transcript`, `TranscriptAt` a record,
 such as a completed request's reply, `Requests`, `Roots`, or the `Children` of the parents it
@@ -1341,12 +1371,18 @@ requests and root jobs are read as a `SortedPage`. Its `SortedStart` names the c
 read returns a bound (`RequestAt`, `JobAt`): the key and sort value the index read, not what
 the row shows now. Pass that bound to `After` to continue forward or `Before` to continue
 backward. The bound determines the column. Keep the same `Direction`, which applies to ties
-by key too. A `Page` by key converts to a `SortedPage` by number ascending:
+by key too. `SortedRow` places a live job or request in that same order. For
+`JobColumn::Took(now)`, supply epoch milliseconds. The bound carries that instant through
+continuations. Jobs still running sort by elapsed time alongside finished durations. Jobs
+that haven't started sort first ascending and last descending. While the session is only
+viewed, failed or closed, pages and their bounds read work left open as interrupted at
+the last activity, just like the observation. A `Page` by key converts to a `SortedPage` by
+number ascending:
 
 - `transcript(agent, page, limit)` returns consecutive entries of one agent's transcript by
   ordinal, and `transcript_at(agent, record, limit)` those from a record's entry on, with the
-  page they are, with their `facts`: what presenting them reads beyond them, as the journal
-  leaves it (the requests they make or answer, each answer's request and when its turn began,
+  page they are, with their `facts`: what presenting them reads beyond them (the requests
+  they make or answer, each answer's request and when its turn began,
   the result of each call they made and the calls that started a job, and the failed turns a
   request's failure reports), so a host can show any page on its own. `PageFacts::observe`
   folds an update's record and its `fact` into them. `PageFacts::merge` joins overlapping
@@ -1355,8 +1391,8 @@ by key too. A `Page` by key converts to a `SortedPage` by number ascending:
   (`JobSpec::nests`: a job its owner's script issued) in the sorted page's order.
   `jobs().children(parent, page, limit)` returns a parent's children whoever created them, in
   id order; `jobs().views(ids)` returns jobs by id.
-- `requests(agent, sorted, limit)` returns an agent's requests as the journal leaves them, each
-  with the mode its agent ran in when it was made, the delay before each retried attempt, and,
+- `requests(agent, sorted, limit)` returns an agent's requests, each with the mode its
+  agent ran in when it was made, the delay before each retried attempt, and,
   once it completed, the message it committed.
 - `replies(job)` returns what the child a job runs told its owner.
 - `agents()` returns every agent the session started as the records that say what a host shows

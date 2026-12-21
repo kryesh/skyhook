@@ -6,11 +6,11 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::{Db, DbResult, corrupt, params, rejected};
-use crate::session::Schema;
+use crate::session::{Schema, todo::StateTodos};
 use crate::target::TargetDefinition;
 use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
-use skyhook_display::session::{EventRecord, SessionEvent};
+use skyhook_display::session::{EventRecord, RecordSeq, SessionEvent};
 
 pub(super) fn json(value: &impl Serialize) -> DbResult<String> {
     serde_json::to_string(value).map_err(|error| corrupt(error.to_string()))
@@ -21,6 +21,7 @@ pub(super) fn json(value: &impl Serialize) -> DbResult<String> {
 pub(super) struct Entry {
     pub seq: u64,
     pub agent: i64,
+    pub todos: Option<RecordSeq>,
 }
 
 /// Encodes records into one open transaction. Surrogate-key caches are only
@@ -50,6 +51,7 @@ impl Encoder {
         db: &Db,
         records: &[Arc<EventRecord>],
         defined: &[TargetDefinition],
+        state_todos: Option<StateTodos>,
         schema: &Schema,
     ) -> DbResult<()> {
         for record in records {
@@ -75,7 +77,7 @@ impl Encoder {
         }
         let mut targets = defined.iter();
         for record in records {
-            self.record(db, record, &mut targets)?;
+            self.record(db, record, &mut targets, state_todos)?;
         }
         if targets.next().is_some() {
             return Err(rejected("unreferenced target definition"));
@@ -88,11 +90,15 @@ impl Encoder {
         db: &Db,
         record: &EventRecord,
         defined: &mut std::slice::Iter<'_, TargetDefinition>,
+        state_todos: Option<StateTodos>,
     ) -> DbResult<()> {
         let kind = record.event.kind();
         let entry = Entry {
             seq: record.sequence.get(),
             agent: self.agent(db, &record.agent)?,
+            todos: state_todos
+                .filter(|state| state.entry == record.sequence)
+                .map(|state| state.edition),
         };
         let ordinal = self.ordinal(db, entry.agent)?;
         db.execute(
@@ -162,11 +168,9 @@ impl Encoder {
                     params![entry.seq, message],
                 )
                 .map(drop),
-            E::TodosReplaced { items } => {
-                super::message::todos(db, "todo_item", "entry", entry.seq, items)
-            }
+            E::TodosReplaced { items } => super::message::todos(db, entry.seq, items),
             E::MessageCommitted { message } => {
-                let message = self.message_for(db, entry.agent, message)?;
+                let message = self.message_for(db, entry, message)?;
                 db.execute(
                     "INSERT INTO message_commit (entry, message) VALUES (?1, ?2)",
                     params![entry.seq, message],
@@ -625,7 +629,7 @@ mod tests {
             targets: crate::target::pins(&targets),
         };
         fixture
-            .commit_defining(vec![(root.clone(), pinned)], &targets)
+            .commit_defining(vec![(root.clone(), pinned)], &targets, None)
             .unwrap();
         let mut defined = super::super::contract::definitions(&fixture.db).unwrap();
         defined.sort_by(|a, b| a.name.cmp(&b.name));
@@ -679,16 +683,17 @@ mod tests {
             attempt: 1,
         };
         one!(SessionEvent::ModelAttemptStarted(summary_attempt));
+        let reconciled = vec![skyhook_display::session::TodoItem {
+            text: "kept".parse().unwrap(),
+            status: skyhook_display::session::TodoStatus::Pending,
+        }];
         let checkpoint = one!(SessionEvent::Compaction {
             checkpoint: CompactionCheckpoint {
                 frontier,
                 message: Message::User(vec![UserPart::Compaction {
                     text: "summary".into(),
                 }]),
-                todos: vec![skyhook_display::session::TodoItem {
-                    text: "kept".parse().unwrap(),
-                    status: skyhook_display::session::TodoStatus::Pending,
-                }],
+                todos: reconciled.clone(),
                 retained: vec![prompt.message()],
                 attempt: summary_attempt,
                 trigger: skyhook_display::session::CompactionTrigger::Occupancy(100),
@@ -763,10 +768,7 @@ mod tests {
                 },
                 reader,
             ],
-            todos: vec![skyhook_display::session::TodoItem {
-                text: "todo".parse().unwrap(),
-                status: skyhook_display::session::TodoStatus::Completed,
-            }],
+            todos: reconciled,
             location: ExecutionLocation::root("/workspace".into()),
             host: None,
         };
@@ -797,9 +799,17 @@ mod tests {
                 paths: vec!["/workspace/a".into(), "/workspace/b".into()],
             },
         ];
-        one!(SessionEvent::MessageCommitted {
+        let committed = SessionEvent::MessageCommitted {
             message: Message::State(state),
-        });
+        };
+        fixture.reject(root.clone(), committed.clone());
+        let captured = super::StateTodos {
+            entry: fixture.records.last().unwrap().sequence.next(),
+            edition: checkpoint,
+        };
+        fixture
+            .commit_defining(vec![(root.clone(), committed)], &[], Some(captured))
+            .unwrap();
         one!(SessionEvent::MessageCommitted {
             message: Message::User(vec![UserPart::JobEvents { events }]),
         });

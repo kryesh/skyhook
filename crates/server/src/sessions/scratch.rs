@@ -346,6 +346,7 @@ mod tests {
     async fn a_chat_sessions_viewer_reaches_only_its_scratch_directory() {
         use crate::sessions::tests::chat;
         use skyhook_base::{bounded::Bounded, files::ReadFrom, path::TargetPath};
+        use skyhook_display::WorkspaceEdit::{CreateFile, CreateFolder, Delete, Rename};
         use skyhook_display::{Find, ReadFile, Refusal, Rest, Save, Saved, Tree};
         let hosted = Hosted::start().await;
         let alice = hosted.connect("alice").await;
@@ -372,7 +373,6 @@ mod tests {
         assert_eq!(read_back.unwrap().bytes.as_slice(), b"mine");
         let tree = Tree {
             dir: TargetPath::new("."),
-            changed_only: false,
         };
         assert!(bounded(viewer.call(tree)).await.unwrap().is_ok());
         let refused = Err(Refusal::Said(
@@ -387,9 +387,44 @@ mod tests {
             let saved = bounded(viewer.call(save(path))).await.map(drop);
             assert_eq!(saved, refused, "save {path}");
         }
+        std::os::unix::fs::symlink("..", scratch.join("above")).unwrap();
+        for edit in [
+            CreateFolder {
+                path: "above/folder".into(),
+            },
+            Rename {
+                path: "notes.txt".into(),
+                to: "../escape.txt".into(),
+            },
+            Rename {
+                path: system.into(),
+                to: "db".into(),
+            },
+            Delete {
+                path: system.into(),
+            },
+        ] {
+            assert_eq!(bounded(viewer.call(edit)).await.map(drop), refused);
+        }
+        // A final link belongs to the scratch directory, not to the directory it names.
+        let moved = Rename {
+            path: "above".into(),
+            to: "alias".into(),
+        };
+        bounded(viewer.call(moved)).await.unwrap().unwrap();
+        let delete = Delete {
+            path: "alias".into(),
+        };
+        bounded(viewer.call(delete)).await.unwrap().unwrap();
+        assert!(!scratch.join("alias").is_symlink());
+        std::os::unix::fs::symlink("missing", scratch.join("dangling")).unwrap();
+        let create = CreateFile {
+            path: "dangling".into(),
+        };
+        bounded(viewer.call(create)).await.unwrap().unwrap_err();
+        assert!(!scratch.join("missing").exists());
         let above = Tree {
             dir: TargetPath::new(".."),
-            changed_only: false,
         };
         assert_eq!(bounded(viewer.call(above)).await.map(drop), refused);
         let search = Find {

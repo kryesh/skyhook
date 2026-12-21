@@ -1,60 +1,106 @@
-//! A kind of configuration entry as a list beside a pane: its entries, each saying whose it
-//! is, under its plus, beside the picked entry's settings.
+//! A list of entries beside the picked draft. A section may also show rows
+//! before or after the entries, with a pane and creation choices of its own.
 
 use leptos::prelude::*;
 
-use crate::editor::Editor;
+use crate::{editor::Editor, entries::Key};
 
-use super::{ListBeside, Notice, NoticeTone, Plus, SettingsList, SettingsPane, Span};
+use super::{ListBeside, ListItem, Notice, NoticeTone, Plus, SettingsList, SettingsPane, Span};
 
-/// What the server said where no entry could be shown.
 #[component]
-pub(super) fn Unloaded(editor: Editor) -> impl IntoView {
+pub(super) fn Unloaded(
+    editor: Editor,
+    #[prop(optional, into)] failure: Signal<Option<String>>,
+) -> impl IntoView {
     move || {
-        editor.configured.said().map(|said| {
-            view! {
-                <div class="settings-list-pane-said">
-                    <Notice tone=NoticeTone::Bad spans=vec![Span::new(said)]/>
-                </div>
-            }
+        let (tone, said) = match editor.configured.said().or_else(|| failure.get()) {
+            Some(said) => (NoticeTone::Bad, said),
+            None if editor.loading() => (NoticeTone::Muted, "Loading configuration…".to_owned()),
+            None => return None,
+        };
+        Some(view! {
+            <div class="settings-list-pane-said">
+                <Notice tone=tone spans=vec![Span::new(said)]/>
+            </div>
         })
     }
 }
 
+#[derive(Clone, PartialEq)]
+enum Pick<K> {
+    Entry(Key),
+    Extra(K),
+}
+
 #[component]
-pub fn SettingsListPane(
+pub fn SettingsListPane<K>(
     editor: Editor,
-    /// What the pane shows beneath an entry's settings.
-    #[prop(optional_no_strip)]
-    beneath: Option<ViewFn>,
-) -> impl IntoView {
-    // The pane is drawn again for each draft begun, never for an edit of the one shown.
-    let picked = Memo::new(move |_| editor.picked());
-    let begun = Memo::new(move |_| editor.begun());
+    #[prop(optional_no_strip)] beneath: Option<ViewFn>,
+    #[prop(optional)] before: Signal<Vec<ListItem<K>>>,
+    #[prop(optional)] after: Signal<Vec<ListItem<K>>>,
+    #[prop(optional)] more: Signal<Vec<Plus>>,
+    #[prop(optional)] failure: Signal<Option<String>>,
+    #[prop(optional)] extra: RwSignal<Option<K>>,
+    #[prop(optional, into)] pane: ViewFn,
+) -> impl IntoView
+where
+    K: Clone + PartialEq + Send + Sync + 'static,
+{
+    Effect::new(move |_| {
+        editor.configured.tab.track();
+        editor.configured.admin.track();
+        extra.set(None);
+    });
+    let special = Memo::new(move |_| extra.get());
+    let selected = Memo::new(move |_| {
+        special
+            .get()
+            .map(Pick::Extra)
+            .or_else(|| editor.picked().map(Pick::Entry))
+    });
+    let rows = Signal::derive(move || {
+        let entries = editor.rows().into_iter().map(|row| row.keyed(Pick::Entry));
+        let extras = |rows: Vec<ListItem<K>>| rows.into_iter().map(|row| row.keyed(Pick::Extra));
+        extras(before.get())
+            .chain(entries)
+            .chain(extras(after.get()))
+            .collect::<Vec<_>>()
+    });
+    let plus = Signal::derive(move || {
+        editor.plus().map(|label| Plus {
+            label,
+            on_add: Callback::new(move |()| {
+                extra.set(None);
+                editor.add();
+            }),
+        })
+    });
+    let pick = move |key| match key {
+        Pick::Entry(key) => {
+            extra.set(None);
+            editor.pick(key);
+        }
+        Pick::Extra(key) => extra.set(Some(key)),
+    };
     let list = move || {
         view! {
-            <SettingsList
-                placeholder=editor.placeholder()
-                rows=Signal::derive(move || editor.rows())
-                plus=Signal::derive(move || editor.plus().map(|label| Plus {
-                    label,
-                    on_add: Callback::new(move |()| editor.add()),
-                }))
-                selected=picked
-                on_pick=move |key| editor.pick(key)
-            />
+            <SettingsList placeholder=editor.placeholder() rows plus more selected on_pick=pick/>
         }
     };
+    // Ordinary entries redraw only when a draft begins, not on each edit or
+    // when a new entry gets its saved key. They never remount a special pane.
+    let begun = Memo::new(move |_| editor.begun());
     view! {
         <ListBeside list=list>
-            {move || {
-                begun.get();
-                let beneath = beneath.clone();
-                match picked.with_untracked(Option::is_some) {
-                    true => view! { <SettingsPane editor beneath/> }.into_any(),
-                    false => view! { <Unloaded editor/> }.into_any(),
-                }
-            }}
+            <div class="settings-list-pane">
+                <Unloaded editor failure/>
+                {move || {
+                    if special.with(Option::is_some) {
+                        return pane.run();
+                    }
+                    begun.get().map(|_| view! { <SettingsPane editor beneath=beneath.clone()/> }).into_any()
+                }}
+            </div>
         </ListBeside>
     }
 }

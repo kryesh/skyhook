@@ -1,10 +1,9 @@
-//! A host's health: its name and state, a new session there where one can start, and a
-//! tile for each measure of its load, with the trend the page has seen of it.
+//! The selected peer's readings alongside the history observed since the page opened.
 
 use crate::listing::load::Load;
 use leptos::prelude::*;
 
-use super::{Action, Glyph, Level, PageHeader, StatTile, Variant};
+use super::{Sparkline, StatTile};
 
 /// A host's readings of its processor and memory, in hundredths, the newest last.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,54 +14,26 @@ pub struct Samples {
 
 #[component]
 pub fn MachineHealth(
-    #[prop(into)] name: Signal<String>,
-    #[prop(into)] health: Signal<Option<Glyph>>,
     #[prop(into)] load: Signal<Option<Load>>,
-    /// What the page has been told of its processor and memory, the newest last.
-    #[prop(into)]
-    samples: Signal<Samples>,
-    /// Where a new session on it starts, while one can.
-    #[prop(into)]
-    new_session: Signal<Option<String>>,
+    #[prop(into)] samples: Signal<Samples>,
 ) -> impl IntoView {
-    let header = move || {
-        let actions = new_session.get().map(|href| Action {
-            href: Some(href),
-            ..Action::new("New session here", Variant::Primary)
-        });
-        view! { <PageHeader level=Level::Detail title=name health=health actions=actions.into_iter().collect()/> }
-    };
+    let loaded = Memo::new(move |_| load.with(Option::is_some));
     let tiles = move || {
         let load = load.get()?;
-        let samples = samples.get();
-        let tile = |title: &'static str,
-                    measure: &crate::listing::load::Measure,
-                    samples: Vec<f64>,
-                    mono: bool| {
-            view! {
-                <StatTile
-                    title=title
-                    aside=measure.aside.clone()
-                    aside_mono=mono
-                    value=measure.value
-                    total=measure.total
-                    samples=samples
-                    foot=measure.foot.clone().unwrap_or_default()
-                />
-            }
-        };
         Some(view! {
-            <div class="machine-health-tiles">
-                {tile("CPU", &load.cpu, samples.cpu, false)}
-                {tile("Memory", &load.memory, samples.memory, false)}
-                {load.storage.as_ref().map(|storage| tile("Storage", storage, Vec::new(), true))}
-            </div>
+            <StatTile title="CPU" measure=load.cpu/>
+            <StatTile title="Memory" measure=load.memory/>
+            {load.storage.map(|measure| view! { <StatTile title="Storage" measure/> })}
         })
     };
-    view! {
-        <div class="machine-health">
-            {header}
-            {tiles}
-        </div>
+    move || {
+        loaded.get().then(|| {
+            view! {
+                <div class="machine-health">
+                    <div class="machine-health-tiles">{tiles}</div>
+                    <Sparkline samples/>
+                </div>
+            }
+        })
     }
 }

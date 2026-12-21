@@ -11,7 +11,7 @@ pub fn SettingsEntryTable<K>(
     /// What its radio group and its key are made from.
     #[prop(into)]
     key: String,
-    columns: Vec<Column>,
+    columns: Vec<Column<String>>,
     /// Each entry by its key, with its row.
     #[prop(into)]
     rows: Signal<Vec<(K, Row)>>,
@@ -22,8 +22,8 @@ pub fn SettingsEntryTable<K>(
     #[prop(into)] on_pick: Callback<K>,
     /// The sort it is in, which its caller holds.
     #[prop(into)]
-    sort: Signal<Option<Sorted>>,
-    #[prop(into)] on_sort: Callback<Sorted>,
+    sort: Signal<Option<Sorted<String>>>,
+    #[prop(into)] on_sort: Callback<Sorted<String>>,
 ) -> impl IntoView
 where
     K: Clone + PartialEq + Send + Sync + 'static,

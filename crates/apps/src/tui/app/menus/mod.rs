@@ -590,7 +590,7 @@ mod tests {
                            {test/first: Quick}\n  wide:\n    model: test/first\n    children: {}\n";
         app.reconfigure(&format!("{delegations}{}", models(&["second"])))
             .await;
-        app.choice = ModelChoice::Delegation("wide".parse().unwrap());
+        app.choice = Some(ModelChoice::Delegation("wide".parse().unwrap()));
         app.command(Command::Model);
         let menu = app.menu.as_ref().unwrap();
         let rows = menu.kind.items();
@@ -605,13 +605,31 @@ mod tests {
             ]
         );
         assert_eq!(menu.selected(), 1);
+        let submitted = skyhook_display::Selection {
+            choice: ModelChoice::Model("test/first".parse().unwrap()),
+            mode: app.mode.clone(),
+        };
+        app.prefs.saved.send_modify(|prefs| {
+            prefs.last = Some(submitted.clone());
+            prefs.recent = vec![submitted.choice.clone()];
+        });
         key(&mut app, KeyCode::Up, M::NONE);
         key(&mut app, KeyCode::Enter, M::NONE);
-        assert_eq!(app.choice, ModelChoice::Delegation("deep".parse().unwrap()));
+        assert_eq!(
+            app.choice,
+            Some(ModelChoice::Delegation("deep".parse().unwrap()))
+        );
         app.command(Command::Model);
         key(&mut app, KeyCode::End, M::NONE);
         key(&mut app, KeyCode::Enter, M::NONE);
-        assert_eq!(app.choice.to_string(), "test/second");
+        assert_eq!(app.choice.as_ref().unwrap().to_string(), "test/second");
+        // A fresh draft uses what was submitted, not the last picker row visited.
+        let mut sibling = app.sibling(None, app.sessions.clone(), app.tx.clone());
+        assert_eq!(sibling.choice, Some(submitted.choice));
+        sibling.command(Command::Model);
+        let menu = sibling.menu.as_ref().unwrap();
+        assert_eq!(menu.kind.items()[0].label, "test/first");
+        assert_eq!(menu.selected(), 0);
     }
 
     #[tokio::test]
@@ -661,7 +679,7 @@ mod tests {
         assert_eq!(app.selected, selected_agent);
         key(&mut app, KeyCode::Enter, M::NONE);
         assert!(app.menu.is_none());
-        assert_eq!(app.choice.to_string(), "test/second");
+        assert_eq!(app.choice.as_ref().unwrap().to_string(), "test/second");
         let filtered = [
             ("test/hidden", "Hidden"),
             ("test/first", "Visible first"),
@@ -675,7 +693,7 @@ mod tests {
         let visible_second = row(&mut app, 1);
         mouse(&mut app, visible_second, MouseEventKind::Moved);
         key(&mut app, KeyCode::Enter, M::NONE);
-        assert_eq!(app.choice.to_string(), "test/second");
+        assert_eq!(app.choice.as_ref().unwrap().to_string(), "test/second");
     }
 
     /// The pointer picks among the rows shown without moving them, in a palette
@@ -746,7 +764,10 @@ mod tests {
         let shown = rows(&mut app);
         click(&mut app, shown[2].1);
         assert!(app.menu.is_none());
-        assert_eq!(app.choice.to_string(), format!("test/model-{}", first + 2));
+        assert_eq!(
+            app.choice.as_ref().unwrap().to_string(),
+            format!("test/model-{}", first + 2)
+        );
 
         let lines: Vec<_> = (0..60).map(|line| format!("line {line}")).collect();
         app.info("Page", lines.join("\n"));
@@ -839,6 +860,6 @@ mod tests {
         assert_eq!(app.menu.as_ref().unwrap().selected(), 29);
         assert_eq!(short.last(), Some(&29));
         key(&mut app, KeyCode::Enter, M::NONE);
-        assert_eq!(app.choice.to_string(), "test/model-29");
+        assert_eq!(app.choice.as_ref().unwrap().to_string(), "test/model-29");
     }
 }

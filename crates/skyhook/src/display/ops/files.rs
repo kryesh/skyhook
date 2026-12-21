@@ -9,9 +9,11 @@ use bytes::Bytes;
 use skyhook_base::failure::Failure;
 use skyhook_base::files::Expected;
 use skyhook_base::path::TargetPath;
-use skyhook_display::session::{ObservedEvent, RuntimeEvent, SessionEvent};
+use skyhook_display::session::{ObservedEvent, RuntimeEvent};
 use skyhook_display::{Base, Diff, Edits, Find, ReadFile, Rest, Save, SaveId, SavePiece, Saved};
-use skyhook_display::{Closure, Differences, FilesPush, Missed, Perform, Refusal, Tree};
+use skyhook_display::{
+    Closure, Differences, FilesPush, Missed, Perform, Refusal, Tree, WorkspaceEdit,
+};
 use skyhook_tools::spec::TargetTool as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -22,7 +24,7 @@ use tokio_util::task::AbortOnDropHandle;
 impl Perform<Viewer> for Tree {
     async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
         let files = on.session().root_files();
-        Ok(files.tree(self.dir, self.changed_only).await?)
+        Ok(files.tree(self.dir).await?)
     }
 }
 
@@ -303,9 +305,7 @@ impl FilesSubscription {
 /// a command that ended, whose writes nothing declares, or a turn completed.
 fn changes_files(event: &RuntimeEvent) -> bool {
     match event {
-        RuntimeEvent::Record(record) => {
-            matches!(record.event, SessionEvent::FilesChanged { .. })
-        }
+        RuntimeEvent::Record(record) => record.event.root_changes().is_some(),
         RuntimeEvent::Job(job) => {
             job.state.is_terminal() && job.spec.tool == skyhook_tools::builtins::RunCommand::NAME
         }
@@ -317,6 +317,17 @@ fn changes_files(event: &RuntimeEvent) -> bool {
 impl Perform<Viewer> for Edits {
     async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
         Ok(on.session().store().edits(self.page, self.limit).await?)
+    }
+}
+
+impl Perform<Viewer> for WorkspaceEdit {
+    async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
+        let session = on.session().clone();
+        let edit = on.session().jobs().supervisor().spawn(async move {
+            let files = session.editing().await?;
+            Ok(files.edit(self).await??)
+        });
+        settled(on, edit).await
     }
 }
 
@@ -389,10 +400,17 @@ fn start(
     AbortOnDropHandle::new(write)
 }
 
-/// Once the last piece is handed over, the session settles the write and its edit
-/// even if the viewer stops waiting for the reply.
 async fn replaced(on: &Viewer, write: Writing) -> Written {
-    match write.detach().await {
+    settled(on, write.detach()).await
+}
+
+/// Once the viewer hands over the edit or the last piece of a save, the session
+/// settles it even if the viewer stops waiting for the reply.
+async fn settled<T>(
+    on: &Viewer,
+    edit: tokio::task::JoinHandle<Option<Result<T, Refusal>>>,
+) -> Result<T, Refusal> {
+    match edit.await {
         Ok(Some(written)) => written,
         Ok(None) => Err(on.session().store().read(|state| state.refusal()).into()),
         Err(panicked) => std::panic::resume_unwind(panicked.into_panic()),
@@ -515,7 +533,6 @@ pub(in crate::display) mod tests {
         std::fs::write(path("a").native(), "one\ntwo\nthree\n").unwrap();
         let tree = Tree {
             dir: text(root.path()),
-            changed_only: false,
         };
         let listing = bounded(viewer.call(tree)).await.unwrap().unwrap();
         let file = EntryKind::File { bytes: 14 };
@@ -567,6 +584,82 @@ pub(in crate::display) mod tests {
             kind: ChangeKind::Written,
         };
         assert_eq!(edits, [(ChangeAuthor::Viewer, vec![written])]);
+        local.session().shutdown().await.unwrap();
+    }
+
+    /// A viewer across a connection edits the entries of a connected root. A rename
+    /// journals both paths together, and refused edits leave no record.
+    #[tokio::test]
+    async fn a_viewer_edits_entries_on_the_connected_root() {
+        use ChangeKind::{Removed, Written};
+        use skyhook_display::WorkspaceEdit::{CreateFile, CreateFolder, Delete, Rename};
+        let root = tempfile::tempdir().unwrap();
+        let (sessions, _connector, _kept) = crate::display::local::tests::remote(root.path(), "");
+        let local = new(&sessions).await;
+        let wired = wired(&sessions).await;
+        let viewer = joined(&wired.client, &local).await;
+        let edit = async |edit| bounded(viewer.call(edit)).await.unwrap();
+        let folder = CreateFolder { path: "dir".into() };
+        let file = CreateFile {
+            path: "dir/a".into(),
+        };
+        let rename = |path: &str, to: &str| Rename {
+            path: path.into(),
+            to: to.into(),
+        };
+        let delete = |path: &str| Delete { path: path.into() };
+        let at = |name: &str| root.path().join(name);
+        edit(folder.clone()).await.unwrap();
+        edit(file.clone()).await.unwrap();
+        assert_eq!(std::fs::read(at("dir/a")).unwrap(), b"");
+        std::fs::write(at("dir/a"), "kept").unwrap();
+        std::fs::write(at("taken"), "occupied").unwrap();
+        std::fs::create_dir(at("empty")).unwrap();
+        for refused in [
+            folder,
+            file,
+            rename("dir/a", "taken"),
+            rename("dir", "empty"),
+            rename(".", "gone"),
+            delete("."),
+            delete("missing"),
+        ] {
+            edit(refused).await.unwrap_err();
+        }
+        assert_eq!(std::fs::read(at("taken")).unwrap(), b"occupied");
+        edit(rename("dir/a", "dir/b")).await.unwrap();
+        edit(rename("dir", "moved")).await.unwrap();
+        assert!(!at("dir").exists());
+        assert_eq!(std::fs::read(at("moved/b")).unwrap(), b"kept");
+        edit(delete("moved")).await.unwrap();
+        assert!(!at("moved").exists());
+        let edits = bounded(viewer.call(Edits {
+            page: Page::Last,
+            limit: 20,
+        }))
+        .await
+        .unwrap();
+        let changes: Vec<_> = edits
+            .into_iter()
+            .map(|edit| {
+                assert_eq!(edit.by, ChangeAuthor::Viewer);
+                edit.changes
+            })
+            .collect();
+        let change = |name, kind| FileChange {
+            path: text(at(name)),
+            kind,
+        };
+        assert_eq!(
+            changes,
+            [
+                vec![change("dir", Written)],
+                vec![change("dir/a", Written)],
+                vec![change("dir/a", Removed), change("dir/b", Written)],
+                vec![change("dir", Removed), change("moved", Written)],
+                vec![change("moved", Removed)],
+            ]
+        );
         local.session().shutdown().await.unwrap();
     }
 
@@ -869,14 +962,15 @@ pub(in crate::display) mod tests {
                 event,
             }))
         };
-        let host = SessionEvent::FilesChanged {
+        let host = |target| SessionEvent::FilesChanged {
             by: ChangeAuthor::Host,
-            target: skyhook_config::target::TargetRef::Root,
+            target,
             changes: Vec::new(),
         };
         let moves = [
             (record(saved("/w/a")), true),
-            (record(host), true),
+            (record(host(skyhook_config::target::TargetRef::Root)), true),
+            (record(host("other".parse().unwrap())), false),
             (
                 RuntimeEvent::TurnCompleted {
                     agent: agent.clone(),

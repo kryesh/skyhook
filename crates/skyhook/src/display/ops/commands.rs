@@ -122,7 +122,11 @@ impl Perform<Viewer> for Continue {
         let session = on.session();
         let selection = session.continuing(&self.choice, &self.mode)?;
         let named = selection.model.is_some() || selection.mode.is_some();
-        let taken = session.continuation(selection).await?;
+        let accepted = on.accepting(skyhook_display::Selection {
+            choice: self.choice,
+            mode: self.mode,
+        });
+        let taken = session.continuation(selection, accepted).await?;
         if taken.is_empty() {
             return Ok(Continued::Nothing);
         }

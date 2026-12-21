@@ -9,28 +9,28 @@ use skyhook_display::identity::AgentId;
 use skyhook_display::job::{AgentMessage, JobEnvelope, JobRole, JobState, RunTiming};
 use skyhook_display::product::form::FieldKind;
 use skyhook_display::provider::protocol::UsageTotals;
-use skyhook_display::session::{
-    AgentDisplayState, AgentOutline, ContextUsage, TodoStatus, WaitReason,
-};
+use skyhook_display::session::{AgentDisplayState, AgentOutline, ContextUsage, TodoStatus};
 use skyhook_display::words::Precision;
-use skyhook_display::{AgentGrants, Grants, Replies, Site, words};
+use skyhook_display::{AgentGrants, Grants, Replies, words};
 use wasm_bindgen::JsCast as _;
 
 use crate::components::{
-    Button, Confirm, Disclosure, Elapsed, Glyph, Icon, IconName, KeyValue, Meter, Pair, Readout,
-    SectionLabel, Size, Span, StateGlyph, Tag, TagTone, TodoList, Tone, Variant, scope_words,
+    Button, Confirm, Disclosure, DisclosureStyle, Elapsed, Glyph, Icon, IconName, KeyValue, Pair,
+    SectionLabel, Shortcut, Size, Span, StateGlyph, SwitchItem, Switcher, SwitcherHandle, Tag,
+    TagTone, TodoList, Tone, Variant, scope_words,
 };
 use crate::conversation::Time;
 use crate::conversation::asking::Grant;
 use crate::conversation::standing::{Health, Server};
+use crate::conversation::tools::JobLine;
 use crate::page::Tasks;
+use crate::workbench::adjacent;
 use crate::workbench::agents::{
     Availability, Branch, Direction, Fold, McpRow, Step, Told, cancel_words, children, mcp_servers,
     navigate, so_far, tree,
 };
-use crate::workbench::jobs::said;
 
-use super::{Shown, composer, jobs};
+use super::{Shown, composer};
 
 /// What an agent's row shows, read from the session as it stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,58 +40,113 @@ struct Line {
     target: Option<String>,
     standing: AgentDisplayState,
     usage: UsageTotals,
-    context: Option<String>,
+    context: Option<ContextUsage>,
     /// Time on this turn, the job running a child, or the root’s last finished turn.
     time: Option<Time>,
 }
 
-#[component]
-pub fn AgentsView() -> impl IntoView {
-    let shown = expect_context::<Shown>();
-    let live = shown.live;
-    let lines = Memo::new(move |_| {
-        // Only observation events change the tree. Streamed text belongs to the transcript.
-        live.events.track();
-        live.observed.track();
-        let held = live.snapshot.read_untracked();
-        let Some(snapshot) = held.as_ref() else {
-            return Vec::new();
-        };
-        let outlines = live.outlines.read();
-        let owners = live.owners.read();
-        let turns = live.turns.read();
-        outlines
-            .iter()
-            .map(|(agent, outline)| {
-                let owner = outline
-                    .owner_job
-                    .and_then(|job| outlines.owner(snapshot, &owners, &job));
-                let standing = snapshot.agent_status(
-                    agent,
-                    owner.map(|job| job.state),
-                    snapshot.views.prompts.values(),
-                );
-                let time = match snapshot.agent_timing(agent, owner, &turns) {
-                    RunTiming::Unstarted => None,
-                    RunTiming::Since(since) => Some(Time::Since(since)),
-                    RunTiming::Took { since, until } => Some(Time::Took(until - since)),
+/// The switcher and cycling work before the Agents pane has ever been opened.
+#[derive(Clone, Copy)]
+pub(super) struct Agents {
+    lines: Memo<Vec<Line>>,
+}
+
+impl Agents {
+    pub(super) fn new(shown: Shown) -> Self {
+        let live = shown.live;
+        let lines = Memo::new(move |_| {
+            // Only observation events change the tree. Streamed text belongs to the transcript.
+            live.events.track();
+            live.observed.track();
+            let held = live.snapshot.read_untracked();
+            let Some(snapshot) = held.as_ref() else {
+                return Vec::new();
+            };
+            let outlines = live.outlines.read();
+            let owners = live.owners.read();
+            let turns = live.turns.read();
+            outlines
+                .iter()
+                .map(|(agent, outline)| {
+                    let owner = outline
+                        .owner_job
+                        .and_then(|job| outlines.owner(snapshot, &owners, &job));
+                    let standing = snapshot.agent_status(
+                        agent,
+                        owner.map(|job| job.state),
+                        snapshot.views.prompts.values(),
+                    );
+                    let time = Time::of_run(snapshot.agent_timing(agent, owner, &turns));
+                    Line {
+                        agent: agent.clone(),
+                        name: agent.display_name(owner),
+                        target: outline.location.target.name().map(ToString::to_string),
+                        standing,
+                        usage: snapshot.usage.get(agent).copied().unwrap_or_default(),
+                        context: snapshot.views.context.get(agent).cloned(),
+                        time,
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        for (key, forward) in [(Shortcut::PREV_AGENT, false), (Shortcut::NEXT_AGENT, true)] {
+            key.bind(move || {
+                let Some(agent) = shown.watched.get_untracked() else {
+                    return;
                 };
-                Line {
-                    agent: agent.clone(),
-                    name: super::state::agent_name(agent, owner),
-                    target: outline.location.target.name().map(ToString::to_string),
-                    standing,
-                    usage: snapshot.usage.get(agent).copied().unwrap_or_default(),
-                    context: snapshot
-                        .views
-                        .context
-                        .get(agent)
-                        .and_then(|context| context.share()),
-                    time,
+                let next = lines.with_untracked(|lines| {
+                    adjacent(lines, |line| line.agent == agent, forward)
+                        .map(|line| line.agent.clone())
+                });
+                if let Some(next) = next {
+                    shown.open_agent(next);
                 }
+            });
+        }
+        Self { lines }
+    }
+
+    pub(super) fn switcher(self, shown: Shown) -> impl IntoView {
+        let handle = SwitcherHandle::new(Shortcut::AGENT);
+        let items = move || {
+            let watched = shown.watched.get();
+            self.lines.with(|lines| {
+                branches(lines, &HashSet::new())
+                    .into_iter()
+                    .map(|branch| {
+                        let line = &lines[branch.source];
+                        let current = watched.as_ref() == Some(&line.agent);
+                        let search = format!(
+                            "{} {} {} {}",
+                            line.name,
+                            line.agent.label(),
+                            line.standing.label(),
+                            line.target.as_deref().unwrap_or_default()
+                        );
+                        let agent = line.agent.clone();
+                        let cells = agent_cells(line.clone(), branch, None);
+                        SwitchItem::new(agent, search, current, cells)
+                    })
+                    .collect()
             })
-            .collect::<Vec<_>>()
-    });
+        };
+        view! {
+            <Switcher handle title="Choose agent" items on_pick=move |agent| shown.open_agent(agent) header=move || columns(false)/>
+        }
+    }
+}
+
+fn branches(lines: &[Line], closed: &HashSet<AgentId>) -> Vec<Branch> {
+    tree(
+        lines.iter().map(|line| (&line.agent, &line.standing)),
+        closed,
+    )
+}
+
+#[component]
+pub(super) fn AgentsView(agents: Agents) -> impl IntoView {
+    let shown = expect_context::<Shown>();
+    let lines = agents.lines;
     let standing = Memo::new(move |_| {
         let agent = shown.watched.get()?;
         lines.with(|lines| {
@@ -100,12 +155,8 @@ pub fn AgentsView() -> impl IntoView {
         })
     });
     let closed = RwSignal::new(HashSet::<AgentId>::new());
-    let rows = Memo::new(move |_| {
-        lines.with(|lines| {
-            let agents = lines.iter().map(|line| (&line.agent, &line.standing));
-            closed.with(|closed| tree(agents, closed))
-        })
-    });
+    let rows =
+        Memo::new(move |_| lines.with(|lines| closed.with(|closed| branches(lines, closed))));
     let active = Memo::new(move |_| {
         lines.with(|lines| {
             let active = lines
@@ -120,7 +171,14 @@ pub fn AgentsView() -> impl IntoView {
     });
     let detail = NodeRef::<leptos::html::Div>::new();
     Effect::new(move |_| {
-        shown.watched.track();
+        if let Some(agent) = shown.watched.get() {
+            // A switch from outside this pane may have landed inside a folded subtree.
+            closed.maybe_update(|closed| {
+                let count = closed.len();
+                closed.retain(|ancestor| *ancestor == agent || !agent.is_within(ancestor));
+                count != closed.len()
+            });
+        }
         if let Some(node) = detail.get() {
             node.set_scroll_top(0);
         }
@@ -140,32 +198,21 @@ pub fn AgentsView() -> impl IntoView {
     });
     view! {
         <div class="session-agents">
-            <div class="session-agents-totals">
+            <div class="agent-tree-heading">
+                <h2 id="agent-tree-title">"Agent tree"</h2>
                 <span>{move || active.get()}</span>
-                <span>{move || totals.get()}</span>
             </div>
             <div class="agent-tree-scroll">
-                <SessionInfo/>
-                <table role="treegrid" aria-labelledby="agent-column" class="agent-tree">
-                    <thead>
-                        <tr>
-                            <th id="agent-column">"Agent"</th>
-                            <th class="agent-state"><span class="state-heading">"State"</span></th>
-                            <th class="agent-output">"Output"</th>
-                            <th class="agent-input">"Input (uncached)"</th>
-                            <th class="agent-context">"Context"</th>
-                            <th class="agent-time">"Time"</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <ForEnumerate each=move || rows.with(|rows| rows.iter().map(|row| row.agent.clone()).collect::<Vec<_>>())
-                            key=Clone::clone let(index, agent)>
-                            {agent_row(agent, index, rows, lines, closed, shown)}
-                        </ForEnumerate>
-                    </tbody>
-                </table>
+                <div role="treegrid" aria-labelledby="agent-tree-title" class="agent-tree">
+                    {columns(true)}
+                    <ForEnumerate each=move || rows.with(|rows| rows.iter().map(|row| row.agent.clone()).collect::<Vec<_>>())
+                        key=Clone::clone let(index, agent)>
+                        {agent_row(agent, index, rows, lines, closed, shown)}
+                    </ForEnumerate>
+                </div>
+                {move || totals.get().map(|all| view! { <div class="session-agents-totals">{all}</div> })}
             </div>
-            <div class="agent-detail-scroll" node_ref=detail><AgentDetail standing closed/></div>
+            <div class="agent-detail-scroll" node_ref=detail><AgentDetail standing/></div>
         </div>
     }
 }
@@ -228,6 +275,7 @@ fn agent_row(
             });
         });
     };
+    let disclose = Callback::new(move |()| toggle());
     let key = move |event: web_sys::KeyboardEvent| {
         if event.alt_key() || event.ctrl_key() || event.meta_key() || event.shift_key() {
             return;
@@ -265,31 +313,52 @@ fn agent_row(
         })
     };
     view! {
-        <tr id=format!("agent-row-{label}")
+        <div role="row" class="agent-row" id=format!("agent-row-{label}")
+            style:--agent-level=level.to_string()
             aria-expanded=move || expanded().map(|open| open.to_string())
             aria-selected=move || selected().to_string()
             tabindex=move || if tab_stop() { "0" } else { "-1" }
             class:agent-completed=completed
-            on:click=move |_| shown.live.watch(agent.get_value())
+            on:click=move |_| {
+                // In a single pane, keep the detail and cancellation controls in reach.
+                shown.live.watch(agent.get_value());
+                if untrack(|| shown.mode.split()) {
+                    shown.show_conversation();
+                }
+            }
             on:keydown=key>
-            {move || Some(agent_cells(line.get()?, branch.get()?, toggle))}
-        </tr>
+            {move || Some(agent_cells(line.get()?, branch.get()?, Some(disclose)))}
+        </div>
     }
     .attr("aria-level", level)
 }
 
-fn agent_cells(line: Line, branch: Branch, toggle: impl Fn() + 'static) -> impl IntoView {
+fn columns(panel: bool) -> impl IntoView {
+    let column = panel.then_some("columnheader");
+    view! {
+        <div role=panel.then_some("row") class="agent-cells agent-columns">
+            <span role=column>"Agent"</span>
+            <span role=column>"Status"</span>
+            <span role=column>"In"<span>"put"</span><span class="agent-uncached">" (uncached)"</span></span>
+            <span role=column>"Out"<span>"put"</span></span>
+            <span role=column>"Time"</span>
+            <span role=column>"Context"</span>
+        </div>
+    }
+}
+
+fn agent_cells(line: Line, branch: Branch, toggle: Option<Callback<()>>) -> impl IntoView {
     let words = line.standing.label();
     use AgentDisplayState as State;
-    let glyph = match line.standing {
-        State::Ready => Glyph::Idle,
-        State::Waiting(WaitReason::Input | WaitReason::Permission) => Glyph::Needs,
-        State::Waiting(_) => Glyph::Waiting,
-        State::Job(JobState::Completed) => Glyph::Done,
-        State::Job(JobState::Failed) => Glyph::Failed,
-        State::Job(JobState::Interrupted) => Glyph::Paused,
-        State::Job(_) => Glyph::Cancelled,
-        _ => Glyph::Working,
+    let (glyph, tone, status) = match line.standing {
+        State::Ready => (Glyph::Idle, Tone::Muted, words.as_str()),
+        state if state.needs_you() => (Glyph::Needs, Tone::Warn, "Needs you"),
+        State::Waiting(_) => (Glyph::Waiting, Tone::Warn, "Waiting"),
+        State::Job(JobState::Completed) => (Glyph::Done, Tone::Good, words.as_str()),
+        State::Job(JobState::Failed) => (Glyph::Failed, Tone::Bad, words.as_str()),
+        State::Job(JobState::Interrupted) => (Glyph::Paused, Tone::Caution, words.as_str()),
+        State::Job(_) => (Glyph::Cancelled, Tone::Muted, words.as_str()),
+        _ => (Glyph::Working, Tone::Accent, words.as_str()),
     };
     let guides = branch
         .guides
@@ -300,21 +369,32 @@ fn agent_cells(line: Line, branch: Branch, toggle: impl Fn() + 'static) -> impl 
             }
         })
         .collect_view();
-    let name = format!("agent-name-{}", line.agent.label());
+    let cell = toggle.map(|_| "gridcell");
+    let disclosure = toggle.zip(branch.fold.expanded()).map(|(toggle, open)| {
+        view! {
+            <button type="button" class="agent-toggle" tabindex="-1" aria-label=line.name.clone()
+                aria-expanded=open.to_string() on:click=move |event| {
+                    event.stop_propagation();
+                    toggle.run(());
+                }>
+                <Icon icon=if open { IconName::ChevronDown } else { IconName::ChevronRight } size=11/>
+            </button>
+        }
+    });
+    let input = line.usage.all_input();
+    let output = line.usage.output_tokens;
+    let read = format!(
+        "{} input tokens ({} uncached)",
+        words::grouped(input),
+        words::grouped(line.usage.input_tokens)
+    );
     view! {
-        <td>
-            <div class="agent-identity">
+        <span class="agent-cells" role=toggle.map(|_| "presentation")>
+            <span role=cell class="agent-identity">
                 <span class="agent-guides">{guides}</span>
-                {branch.fold.expanded().map(|open| view! {
-                    <button type="button" class="agent-toggle" tabindex="-1" aria-labelledby=name.clone()
-                        aria-expanded=open.to_string() on:click=move |event| {
-                            event.stop_propagation();
-                            toggle();
-                        }>
-                        <Icon icon=if open { IconName::ChevronDown } else { IconName::ChevronRight } size=11/>
-                    </button>
-                })}
-                <span class="agent-name" id=name title=line.name>{line.name.clone()}</span>
+                {disclosure}
+                <StateGlyph glyph size=12/>
+                <span class="agent-name" title=line.name.clone()>{line.name.clone()}</span>
                 {if let Fold::Closed { hidden, asking } = branch.fold {
                     Some(view! {
                         <span class="agent-hidden">
@@ -324,16 +404,50 @@ fn agent_cells(line: Line, branch: Branch, toggle: impl Fn() + 'static) -> impl 
                     })
                 } else { None }}
                 {line.target.map(|target| view! { <span class="agent-target">{format!("@{target}")}</span> })}
-            </div>
-        </td>
-        <td class="agent-state" title=words><StateGlyph glyph text=words.clone() size=10/></td>
-        <td class="agent-output">{words::count(line.usage.output_tokens)}</td>
-        <td class="agent-input">{words::input(&line.usage)}</td>
-        <td class="agent-context">{line.context.unwrap_or_else(|| "—".to_owned())}</td>
-        <td class="agent-time">{match line.time {
-            Some(time) => view! { <Elapsed time/> }.into_any(),
-            None => "—".into_any(),
-        }}</td>
+            </span>
+            <span role=cell title=words style:color=tone.ink()>{status.to_owned()}</span>
+            <span role=cell class="agent-count" title=read>
+                {words::count(input)}<span class="agent-uncached">{format!(" ({})", words::count(line.usage.input_tokens))}</span>
+            </span>
+            <span role=cell class="agent-count" title=format!("{} output tokens", words::grouped(output))>{words::count(output)}</span>
+            <span role=cell class="agent-time">{match line.time {
+                Some(time) => view! { <Elapsed time/> }.into_any(),
+                None => "—".into_any(),
+            }}</span>
+            <span role=cell><ContextRing context=line.context name=line.name/></span>
+        </span>
+    }
+}
+
+/// A context window is a reading from one response, not the agent's cumulative input.
+#[component]
+pub(super) fn ContextRing(
+    context: Option<ContextUsage>,
+    name: String,
+    #[prop(optional)] caption: bool,
+) -> impl IntoView {
+    let share = context
+        .as_ref()
+        .and_then(|gauge| words::percent(gauge.tokens, gauge.capacity));
+    let title = match context {
+        Some(gauge) if share.is_some() => format!(
+            "{name} · {} / {} context tokens",
+            words::grouped(gauge.tokens),
+            words::grouped(gauge.capacity)
+        ),
+        Some(gauge) => format!("{name} · {} context tokens", words::grouped(gauge.tokens)),
+        None => format!("{name} · Context usage unavailable"),
+    };
+    let reading = share.map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
+    let label = format!("{reading} context · {title}");
+    view! {
+        <span class="context-ring" role="img" aria-label=label title=title>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"/>
+                <circle cx="12" cy="12" r="9" pathLength="100" stroke-dasharray=format!("{} 100", share.unwrap_or_default())/>
+            </svg>
+            <span>{reading}{caption.then_some(" context")}</span>
+        </span>
     }
 }
 
@@ -348,17 +462,9 @@ fn DetailSection(
     view! {
         <div class="agent-fold">
             <Disclosure open=open summary=Signal::derive(move || vec![Span::new(label.get()).strong()])
-                size=Size::Row controls=id on_toggle=move |next| open.set(next)/>
+                style=DisclosureStyle::Row controls=id on_toggle=move |next| open.set(next)/>
             {move || open.get().then(|| view! { <div id=id class="agent-fold-body">{children()}</div> })}
         </div>
-    }
-}
-
-fn machine(site: &Option<Site>) -> Option<String> {
-    match site.as_ref()? {
-        Site::Machine { name, .. } => name.clone(),
-        Site::Client { name, .. } => Some(name.clone()),
-        _ => None,
     }
 }
 
@@ -403,30 +509,25 @@ fn SessionInfo() -> impl IntoView {
     };
     view! {
         <Show when=move || !scope.with(Vec::is_empty) || !grants.with(Vec::is_empty)>
-            <div class="agents-session-info">
-                <DetailSection id="agents-scope" label=Signal::derive(label)>
-                    {move || (!scope.with(Vec::is_empty)).then(|| view! { <KeyValue rows=scope.get() inline=true/> })}
-                    {move || (!grants.with(Vec::is_empty)).then(|| view! {
-                        <ul class="agent-detail-list">
-                            {grants.get().into_iter().map(|grant| {
-                                let root = grant.on.root;
-                                let on = Signal::derive(move || shown.site.with(machine).filter(|_| root));
-                                view! { <li>{scope_words(&grant, on, false)}</li> }
-                            }).collect_view()}
-                        </ul>
-                    })}
-                </DetailSection>
-            </div>
+            <DetailSection id="agents-scope" label=Signal::derive(label)>
+                {move || (!scope.with(Vec::is_empty)).then(|| view! { <KeyValue rows=scope.get() inline=true/> })}
+                {move || (!grants.with(Vec::is_empty)).then(|| view! {
+                    <ul class="agent-detail-list">
+                        {grants.get().into_iter().map(|grant| {
+                            let root = grant.on.root;
+                            let on = Signal::derive(move || shown.machine().filter(|_| root));
+                            view! { <li>{scope_words(&grant, on, false)}</li> }
+                        }).collect_view()}
+                    </ul>
+                })}
+            </DetailSection>
         </Show>
     }
 }
 
 /// What the watched agent is doing, before the details of its run.
 #[component]
-fn AgentDetail(
-    standing: Memo<Option<AgentDisplayState>>,
-    closed: RwSignal<HashSet<AgentId>>,
-) -> impl IntoView {
+fn AgentDetail(standing: Memo<Option<AgentDisplayState>>) -> impl IntoView {
     let shown = expect_context::<Shown>();
     let live = shown.live;
     let agent = shown.watched;
@@ -438,20 +539,6 @@ fn AgentDetail(
     let owner = Memo::new(move |_| live.owner(job.get()?, Clone::clone));
     let name = Memo::new(move |_| agent.get().map(|agent| live.name(&agent)));
     let parent = Memo::new(move |_| Some(live.name(&agent.get()?.parent()?)));
-    let started = Memo::new(move |_| {
-        let by = parent.get().unwrap_or_else(|| "you".to_owned());
-        let since = owner.with(|job| match job.as_ref()?.timing {
-            RunTiming::Since(since) | RunTiming::Took { since, .. } => Some(since),
-            RunTiming::Unstarted => None,
-        });
-        match since {
-            Some(at) => format!(
-                "Started by {by} at {}",
-                crate::page::local_time(at, Precision::Seconds)
-            ),
-            None => format!("Started by {by}"),
-        }
-    });
     let identity = Memo::new(move |_| {
         outline.with(|outline| {
             let outline = outline.as_ref()?;
@@ -470,14 +557,15 @@ fn AgentDetail(
             }
             let target = match outline.location.target.name() {
                 Some(name) => Span::new(format!("@{name}")).mono().tone(Tone::Accent),
-                None => Span::new(
-                    shown
-                        .site
-                        .with(machine)
-                        .unwrap_or_else(|| "Server".to_owned()),
-                ),
+                None => Span::new(shown.machine().unwrap_or_else(|| "Server".to_owned())),
             };
             facts.push(Pair::new("Target", [target]));
+            if let Some(RunTiming::Since(since) | RunTiming::Took { since, .. }) =
+                owner.with(|job| job.as_ref().map(|job| job.timing))
+            {
+                let time = crate::page::local_time(since, Precision::Seconds);
+                facts.push(Pair::new("Started", [Span::new(time).mono()]));
+            }
             Some(facts)
         })
     });
@@ -517,7 +605,6 @@ fn AgentDetail(
                 </div>
                 <div class="agent-detail-block">
                     {move || identity.get().map(|rows| view! { <KeyValue rows=rows inline=true/> })}
-                    <span class="agent-detail-started">{move || started.get()}</span>
                 </div>
                 <Show when=move || !todos.with(Vec::is_empty)>
                     <div class="agent-detail-block">
@@ -525,16 +612,17 @@ fn AgentDetail(
                         <TodoList todos=todos failed=Signal::derive(failed)/>
                     </div>
                 </Show>
-                <RunningJobs closed/>
+                <RunningJobs/>
                 {move || brief.get().filter(|brief| !brief.is_empty()).map(|brief| view! {
                     <div class="agent-detail-block">
                         <SectionLabel text="Brief" level=Some(3)/>
                         <span class="agent-detail-text">{brief}</span>
                     </div>
                 })}
+                <Usage/>
+                <Environment outline=outline/>
                 <div>
-                    <Usage/>
-                    <Environment outline=outline/>
+                    <SessionInfo/>
                     <Messages job=job parent=parent/>
                 </div>
             </section>
@@ -547,7 +635,6 @@ fn CancelAgent(owner: Memo<Option<JobEnvelope>>, name: Memo<Option<String>>) -> 
     let shown = expect_context::<Shown>();
     let live = shown.live;
     let agent = shown.watched;
-    let tasks = Tasks::here();
     // Cancelling stops the children and their descendants too.
     let below = Memo::new(move |_| {
         let agent = agent.get()?;
@@ -595,7 +682,7 @@ fn CancelAgent(owner: Memo<Option<JobEnvelope>>, name: Memo<Option<String>>) -> 
                         id="agent-cancel"
                         items=Signal::derive(move || below.get().unwrap_or_default())
                         refused=refused
-                        on_confirm=move |()| shown.cancels.cancel(live, tasks, job, refused, move || asking.set(None))
+                        on_confirm=move |()| shown.cancels.cancel(live, job, refused, move || { asking.try_set(None); })
                         on_cancel=move |()| asking.set(None)
                     />
                 })}
@@ -605,7 +692,7 @@ fn CancelAgent(owner: Memo<Option<JobEnvelope>>, name: Memo<Option<String>>) -> 
 }
 
 #[component]
-fn RunningJobs(closed: RwSignal<HashSet<AgentId>>) -> impl IntoView {
+fn RunningJobs() -> impl IntoView {
     let shown = expect_context::<Shown>();
     let jobs = shown.active_jobs.running;
     view! {
@@ -614,32 +701,34 @@ fn RunningJobs(closed: RwSignal<HashSet<AgentId>>) -> impl IntoView {
             let approving = shown.active_jobs.approving.read();
             let rows = held.iter().map(|job| {
                 let id = job.id;
-                let row = jobs::tool_row(shown.live, job, approving.contains(&id));
-                let state = said(job, &row);
-                let agent = job.spec.role == JobRole::Agent;
-                let title = if agent { "Select agent" } else { "Show in Jobs" };
-                let select = move |_| {
-                    if !agent {
-                        return shown.show_jobs(id);
-                    }
-                    if let Some(child) = shown.live.child(id) {
-                        closed.update(|folds| folds.retain(|ancestor| !child.is_within(ancestor) || *ancestor == child));
+                let row = JobLine::new(job, approving.contains(&id));
+                let state = row.status.label();
+                let (dir, subject) = row.summary.subject.first_line();
+                let target = row.summary.target.as_ref().map(|name| format!("@{name} "));
+                let contents = view! {
+                    <StateGlyph glyph=row.glyph() size=12/>
+                    <span class="agent-job-tool">{format!("#{} {}", id.get(), job.spec.tool)}</span>
+                    <span style:color=row.tone().ink()>{state}</span>
+                    <span class="agent-job-time">{Time::of_run(row.timing).map(|time| view! { <Elapsed time/> })}</span>
+                    <span class="agent-job-summary">
+                        {target}{format!("{dir}{subject}")}
+                    </span>
+                };
+                if job.spec.role == JobRole::Agent && let Some(child) = shown.live.child(id) {
+                    let select = move |_| {
+                        let child = child.clone();
                         shown.live.watch(child.clone());
                         request_animation_frame(move || focus(&child));
-                    }
-                };
-                view! {
-                    <li>
-                        <button type="button" class="agent-job" title=title data-sk-hover="true" on:click=select>
-                            <StateGlyph glyph=row.state.glyph() size=12/>
-                            <span class="agent-job-tool">{format!("#{} {}", id.get(), row.tool)}</span>
-                            <span style:color=row.state.tone().ink()>{state}</span>
-                            <span class="agent-job-time">{row.ran.time().map(|time| view! { <Elapsed time/> })}</span>
-                            <span class="agent-job-summary">
-                                {row.target.map(|name| format!("@{name} "))}{row.text}
-                            </span>
-                        </button>
-                    </li>
+                    };
+                    view! {
+                        <li>
+                            <button type="button" class="agent-job" title="Select agent" data-sk-hover="true" on:click=select>
+                                {contents}
+                            </button>
+                        </li>
+                    }.into_any()
+                } else {
+                    view! { <li class="agent-job">{contents}</li> }.into_any()
                 }
             }).collect_view();
             Some(view! {
@@ -676,46 +765,35 @@ fn Usage() -> impl IntoView {
                     }
                 }
             }
-            let context = snapshot.views.context.get(&agent).cloned();
+            if let Some(context) = snapshot.views.context.get(&agent) {
+                let tokens = words::grouped(context.tokens);
+                let value = match context.share() {
+                    Some(percent) => format!(
+                        "{tokens} / {} ({percent})",
+                        words::grouped(context.capacity)
+                    ),
+                    None => tokens,
+                };
+                rows.push(Pair::new("Context", [Span::new(value).mono()]));
+            }
             let progress = live
                 .outlines
                 .with(|outlines| so_far(&agent, snapshot, outlines));
             if !progress.is_empty() {
                 rows.push(Pair::new("So far", [Span::new(progress)]));
             }
-            (!rows.is_empty() || context.is_some()).then_some((rows, context))
+            (!rows.is_empty()).then_some(rows)
         })
     });
-    view! {
-        <Show when=move || rows.with(Option::is_some)>
-            <DetailSection id="agent-usage" label="Usage and context">
-                {move || rows.get().map(|(rows, context)| view! {
-                    {(!rows.is_empty()).then(|| view! { <KeyValue rows=rows inline=true/> })}
-                    {context.map(context_usage)}
-                })}
-            </DetailSection>
-        </Show>
-    }
-}
-
-fn context_usage(context: ContextUsage) -> impl IntoView {
-    let tokens = words::grouped(context.tokens);
-    let share = context.share();
-    let value = match &share {
-        Some(percent) => format!(
-            "{tokens} / {} ({percent})",
-            words::grouped(context.capacity)
-        ),
-        None => tokens,
-    };
-    let rows = vec![Pair::new("Context", [Span::new(value).mono()])];
-    view! {
-        <div class="agent-context-usage">
-            <KeyValue rows=rows inline=true/>
-            {share.map(|_| view! {
-                <Meter value=context.tokens as f64 total=context.capacity as f64 readout=Readout::None/>
-            })}
-        </div>
+    move || {
+        rows.get().map(|rows| {
+            view! {
+                <div class="agent-detail-block">
+                    <SectionLabel text="Usage and context" level=Some(3)/>
+                    <KeyValue rows/>
+                </div>
+            }
+        })
     }
 }
 
@@ -794,34 +872,29 @@ fn Environment(outline: Memo<Option<AgentOutline>>) -> impl IntoView {
     });
     view! {
         <Show when=move || workspace.with(Option::is_some)>
-            <DetailSection id="agent-environment" label=label>
-                <div class="agent-detail-block">
-                    <SectionLabel text="Workspace" level=Some(3)/>
-                    <code>{move || workspace.get()}</code>
-                </div>
+            <div class="agent-detail-block">
+                <SectionLabel text=label level=Some(3)/>
+                <SectionLabel text="Workspace" level=None/>
+                <code>{move || workspace.get()}</code>
                 {move || running().filter(|set| !set.is_empty()).map(|set| view! {
-                    <div class="agent-detail-block">
-                        <SectionLabel text="Capabilities" level=Some(3)/>
-                        <div class="agent-detail-tags">
-                            {live.facts.with(|facts| {
-                                let declared = facts.as_ref().map_or(&[][..], |f| f.catalog.profile.capabilities.as_slice());
-                                set.iter().map(|cap| view! { <Tag text=cap.title(declared).to_owned()/> }).collect_view()
-                            })}
-                        </div>
+                    <SectionLabel text="Capabilities" level=None/>
+                    <div class="agent-detail-tags">
+                        {live.facts.with(|facts| {
+                            let declared = facts.as_ref().map_or(&[][..], |f| f.catalog.profile.capabilities.as_slice());
+                            set.iter().map(|cap| view! { <Tag text=cap.title(declared).to_owned()/> }).collect_view()
+                        })}
                     </div>
                 })}
                 {move || servers.get().map(|(rows, mode)| view! {
-                    <div class="agent-detail-block">
-                        <SectionLabel text="MCP servers" level=Some(3)/>
-                        {mode.map(|mode| view! {
-                            <span>"Next mode: "<code>{mode.to_string()}</code></span>
-                        })}
-                        <ul class="agent-detail-list">
-                            {rows.into_iter().map(mcp_server).collect_view()}
-                        </ul>
-                    </div>
+                    <SectionLabel text="MCP servers" level=None/>
+                    {mode.map(|mode| view! {
+                        <span>"Next mode: "<code>{mode.to_string()}</code></span>
+                    })}
+                    <ul class="agent-detail-list">
+                        {rows.into_iter().map(mcp_server).collect_view()}
+                    </ul>
                 })}
-            </DetailSection>
+            </div>
         </Show>
     }
 }
@@ -857,7 +930,7 @@ fn mcp_server(row: McpRow) -> impl IntoView {
 fn Messages(job: Memo<Option<JobId>>, parent: Memo<Option<String>>) -> impl IntoView {
     let live = expect_context::<Shown>().live;
     let told = RwSignal::new_local(Told::default());
-    live.on_record(move |record| {
+    live.on_record(move |record, _| {
         if let Some(job) = job.get_untracked() {
             told.maybe_update(|told| {
                 let before = told.replies().len();

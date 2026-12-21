@@ -1,38 +1,32 @@
 /* The new session screen */
-.new-session { flex: 1; display: flex; flex-wrap: wrap; min-height: 0; }
-.new-session-form {
-  flex: 999 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 16px; padding: 15px 19px 13px;
+.new-session {
+  container: session / inline-size; height: 100dvh; display: flex; flex-direction: column;
+  --gutter: clamp(10px, 2cqw, 19px);
 }
-.new-session-end { margin-top: auto; display: grid; }
-.new-session-alone { flex: none; max-width: 920px; padding: 15px 19px 19px; }
-.new-session-aside {
-  flex: 1 1 264px; display: grid; background: var(--sk-panel); border-left: 1px solid var(--sk-hairline);
+.new-session .session-header-head { flex-basis: auto; }
+.new-session .session-header-title { flex: none; }
+.new-session-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+@container session (max-width: 600px) {
+  .new-session .session-header { gap: 2px; padding: 0 4px; }
 }
-@container sk-screen (max-width: 600px) {
-  .new-session-form, .new-session-alone { padding: 12px 8px; }
-  .new-session-aside { border-left: 0; border-top: 1px solid var(--sk-hairline); }
+.new-session-connect { max-width: 920px; overflow-y: auto; padding: var(--gutter); }
+.new-session-connect-section { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.new-session-connect-section .connect-machine { padding-bottom: 10px; border-bottom: 1px solid var(--sk-hairline); }
+.new-session-form { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.new-session-setup { flex: 1; overflow-y: auto; }
+.new-session-fields { display: flex; flex-direction: column; gap: 16px; padding: var(--gutter); }
+.new-session-workspace { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.new-session-workspace > .field { flex: 1 1 200px; }
+.new-session-end { padding: 8px var(--gutter) var(--gutter); }
+/* Keep the message in reach while choosing a workspace or reviewing the catalog. */
+@container session (min-width: 760px) {
+  .new-session-form {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .new-session-setup { display: contents; }
+  .new-session-fields { overflow-y: auto; }
+  .new-session-end { grid-column: 1; }
+  .new-session-summary {
+    grid-area: 1 / 2 / 3 / 3; width: 264px; overflow-y: auto; border-left: 1px solid var(--sk-hairline);
+  }
 }
-/* A phone's form: a row for each part, the machines, the message at its foot. */
-.new-session-phone { flex: 1; min-height: 0; display: flex; flex-direction: column; font-size: var(--sk-text-lead); }
-.new-session-rows { display: flex; flex-direction: column; border-bottom: 1px solid var(--sk-hairline); }
-.new-session-row {
-  box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 0 12px;
-  border: 0; border-top: 1px solid var(--sk-hairline); background: transparent; font: inherit; text-align: left;
-  color: var(--sk-ink); text-decoration: none;
-}
-.new-session-row:first-child { border-top: 0; }
-.new-session-row:hover { color: var(--sk-ink); }
-.new-session-row-top { align-items: flex-start; padding: 12px 12px 14px; }
-.new-session-lead { flex: none; width: 44px; font-size: var(--sk-text-small); color: var(--sk-ink-muted); }
-.new-session-words { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.new-session-title {
-  min-width: 0; display: flex; align-items: center; gap: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-family: var(--sk-font-mono); font-size: var(--sk-text-code); color: var(--sk-ink-strong);
-}
-.new-session-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--sk-text-small); color: var(--sk-ink-muted); }
-.new-session-scope { flex: 1; min-width: 0; display: grid; }
-.new-session-place { display: grid; padding: 10px 12px; border-top: 1px solid var(--sk-hairline); }
-.new-session-machines { display: flex; flex-direction: column; padding: 16px 0 0; }
-.new-session-machines-label { padding: 0 12px 4px; }
-.new-session-machines-rows { display: flex; flex-direction: column; border-bottom: 1px solid var(--sk-hairline); }
-.new-session-phone-end { display: grid; grid-template-columns: minmax(0, 1fr); padding: 8px 8px 14px; border-top: 1px solid var(--sk-hairline); }

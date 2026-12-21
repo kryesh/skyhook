@@ -10,9 +10,10 @@ them. Every hosted session runs in the server process.
 
 Whoever reads the data directory or a backup of it reads, unencrypted: password and sign-in
 hashes, enrolment tokens, literal credentials, provider logins, every layer's configuration,
-instruction text and skills, every session's journal and the output its tools spilled, and the
-files of scratch sessions. Server settings: those of what it enrols with each [enrolment
-token](#an-enrolment-token) it reads, until that token is replaced.
+instruction text and skills, saved workspace paths and titles, personal preferences, every
+session's journal and the output its tools spilled, and the files of scratch sessions. Server
+settings: those of what it enrols with each [enrolment token](#an-enrolment-token) it reads,
+until that token is replaced.
 
 A separately mounted `skills/` belongs to the same trust boundary as the rest of the data
 directory. On writable layers, `.skyhook+staging/` holds private uploads before publication
@@ -45,12 +46,12 @@ Can, beside what an [account's sign-in](#an-accounts-sign-in) can:
   and delete every client, and grant system machines and the system's central MCP servers
 
 Limits
-- It reads no other account's sessions or logins, and changes no other account's
-  configuration, skills or instruction text, but sees the directory each account's terminals
-  serve and the names of their files' targets and MCP servers; it uses every system central
-  MCP server, and machines as any account does; and it can sign in as a local account by
-  setting its password, while the server signs in by password, and enrol a command line or a
-  machine as any account with its token, which the account sees.
+- It reads no other account's sessions, saved workspaces, preferences or logins, and changes
+  no other account's configuration, skills or instruction text, but sees the directory each
+  account's terminals serve and the names of their files' targets and MCP servers; it uses
+  every system central MCP server, and machines as any account does; and it can sign in as
+  a local account by setting its password, while the server signs in by password, and enrol
+  a command line or a machine as any account with its token, which the account sees.
 - What a system entry starts runs on every root it reaches, an account's own machine and
   terminal included; a system provider's or central MCP server's credential naming an
   environment variable, a file or a command is read in the server process as the server's
@@ -67,11 +68,25 @@ Can
 - read of the system layer what its sessions run with: entry names, models, modes, each system
   target's host, user and route, whether a system provider holds a login, instructions, skills
 - follow live activity across its own sessions, including those outside the page it lists
+- follow its own [personal preferences](../guide/server.md#personal-preferences) and change
+  the terminal sidebar setting. An accepted message or root continuation updates those
+  preferences even in a tethered session it joins
+- save and name directories on machines it may use and name its own session roots. Its
+  [saved workspaces](../guide/server.md#saved-workspaces) stay private to the account even
+  on shared machines. Only sign-ins to that account can follow or change its saved
+  directories and titles, not a machine or command line key. A saved path gives no access
+  to the host
 - open, view, prompt and delete its own sessions, in the scratch place and on the machines it
-  may use, and read and save any file the root's user can on those machines, and the files of a
-  scratch session's own directory
-- join and drive its own live tethered sessions, and read their history after they close.
-  The sign-in alone cannot supply a terminal to run them again
+  may use. A viewer can read and save files and create, rename and delete files and directories
+  as the root's user on those machines. In a scratch session, viewers can write only in the
+  session's scratch directory and read only there and in the skill directories it is offered.
+  These are the viewer's actions, not tool calls subject to model approvals. Deleting a
+  directory removes its tree; renaming or deleting a link acts on the link, not its target
+- join and drive its own live tethered sessions. A signed-in viewer joining one can list
+  and search directories, read and save files, and create, rename and delete files and
+  directories as the terminal's user, even outside the workspace, without model approvals.
+  After the session closes, the viewer can read its history but the sign-in alone cannot
+  supply a terminal to run it again
 - list the directory names of a machine it may use, and read the modes a workspace's
   `.skyhook/config.yaml` there sets and why that file cannot be used, as its daemon's user,
   without a session
@@ -81,7 +96,7 @@ Can
 - use the system machines and central MCP servers granted to it
 
 Cannot
-- reach another account's sessions, configuration, machines or clients
+- reach another account's sessions, preferences, configuration, machines or clients
 - make the server process run a command: a credential source it names is read by one of its
   own machines, in an entry bound to it
 
@@ -89,6 +104,8 @@ Limits
 - On a system machine every granted account runs as the daemon's user: one account's session
   can read and write another's files there, and read the daemon's key, and can end the daemon,
   and with it every account's sessions there.
+- A workspace History link contains the host id and directory path. Sharing the address
+  reveals both but grants no access to the workspace or sessions.
 - A disconnected browser tab can still show what it already read and hold unfinished
   work in memory. On reconnect it checks the account name and creation time before
   reusing that work. A role change alone does not clear the tab.
@@ -113,6 +130,10 @@ sessions its terminals root in their directories, with the account's configurati
 machines it may use as targets, the targets and MCP servers of its own files, and the modes its
 directory's file sets, whose secrets written as values reach the server process;
 an admin account's lists every account, machine and client, with what each terminal serves.
+
+It can follow the account's preferences for its product and directory, follow recent choices
+across all products and workspaces without their modes or locations, and change the terminal
+sidebar setting. Selections its interactive sessions accept update those preferences and recents.
 
 Cannot: change the account's configuration, delete a session, or reach its other sessions.
 
@@ -149,9 +170,12 @@ Can
   attach a command line: view, prompt, answer, shut down and open the account's sessions there,
   list the machine's directory names, and read the configuration and skills a session of the
   product it attaches as launches with there, credentials withheld
+- through that attachment, follow preferences for that product on that machine,
+  follow recent choices across the account and change the terminal sidebar setting.
+  Interactive submissions accepted there update those preferences and recent choices
 
-Cannot: reach the account's sessions elsewhere, change anything of the account, or read its
-logins, peers or tokens. A system machine's key attaches no command line.
+Cannot: reach the account's sessions elsewhere, change its configuration, or read its logins,
+peers or tokens. A system machine's key attaches no command line.
 
 Limits
 - A download proof can be replayed for the same path while the key remains enrolled and the
@@ -244,6 +268,8 @@ Limits
   Without an admin role mapping it creates only users. The server can start that way without
   a local admin and warns that [local bootstrap](../guide/server.md#the-first-admin) is over.
 - **The reverse proxy** sees everything that crosses it in the clear.
+- **The web client** is part of the release binary. A debug server trusts `target/web` on
+  every page load: whoever can write there can supply the code that runs in a signed-in browser.
 - **A visitor** gets the web client, its documentation, and how the server signs in.
 
 ## Known limits
@@ -259,14 +285,15 @@ Limits
   destination URL, so they do not protect against a relay through another server.
 - Every viewer of a session answers its approvals: any signed-in connection of its account, and
   a command line that reaches it. Where approvals are switchable, any viewer can select
-  `allow` for the live session, approving pending calls too. The mode and scoped grants are
-  shared, not saved as defaults. Unloading clears both; changing a route also clears grants
-  on that route. Viewers share queued messages and attachments. Any viewer can remove or
+  `allow` for the live session, approving pending calls too. The approval mode and scoped grants
+  are shared, never saved as preferences. Unloading clears both; changing a route also clears
+  grants on that route. Viewers share queued messages and attachments. Any viewer can remove or
   edit a waiting message. While one edits it,
   its batch and later messages, including direct prompts to the root, wait for that viewer
   to save, cancel or disconnect.
-  A terminal viewer using `/retry` selects the model and mode for all messages it retries,
-  including those queued by other viewers.
+  Sending a message from either client can select the model or delegation and mode for the
+  whole batch at the next request boundary, including earlier messages from other viewers.
+  A terminal viewer using `/retry` also selects them for all messages it retries.
   Leaving does not clear queued input. Even input held for a child that has not yet started
   keeps the session open after the last viewer leaves, unless the host stops it.
   Any viewer can steer a retry by sending a message or switching the root’s model or delegation.
@@ -282,8 +309,13 @@ Limits
 - On reopen, a missing root mode needs a replacement. A mode adding capabilities requires
   explicit reselection even in Chat, except for `interactive`, which follows attendance.
   The root retains its original delegation depth ceiling on reopen. A workspace
-  can still change instructions or narrow a mode. Workspace UI state can also select the
-  model, delegation and mode of a new terminal session. Batch jobs ignore that state.
+  can still change instructions or narrow a mode.
+- A [registered command line's key](#a-registered-command-lines-key) or an account's own
+  [machine key](#a-machines-key) can influence a later draft in another client through an
+  accepted message or root continuation in a session it can reach. A preference names a mode, not
+  the capabilities it had when saved. A new draft uses its current definition. Standalone,
+  whoever can write the user's preferences database can make the same choices. Batch jobs
+  ignore preferences.
 - Treat the entire `reports/` directory as disposable. The exporter checks staged artifact
   copies against the digests recorded for the run, but trusts the session's root to keep
   the staged tree intact. It does not exclude other writers. Once preparation succeeds,

@@ -2,11 +2,11 @@
 .message-queue {
   margin: 0; padding: 0; list-style: none; max-height: 18dvh; overflow-y: auto; font-size: var(--sk-text-small);
 }
-.message-queue:not(:empty) { margin-bottom: 6px; border: 1px solid var(--sk-hairline); border-radius: var(--sk-radius-control); }
+.message-queue:not(:empty) { margin-bottom: 6px; color: var(--sk-ink-2); }
 .message-queue > li + li { border-top: 1px solid var(--sk-hairline); }
 .message-queue-row {
   position: sticky; top: 0; z-index: 1; background: var(--sk-base);
-  display: flex; align-items: center; gap: 5px; padding: 4px 8px;
+  display: flex; align-items: center; min-height: var(--sk-h-table); gap: 5px;
 }
 .message-queue-state { color: var(--sk-ink-muted); }
 .message-queue-attachments { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

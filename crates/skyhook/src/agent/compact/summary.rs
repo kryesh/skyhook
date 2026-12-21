@@ -12,10 +12,10 @@ use skyhook_display::provider::protocol::{
     AssistantItem, Completion, CutReason, ModelRequest, Outcome, ResponseSchema, visible_text,
 };
 use skyhook_display::session::TodoItem;
-use skyhook_display::session::{AttemptRef, Message, RequestSeq, SessionEvent, UserPart};
+use skyhook_display::session::{AttemptRef, Message, SessionEvent, UserPart};
 
 impl SessionRuntime {
-    /// The summary for the frozen `request`, with the attempt that produced it.
+    /// The summary for the frozen `request` and the attempt that produced it.
     /// Transient failures do not consume the separate validation budget in
     /// `compact_history`.
     pub(super) async fn summarize(
@@ -23,10 +23,9 @@ impl SessionRuntime {
         turn: &mut TurnContext<'_>,
         provider: &mut dyn ProviderContext,
         request: ModelRequest,
-        sequence: RequestSeq,
-        model_attempt: &mut u64,
+        current: &mut AttemptRef,
     ) -> Result<Option<(AttemptRef, Continuation)>, HarnessError> {
-        let attempted = self.attempt(turn, provider, request, sequence, model_attempt, |_| {});
+        let attempted = self.attempt(turn, provider, request, current, |_| {});
         let (attempt, completion) = match attempted.await? {
             Attempted::Completed(attempt, completion) => (attempt, completion),
             Attempted::Steered => return Ok(None),
@@ -36,7 +35,7 @@ impl SessionRuntime {
                 return Err(error.into());
             }
         };
-        if let Some(usage) = SessionEvent::usage(sequence, attempt.usage) {
+        if let Some(usage) = SessionEvent::usage(attempt.id.request, attempt.usage) {
             self.store.append(turn.agent.clone(), usage).await?;
         }
         Ok(Some((attempt.id, continuation(&completion)?)))
@@ -216,7 +215,6 @@ mod tests {
     use super::super::tests::*;
     use super::*;
     use crate::agent::HarnessError;
-    use crate::agent::tests::journaled_usage;
     use serde_json::json;
     use skyhook_display::provider::protocol::ResponseEvent;
     use skyhook_display::session::{Message, RequestPhase, SessionEvent, TodoStatus};
@@ -368,7 +366,10 @@ mod tests {
             }
         );
         assert_eq!(retries, failures);
-        assert_eq!(journaled_usage(&fixture.session).await, usage(44, 28, 12));
+        assert_eq!(
+            crate::session::tests::fold(&records).usage(),
+            usage(44, 28, 12)
+        );
         let observed_usage =
             count!(&records, SessionEvent::Usage { usage, .. } if *usage == observed);
         assert_eq!(observed_usage, failures);
@@ -412,7 +413,7 @@ mod tests {
             let requested = requested.unwrap().sequence.request();
             let observed_events = events!(&records, SessionEvent::Usage { request, usage } if *request == requested => *usage);
             assert_eq!(observed_events, vec![observed]);
-            let ledger = crate::session::tests::ledger(&fixture.session.runtime.store);
+            let ledger = crate::session::tests::fold(&records);
             let phase = &ledger.requests[&requested].phase;
             let at = phase.settled_at().unwrap();
             assert_eq!(
@@ -422,7 +423,7 @@ mod tests {
                     at
                 }
             );
-            assert_eq!(journaled_usage(&fixture.session).await, observed);
+            assert_eq!(ledger.usage(), observed);
             if let Some((history, todos)) = kept {
                 assert_eq!(fixture.history().await, history);
                 assert_eq!(count!(&records, SessionEvent::Compaction { .. }), 0);

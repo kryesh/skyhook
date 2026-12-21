@@ -1,8 +1,8 @@
 # Library architecture
 
-The `skyhook` crate is the library. The terminal and batch front end is a host of that
-library, not a separate agent implementation. Provider protocols, terminal interaction, and
-local or remote execution meet at shared runtime boundaries.
+The command line and the server both host the `skyhook` library. The terminal and browser
+use the same display contract to interact with sessions, whether the runtime is in the
+same process or on the other end of a connection.
 
 See [embedding](embedding.md) for host API and replay contracts,
 [remote transport and shims](remote-transport-and-shims.md) for execution transport, and
@@ -95,12 +95,16 @@ Each crate is `crates/<directory>`, and depends only on crates above it in this 
     viewer asked of that file; a file whose
     sides differ in too much is answered by its line counts alone; a listing and a search
     answer at most 10,000 entries.
-  - **On the session's connection.** A viewer's read (`tool::RootFiles`'s `tree`, `diff`,
-    `read` and `find`) and its save (`save`) reach any path the root's user can, one that is
-    not absolute resolving in the workspace, but those outside the root that the session's
-    policy keeps its viewers from (`Policy::viewers`, which bounds none unless a policy says
-    so). They, and a viewer's reads of the job output the root keeps, run on the session's
-    own connection to its root beside the session's calls, any number at once, each call's
+  - **On the session's connection.** A viewer's reads, saves and workspace edits through
+    `tool::RootFiles` resolve relative paths in the workspace. They reach any path the root's
+    user can, except those outside the root that the session's policy keeps its viewers from
+    (`Policy::viewers`, which bounds none unless a policy says so). A `WorkspaceEdit` creates
+    an empty file or directory, renames an entry or deletes it, including a directory's tree.
+    It acts on a final link itself. Neither creation nor rename replaces an existing entry.
+    A rename resolves both paths together and checks write access to both before moving
+    anything. Neither rename nor deletion can take the workspace or an ancestor with it.
+    All these operations, and a viewer's reads of the job output the root keeps, run on the
+    session's own connection to its root beside the session's calls, any number at once, each call's
     frames carried as the connection carries any call's. A viewer's call joins that
     connection, or starts it where none stands, as the session's own calls do, but never
     waits for a root that cannot be reached now. Either starts the same non-waiting attempt
@@ -108,9 +112,9 @@ Each crate is `crates/<directory>`, and depends only on crates above it in this 
     (`Caller::Session`). Viewers get the host's refusal until it supplies the stream, then
     join the handshake. Dropping a read stops it on the root at its next check, but some
     stretches of reading a repository have none, so such a read holds a blocking thread of
-    the process serving the root until it ends. Once the session takes the last piece of a
-    save (the only piece for a small file), it settles the write and journals what may have
-    changed even if the viewer disconnects.
+    the process serving the root until it ends. Once the session takes an edit or the
+    last piece of a save, it settles the change and journals what may have changed even if
+    the viewer disconnects.
   - **Files of any size.** A file is read by pages of at most `display::READ_BYTES`, each
     from where the one before it ended, until one reaches the file's end as its read finds
     it, whatever length the file stated. One cut short ends on a line end, so the root reads
@@ -155,165 +159,37 @@ Each crate is `crates/<directory>`, and depends only on crates above it in this 
   the tools, their arguments and their output plumbing do not.
 - `skyhook-schema` (`schema`): the proc macro that builds the session journal's schema image at
   compile time.
-- `skyhook-display` (`display`): the display interface as data both of its ends share: a
-  session's records and the folds of them into what a viewer observes, an agent's status as
-  its pending prompts, owner job, turn and unfinished work leave it (`AgentDisplayState`),
-  the time on that turn or owner job (`ObservationSnapshot::agent_timing`),
-  the model-facing message and request types those records hold, job views, what every front
-  end shows of a tool call
-  (its summary, its arguments, what its output shows and in what order, how deep the jobs its
-  script issued show under it, and the words that head its arguments and its output) and how it
-  shows reasoning (a part per section, inline or folded under its title), capabilities and
-  permissions, the operations a front end sends with the reply each names, the catalog, the wire and its codec,
-  and the client of sessions served at the other end of a connection: what the server and
-  every front end share, and nothing only one front end uses. It performs nothing: how
-  an operation is performed is the host's (`Perform`), and the remote client hands the work of
-  its connection to its host to run. It builds for a browser whole, runtime code there kept
-  out by target, and links `base`, `media`, the configuration crate, `tools` and what `root`
-  answers.
+- `skyhook-display` (`display`): the contract between a host and its front ends. It defines
+  session records (including model messages and requests), catalogs, permissions and typed
+  operations and replies. It owns the wire, codec and remote client. The serving host
+  performs operations (`Perform`); the client hands its host the connection to drive.
+  The crate builds for the browser without the session runtime, linking `base`, `media`,
+  `config`, `tools` and the workspace answers from `root`.
+
+  The contract owns how to interpret its data, even for a feature only one client exposes.
+  Its session folds apply records and live updates to [observations](#observation), turns,
+  agent outlines and transcript facts. The terminal and browser use the same rules for
+  agent names, status and timing, request phases and failures, job states and waiting
+  reasons, tool arguments and output, reasoning sections and explicit answers to questions.
+  Clients choose how to present those facts and how people interact with them.
 - `skyhook` (`skyhook`): everything that needs a session: the agent runtime, providers, the
   journal and its store, the tool catalog, policy and admission, the host-only tools, the target
   registry, the protocol client that connects to shims and deploys them, and the display
   interface as a host performs and serves it.
 - `skyhook-security` (`products/security`), `skyhook-chat` (`products/chat`) and
-  `skyhook-apps` (`apps`): two products and the front ends; see
+  `skyhook-apps` (`apps`): two products and the command line; see
   [products and hosts](#products-and-hosts). Each product is a crate of its own under
   `products`.
 - `skyhook-server` (`server`): [the server](#the-server), a library and its binary. It links
   the library and the crates beneath it, the products it hosts and the link, never the
-  applications. Its binary embeds the web client.
-- `skyhook-web` (`web`): the web client, a Leptos page rendered in the browser. It links the
-  display crate and what that links, never the library. Its page builds for a browser alone:
-  Trunk builds it into `target/web`, with its stylesheets (each component's beside it, and each
-  screen's layout beside its page, joined as one), its fonts, and the editor and the
-  highlighter bundled from npm, the code they share and each language's grammar a module of
-  its own, all of which the server embeds. Its logic that needs no browser is in modules of their
-  own, which build on any target and are tested natively: a configuration entry's setting rows
-  drawn from the served schema (`settings`), a table's order by typed keys (`table`), Markdown
-  as nodes with links resolved and images shown as the reader says (`markdown`), what a
-  session's row and a host's load say and the trend of a host's load the page keeps
-  (`listing`), and what a person chose
-  of a new session, kept as its draft's catalog changes (`draft`), what the account settings say of accounts and sign-ins and offer an
-  admin on each account (`accounts`), the configuration's entries of a kind as a list shows
-  them, all it is served or the account's own, each by whose the server says it is
-  (`entries::Owner`, the one rule a list of machines keeps too), and the drafts of entries and
-  values (`entries`), each change keyed by row and saved over the revision first edited.
-  A save answers only its draft in its layer. It advances the revision under later typing,
-  even typing back to the old value, and stands as read until the subscription catches up.
-  The machine editor shows machine-specific servers only for enrolled hosts and excludes
-  layers in which that name selects another host or is unavailable (`hosts::shadowed`).
-  The page also holds what a person
-  changed of a machine's general settings, which a save sends alone (`hosts`), a layer's skills
-  as a tree with why discovery skipped a directory, names typed for it parsed by the server's
-  own rule, and the files open, each kept while it holds typing, a save or a refusal, each
-  answer finding only the file it was asked for (`skills`), what a session's conversation
-  shows of an agent: its transcript as the pages read it and the observation's updates extend
-  it, folded with what streams into messages, reasoning's parts, runs of tool rows or job
-  events and failures, each script's calls held apart under its row a page at a time as the job's children
-  are read and as it makes them, its chat fold, and the approvals and questions it asks as their
-  cards show them (`conversation`), and what the panes beside it say of the session's agents,
-  jobs, requests and product pages, with job rows read without their children and the lists
-  paged in the order requested. A row the session moves keeps its place. Each page, the
-  first or a replacement as well as a continuation, takes the latest change to each row
-  while it was read. New rows lead a newest-first list; in another order the list is read
-  again if the page did not place them. Jobs and requests continue from the key and sort
-  value the index read, even if the row now shown has moved or was already held.
-  The conversation and Jobs display the same tool details. The browser keeps values typed
-  for its field and table views, separating source and command streams by the display crate's
-  hints. Copying as JSON uses the original arguments or the received job view,
-  not the rendered fields.
-  The panes also show the workspace: the tree marked as it
-  differs and where Git ignores an entry, the diffs a hunk at a time, each change with the
-  unchanged lines around it, a file's "more" asking for more of that file alone, and the files open in the editor, which
-  one rule for open files shares with the settings' editor: each saved over what it read, kept
-  while it holds typing, and read again once nothing typed in it would be read over
-  (`workbench`, `opens`). The editor keeps each line ending through edits and undo, using
-  the first ending for new breaks or LF if there was none. Loading or extending a file adds
-  nothing to the editor's undo history.
-  On reconnect the browser subscribes to the differences before refreshing open files and
-  directory listings, so a change during the refresh is followed too.
-  A session's screen joins the session, begins and observes it, reads
-  the watched agent's last page and folds each update, answering each read of an earlier page
-  or of a script's calls beside the fold, never holding an update while a read is answered;
-  once its stream ends lagged it observes the session again, replacing the observation it
-  holds and keeping the transcript, whose missed records it reads forward from where it ends.
-  The screen keeps the transcript windows it has visited and extends them with the session's
-  records. Only the watched agent streams responses. Switching changes the agent and its
-  transcript together, once that window is ready. Each agent keeps its reading positions
-  and open rows. Jobs the old observation held for those windows and the new one no longer
-  holds are read together by ID, without rereading their transcript pages.
-  Its panes follow on the viewer it is joined by, and what they read beside the observation
-  they read again, as far as they had read, each time it is observed again; what they read of
-  the session's root they read again each time the root can be read again, and hold what was
-  shown while it cannot. A screen's requests run under the screen and are dropped with it, so
-  no answer touches what a screen held once it is gone (`page::Tasks`); what a session's visit
-  holds, such as its open files, it asks for under the visit, so leaving a view loses no
-  answer. A visit that asks to delete its chat or session waits for the answer even if its
-  row leaves the list first. Only a successful answer takes that visit back to its list.
-  The signed-in tab keeps only the selected agent and unfinished work by session:
-  the composer draft, refused messages, pending submissions and attachment reads, and
-  edited files with the versions they were read from. Subscriptions and transcript windows
-  end with the visit. A submission already made, including a save or cancellation, keeps
-  its original viewer until it answers. An image a session's screen shows, one the session
-  holds or a file its text names, is read once while the screen shows the session, a file
-  through the viewer's file reads, and drawn from the page's memory after.
-  Navigating away closes the display connection even if the browser keeps the page in
-  its back/forward cache. The same connection loop waits for the page to return, leaving
-  the signed-in frame mounted. On load, on return or after losing its display connection
-  the page immediately checks the sign-in over HTTP. A change of role updates the
-  same frame. A different account (by name and creation time) gets a fresh frame and
-  connection, without the previous account's work. The page opens the WebSocket as soon
-  as the check succeeds. Failed attempts back off exponentially, retrying over HTTP first
-  because repeated failed WebSocket handshakes can delay the browser's next connection
-  even across a reload.
-  When the server speaks another protocol or serves another build, the page reloads
-  automatically only if its draft and editor owners report no unfinished work and the
-  tab can guard against a reload loop. Otherwise the frame stays mounted, disconnected,
-  with local work available to copy before a manual reload.
-  The machines screen offers an out-of-date daemon's replacement only for a platform
-  the server carries. Install commands use the configured public URL or a concrete
-  listener address, falling back to the page's base for a wildcard listener.
-  What a screen shows of the server it holds by subscription, each as its query
-  asks: the first answer, then what is pushed, applied by the display crate's own `apply`;
-  made again when its query changes or the connection is opened again, the rows it held shown
-  meanwhile, and dropped as the screen leaves. A list of the newest holds only the first
-  rows it asked for (`remote::ListSubscription::apply_newest`). If a row leaves that prefix
-  and another may take its place, it keeps the last complete page until a fresh subscription
-  replaces it, pinned as on lag. The rows follow the description the schema carries
-  (`Decode::describe`): the groups a record's fields belong to, in order and each within the
-  group it sits in, which the client shows as a tab for a group the record orders, a fold of
-  that tab for one within it, and a fold for any other; a mapping of records drawn as a table of
-  its columns whose other settings fall back to the record around it; a text written as words or
-  as a long document; the sources a secret may be read from; the product that offers an
-  option; and a text or a mapping's names that name a configured model or a target, offered
-  the models its configuration subscription holds and the targets and machines it says a
-  target of the layer may name, a jump those it may jump through. Its screens compose its
-  components, which exist where something is reused or is a shared primitive of the design, one file each under `components/` with the stylesheet that
-  owns its classes, each kind of control drawn by one of them and each taking its state from its
-  holder; a screen may hold layout of its own. The design canvas is the source of how each
-  looks. The editor is loaded on first use and mounted in a shadow root of its own, whose
-  styles stay out of the page's. Code is coloured by one highlighter, CodeMirror's grammars and
-  one colour style drawn in the page's tokens: the editor colours its text as it is typed, and
-  the code block, the one place the page draws code, colours text without an editor, in the
-  language its holder knows: a fence's, a file's by its name, or a tool's view's, which the
-  tool's hints in the display crate decide for every front end (`Hints::language`). The
-  highlighter's module and each grammar load the first time code needs them; until then code
-  is plain, and a language with no grammar stays plain.
-  The page shows the documentation (`docs/src`) at `/docs`, read signed in beside the rail or
-  above a phone's tabs, or signed out under a header leading to the sign-in. Where the page
-  and its searchable contents cannot fit side by side, a Contents button switches between
-  them without losing the reader's place. The crate's build script reads each page
-  `SUMMARY.md` lists with the crate's own `markdown` and `docs`, which it compiles in, its
-  links resolved as the docs' and its headings named, and fails on a link that leads to no
-  page or heading; the library embeds what it writes: the contents with each page's headings,
-  and each page's Markdown. The page converts a page's Markdown with
-  the conversion model text uses as it shows it, and indexes every page on its first search;
-  nothing of the docs is fetched. How a link resolves, how headings are named and nest, the
-  contents tree's open rows and mark (`docs::tree`) and search matching (`docs::search`) are
-  the crate's logic, tested natively. A second binary, `skyhook-docs`, is the documentation
-  alone, drawn by the same components from the same embedded documentation and coloured by the
-  same highlighter: `Trunk.docs.toml` builds it into `target/docs-site` for the path it is
-  published at, its page again as `404.html` for a host to serve at any other path.
+  applications. Its release binary embeds the web client.
+- `skyhook-web` (`web`): the [web client](#web-client), a Leptos page that links `display`
+  and its dependencies, never the session runtime. Trunk builds it into `target/web`.
+  The page loads all its assets from its own origin. The editor and code blocks share
+  CodeMirror grammars and highlighting, loaded on demand. The build checks links and
+  headings in the documentation listed in `docs/src/SUMMARY.md` and embeds the pages for
+  local rendering and search. The public `/docs` route and the standalone `skyhook-docs`
+  site (`target/docs-site`) use the same reader and content.
 - `skyhook-shim` (`shim`): the binary a remote target runs. Of the workspace it links only the
   worker and `base`, so the compiler keeps host-only code (the session database, providers, the
   agent runtime, the JavaScript engine, tool schemas and rendering) out of every shim.
@@ -404,7 +280,7 @@ policy and each
 session's approval mode, and the prompt channel to whoever attends a session
 (`interaction`), and prompt attachments.
 It takes values, never the paths to read them from; the
-front end keeps any remembered choices, names the directory the sessions are kept in, and
+front end applies any remembered choices, names the directory the sessions are kept in, and
 supplies what a session runs on (`launch::Hosting`), none of which the library finds itself:
 the root, the host's skills and instructions, the shim catalog, the spill directory and the
 machines it links that a session may use as targets; how calls are approved it says as it
@@ -503,9 +379,9 @@ its tables in the directory its host keeps the session in.
 Core's `display` module is what a front end opens those sessions from, reads them through and
 sends them its commands with; what crosses it, and the client of sessions served elsewhere, are
 `skyhook-display`'s. Its two levels are `Sessions`, a launch as its front end sees it (a
-catalog in place of the configuration, the saved sessions, the product's pages of them, and
-the opening of one, which says whether anyone attends the session and, for a new one, what it
-blocks), and `Viewer`, one viewer of one open session. A request to either is a
+catalog in place of the configuration, personal preferences, saved sessions, product pages
+and the opening of a session, which says whether anyone attends it and, for a new one, what
+it blocks), and `Viewer`, one viewer of one open session. A request to either is a
 type naming its reply (`Operation`, in the display crate), performed by one generic `call`,
 which in this process is the operation's own function (the library's `Perform` of it). `Sessions` keeps the sessions opened through it, so a session opened
 again is joined, one session with two viewers, and one being shut down or closed is opened
@@ -519,7 +395,9 @@ the first section takes that choice from the first successful read, reading agai
 records only if there is a section to open. What a session asks whoever attends it, an
 approval or an agent's questions, is held there too, one holder for each open session: every
 viewer observes the prompts still asked, the first answer any of them sends is the prompt's,
-and a later one is refused to its sender alone. With `Approvals::Mode`, an attended session
+and a later one is refused to its sender alone. The browser and terminal start each
+question with nothing picked. A recommendation is a hint, and moving focus neither
+answers a question nor changes a confirmed answer. With `Approvals::Mode`, an attended session
 shares one live mode across viewers. Switching to `Allow` settles pending approvals, not
 questions. Neither the switch nor a draft's starting choice changes another session's default.
 An unattended opening uses `AllowAll` regardless of that default. `Approvals::Policy` instead
@@ -629,26 +507,21 @@ client, if the versions differ, the server replies with its own version and ends
 connection. The display version covers everything that crosses, including serialized
 session records. A change to a database format alone changes nothing on the wire.
 
-A viewer's updates are forwarded with the lag of an in-process stream: a slow connection lags
-its own streams and nothing else. What a connection subscribes to (`wire::Subscription`: the
-session list, live session activity, the accounts, the hosts, the configuration of a document,
-a draft's catalog), and what it subscribes to of one viewer's session
-(`wire::ViewerSubscription`: a product's page, how its workspace differs from `HEAD`, and a
-job's output), is one more kind of stream: its snapshot is the subscription's reply, and
-the stream pushes what changes of it, by the rule its
-subject owns (`skyhook_display::Window` for the list, which keeps where the rows its
-subscriber holds end and no row; an empty snapshot for live activity; every row the account
-lists for the hosts; every entry the account reads for the configuration; for a draft's
-catalog or a page, the catalog or the page again once it is another; for the workspace,
-`skyhook_display::Differences`, the files
-whose difference changed and those no longer changed; for a job's output, the selection read
-again each time the job writes or moves, a field's page moving on past each page pushed);
-one that lags is pushed a fresh snapshot instead of what it missed (a list read again with
-as many rows as its subscriber asked for, including extensions still awaiting an answer,
-`Window::resumed`), and one the client lets
-go of ends as an observation does. A viewer's subscription
-ends as its session closes; where the session is served it holds nothing of the viewer, and
-a client's keeps the viewer it was made by, through which it subscribes afresh.
+A slow connection delays only its own streams. A subscription replies with a snapshot,
+then pushes changes from that boundary. A connection (`wire::Subscription`) can follow
+session lists and activity, accounts, hosts, saved workspaces, recent choices, a selection
+for a product and place, configuration and draft catalogs, subject to the caller's access.
+A viewer (`wire::ViewerSubscription`) can follow a product page, workspace differences from
+`HEAD` and a job's output. The client keeps the viewer for those subscriptions; the server
+holds no extra viewer for them. They end when the session closes.
+
+Each subject defines its updates. A list tracks its subscriber's last boundary, not its
+rows (`skyhook_display::Window`). Activity starts empty. A changed draft catalog or product
+page replaces the previous one. A workspace diff sends changed files and removals
+(`Differences`); a job sends its output again as it writes or moves, or successive pages
+of a selected field. After lag the client takes a fresh snapshot, including all requested
+extensions for a list (`Window::resumed`). Activity starts again without replay.
+
 The display wire and the execution protocol between a root and its workers share no
 message type, no codec function and no connection; only the MessagePack library is common
 to both.
@@ -667,8 +540,8 @@ this process that takes no seat of the session, ends as the instance closes
 `display::serve`'s subscription stream (`serve::Pushing`), a declaration of the method,
 first answer and push (`display::subscription`) for both local and remote viewers, and its
 client's handle, which keeps the viewer it was made by.
-How the workspace differs is read again as the session journals a change of files, an
-`exec` job ends or a turn completes, by one read at a time for all of a session's
+How the workspace differs is read again as the session journals a change of files on its
+root, an `exec` job ends or a turn completes, by one read at a time for all of a session's
 subscriptions (`display::ops::files::Followed`), whose answer each subscription to its diff
 takes whose changes came before the read began, and whose failure, the root not answering,
 each such subscription takes whatever its diff: they read each change once. The first answer
@@ -691,6 +564,9 @@ the current selection for all stopped local rows and passes it in `Continue` for
 the session holds. A journal failure leaves locally unsent rows in the terminal.
 
 Both clients keep drafts and their choices separate from edits and refused messages.
+Every new message names the model or delegation and mode shown at send time, even
+when both follow the root. At a boundary the last named model and mode win independently.
+Editing a queued row preserves omitted choices unless the editor picks replacements.
 `Continue` uses the draft’s selection even during an edit. Each
 message, including an edit or opening, waits for its own attachment reads before submission.
 The terminal edits local and shared rows in place. Leaving a browser edit releases the row
@@ -712,8 +588,8 @@ read recovers on that viewer just as a later read does. The answers land as work
 event loop: a batch the session took or refused, and what it gave back of a row asked back.
 
 `skyhook-apps` (`crates/apps`) is the terminal application: the TUI, clap admission, `.env`
-loading, the configuration files, batch jobs, the `auth`, `dump` and `stats` commands, the saved
-UI state, termination signals and the embedded shims. It keeps a workspace's sessions in the
+loading, the configuration files, batch jobs, the `auth`, `dump` and `stats` commands, standalone
+preferences, termination signals and the embedded shims. It keeps a workspace's sessions in the
 workspace's `.skyhook/sessions`, and supplies each launch the user's skills and instruction
 file. Its two binaries each dispatch their own
 command line, and the security binary adds its options, the name of its settings file
@@ -722,25 +598,53 @@ workspace's saved sessions, read through the `Sessions` of the product configure
 job there would be, which launches nothing to read them, with the generic plain-text page
 renderer.
 
-Only the terminal reads and writes workspace UI preferences. Its drafts apply remembered
-choices over configured defaults; the catalogs themselves have no saved preferences.
-A terminal's drafts read one catalog, asked as it starts for a new attended session of its
-product in its own place blocking what its command line blocks (`tui::app::Drafts`), and
-an open session reads its own, from its viewer's facts. The command line's `--model` or
+Interactive clients apply personal preferences to new drafts without changing the launch's
+catalog or the session journal. The last accepted selection belongs to a product in a
+workspace, or to the product alone for Chats. `DraftCatalog::defaults` takes the last
+listed model or delegation and the last still-offered mode independently, falling back
+to the catalog's preselection and configured mode. Explicit choices take priority.
+Both clients follow configuration and preference changes for untouched drafts. While a
+person composes a message or chooses what it will run on, the model and mode stay as
+shown. As soon as the draft is clear again, with no picker open or settings chosen,
+it catches up to the latest defaults without waiting for another update. The current
+catalog still determines which choices are available.
+Resume uses the recorded selection instead of preferences. Batch jobs neither read nor
+write preferences.
+
+The standalone terminal uses a private `state.db` per user, with workspaces keyed by
+resolved path. Web, tethered and attached clients use only the account's preferences in
+`system.db` through the existing display connection. The server keys a workspace by peer
+id and path. Both stores use the same schema and queries (`skyhook::db::preferences`); the
+server adds foreign keys to accounts and peers.
+
+The serving host remembers selections in acceptance order across all its viewers, not
+in the order clients send requests or receive replies. An attended session counts its
+first message once the host keeps it, the last selection in a batch once it queues the
+rows, and a continuation once the root takes it. Refusals, empty batches, no-op retries
+and child-only continuations leave preferences alone. Closing the viewer does not undo
+an acceptance. Each selection also moves its model or delegation to the front of the
+user's recent choices across all products and places. The terminal sidebar setting is
+user-wide and saved independently. Neither changes approvals.
+
+A terminal's drafts share one catalog (`tui::app::Drafts`), requested at startup for a new
+attended session of its product in its workspace with the command line's blocks. An open
+session reads its own from its viewer's facts. The command line's `--model` or
 `--delegation`, and `--mode`, are checked against the drafts' catalog before anything opens,
-and name what the first session opens on; later drafts inherit the composer's selection.
+and take precedence over preferences for the first session.
 A batch job asks the catalog of its new session, nobody attending it, as it opens it, and
 checks its `--model` or `--delegation`, and `--mode`, against that. A draft's catalog lists every mode a new session of
 its product may start in (`Launch::start_modes`); a session's own lists those its root runs
 in (`SessionHandle::modes`), which for a new batch job is the one its opening selected alone.
 The session catalog gives each mode's effective root grants under the live ceiling and the
 remaining delegation depth. Both clients use those grants and the root's journaled grants to
-recognize the same widening as the runtime. The terminal and the web client read one list
-of what a session may run on (`Catalog::listed`). A draft retains a selected delegation,
-model or mode across catalog changes. Only an absent selection defaults; an unavailable one
-waits for restoration or replacement. The web form needs a listed choice and a machine that
-accepts starts. A typed workspace pins the selected machine by id, including a default machine;
-choosing a different machine clears the path. Both clients and batch jobs use
+recognize the same widening as the runtime. The terminal and web pickers reorder
+`Catalog::listed` with `Catalog::by_recency`: listed recent choices once, newest first, then
+the rest in declaration order. This never changes the catalog's default. A draft retains an
+explicit choice across catalog changes. An unavailable selection waits for restoration or
+replacement. Both clients mark a missing mode unavailable by name, distinct from an
+offered mode that needs reselection. The web form needs a listed choice and, for machine
+sessions, a workspace on a machine that accepts starts. The selected workspace supplies
+both the machine id and the resolved directory. Both clients and batch jobs use
 `DraftCatalog::opening`, which names the mode even when it was not chosen. A new batch session uses
 the catalog's default choice and mode unless the command line names others. In both interfaces,
 `--mode` changes a resumed session with its next prompt, so it is refused with `--resume`
@@ -763,9 +667,7 @@ targets or servers do not hold stops it with their diagnostics. Its display
 connection's `Offer` shows them, every secret as where it comes from alone
 (`skyhook_config::shown::Shown`, made by `Shape::conceal_sources`), which the server keeps on
 the terminal's record while it is connected and carries in its client's rows of its own
-account (`display::Serving`). It keeps the model and mode in
-the workspace's state file as an untethered terminal does; the server's catalogs start on
-the configured defaults, so the terminal supplies the remembered selections itself.
+account (`display::Serving`).
 `auth`, `stats`, `dump config`, `dump skills` and `runs` are one display
 call each over a connection `tether::through` opens;
 `dump skills` lays the workspace's own skills, discovered in the terminal, over the server's.
@@ -851,45 +753,44 @@ its own, one by default. Only the server hosts it, and only the system layer set
 
 ### Security research product
 
-`skyhook-security` (`crates/products/security`) owns its settings (`SecurityConfig`, which a
-host stores and hands in; the terminal layers `security.yaml` into it), what one launch chooses
-over them (`RunRequest`), its research modes, templates, delegation, tools and report writer.
-Configured modes replace same-named built-ins in full. Templates render instructions and a
-persona for each agent's capabilities and modes. Model role assignments define the delegation.
+`skyhook-security` (`crates/products/security`) owns the research settings (`SecurityConfig`),
+launch overrides (`RunRequest`), modes, templates, delegation, tools and report writer. The
+host supplies the settings; the terminal layers in `security.yaml`. Configured modes replace
+same-named built-ins in full. Templates render instructions and a persona for each agent's
+capabilities and modes. Model role assignments define the delegation.
 
-A session is the run. A session [extension](embedding.md#products-and-launching-their-sessions)
+A run is a session. A [session extension](embedding.md#products-and-launching-their-sessions)
 keeps the research tables beside the journal in `session.db`. Resuming continues the run with
-its original worker count and shortlist threshold and refuses overrides. Each embedded mode states
-what it cannot work without; a mode the session's modes leave short of it is not offered, and
-a configured root mode's lacks are removed from every mode as a block would remove them. Each
-time the session opens, the run records what its modes can then work (the phases whose mode
-its root is offered, by `Phase::mode`, the one phase-to-mode mapping, and the kinds of location
-its probe mode can read), and work they cannot do is not owed, so a session opened read-only
-owes what the run does.
+its original worker count and shortlist threshold and refuses overrides. Each embedded mode
+states which capabilities it requires. The session omits modes that lack a required capability
+and limits all modes to the capabilities of the configured root mode. Each time the session
+opens, the run records which phases the root can delegate (`Phase::mode` maps phases to modes)
+and which kinds of location the probe mode can read. Unavailable phases owe no work. A
+read-only view of the run uses the same recorded capabilities.
 
 The run's `artifacts/` and `reports/` directories live under `.skyhook/sessions/<session>/` in
 the root's workspace. They stay on that machine even when a server hosts the journal. The
-[security guide](../guide/security.md) describes the research
-behaviour. This section says what the store records, what is derived from it and who may write
-it; each table and derivation is documented where it is defined, in
-`crates/products/security/src/store`.
+[security guide](../guide/security.md) describes the research pipeline. The store in
+`crates/products/security/src/store` documents each table and derivation at its definition.
 
 **Recorded.** The store is one graph and one audit log.
 
-- Every object is a `node` of one kind (component, path, state, premise, flaw, candidate,
-  finding) with a title, a body and a detail row of its kind sharing its id. A `location` (a
-  code region, an address range of a binary image, or an operation of a named interface) has
-  the same shape. Edges join detail rows. A path's steps, a candidate's chain of flaws, whose
-  first is its root, and a candidate's actions are ordered lists, each set whole. Each state
-  check replaces its current set of premises; earlier events still name their own premises.
-  An edit leaves omitted fields alone and can clear a premise's location or a flaw's CWE.
+- A `node` has a kind (component, path, state, premise, flaw, candidate or finding), a title,
+  a body and a detail row of its kind sharing its id. A `location` (a code region, a binary
+  address range or an interface operation) also has a detail row of its kind. Edges join
+  detail rows. A path has two ordered lists of steps, one before the entry and one starting
+  at it. Each is set whole, independently, as are a candidate's chain of flaws and its actions.
+  The first flaw in a chain is its root. Each state check replaces its current set of premises;
+  earlier events still name their own premises. An edit leaves omitted fields alone and can
+  clear a premise's location or a flaw's CWE.
 - A duplicate of any kind but a finding merges into a live node of its kind. `merged_into` is
-  one hop and a merge repoints the duplicate's edges to the survivor, so readers never resolve
-  merges; a merged path keeps its steps, and a merged candidate its chain and actions, as
-  history. An id argument naming a merged node resolves to the survivor at the boundary.
+  one hop: a merge redirects edges and earlier merges to the survivor. A component stays in
+  scope if either component was in scope. A merged path keeps its steps, and a merged candidate
+  its chain and actions, as history. Writes resolve a merged id to the survivor; `research_node`
+  reads the node named, even after a merge.
 - A node recorded in error is retracted rather than deleted: a path is unswept, swept or
-  retracted, and a state or component recorded or retracted. Nothing derived reads a retracted
-  node, and setting its status back restores it. An input state's location stays reserved even
+  retracted, and a state or component recorded or retracted. A retracted node remains visible
+  but owes no work and holds none back. An input state's location stays reserved even
   when retracted. A duplicate create reports the existing state and whether the supplied fields
   differ, without writing an event or changing the record.
 - A file or interface has one owner. Naming it on another component transfers it, and both
@@ -897,64 +798,108 @@ it; each table and derivation is documented where it is defined, in
   event that assigned it. Each state access keeps the event that recorded it; a state merge
   records the accesses it gives the survivor. Marking a component `inventoried` records
   that event as its inventory look.
-- Every write is one `event` by the journal's agent row, with the actor's note. `event_node`
-  names each node the event bears on with the strongest of four ordered effects (`concerns`,
-  `disputes`, `standing`, `changed`): a write names its direct marks, and one rule carries them
-  along the graph as it stands after the write.
-- Premise and flaw statuses, assessments and verdicts are histories of rows keyed by the event
-  recording each, and each row records whether the work owning that result recorded it. The
-  standing result is the latest owned one. A different result recorded elsewhere is a proposal:
-  it disputes its node and owes the owning phase its work again, and replaces nothing. Neither a
-  proposal nor contradicting evidence disputes a result the work recording it set, or, while
-  none is set, a node that work recorded.
+- Each graph change records one `event` with the agent and its note. A write marks the nodes
+  it affects directly. A common rule propagates those effects through the graph as it stands
+  after the write. `event_node` records the strongest effect on each node (`concerns`,
+  `disputes`, `standing`, `changed`, in increasing order).
+- Premise and flaw statuses, assessments and verdicts keep their history. Each result names
+  the event that recorded it and whether it came from the work responsible for deciding it.
+  Only that work can replace the result. A different result recorded elsewhere is a proposal:
+  it can trigger another look without replacing the decision. A proposal or contradicting
+  evidence does not dispute a decision made by the same work, or an undecided node created
+  by that work.
+- An environment records instructions, the interfaces it serves and their addresses. It is
+  either shared across the run or specific to one candidate. Unless explicitly assigned, an
+  environment recorded during a test belongs to the candidate under test. A candidate's
+  `research_node` view includes only its own environments. `research_list` with kind
+  `environment` lists all environments, shared and candidate-specific, oldest first.
 
-**Derived.** Scheduling is derived; nothing is planned, and no aggregate is stored.
+**Search.** `research_search` finds nodes by text or code location. When a query specifies
+both, the same node must match both, but the matches can be in different fields. A merged
+node's text and locations count towards its survivor. Results are paged by the survivor's id.
+Each result shows up to five matching lines and counts the rest.
 
-- What a phase's work on a node rests on is that phase's arm of one relation (`bearing`). Its
-  latest event on the node is the work's basis, and the work is owed while its result predates
-  its basis. A phase's own work on a node, its helpers' included, never moves what it rests on.
-- Work started is a log. A `task` belongs to the journal job of the agent that began it, and
-  names each subject with the basis it began on, several subjects for a bundle. A subject a
-  live task of the phase already holds, the agent's own or one above it, is not begun again: the
-  begin returns that task. An attempt is recorded at task start and survives interruption
-  and resume. A task is live while its job is. Its work is done only when the subject no
-  longer owes the phase. A launch that ends before task start counts only in that scheduler
-  invocation, not in the stored task history or the Research tab.
-- A subject is offered while its phase owes it, no task of it is live, and fewer than two of
-  its tasks began at its current basis. `startable` pages the offered work in pipeline order,
-  each entry with the ready work its agent takes with it, leaving out what running work or
-  earlier-stage work holds back.
-- A mapped component that receives external input owes an inventory look until one is recorded
-  within a look, and again once it is given a file or interface or an interface of it is
-  served. A leftover owes it a look as well: an input state at one of its locations that no path
-  reads, or an unswept path of one step into it created or edited since its last look other
-  than by its own sweep or probe. A leftover moves no basis, so two looks that leave it exhaust
-  it. Looks go to the component the most unswept paths step through first, then in map order,
-  and settles to the premises an owed review waits on, then those a live flaw depends on, then
-  the rest. A path's sweep or probe is ready only once no component it steps through owes a
-  look still to be tried.
-- The run's scope is the components recorded outside every task. What only paths entering
-  elsewhere reach owes no work, and stays recorded.
-- Candidate standing and confidence, the synthesis and the run's facts are views over the
-  results, the task log and the state of the agents' jobs.
+The index stores case-folded sequences of three characters (trigrams), not a copy of the
+source text. It indexes locations and file names separately from the rest of a node's text.
+A write updates the affected parts in the same transaction as the fields it changes. For
+example, adding a note without a location leaves the location index alone. Search uses the
+index only to rule out impossible matches, then checks the original fields against the query.
+If it cannot infer any required trigrams or the index query would nest too deeply, it scans
+nodes of the requested kinds from the page cursor. Common trigrams may narrow the search
+very little.
+
+**Derived.** The store maintains current state so readers need not reconstruct it from history
+for every node. Each write declares which nodes its event names and which relations changed.
+In the same transaction the store recomputes the affected rows using the same rules as a
+full rebuild from the records. If the session reopens with different probe capabilities,
+the store updates the affected rows then too.
+
+- Each phase defines which events bear on its work on a subject (`bearing`). The latest such
+  event is the work's **basis**. The store tracks the latest relevant event other than an
+  environment change. Readers compare it with the latest applicable environment record.
+  Changes by the task or its helpers do not advance the basis, except for merges.
+- The store tracks the latest material edits, the standing of each premise and flaw, and
+  which candidate results still stand. It also keeps each candidate's confidence and standing
+  within its root group.
+- For each phase the store keeps the subjects that still need work according to the research
+  records. For tests it keeps only the set of possible candidates, not the choice among them.
+- For the synthesis it tracks paths and candidates outside the scope, unswept paths with
+  reads on uncovered interfaces, and deployment premises for the user to answer. An interface
+  is uncovered if no shared environment serves it or the session cannot probe it.
+
+**Scheduling.** The store records attempts, not a plan. Queue reads combine the derived state
+with the phases the session can run, the tasks still live and the attempts the scheduler has
+spent in this invocation. The scheduler also supplies work already running when it asks what
+can start.
+
+- A `task` belongs to the job of the agent that began it. It records the starting basis of
+  each subject in the task. If the agent or a helper begins the same work again while the
+  task is live, it gets the existing task. An attempt counts from task start and survives
+  interruption and resume. A task is live while its job is. Ending the task does not by
+  itself settle the work.
+- Two attempts at the same basis exhaust the work once neither task is live. A launch that
+  ends before task start counts only in that scheduler invocation, not in the stored task
+  history or the Research tab.
+- The queue selects tests at read time because the choice depends on live and exhausted
+  attempts. It compares validated and conditional candidates within each root group, and
+  unproven candidates that share a blocking code premise once attempts to settle it are
+  exhausted. The most severe eligible candidate goes first, with ties going to the oldest.
+- `research_startable` pages ready work in pipeline order, with the other ready subjects in
+  each bundle. It skips live or exhausted work and work held back by running or earlier-stage
+  work.
+- The run's scope consists of the components marked in it. Nodes reached only by paths entering
+  elsewhere stay recorded but owe no work, save the premises of such a path that a live
+  candidate starting in scope performs.
+- A component in scope that receives external input needs an inventory look until a look marks
+  it `inventoried`. A new file, interface or shared environment serving one of its interfaces
+  can trigger another look. So can a leftover: an input state at one of its locations that no
+  path reads, or an unswept one-step path into it created or edited since its last look by
+  work other than the path's own sweep or probe. A leftover does not advance the basis, so
+  two looks that leave it exhaust the work.
+- Inventory prioritises components by the number of unswept paths through them, then by map
+  order. A path's sweep or probe waits for those components' looks to finish or exhaust their
+  attempts. Settles prioritise premises blocking a review, then those a live flaw depends on,
+  then the rest.
 
 **Told.** The root agent receives the run's facts as host state with each request; the agents
 below it get none, and what they need travels in their briefs. The Research tab renders the
 same facts as a page of typed blocks, which the host lays out. Exhaustion is incomplete work,
-not a completed stage. A plan with no queued work can still have running or exhausted work,
-questions awaiting the user or uncovered interfaces. The page and host state share
+not a completed stage. An empty queue can still leave work running or exhausted,
+questions awaiting the user or interfaces uncovered. The page and host state share
 one read of the facts, even when both ask at once. A research write or a change in the state
 of a task's job calls for a fresh read, which need not wait for the old one to finish.
 Each live refresh reads one committed snapshot, from the facts and counts through the
 last open detail. A change during the read prompts another refresh rather than changing
 part of the page. Until the research or its tasks move, opening or sorting a section can
-reuse the others from the last page. The page carries when the session was opened as a
-moment. Each front end paints how long ago that was from its own clock, so no minute
-passing changes the page. An agent with tasks is told of others' changes
-to its subjects as a host event: one bounded digest for each changed subject, of the events of
-the bearing relation after the task began and after the agent's cursor, leaving out those the
-agent or one beneath it recorded. Nothing is stored for this: the subscription is the task log.
-Beginning a task returns the same digests for each subject a task of that phase worked before.
+reuse the others from the last page. The page carries the session's opening time. Each front
+end shows elapsed time from its own clock without refreshing the page.
+
+An agent receives a bounded digest of others' changes to each task subject as a host event.
+The task log serves as the subscription. The digest covers events in the phase's `bearing`
+after both the task's start and the agent's cursor, excluding link and unlink events. At task
+start the agent gets a separate digest if the subject's basis has advanced. It covers changes,
+including links and unlinks, since the latest basis used by a previous attempt in that phase.
+Attempts on nodes merged into the subject count too.
 
 **Reported.** `reports/` is a projection of the store, which `research_generate` renders from
 one snapshot and publishes on the session's root: a folder for each root flaw whose finding
@@ -1019,7 +964,7 @@ that crate's events alone.
 | `config::Configs` | The configuration of both layers: their rows per document, the check that a change leaves a configuration that decodes, which yields what the layers make (the configuration decoded, or a product's settings merged), and the seed, read for the store's first start. |
 | `Server` (`sessions`) | The sessions the server hosts: each launched through the product registry from its account's configuration, in a place, kept in the system store's index and under its account's directory, and served to that account's display connections; the one `OpenSessions` per account they are held in; and the server's events and tasks. |
 | `http` | The routes, who may call each, what a refusal answers, and the switch of a request's connection to a link's or a display connection's WebSocket. |
-| `http::web` | The web client: the files a build of it staged (`WebClient`, embedded by the binary in a release build and read from `target/web` as a debug one starts), its build, a digest of those files taken once, and the page every path outside the server's own answers, its base and build written in as the server starts. Its files are served under `assets/{build}/`, kept by browsers for good; the page and every file carry the content security policy that lets the page load and connect to nothing but the server. The display endpoint tells each signed-in front end it welcomes this build. |
+| `http::web` | The web client (`WebClient`), embedded in a release binary. Every path outside the server's own answers its page, with the base and build written in. The build is a digest of the files served. A debug server reads `target/web` at startup and on each page load, replacing the page, assets and build together. The server API and the display greeting report that same build. Its files are served under `assets/{build}/`, kept by browsers for good; the page and every file carry the content security policy that lets the page load and connect to nothing but the server. |
 
 The system store uses the library's `db` primitives, as a session does. It syncs every commit:
 a sign-in that was ended must not come back with the power. Under the data directory lock the
@@ -1181,6 +1126,23 @@ file into place, preserving the old file's execute bits. A create-only save uses
 non-replacing commit. Directories the upload made inside the skill are removed again when
 the file does not land. A deletion is the worker's removal, made in the turn that checks
 the leave.
+
+An account's [saved workspaces](../guide/server.md#saved-workspaces) are independent of the
+session index. The `workspace` table keys an optional title by account, peer and resolved
+path. Deleting the peer or account removes its rows. An exact path already saved or rooted
+in the account's sessions can be named without contacting the peer. No other client path
+is accepted. For a new machine path, `sessions::workspaces` opens the same `Sought::Root`
+stream as a sessionless read, without selecting a product. `display::local::resolve_workspace`
+uses only the handshake's `authorization_root`, the same path a session records. The server
+rechecks both sign-in and machine access in the write that saves that path. Omitting the
+title preserves the title at that key, including one set while the machine was answering.
+
+Only a sign-in can subscribe to saved workspaces or change them, never a machine or client
+key. The management API and display calls use the same reads and changes. The subscription
+starts with these rows in peer and path order and follows the account's changes from the
+same snapshot. Each save pushes the resolved row, a forget its key, and deleting a peer
+its id to each account losing rows to the cascade, even after withdrawal. Losing access to
+a host alone changes no saved rows. A subscriber that falls behind takes a fresh snapshot.
 
 A hosted session is launched as the command line launches one, from what the server supplies
 in place of a user's home. The account's effective configuration is its layer's rows over the
@@ -1379,10 +1341,10 @@ store that keeps each provider's login states (`LoginStore::followed`): the serv
 its drafts follow each sign-in, and a configuration file's does not (`Config::signed_out`,
 beside `Offered`). A picker lists no model of one, nor a delegation that runs on one
 (`Catalog::lists`); the catalog still offers every configured model. A signed-out provider
-can still be selected explicitly, by the terminal's preferences or by configuration, and
-fails at its first request. What agents are offered is not narrowed. A form preselects the
-launch's choice if listed, then the default model, then the first listed model, or nothing
-if none is listed (`DraftCatalog::preselected`).
+can still be selected explicitly or by configuration and fails at its first request. What
+agents are offered is not narrowed. Without a listed remembered choice a form preselects
+the launch's choice if listed, then the listed default model, then the first listed choice, or
+nothing if none is listed (`DraftCatalog::preselected`).
 
 What a row shows beside its counters is one value the
 session's core holds (`session::core::Listed`): the row reads it, and the core compares it
@@ -1655,19 +1617,23 @@ The server answers `List` from the index alone (`index::page`), opening no journ
 a first page of a list that asks to be counted (`ListQuery::counting`), counts of the
 sessions its search finds, grouped by state, by machine, by client and in the scratch
 place; a list not counted is read and pushed no counts; then the page's rows, from after the cursor's row in its
-order, one more than the page holds telling whether another follows. A list filtered to
-one host, which narrows its rows and not its counts, reads that host's sessions from the
-host's own index (`session_machine_account` by account and machine, `session_client_root`
-by client). For a bounded host page the index sorts the keys first and reads the details of
-only the page and its lookahead. A list filtered to a session reads that row by its id.
+order, one more than the page holds telling whether another follows. A workspace scope
+(`Filter::workspace`) narrows both counts and rows, including pushes, to the exact directory
+on one machine or client by id, or to sessions without a host (`WorkspaceScope::Other`,
+including deleted roots). Chat visibility still applies within that scope. A host filter
+(`OnHost`), even one naming a machine's directory, narrows only rows. Both read a host's
+sessions from its own index (`session_machine_account` by account and machine,
+`session_client_root` by client, each then by directory). For a bounded host page the index
+sorts the keys first and reads the details of only the page and its lookahead. A list filtered
+to a session reads that row by its id.
 Every listing and lookup of the index, a page and `kept` alike, a resume's lookup
 (`index::find`, by `Scope::looked_up`, which a terminal's narrowing leaves to
 `Front::resumed` so it can say where a session is rooted) too, reads by one rule
 (`index::Scope`): the account's sessions, not being deleted, of the products the server
 hosts, and for a connection narrowed (`index::Narrowed`), for a terminal its client's in its
 directory, of its product, and for an attached command line its product's on its machine,
-read from the account's index of its sessions on machines, each named in the SQL. A list may
-filter to one workspace of a machine (`OnHost::Workspace`), read from the same index. Each order has an index within an account, and each again within a
+read from the account's index of its sessions on machines, each named in the SQL.
+Each order has an index within an account, and each again within a
 state (`session_by_*`): a row's state group is kept as the rank `StateGroup::of` gives it,
 why a stopped root's turn stopped beside it (`session_stopped`),
 a title sorts by all its bytes after folding ASCII case, even past a NUL, a place by columns of
@@ -1682,17 +1648,10 @@ disagree with a profile. A list that hides chats reads its order's index past th
 searching their text. Without a search, a whole account's state counts are read from the
 state index, which holds each row's product, and the host counts from the account's sessions
 on machines and its clients' sessions, unless every match is in the scratch place. A search
-matches in any ASCII case (`instr` on the title and on the first prompt). A search or a
-narrowed connection groups the matches once for all counts. A deleted root counts towards
-its state but not towards any host or the scratch place.
-The workspaces an account last worked in on a machine
-are read from that account's sessions there alone (`session_machine` keeps each session's
-account, held to the session's by a foreign key, indexed with the machine and the
-workspace), a page at a time: each page groups those sessions once by workspace, in the
-index's order, for both the page and the count of every workspace. Workspaces sort by newest
-session creation first, ties by which session was recorded later. `session.recorded` keeps
-that order through a table rebuild and gives the page cursor its second key. A row
-is held here while its session is open in the account's `OpenSessions`, and free
+matches in any ASCII case (`instr` on the title and on the first prompt). A search, a
+workspace scope or a narrowed connection groups the matches once for all counts. A deleted
+root counts towards its state but not towards any host or the scratch place.
+A row is held here while its session is open in the account's `OpenSessions`, and free
 otherwise.
 `Account::Configuration` answers, of a product the connection opens (`Viewing::kind`) and no
 other, with the product configured for the account (`Server::configure`),
@@ -1724,12 +1683,25 @@ orderly stop cuts it once the sessions rooted there have ended. It is held as a 
 machine (`Online::displaying`), shown on the machine's row while it lasts. Its asker is the
 machine, which stands for the account that owns it (`Asker::Peer`, `Account::of_peer`); a
 system machine stands for none, and its key is not admitted at the endpoint
-(`link::peer::Kept::of`). It reads of its account what its sessions launch with, the
+(`link::peer::Kept::of`).
+
+A signed-in, tethered or attached front end follows the account's last selection for a
+product and place it is offered (`PreferencesFor`). Even a connection limited to one
+product or machine follows account-wide recent choices. Both subscriptions start at a
+pinned snapshot and follow the same committed submissions. The selection subscription
+receives only matching selections; the account-wide one receives only models and
+delegations, not their products, places or modes. A terminal reads its sidebar setting
+separately (`Sidebar`, `SetSidebar`). A selection is bound to the product and resolved
+place of the open session, including when another front end joins it. The server writes
+accepted selections in order alongside pending list changes. The display connection
+needs no authority to write selections outside the commands on its viewers.
+
+An attached command line reads of its account what its sessions launch with, the
 configuration of its product, composed for its machine (`Viewing::rooted_on`), and the skills
-(`Account::Configuration`, `Account::Skills`), and acts as it in
-nothing: logins and sign-ins, and the subscriptions to accounts, the configuration and hosts,
-are answered as a host keeping no account answers them (`Viewing::holder`, which every sign-in
-reads through `Front::signs_in`). The adapter between the WebSocket and `display::serve` is the
+(`Account::Configuration`, `Account::Skills`). Logins and sign-ins, and subscriptions to
+accounts, the configuration and hosts, are answered as a host keeping no account answers
+them (`Viewing::holder`, which every sign-in reads through `Front::signs_in`).
+The adapter between the WebSocket and `display::serve` is the
 link's `messages`, as on a tethered command line's display connection: binary messages each
 a frame, pieces within a link's message sent, a ping every 15 seconds, and 40 seconds of
 silence, or of a client taking nothing sent, taken for a lost connection; the signed-in
@@ -1847,6 +1819,18 @@ name fragments join. A whole message can finish a partial call or add a new one.
 match by ID first. A position (the explicit index, otherwise the list position) can identify
 an anonymous call or finish a partial ID, but distinct complete IDs name separate calls.
 A whole message does not authorize calls it omits.
+
+Chat Completions dialects that replay thinking blocks or reasoning details show plain
+reasoning until the first readable native text. A repeat of the plain stream or just its
+latest item continues that item in place, even after answer text or a tool call. The repeat
+can span interleaved fragments of the same kind or arrive in a whole message. A summary
+does not continue a text detail's repeat, or vice versa. Distinct text stays visible.
+A whole message that repeats the native objects already streamed adds only the objects
+that follow them.
+The decoder keeps the native objects whole and in order for replay, without a second
+plain-text replay. A continuation replays with the plain item unless that would move it
+ahead of another native object. In that case its text still continues the plain item,
+but its replay stays in a separate item at the object's original position.
 
 In Responses, the function name and call ID can arrive before the arguments. Missing or
 empty arguments leave earlier input in force. Malformed input must be replaced by a nonempty
@@ -1977,7 +1961,10 @@ conversation unless it equals the latest committed one (`persisted`, `persist`),
 same context settings until compaction replaces it. Only a state whose request produced no
 response later drops out of it, since nothing is bound to it.
 
-The journal records each request's tail. The projection gives each committed response the state
+The journal records each request's tail. Both a tail state and a committed state refer to the
+replacement or compaction checkpoint that supplied their todos, or to none for an empty list.
+The agent captures that reference with the items, so an edit before the request commits cannot
+change what the state replays. The projection gives each committed response the state
 its request sent, the request of the attempt that completed with it, and later requests send
 it again before that response as `superseded` state, back to the latest checkpoint or mode switch
 (where bound reasoning ends). A superseded state never reaches the model, so the model always
@@ -2019,6 +2006,10 @@ gives that form only to a tool output it marks.
    journal, and builds the request. Shared settings are recorded in
    `model_context`; `model_requested` freezes the exact history range and inline tail.
 2. Each provider invocation gets a `model_attempt_started` record for that logical request.
+   The first commits with the request; a retry commits its own. The commit authorizes the
+   invocation but does not transmit the request. An interrupt before the first commit leaves
+   the request unrecorded and unsent. One after it can end the attempt before the provider
+   sends anything.
    The stream carries display-only `Delta`s for blocks, cumulative `Usage` snapshots, and one
    terminal `End` holding the `Completion`: the complete items in position order and how the
    response ended (an answer, tool use, or a cut). Item positions must be unique in the response,
@@ -2030,10 +2021,10 @@ gives that form only to a tool output it marks.
    interruption, including when cancellation of a child's owning job ends its turn.
 3. Only an accepted response becomes model-visible history. Its message, usage, and outcome
    commit together before tool dispatch. The response's calls are then planned concurrently and
-   their jobs created together, in call order, in one commit: after a crash either every job of
-   the response exists or none does, and a call that fails planning settles without a job and
-   without affecting its siblings. Each tool result commits as its call finishes; request
-   projection merges results back into the original call order. If a job finished before a
+   their jobs created in call order, before any is marked pending, all in one commit. After a
+   crash either every job of the response exists or none does. A call that fails planning settles
+   without a job and without affecting its siblings. Each result commits as its call finishes;
+   request projection merges results back into the original call order. If a job finished before a
    crash but its result did not commit, activation answers the open call from that invocation's
    saved output and claims its pending delivery in the same transaction. The call stays linked
    to its job even if a sibling inspection already claimed the delivery. It uses the normal
@@ -2092,6 +2083,8 @@ delays. Recovery is cancellable and has no attempt limit.
 An agent's available queued input or a pending switch of model or delegation wakes backoff,
 including a summary's. The retry's attempt-start commit checks again, so steering that wins
 that race returns the turn to its request boundary instead of sending the frozen request.
+When a retry needs a fresh request, as after an invalid summary, steering also displaces the
+request itself: neither the request nor its first attempt is journaled.
 A batch still takes its explicit selection. A switch alone needs no message. Neither displaces
 an attempt already started or changes the grants of calls already committed. Automatic job
 deliveries do not wake backoff. The next request supersedes the interrupted one.
@@ -2151,9 +2144,12 @@ durable reference contract under
 
 Extending a `ToolRegistryBuilder` adds every registration or, on a name conflict, none.
 Only MCP tools register a server-supplied JSON schema. Typed registrations generate input and
-output schemas, and a unit registration completes its job without a result. Registry metadata
-also supplies compact result documentation to the model and JavaScript runtime. Both call
-paths use the same executor, capability checks, authorization coordinator, and job supervision
+output schemas, and a unit registration completes its job without a result. A conditional
+property must point to an object in the declared input or result schema. A registration
+shares its fixed result schema across agents and calls whether the registry appends a compact
+result type to the description or leaves the supplied text intact. Imported MCP tools share
+the schema of the MCP result envelope and keep their adapted descriptions. Model and JavaScript
+calls use the same executor, capability checks, authorization coordinator, and job supervision
 rather than separate tool implementations. A registration admits a call once, before
 authorization, turning its parsed input into the call it runs. Only model arguments get a
 lossless repair, kept only if the whole call validates.
@@ -2190,9 +2186,10 @@ the rest of its permissions are approved together. Either request is skipped whe
 already cover it. Calls with overlapping proposals wait and recheck their own permissions:
 only validated grants carry over, never a refusal or one-time approval. Grants last until
 unload or a route change; standard exec and network permissions propose none.
-A job is pending until its call's last approval passes, and only then runs. A
-call on a root over a connection is such a call with no route to approve: the root is the
-session's own.
+A job is created pending, unless its parent's cancellation was requested, which leaves it
+queued until it fails cancelled. It stays pending until its call's last approval passes, and
+only then runs. A call on a root over a connection is such a call with no route to approve: the
+root is the session's own.
 
 A connected call whose paths would need no permission of their own inside its target's
 authorization root, and that reads no source and places no job, is pre-approved when the request
@@ -2236,6 +2233,12 @@ ownership, policy decisions and saved output, so remote workers never become sec
 runtimes. See [remote transport and shims](remote-transport-and-shims.md) for connections,
 streaming and shutdown.
 
+Planning an `agent` call checks the caller's index of installed children before resolving the
+workspace. A duplicate name fails without creating a job, even for a background call. The
+error identifies the original job. Planning reserves nothing: the commit that starts the
+child checks the name again, so the first installation wins. A background handle identifies
+the job, not an installed child; later failures reach its owner as job events.
+
 A call journals the files it may change in the transaction that starts it running
 (`SessionEvent::JobChanging`): each path its input was admitted to write, as its target
 resolved it, written, or removed where it names an entry to remove, a directory as one change.
@@ -2248,9 +2251,9 @@ a call that writes through no path argument, as a command does, records none. Th
 the files it may have changed in its finish's transaction (`SessionEvent::FilesChanged`, by its
 job), by one rule (`JobFacts::changed`). That change keeps no paths of its own: it names the
 launch's record that stands as it finishes (`file_change.files`), whose files are kept once
-(`file_set`, `file_set_path`), and every read of the session's changes, its Edits and the
-paths its Changes diff, reads a job's through it; a change by the host or a viewer names its
-own. A call records them however it ends, unless its end
+(`file_set`, `file_set_path`). Both `Edits` and the paths for a session-scoped diff
+(`Base::Session`) read a job's files through that record. A change by the host or a viewer
+names its own. A call records them however it ends, unless its end
 proves its operation left them as they were, a failure whose effects say it did not start or
 left its destination unchanged. So a failure that changed part of a tree, or replaced its
 destination before failing, records them, and so does a call cancelled or interrupted with its
@@ -2261,15 +2264,15 @@ call refused before it ran records none, and a finish ends what its record holds
 recorded twice. Nothing compares contents: a write that leaves a file as it was is still recorded, and so is
 a call stopped, its effects unknown, before it reached the file. A product's writes, copies,
 removals and directory publications through `RootFiles` are journaled as the host's by the
-same rule, once the root answers or the call fails, and a viewer's saves (`RootFiles::save`)
-as the viewer's; a save
-of the bytes the file was expected to hold, which proves it unchanged, records none. The
-record is for viewers, but for what a person saved, which the root agent is told. Which
-saves it was not told of is read from the journal alone: those after the latest message
-that told it of saves (`AgentStates::untold`, from the latest save and that message, each
-read by index as the session opens and moved by its records). The delivery before the
-root's next request tells it each path they saved once, in path order (`JobEvent::Edited`);
-a save since makes that delivery stale, as a host event does, and a delivery at any other
+same rule, once the root answers or the call fails. Viewer saves and workspace edits are
+journaled as the viewer's. A rename records the old path removed and the new path written
+in one change. A save of the bytes the file was expected to hold proves it unchanged and
+records nothing. The record is for viewers, except that the root agent is told which paths
+a person edited. Those edits still untold are read from the journal alone: those after the
+latest message that told it of edits (`AgentStates::untold`, from the latest edit and that
+message, each read by index as the session opens and moved by its records). The delivery
+before the root's next request tells it each path once, in path order (`JobEvent::Edited`);
+an edit since makes that delivery stale, as a host event does, and a delivery at any other
 boundary neither tells nor waits for them. No other agent is told, and nothing that decides
 whether an agent has work to take reads it.
 
@@ -2364,7 +2367,11 @@ its own, started from a per-process snapshot of the embedded runtime modules
 mode's tools. The isolate's heap and its ArrayBuffer storage are each limited to 512 MiB; reaching
 the heap limit ends the script, and neither limit caps Rust-side bridge or job memory.
 `engine.rs` owns the V8 platform, the snapshot and the memory limits, `isolate.rs` the script's
-isolate and event loop, and `runtime.rs` supplies its tool calls and console. The web globals rest on host functions: V8's own UTF-8 and serialization for text coding
+isolate and event loop, and `runtime.rs` supplies its tool calls and console. `console.log` and
+`console.error` share a formatter but write to separate job captures (`/result/console` and
+`/result/stderr`). Both flush when the script waits or ends. Logging a diagnostic does not
+change the script's outcome; thrown errors are reported separately.
+The web globals rest on host functions: V8's own UTF-8 and serialization for text coding
 and `structuredClone`, and the `url` crate's WHATWG parser and form encoding for `URL` and
 `URLSearchParams`. Sleeps and timers share the isolate's queue of deadlines. A delay beyond the
 host clock's range fails at the call. Pending timers do not keep the script alive.
@@ -2424,6 +2431,11 @@ read holds the result in the change that captures it, before its output is colle
 job ends, the reply is held from its owner's notifications, and a notification read before a hold
 landed commits nothing.
 
+For both input and cancellation, `control` takes a numeric job id or a child name. A name
+resolves to the same id through the calling agent's index of installed children, shared by its
+scripts. This index survives the job leaving the resident set and is restored on reopen. Other
+jobs' display names and launches that have not installed a child do not enter it.
+
 A root presents a batch of questions to the host, a child through its agent job. Background
 asks also take answers individually. The jobs begin asking in one commit. A header repeated
 within the batch or already pending on the agent job rejects the whole batch.
@@ -2451,13 +2463,18 @@ SQLite's `application_id` identifies the kind of database, `user_version` its fo
 are the first supported layouts. Earlier development snapshots are not upgrade sources,
 even if their format numbers match.
 
-| Database | `application_id` | First `user_version` |
+| Database | `application_id` | First supported `user_version` |
 | --- | --- | --- |
 | Server `system.db` | `0x53485359` (`SHSY`) | 1 |
-| `session.db`, every product | `0x53484A52` (`SHJR`) | 1 |
+| `session.db`, every product | `0x53484A52` (`SHJR`) | 2 |
+| Standalone `state.db` | `0x53485354` (`SHST`) | 1 |
 
-The two formats advance independently, one integer at a time. New files start at the current
-format. Existing files must be of the right kind and a supported format. A session's singleton
+The three database formats advance independently, one integer at a time. Server format 2
+adds saved workspaces and personal preferences, initially empty. The journal and every
+product's tables share one session format history, from the first supported version to the
+current one. New files start at the current format.
+
+Existing files must be of the right kind and a supported format. A session's singleton
 `session` row must also match the expected product (`host`), directory id (`public_id`) and table
 family. `session.extension` is `NULL` for a bare journal or the product's stable name for its
 tables, not a revision. Check these before changing the file, even to set WAL mode, or using
@@ -2501,8 +2518,9 @@ beyond the DDL:
   past discard. Keep the high-water marks in `sqlite_sequence`, even for empty tables.
 - Preserve the system store's inventory: account and OIDC identities, peers, session ids,
   owners, products, places, roots and deletion marks. Foreign keys alone cannot detect a
-  lost session or an extra deletion mark. Keep workspace order, document revisions,
-  configuration entry ids and order, grants and login associations.
+  lost session or an extra deletion mark. Keep saved workspaces and their titles, recent
+  workspace order, personal selections, recent choice order, sidebar settings, document
+  revisions, configuration entry ids and order, grants and login associations.
 - Preserve or rebuild what opening reads besides the ledger: agent, request and job state,
   counters and list keys. Convert dictionary spellings, flags and ranks together with the rows
   that use them. `session.state` stores a rank, job terminal flags are part of foreign keys and
@@ -2513,8 +2531,8 @@ beyond the DDL:
   and checks the result; deferral alone would still cascade deletes. It restores enforcement
   even on unwind. Triggers still run: copying entries can grant a central MCP server to
   everyone again, and deleting a last chunk reference can discard a shared capture body.
-- Preserve product history in its own event order. Security's `event_work`, `event_bearing`,
-  ownership and merges cannot be inferred from the current graph. The phases and probes
+- Preserve product history in its own event order. Security's `event_task`, ownership and
+  merges cannot be inferred from the current graph. The phases and probes
   offered on open are not historical run options.
 - Account for opaque encodings too: provider replay and logins, tool and response schemas,
   saved output as seen by the model and the exact bytes hashed for shared content.
@@ -2532,20 +2550,22 @@ field is a [spill file](../reference/job-output.md#spill-files), which a session
 open, resume or replay); `schema/src/session.sql`
 documents the tables and the few JSON columns, and sets the format the journal's identity
 carries. The `schema` proc macro runs that DDL
-in an in-memory database at compile time and embeds the serialized result: creating a session
-writes those bytes to a new `session.db` file, creates any product tables and fills the
-dictionaries, whose rows come from Rust enums. Closing any descriptor of a file releases every POSIX lock the
-process holds on it, SQLite's included, so one registry under one lock (`skyhook_worker::fs::live`) records both
+in an in-memory database at compile time. The embedded image already selects write-ahead
+logging. Creating a session writes it to a new `session.db` file, creates any product tables
+and fills the dictionaries from Rust enums. Closing any descriptor of a file releases every
+POSIX lock the process holds on it, SQLite's included, so one registry under one lock
+(`skyhook_worker::fs::live`) records both
 each database the process has open (its file, `-wal`, `-shm` and `-journal`, by identity and by
 name) and every handle another in-process opener holds (`fs::OpenFile`, by identity). An opener
 refuses a live database's file and holds the file its name reaches under the lock, then opens
 outside it, so concurrent opens never queue on each other's syscalls; a descriptor that reached
 another file by then is decided about under the lock, and one of a live database's is parked on
 that database until its last connection closes. A database registers
-before SQLite opens it, waiting at most the busy timeout for handles on its files to close;
-replacing or removing a file decides and acts under the lock, and removing a tree reserves it
-under the lock, so no database registers inside it, then removes it outside; walks pass over live
-files. Each open session has one core thread (`session/core/mod.rs`)
+before SQLite opens it, waiting at most the busy timeout for handles on its files to close.
+File replacements, removals and renames check and act under the lock. A rename refuses a
+tree containing a live database. A tree removal reserves it under the lock, so no database
+registers inside it, then removes it outside; walks pass over live files. Each open session
+has one core thread (`session/core/mod.rs`)
 that owns the only writer and the one in-memory fold of what live work reads of the journal (each
 agent's newest request, the resident jobs and agents, todos and targets, the next sequence and the
 last activity, never the records themselves) and, never journaled, each running agent's turn and
@@ -2605,8 +2625,9 @@ root or its loop runs, and read from the records its state names as its loop sta
 leaves the set is let go with its indexes and handles: a job holds its input mailbox and
 cancellation token only while it can still run, and what runs an agent job again is built only as
 it restarts. Whatever addresses a job by id reads it as the core last held it, from its status
-row, which is final once the core lets the job go. Opening a session reads the state rows and a
-few counts by index; nothing is folded from history.
+row, which is final once the core lets the job go. A fresh bare journal starts with empty
+state. After product initialization or on reopening, the core takes its state from the state
+rows and a few counts by index; nothing is folded from history.
 
 ### Parking
 
@@ -2636,22 +2657,33 @@ reports to its owner, who sent it. A cancellation requested of a child's job its
 runs under (the `control` tool or the host's `cancel_job`), is journaled as it is requested,
 whether the child still runs or has ended otherwise than cancelled: before the end a running one
 publishes, which may be a failure its worker met first, and before an interruption's cancelled
-end, so a process that stops first still leaves it cancelled; it holds
-until input starts the job again. An interrupt, an abandonment or a close records no
-cancellation: what it requests of a finished
-job in a tree it cancels ends no invocation, so it takes nothing from what `continue` restarts.
+end, so a process that stops first still leaves it cancelled. A child call still in planning
+when its parent's cancellation is recorded inherits that record at creation, so a crash before
+it settles cannot let `continue` launch it. A recorded cancellation holds until input starts the
+job again. An interrupt, an abandonment or a close records no cancellation: what it requests of
+a finished job in a tree it cancels ends no invocation, so it takes nothing from what `continue`
+restarts.
 
 ### Log and reads
 
 The ledger is only appended to: the store's writer offers no update or delete of a ledger or
 dictionary row. Decoding a record rejects rows of the wrong event kind or message role,
 whether read alone, in a page or in the archive.
-A write the journal cannot take stops the session as a crash does. Ordinary commits do not
-sync the log; the core syncs it once per group of commands. SQLite's automatic checkpoint copies
-the log into the database as it grows, and the last connection to close copies and removes it.
+A write the journal cannot take stops the session as a crash does. Ordinary commits neither
+sync the log nor copy it into the database; the core syncs it once per group of commands. The
+core also copies the log into the database on the writer's own connection, so nothing ever
+checkpoints beside the writer. A batch of commits, including writes to product tables or job
+output even when the core has no commands, is copied after a tenth of a second of inactivity.
+If the writer is busy, the core waits for another pause rather than holding up commands that
+don't need the connection. If the log file grows past the 64 MiB it keeps, the core can wait
+for the writer and copy a batch without that pause.
+A copy holds the writer, so a commit made during one waits for it. A read in progress keeps a
+copy from taking what was committed after the read began: the log grows for as long as such a
+read lasts, and the core tries again at the pause after the next commit. The last connection
+to close copies what remains and removes the log.
 A pooled read shares its snapshot with reads nested inside it and releases it when the
-outer read ends. Overlapping snapshots can keep SQLite from reusing the start of the log
-even as checkpoints make progress, so the log can grow across many short reads. A writer
+outer read ends. Overlapping snapshots can keep the writer from reusing the start of the log
+even as copies make progress, so the log can grow across many short reads. A writer
 lock excludes competing session owners, not read-only inspection.
 
 Reads that do not belong to the core, such as job output, the blobs a request sends, an agent's
@@ -2674,19 +2706,32 @@ which would serialise readers that otherwise run in parallel.
 
 ### Observation
 
-Observation is a host view of durable records, the jobs the session state folds from them, and
-live state; it is not a second source of conversation history or job state. An observation copies
-only what the core holds live: the phase, each agent's newest request and activity, the resident
-jobs, the responses of each agent's latest turn, context gauges, each agent's transcript
-length and usage, and the prompts the session asks whoever attends it. It costs the same
-however long the session is, and since the core reports the
-jobs it lets go of, an observer holds what the core holds. History is read in pages on read-only
-snapshots, by index. A page reads at least what the observation applied, and every later record
-is an update at the next ordinal of its agent, so a host placing updates by ordinal misses nothing
-and repeats nothing; a lagging host observes again and reads its pages again, never the history.
-A failed journal replaces the core's state with what reopening shows, which no update carries,
-so a viewer's stream ends there as lagged rather than yield the failed phase: a host holds what
-a fresh observation does by observing again as it does for any lag, never by knowing the phase.
+An observation is a snapshot and a stream of updates at one revision boundary. Its size
+depends on live state, not the length of the journal. For each agent the snapshot holds
+its latest request, activity, queue, responses from its latest turn, context, usage and
+transcript and job counts. It also holds resident jobs, pending prompts, approvals and
+grants, session phase, viewer count, warnings and MCP status. The session remains
+authoritative.
+
+The display crate's `ObservationSnapshot::apply` folds each update in revision order.
+It returns the changes a viewer needs beyond the new snapshot (`Applied`), including jobs
+the core released and a request interrupted and replaced by a newer one. This lets a
+viewer update historical rows even after the snapshot stops holding them.
+
+Viewers observe before reading history. A page is at least as current as the snapshot.
+Each later record has an ordinal in its agent's transcript, so a viewer can merge overlapping
+pages and updates without gaps or duplicates. After lag a viewer observes again and
+refreshes its windows from indexed reads rather than replaying the journal. A page also
+settles earlier rows: job creations name the calls they took up, results without jobs
+identify the calls they answered, and a request the page settled or superseded comes
+with its latest state even if it had no reply.
+When the session no longer runs, pages and observations alike show unfinished jobs and
+requests as interrupted at the last activity, including each child's requests. State and
+duration pages merge these rows into the indexed order at their interrupted values, so
+the continuation matches what a viewer sees without writing to a viewed session.
+A journal failure replaces the core's state with what reopening would show. No update
+carries that replacement, so the stream ends as lagged and the same recovery applies.
+
 Live updates the journal does not carry, such as streamed deltas and capture notices, never wait
 on the core's commands, its state lock or the database, only on the observation's lock, which a
 commit takes after COMMIT to fold its records into the views and publish them, and a subscriber
@@ -2697,14 +2742,12 @@ a record of its agent applies, or a new observation copies the views. Such a not
 nothing an observer folds, so it takes no revision: an observer that has folded every record
 and live update stands at the session's revision whatever notices it was spared.
 
-The prompts a session asks whoever attends it are live views too: no record carries one, and
-nothing the core plans reads them. `display` holds each open session's prompts with where
-their answers go, and publishes a prompt into the observation as it is asked and again as it
-ends, folded and published under the one lock as any live update is, so a snapshot holds
-exactly the prompts its stream has yet to end. A prompt ends with the first answer to reach
-it, or once whoever asked no longer waits, as a cancelled or interrupted call does not; the
-answer and the end it publishes are one step, so no second answer finds the prompt. A session
-that stops on a failed journal keeps what it still asks.
+Prompts are live, not journal records or inputs to the core's planning. The host
+(`skyhook::display`) holds pending prompts and routes their answers. It publishes each
+prompt's start and end under the observation lock, so a snapshot includes exactly the
+prompts still open at its revision. The first answer ends the prompt atomically. A prompt
+also ends when its caller stops waiting, for example on cancellation or interruption.
+A session stopped by a journal failure keeps its pending prompts.
 
 A viewer's stream of updates answers a response's notice itself: where the viewer watches the
 response's agent, it reads the response as it reaches the notice and yields that in the notice's
@@ -2729,6 +2772,126 @@ Source: [agent runtime](https://github.com/kryesh/skyhook/tree/main/crates/skyho
 [host tools](https://github.com/kryesh/skyhook/tree/main/crates/skyhook/src/tool),
 [target tools](https://github.com/kryesh/skyhook/tree/main/crates/tools/src), and
 [sessions](https://github.com/kryesh/skyhook/tree/main/crates/skyhook/src/session).
+
+## Transcript responses
+
+The terminal and browser label ordinary input to the root **You**, and a child's launch
+prompt and subsequent parent input **Parent**. Both use the latest phase record for each
+request, whether from a history page or the observation (`ResidentLedger::freshest`). The
+observation wins ties: it can settle an interrupted attempt without another record. Both
+clients distinguish retries from a final failure, even one before the first attempt.
+
+Each text or reasoning block has its own Markdown, identified by the request and the
+provider's item and block ids. A reasoning section keeps the reader's disclosure choice
+when the committed blocks replace the stream, even when their final order differs from
+arrival order.
+
+Recorded job events take their headings and output from the delivery, not the current job.
+A question says **Input requested** even after it has been answered. A viewer's changes
+are counted by path, including both paths of a rename.
+
+## Web client
+
+The [server guide](../guide/server.md#the-web-client) describes the screens and controls.
+The logic for grouping conversation entries, updating workbench rows and editing drafts
+runs in plain Rust and is tested natively. Screens arrange reusable components. Controls,
+tabs and table columns use typed keys rather than labels or positions. A segmented setting's
+visible label names the group, and each button names its choice.
+
+A screen at most 600 pixels wide uses the narrow layout and touch-sized controls.
+Switchers also size for touch on a wide screen with a coarse primary pointer, without
+changing the layout. Components adapt to their own space: the screen and tables share
+a width observer and the table grid drops optional columns by priority.
+`ListBeside` replaces the divider when the panes no longer fit side by side.
+Files and Changes stack the list above the details even within a split workbench;
+Skills keeps the editor in place and opens the list in a drawer.
+
+**Signed-in tab.** One display connection serves the frame. Leaving the page closes it,
+even if the browser caches the page. Before reconnecting the tab checks the sign-in over
+HTTP. It refreshes the role and nickname in place, but a different account name or creation
+time starts a fresh frame without the previous account's work. A build or protocol mismatch
+triggers an automatic reload only if no work is unfinished and the tab can prevent a reload
+loop. Otherwise local work stays available offline.
+
+The frame follows hosts, sessions, chats, saved workspaces and recent choices across
+screens. It groups sessions by host id and exact directory, separately from Chats and
+sessions without a host. Pins and layout stay in the browser; saved paths and titles
+belong to the account. History filters, sorts and counts the frame's rows locally. Only
+text search needs another subscription because first prompts stay on the server.
+Until a search answers, History keeps the previous rows and counts for that workspace
+or Chats, but selection, deletion and loading more rows wait for the new results.
+
+The browser owns navigation history. Links and shortcuts add one entry for a new
+address, including a change of workspace or product in a draft. A default destination,
+a resolved bare workspace address or a redirect after completing a form replaces the
+current entry. Selecting the current address again still focuses the composer or reveals
+a documentation heading, without discarding Forward. Navigation, including Back and
+Forward, closes the narrow drawer and switcher and cancels a pending shortcut without
+changing the wide sidebar. Live switchers keep the highlighted choice by key across
+updates, not by its position in the matches.
+
+The Machines page uses the same groups. It shows a host's directories by latest activity,
+then saved directories without sessions in the catalog's path order. List filters leave
+the selected peer's editor in place. Without a peer in the address, the first visible
+peer is selected initially and again if the selected peer leaves the inventory. A named
+peer that leaves is shown as unavailable instead.
+
+The inline **New workspace** form keeps its edits across product changes. The session
+cannot start until the form is saved or dismissed.
+
+A draft follows its catalog and selection together for one product and place. A new query
+or connection replaces the subscription. While waiting, a screen can show previous rows
+but acts only on answers for the current query. If a session opens after the user has
+changed the draft or its destination, the tab stays there, consuming the accepted message
+and files but keeping later edits.
+
+**Session visit.** Panes share one viewer and [observation](#observation). The visit
+applies each record once and passes the record and its changes to the panes. Visited
+transcript windows follow committed records; only the watched agent streams responses.
+A delta changes only the response tail. A job finishing can update an earlier range.
+Loading older pages or filling a gap redraws the new ranges, turns joined across the
+page boundary and any earlier rows the page updates, not the intervening history.
+After lag the visit keeps the windows, reads missed records forward and looks up jobs
+that left the observation in one batch by id. Leaving drops windows and subscriptions.
+Dismissing opening warnings hides those messages for the visit, across agent switches
+and fresh observations. The tab keeps the selected agent and unfinished work by session,
+including drafts, attachment reads and edited files. Pending submissions keep their viewer
+until answered.
+
+Jobs and Requests use the same display ordering (`SortedRow`) for indexed pages and live
+changes. Scrolling near the end of the visible table reads the next page. The loaded
+range ends at the last value and key read, even if that row moves.
+Each read incorporates updates received while it was in flight. The Jobs table sorts
+families by root, measuring durations at one instant across pages. Elapsed times sort
+alongside finished durations, with unstarted jobs first in ascending order. Running
+includes jobs whose invocation clock is still ticking, even during reapproval on restart,
+and their enclosing scripts. Jobs and Conversation share script children and pending
+page reads. Open views of a job share one output subscription until the last closes, but
+page through longer fields independently.
+
+**Editors.** The settings route selects a typed `Section`. Configuration lists share
+`SettingsListPane` and keep drafts by entry and layer, independent of filtering, selection
+and names being edited. Delete confirms and removes the saved row, not a pending rename.
+After a stale save, Overwrite applies only to the submitted destination, even if the name
+changed before the refusal arrived. Both named entries and table rows keep invalid names
+as typed, with Save disabled and Revert available. Forms draw their rows from the server's
+schema for that layer. Defaults and product delegation tables save all changed rows in one
+request. Each row keeps the revision editing began from. A successful save advances those
+revisions without discarding later typing. The saved values stand until the subscription
+catches up. A refused save puts each diagnostic at the deepest matching setting and
+shows the remaining reasons on the form. Deleting a product delegation submits only
+saved assignments, separately from the edits. A stale deletion can overwrite only the
+assignments submitted for deletion.
+
+Files and Changes share one workspace diff. Even without Git, journaled changes on the
+root refresh the active search, the nearest listed parent and any listings and open files
+at or below each changed path. A rename covers both names. File operations, including reads
+of images named in messages, use the viewer's access to the session root. Files and Skills
+share tree actions and rules for open files. Save checks the workspace digest or skill
+revision. For a new skill file it requires the path to be absent. Only **Overwrite**
+after a conflict skips the check. A save supersedes reads already in flight. If refused,
+it leaves their refresh pending. Changes announced during a save are followed on either
+outcome once no edits remain.
 
 ## Terminal history window
 

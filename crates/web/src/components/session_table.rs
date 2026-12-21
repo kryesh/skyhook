@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use leptos::prelude::*;
-use skyhook_display::{SortKey, identity::SessionId};
+use skyhook_display::{Order, SortKey, identity::SessionId};
 
 use crate::listing::{Collection, Line, Shown, Standing};
 
@@ -31,7 +31,7 @@ fn row(
     collection: &Collection,
     line: &Line,
     now: Signal<i64>,
-    checked: bool,
+    picked: Signal<BTreeSet<SessionId>>,
     on_pick: Callback<(SessionId, bool)>,
 ) -> Row {
     let shown = &line.shown;
@@ -42,14 +42,20 @@ fn row(
             vec![Span::new(words.get()).tone(tone)]
         })))
     };
-    let cells = collection.columns().map(|(_, key)| match key {
-        SortKey::Title => Cell::of(Content::Text {
-            spans: vec![Span::new(line.title.clone()).strong()],
-            sub: None,
-            glyph: Some(glyph(shown.standing)),
-            badge: None,
-            tags: Vec::new(),
-        }),
+    let cells = collection.columns().map(|key| match key {
+        SortKey::Title => {
+            let mut spans = vec![Span::new(line.title.clone()).strong()];
+            if let Some(reply) = line.answer() {
+                spans.push(Span::new(format!(" · {reply}")).tone(Tone::Muted));
+            }
+            Cell::of(Content::Text {
+                spans,
+                sub: None,
+                glyph: Some(glyph(shown.standing)),
+                badge: None,
+                tags: Vec::new(),
+            })
+        }
         SortKey::Product => Cell::of(Content::Text {
             spans: vec![Span::new(line.product.clone()).tone(Tone::Muted)],
             sub: None,
@@ -70,7 +76,9 @@ fn row(
     let session = line.detail.id;
     Row {
         href: Some(line.detail.to_string()),
-        checked,
+        checked: Some(Signal::derive(move || {
+            picked.with(|ids| ids.contains(&session))
+        })),
         on_check: Some(Callback::new(move |next| on_pick.run((session, next)))),
         ..Row::new(session.to_string(), cells.collect())
     }
@@ -80,58 +88,64 @@ fn row(
 pub fn SessionTable(
     collection: &'static Collection,
     #[prop(into)] lines: Signal<Vec<Line>>,
+    #[prop(into)] pending: Signal<bool>,
     /// The time what the rows say of the time is said at.
     #[prop(into)]
     now: Signal<i64>,
     #[prop(into)] picked: Signal<BTreeSet<SessionId>>,
     #[prop(into)] on_pick: Callback<(SessionId, bool)>,
     #[prop(into)] on_pick_all: Callback<bool>,
-    #[prop(into)] sort: Signal<Option<Sorted>>,
-    #[prop(into)] on_sort: Callback<Sorted>,
+    order: RwSignal<Order>,
     #[prop(into)] more: Signal<Option<More>>,
 ) -> impl IntoView {
     let columns = collection
         .columns()
-        .map(|(id, key)| match key {
-            SortKey::Title => Column::new(id, collection.item, Width::Fr(2.6)),
-            SortKey::Product => Column {
-                priority: 3,
-                ..Column::new(id, "Product", Width::Px(130))
-            },
-            SortKey::Place => Column {
-                priority: 2,
-                ..Column::new(id, "Root", Width::Fr(2.0))
-            },
-            SortKey::State => Column::new(id, "State", Width::Px(150)),
-            SortKey::LastActive => Column {
-                right: true,
-                priority: 1,
-                ..Column::new(id, "Last active", Width::Px(96))
-            },
+        .map(|key| {
+            match key {
+                SortKey::Title => Column::new(collection.item, Width::Fr(2.6)),
+                SortKey::Product => Column {
+                    priority: 3,
+                    ..Column::new("Product", Width::Px(130))
+                },
+                SortKey::Place => Column {
+                    priority: 2,
+                    ..Column::new("Root", Width::Fr(2.0))
+                },
+                SortKey::State => Column::new("State", Width::Px(150)),
+                SortKey::LastActive => Column {
+                    right: true,
+                    ..Column::new("Last active", Width::Px(96))
+                },
+            }
+            .sorts(key)
         })
-        .map(Column::sorts)
         .collect();
-    // Each row made once for each change of its line or its check.
+    let sort = Signal::derive(move || {
+        let Order { key, direction } = order.get();
+        Sorted {
+            column: key,
+            direction,
+        }
+    });
+    let on_sort = move |sorted: Sorted<SortKey>| {
+        order.set(Order {
+            key: sorted.column,
+            direction: sorted.direction,
+        });
+    };
     let rows = by_key(
-        move || {
-            picked.with(|picked| {
-                lines.with(|lines| {
-                    (lines.iter())
-                        .map(|line| (line.clone(), picked.contains(&line.detail.id)))
-                        .collect()
-                })
-            })
-        },
-        |(line, _)| line.detail.id.to_string(),
-        move |(line, checked)| row(collection, line, now, *checked, on_pick),
+        move || lines.get(),
+        |line| line.detail.id.to_string(),
+        move |line| row(collection, line, now, picked, on_pick),
     );
     view! {
         <div class="session-table">
             <DataTable
                 key=collection.path
                 sourced=true
+                dense=true
                 frame=Frame::Flush
-                choose=Choose::Check
+                choose=Choose::Check { disabled: pending }
                 columns=columns
                 rows=rows
                 sort=sort

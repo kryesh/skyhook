@@ -11,7 +11,7 @@ skyhook batch --resume "$session_id" -p "Summarize the findings"
 
 A new batch session starts on the configured defaults. Use `--delegation` or `--model` to
 choose what it runs on and `--mode` to choose its [mode](permissions.md#modes).
-Batch never reads or updates the terminal's saved choices, even if a job fails. A resumed
+Batch never reads or updates local or server preferences, even if a job fails. A resumed
 session keeps its recorded selection unless you override it. `--mode` switches a resumed
 session with its next prompt, so you cannot combine it with both `--resume` and `--script`.
 

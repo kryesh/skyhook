@@ -511,8 +511,8 @@ fn grid<'a>(
 /// saturating. None without a digit.
 fn span(cell: &NodeRef, attribute: &str) -> Option<usize> {
     let value = cell.attr(attribute)?;
-    let value = value.trim_ascii_start();
-    let digits = (value.strip_prefix('+').unwrap_or(value).bytes()).take_while(u8::is_ascii_digit);
+    let value = value.trim_ascii_start().trim_prefix('+');
+    let digits = value.bytes().take_while(u8::is_ascii_digit);
     digits.fold(None, |number, digit| {
         let number = number.unwrap_or(0usize).saturating_mul(10);
         Some(number.saturating_add(usize::from(digit - b'0')))

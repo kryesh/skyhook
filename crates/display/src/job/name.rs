@@ -18,7 +18,7 @@ string_newtype! {
         (PATTERN.is_valid(&Value::from(name)))
             .then_some(())
             .ok_or(InvalidJobName)
-    };
+    }, schema = schemars::json_schema!({"type": "string", "pattern": NAME_PATTERN});
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

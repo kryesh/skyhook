@@ -14,7 +14,7 @@ use std::{
 pub use atomic::AtomicWriteStage;
 pub use atomic::StagedWriter;
 pub use atomic::{AtomicWriteError, CommitMode, PermissionPolicy, StagedFile, sync_directory};
-pub(crate) use atomic::{Contents, WriteError, atomic_write};
+pub(crate) use atomic::{Contents, WriteError, atomic_write, rename};
 pub use guarded::{
     AsyncFile, OpenFile, open_regular_blocking, read_regular, read_regular_blocking,
 };

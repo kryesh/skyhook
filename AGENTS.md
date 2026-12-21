@@ -13,7 +13,9 @@ changes to what they describe.
 - A possible misuse or edge case is not itself a problem to solve. Do not introduce or
   recommend unrequested restrictions, limits, confirmations or refusals.
 - Challenge designs, including your own. Give honest recommendations based on practical
-  consequences rather than reinforcing a suggestion.
+  consequences rather than reinforcing a suggestion. When a request conflicts with project
+  style, point out the conflict, explain why it matters and suggest a better fit instead of
+  refusing. Respect the owner's informed choice.
 - Ask about decisions that genuinely need the owner's input, with concrete examples. Do not
   turn implementation choices into design interviews.
 - Ask before changing, unrequested, anything a model reads, a config key or a CLI flag.
@@ -30,8 +32,9 @@ changes to what they describe.
   dynamic JSON and error-message interpretation out of domain logic.
 - Keep one representation of each fact. Prefer plain data and functions over layers of
   abstraction.
-- Reuse existing mechanisms rather than building parallel ones. Delete superseded code and
-  everything that existed solely to support it. No compatibility paths.
+- Reuse existing mechanisms rather than building parallel ones. Delete superseded code paths
+  and everything that served only them, including styles, operations and documentation.
+  Leave no compatibility paths or notes that only record removals.
 - Offer only what can be used rather than offering it and refusing it later.
 
 ## Cost
@@ -52,8 +55,23 @@ changes to what they describe.
 - Protocol and format numbers move at most once per unmerged branch.
 - Model-facing text addresses the model, stays general and reflects its actual capabilities.
   Tool definitions and argument constraints belong in schemas.
-- Comments explain invariants, rationale and hazards. Documentation describes behaviour, not
-  implementation mechanics.
+- Comments explain invariants, rationale and hazards. Do not restate names. Documentation
+  describes behaviour, not implementation mechanics.
+
+## Front ends
+
+- Put shared rules on the display contract or in the server. Clients own presentation and
+  interaction.
+- Subscribe to changing data the client needs. Reuse state it already holds rather than
+  requesting it again.
+- Keep decisions in plain code you can test natively. Components draw state and expose actions.
+- Share components and interaction behaviour. Screens own layout. Do not drive another
+  component through its classes or rendered text.
+- Adapt the same components to the available space rather than building separate versions
+  for each device.
+- Keep names, presentation and behaviour consistent across clients. Derive accessible names
+  from what the controls visibly convey.
+- Show labels, values, states, errors and meaningful consequences. Cut filler.
 
 ## Tests
 
@@ -73,13 +91,15 @@ changes to what they describe.
 
 ## Git
 
-- Never change `main`. Work on the current feature branch; create one from `main` only when
-  necessary or requested.
+- Prefer maintaining an up-to-date integration branch for ongoing work. Staging a squash
+  on `main` is also acceptable, but never commit to `main`.
 - For each unit of work, the parent agent creates a separate branch and worktree from the
-  current feature branch. A child agent implements and commits the unit there.
-- When the unit is ready, the parent rebases the working branch onto the latest feature tip,
-  squash-merges it into the current feature branch, verifies the merged tree, then removes
-  the working branch and worktree.
+  chosen base (the integration branch or `main`). A child agent implements and commits the
+  unit there.
+- When the unit is ready, the parent rebases the working branch onto the latest base tip,
+  squash-merges it into the base and verifies the merged tree. Commit the verified squash
+  on the integration branch or leave it staged on `main`. Then remove the working branch
+  and worktree.
 - Each worktree uses its own `target/`. Build nothing under `/tmp`.
 - Commit unsigned, without attribution or session lines. No generated output or scratch
   files. Push only when asked.

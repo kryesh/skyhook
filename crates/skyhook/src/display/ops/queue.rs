@@ -8,7 +8,13 @@ use skyhook_display::{Perform, Refusal};
 impl Perform<Viewer> for Enqueue {
     async fn perform(self, on: &Viewer) -> Result<Enqueued, Refusal> {
         let session = on.session();
-        let rows = session.enqueue(self.prompts, self.seen).await?;
+        let accepted = self.prompts.last().and_then(|last| {
+            on.accepting(skyhook_display::Selection {
+                choice: last.choice.clone()?,
+                mode: last.mode.clone()?,
+            })
+        });
+        let rows = session.enqueue(self.prompts, self.seen, accepted).await?;
         let revision = session.store().revision();
         Ok(Enqueued { rows, revision })
     }

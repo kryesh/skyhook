@@ -36,10 +36,10 @@ impl Encoder {
     }
 }
 
-/// Write `request`'s row in place. Each column a list of requests sorts on is set only
-/// where its value moved, so only the indexes of what moved are written: how long it
-/// took moves only with its phase, and its phase with the columns the row's rules tie to
-/// it, so each statement leaves a row those rules admit.
+/// Phase, duration and the attempt's report must satisfy the row's checks together.
+/// Setting even an unchanged sort key rewrites its index. The first upsert covers
+/// new requests and changes of duration. A retry changes phase without changing
+/// duration, so update it without touching the duration index.
 fn write_request(db: &Db, request: RequestSeq, record: &RequestRecord, agent: i64) -> DbResult<()> {
     let phase = &record.phase;
     let (message, reported) = match phase {
@@ -51,9 +51,19 @@ fn write_request(db: &Db, request: RequestSeq, record: &RequestRecord, agent: i6
         | RequestPhase::Interrupted { .. } => (None, None),
     };
     let (usage, counts) = (record.usage, reported.unwrap_or_default());
-    let (kind, took) = (phase.kind(), record.took_millis());
-    let tied = || {
+    let row = || {
         params![
+            request,
+            agent,
+            record.number.0.get(),
+            phase.kind(),
+            record.phased,
+            record.attempts,
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.cache_write_input_tokens,
+            usage.output_tokens,
+            record.took_millis(),
             phase.last_attempt(),
             message,
             reported.is_some(),
@@ -63,71 +73,38 @@ fn write_request(db: &Db, request: RequestSeq, record: &RequestRecord, agent: i6
             counts.output_tokens
         ]
     };
-    let mut moved = params![request, kind, took];
-    moved.extend(tied());
-    db.execute(
-        "UPDATE request_state SET phase = ?2, took_millis = ?3, attempt = ?4, message = ?5, \
-           reported = ?6, reported_input_tokens = ?7, reported_cached_input_tokens = ?8, \
-           reported_cache_write_input_tokens = ?9, reported_output_tokens = ?10 \
-         WHERE request = ?1 AND took_millis IS NOT ?3",
-        moved,
-    )?;
-    let mut moved = params![request, kind];
-    moved.extend(tied());
-    db.execute(
-        "UPDATE request_state SET phase = ?2, attempt = ?3, message = ?4, reported = ?5, \
-           reported_input_tokens = ?6, reported_cached_input_tokens = ?7, \
-           reported_cache_write_input_tokens = ?8, reported_output_tokens = ?9 \
-         WHERE request = ?1 AND phase IS NOT ?2",
-        moved,
-    )?;
-    let mut row = params![
-        request,
-        agent,
-        record.number.0.get(),
-        kind,
-        record.phased,
-        record.attempts,
-        usage.input_tokens,
-        usage.cached_input_tokens,
-        usage.cache_write_input_tokens,
-        usage.output_tokens,
-        took
-    ];
-    row.extend(tied());
-    db.execute(
-        "INSERT INTO request_state (request, agent, number, phase, phased, attempts, \
-           input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens, \
-           took_millis, attempt, message, reported, reported_input_tokens, \
-           reported_cached_input_tokens, reported_cache_write_input_tokens, \
-           reported_output_tokens) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-           ?18) \
-         ON CONFLICT (request) DO UPDATE SET phased = ?5, cached_input_tokens = ?8, \
-           cache_write_input_tokens = ?9, attempt = ?12, message = ?13, reported = ?14, \
-           reported_input_tokens = ?15, reported_cached_input_tokens = ?16, \
-           reported_cache_write_input_tokens = ?17, reported_output_tokens = ?18",
-        row,
-    )?;
-    let sorted = [
-        (
-            "UPDATE request_state SET attempts = ?2 WHERE request = ?1 AND attempts IS NOT ?2",
-            params![request, record.attempts],
-        ),
-        (
-            "UPDATE request_state SET input_tokens = ?2 \
-             WHERE request = ?1 AND input_tokens IS NOT ?2",
-            params![request, usage.input_tokens],
-        ),
-        (
-            "UPDATE request_state SET output_tokens = ?2 \
-             WHERE request = ?1 AND output_tokens IS NOT ?2",
-            params![request, usage.output_tokens],
-        ),
-    ];
-    for (sql, params) in sorted {
-        db.execute(sql, params)?;
+    macro_rules! upsert {
+        ($duration:literal) => {
+            concat!(
+                "INSERT INTO request_state (request, agent, number, phase, phased, attempts, \
+                   input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens, \
+                   took_millis, attempt, message, reported, reported_input_tokens, \
+                   reported_cached_input_tokens, reported_cache_write_input_tokens, \
+                   reported_output_tokens) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+                   ?17, ?18) \
+                 ON CONFLICT (request) DO UPDATE SET phase = ?4, phased = ?5, \
+                   cached_input_tokens = ?8, cache_write_input_tokens = ?9, attempt = ?12, \
+                   message = ?13, reported = ?14, \
+                   reported_input_tokens = ?15, reported_cached_input_tokens = ?16, \
+                   reported_cache_write_input_tokens = ?17, reported_output_tokens = ?18",
+                $duration
+            )
+        };
     }
+    let with_duration = upsert!(", took_millis = ?11 WHERE took_millis IS NOT ?11");
+    if db.execute(with_duration, row())? == 0 {
+        db.execute(upsert!(""), row())?;
+    }
+    db.execute(
+        "UPDATE request_state SET attempts = ?2 WHERE request = ?1 AND attempts IS NOT ?2",
+        params![request, record.attempts],
+    )?;
+    db.execute(
+        "UPDATE request_state SET input_tokens = ?2, output_tokens = ?3 \
+         WHERE request = ?1 AND (input_tokens IS NOT ?2 OR output_tokens IS NOT ?3)",
+        params![request, usage.input_tokens, usage.output_tokens],
+    )?;
     Ok(())
 }
 
@@ -178,28 +155,30 @@ macro_rules! request_rows {
     };
 }
 
-/// Up to `limit` of `agent`'s requests at `sorted`'s page, in its order, as the request
-/// fold leaves them.
+/// Up to `limit` of `agent`'s requests, ordered and read at the same session phase.
 pub(in crate::session) fn requests(
     db: &Db,
     agent: &AgentId,
     sorted: SortedPage<RequestColumn, RequestAt>,
     limit: usize,
+    stopped: Option<i64>,
 ) -> DbResult<(Vec<RequestRow>, Option<RequestAt>)> {
     let Some(row) = agent_row(db, agent)? else {
         return Ok((Vec::new(), None));
     };
-    let (keys, next) = sorted_keys(db, row, sorted, limit)?;
+    let (keys, next) = sorted_keys(db, row, sorted, limit, stopped)?;
     let seqs: Vec<RecordSeq> = keys.iter().map(|&request| request.into()).collect();
     let mut read = requests_at(db, agent, &seqs)?;
     let rows = keys
         .into_iter()
         .map(|request| {
-            let record = read.remove(&request);
-            Ok((
-                request,
-                record.ok_or_else(|| corrupt("a listed request has no row"))?,
-            ))
+            let mut record = read
+                .remove(&request)
+                .ok_or_else(|| corrupt("a listed request has no row"))?;
+            if let Some(at) = stopped {
+                record.stop(at);
+            }
+            Ok((request, record))
         })
         .collect::<DbResult<_>>()?;
     Ok((rows, next))
@@ -403,7 +382,8 @@ impl Encoder {
                     ],
                 )?;
                 for (position, message) in tail.iter().enumerate() {
-                    let message = self.message(db, message)?;
+                    let todos = entry.todos.filter(|_| position + 1 == tail.len());
+                    let message = self.message(db, message, todos)?;
                     db.execute(
                         "INSERT INTO model_request_tail (request, position, message) \
                          VALUES (?1, ?2, ?3)",
@@ -495,7 +475,7 @@ impl Encoder {
     }
 
     fn compaction(&mut self, db: &Db, seq: u64, checkpoint: &CompactionCheckpoint) -> DbResult<()> {
-        let message = self.message(db, &checkpoint.message)?;
+        let message = self.message(db, &checkpoint.message, None)?;
         outcome(db, seq, checkpoint.attempt)?;
         db.execute(
             "INSERT INTO compaction (entry, frontier, message, reported_tokens) \
@@ -516,7 +496,7 @@ impl Encoder {
                 params![seq, *source],
             )?;
         }
-        super::message::todos(db, "todo_item", "entry", seq, &checkpoint.todos)
+        super::message::todos(db, seq, &checkpoint.todos)
     }
 }
 
@@ -879,7 +859,7 @@ mod tests {
                 start,
                 direction: Direction::Ascending,
             };
-            let (rows, next) = super::requests(&fixture.db, &root, sorted, 2).unwrap();
+            let (rows, next) = super::requests(&fixture.db, &root, sorted, 2, None).unwrap();
             (
                 rows.into_iter().map(|(seq, _)| seq).collect::<Vec<_>>(),
                 next,
@@ -958,7 +938,7 @@ mod tests {
         for length in [1, 1, 4, 1, 1] {
             fixture.commit(events.drain(..length).collect()).unwrap();
             let folded = crate::session::tests::fold(&fixture.records).requests;
-            let (read, _) = requests(&fixture.db, &root, first.into(), 10).unwrap();
+            let (read, _) = requests(&fixture.db, &root, first.into(), 10, None).unwrap();
             assert_eq!(read, Vec::from_iter(folded));
             let row = &read[0].1;
             assert_eq!(row.mode.as_ref(), Some(&look));

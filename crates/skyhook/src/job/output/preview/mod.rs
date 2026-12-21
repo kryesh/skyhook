@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn text_fields_share_one_allowance_outside_the_budget() {
-        let data: serde_json::Map<_, _> = (0..100)
+        let data: serde_json::Map<_, _> = (0..14)
             .map(|index| (format!("k{index:02}"), json!("v".repeat(7 * 1024))))
             .collect();
         let preview = run(&json!({"data": data}), &[]);
@@ -358,16 +358,18 @@ mod tests {
 
     #[test]
     fn records_keep_every_member_however_heavy_their_first_sample() {
-        let inner: serde_json::Map<_, _> = (0..100)
-            .map(|index| (format!("g{index:02}"), json!(1_234_567_890)))
+        // Long keys put the nested record past the pool without thousands of values.
+        let inner: serde_json::Map<_, _> = (0..10)
+            .map(|index| (format!("g{index:0140}"), json!(index)))
             .collect();
         let heavy: serde_json::Map<_, _> = (0..100)
             .map(|index| (format!("m{index:02}"), json!(inner)))
             .collect();
-        let value = json!({"stdout": "done\n", "items": [heavy], "exit": {"code": 0}});
+        let value = json!({"stdout": "done\n", "items": [heavy], "later": [42, 43, 44], "exit": {"code": 0}});
         let preview = run(&value, &[]);
         assert_eq!(preview.value["stdout"], "done\n");
         assert_eq!(preview.value["exit"]["code"], 0);
+        assert_eq!(preview.value["later"], json!([42]));
         let items = preview.value["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         let sample = items[0].as_object().unwrap();
@@ -407,7 +409,7 @@ mod tests {
             &preview.truncated[..],
             [OutputTruncation::Text { field, .. }] if field.as_str() == "/result/0/log");
         // Long strings pool only what a sample shows once no whole fit remains.
-        let preview = run(&json!(vec!["x".repeat(10_000); 20]), &[]);
+        let preview = run(&json!(vec!["x".repeat(1024); 20]), &[]);
         let shown = preview.value.as_array().unwrap();
         assert_eq!(shown.len(), 20);
         assert!(
@@ -417,7 +419,7 @@ mod tests {
         );
         assert!(preview.shape.is_none());
         // Where they do not all fit, the sample count still applies.
-        let preview = run(&json!(vec!["x".repeat(10_000); 100]), &[]);
+        let preview = run(&json!(vec!["x".repeat(1024); 100]), &[]);
         let shown = preview.value.as_array().unwrap().len();
         assert!((1..=SAMPLES).contains(&shown), "{shown}");
     }
@@ -427,7 +429,7 @@ mod tests {
     fn a_cut_saving_less_than_its_record_is_not_made() {
         let near = "n".repeat(SAMPLE_TEXT_BYTES[0] + 40);
         let far = "f".repeat(4 * SAMPLE_TEXT_BYTES[0]);
-        let preview = run(&json!({"items": vec![json!([near, far]); 100]}), &[]);
+        let preview = run(&json!({"items": vec![json!([near, far]); 24]}), &[]);
         let shown = preview.value["items"][0].as_array().unwrap();
         assert_eq!(shown[0], json!(near));
         assert_eq!(shown[1].as_str().unwrap().len(), SAMPLE_TEXT_BYTES[0]);
@@ -436,28 +438,20 @@ mod tests {
 
     #[test]
     fn earlier_candidates_never_crowd_out_a_later_first_sample() {
+        // Wide records fill the pool before the last candidate.
         let record: serde_json::Map<_, _> = (0..100)
-            .map(|index| (format!("f{index}"), json!("x".repeat(1000))))
+            .map(|index| (format!("f{index}"), json!("x".repeat(300))))
             .collect();
-        // Deep detail crowds no more than wide records do.
-        let inner: serde_json::Map<_, _> = (0..100)
-            .map(|index| (format!("g{index:02}"), json!(1_234_567_890)))
-            .collect();
-        let deep: serde_json::Map<_, _> = (0..100)
-            .map(|index| (format!("m{index:02}"), json!(inner)))
-            .collect();
-        for earlier in [json!(vec![record; 10]), json!([deep])] {
-            let preview = run(&json!({"a": earlier, "b": [42, 43, 44]}), &[]);
-            assert_eq!(preview.value["a"].as_array().unwrap().len(), 1);
-            assert_eq!(preview.value["b"], json!([42]));
-            assert!(budgeted(&preview) <= PREVIEW_BUDGET);
-        }
+        let preview = run(&json!({"a": vec![record; 6], "b": [42, 43, 44]}), &[]);
+        assert_eq!(preview.value["a"].as_array().unwrap().len(), 1);
+        assert_eq!(preview.value["b"], json!([42]));
+        assert!(budgeted(&preview) <= PREVIEW_BUDGET);
         // A collection's leading members count as its first sample only until it
         // proves a collection.
-        let member: serde_json::Map<_, _> = (0..10)
+        let member: serde_json::Map<_, _> = (0..6)
             .map(|index| (format!("s{index}"), json!("x".repeat(300))))
             .collect();
-        let collection: serde_json::Map<_, _> = (0..150)
+        let collection: serde_json::Map<_, _> = (0..=COLLECTION_MEMBERS)
             .map(|index| (format!("m{index:03}"), json!(member)))
             .collect();
         let later = Vec::from_iter(42..42 + SAMPLES);
@@ -487,7 +481,7 @@ mod tests {
 
     #[test]
     fn large_values_show_an_exhaustive_shape_and_samples_fitted_to_the_budget() {
-        let items: Vec<_> = (0..3000)
+        let items: Vec<_> = (0..200)
             .map(|index| {
                 json!({
                     "metadata": {"name": format!("pod-{index}"), "labels": {"app": "api"}},
@@ -501,7 +495,7 @@ mod tests {
             preview.shape,
             Some(json!({
                 "cluster": "string",
-                "items": [3000, {
+                "items": [200, {
                     "metadata": {"name": "string", "labels": {"app": "string"}},
                     "spec": {"containers": [3, "string"]},
                     "status": {"phase": "string"},
@@ -513,7 +507,7 @@ mod tests {
         assert_eq!(preview.value["items"][0], items[0]);
         assert_matches!(
             cut(&preview, "/result/items"),
-            OutputTruncation::Elements { shown: listed, total_elements: 3000, kept: None, .. }
+            OutputTruncation::Elements { shown: listed, total_elements: 200, kept: None, .. }
                 if *listed == shown);
         // The record's own text field sits outside the budget.
         let text = json_bytes(&preview.value["cluster"]);
@@ -525,60 +519,59 @@ mod tests {
         let record: serde_json::Map<_, _> = (0..COLLECTION_MEMBERS)
             .map(|index| (format!("field-{index}"), json!(index)))
             .collect();
-        let collection: serde_json::Map<_, _> = (0..5000)
+        let collection: serde_json::Map<_, _> = (0..500)
             .map(|index| (format!("label-{index:04}"), json!("v".repeat(20))))
             .collect();
         let preview = run(&json!({"record": record, "labels": collection}), &[]);
         assert_eq!(preview.value["record"], json!(record));
         let shown = preview.value["labels"].as_object().unwrap().len();
-        assert!(shown < 5000);
+        assert!(shown < 500);
         assert_eq!(preview.value["labels"]["label-0000"], "v".repeat(20));
         assert_matches!(
             cut(&preview, "/result/labels"),
             OutputTruncation::Members {
-                total_members: 5000,
+                total_members: 500,
                 ..
             }
         );
         assert_eq!(
             preview.shape.unwrap()["labels"],
-            json!({"*": "string", "#": 5000})
+            json!({"*": "string", "#": 500})
         );
     }
 
     #[test]
     fn complete_fields_stay_whole_at_their_source_positions() {
-        let mut items: Vec<_> = (0..2000).map(|index| json!({"id": index})).collect();
-        let answer = "a".repeat(3 * PREVIEW_BUDGET);
-        items[1500] = json!({"id": 1500, "answer": answer});
-        let preview = run(&json!({"items": items}), &["/result/items/1500/answer"]);
+        // Enough string cuts to summarize must not hide the source positions,
+        // even with a complete value larger than the entire budget.
+        let note = "n".repeat(400);
+        let mut items = vec![json!({"a": note, "b": note, "c": note, "d": note}); 30];
+        items[25] = json!({"id": 25, "answer": "a".repeat(PREVIEW_BUDGET + 1)});
+        let preview = run(&json!({"items": items}), &["/result/items/25/answer"]);
+        assert_matches!(
+            preview.truncated.last(),
+            Some(OutputTruncation::Summary { .. })
+        );
         let shown = preview.value["items"].as_array().unwrap();
-        assert_eq!(shown.last().unwrap(), &items[1500]);
+        assert_eq!(shown.last().unwrap(), &items[25]);
         let OutputTruncation::Elements {
             kept: Some(kept), ..
         } = cut(&preview, "/result/items")
         else {
             panic!("{:?}", preview.truncated)
         };
-        assert_eq!(kept.last(), Some(&[1500, 1500]));
+        assert_eq!(kept.last(), Some(&[25, 25]));
         assert_eq!(kept[0][0], 0);
-        // Enough string cuts to summarize never hide which elements are shown.
-        let mut items: Vec<_> = (0..2000)
-            .map(|_| json!({"note": "n".repeat(300)}))
-            .collect();
-        items[1500] = json!({"answer": "a"});
-        let preview = run(&json!({"items": items}), &["/result/items/1500/answer"]);
-        assert_matches!(
-            cut(&preview, "/result/items"),
-            OutputTruncation::Elements { kept: Some(kept), .. } if kept.last() == Some(&[1500, 1500]));
     }
 
     #[test]
     fn massive_strings_are_read_past_to_a_prefix_with_their_whole_extent() {
         // Exceed the retained prefix and span many decoder buffers.
-        let total_lines = 4 * PREVIEW_BUDGET;
+        let total_lines = PREVIEW_BUDGET / 2;
         let log = "line\n".repeat(total_lines);
-        let rows: Vec<_> = (0..2000).map(|index| json!({"row": index})).collect();
+        let rows: Vec<_> = (0..200)
+            .map(|index| json!({"row": format!("{index:0100}")}))
+            .collect();
         let preview = run(&json!({"logs": [log], "rows": rows}), &[]);
         let prefix = preview.value["logs"][0].as_str().unwrap();
         assert!(prefix.len() <= PREVIEW_BUDGET && log.starts_with(prefix));

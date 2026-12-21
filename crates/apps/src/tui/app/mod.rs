@@ -221,16 +221,15 @@ pub struct App {
     /// The directory the terminal runs in: its own files are attached from there.
     pub workspace: Rc<Path>,
     /// UI-only choice, captured by each submitted user message.
-    pub choice: ModelChoice,
+    pub choice: Option<ModelChoice>,
     /// UI-only choice like `choice`; a new session starts in it.
     pub mode: ModeName,
-    /// Only unchosen fields follow catalog defaults. On reopen, a saved mode
+    /// Only untouched drafts follow defaults. On reopen, a saved mode
     /// preference does not count as reselecting the root's mode.
     choice_picked: bool,
     mode_picked: bool,
     drafts: Rc<Drafts>,
-    /// The state file's settings, as the process last saved them: shared by every
-    /// open session.
+    /// The terminal's preferences, shared by all its drafts and sessions.
     pub prefs: Rc<Prefs>,
     pub snapshot: ObservationSnapshot,
     pub projection: Projection,
@@ -368,23 +367,12 @@ impl App {
         }))
     }
 
-    /// Save the preferences as they are now; a failure toasts what it saved.
-    fn save_prefs(&mut self, what: &'static str) {
-        let tx = self.tx.clone();
-        self.prefs.save(move |saved| {
-            if let Err(error) = saved {
-                let _ = tx.send(Work::Toast(format!("Could not save {what}: {error}")));
-            }
-        });
-    }
-
     /// An opened session's recorded selection outranks draft preferences, even
     /// when it is no longer offered. Only an absent selection takes a default.
     pub fn new(
         observation: Option<PreparedObservation>,
         sessions: Sessions,
         workspace: Rc<Path>,
-        (choice, mode): (Option<&ModelChoice>, Option<&ModeName>),
         prefs: Rc<Prefs>,
         drafts: impl Into<Rc<Drafts>>,
         tx: mpsc::UnboundedSender<Work>,
@@ -432,11 +420,16 @@ impl App {
         };
         // An open session's root then selects what its outline says it runs in.
         let drafted = drafts.catalog();
+        let (choice, mode) = if draft {
+            drafted.defaults(prefs.saved.borrow().last.as_ref())
+        } else {
+            (Some(drafted.choice.clone()), drafted.default_mode.clone())
+        };
         let mut app = Self {
-            choice: drafted.choice_of(choice).clone(),
-            mode: mode.unwrap_or(&drafted.default_mode).clone(),
-            choice_picked: choice.is_some(),
-            mode_picked: draft && mode.is_some(),
+            choice,
+            mode,
+            choice_picked: false,
+            mode_picked: false,
             drafts,
             prefs,
             phase,
@@ -501,11 +494,13 @@ impl App {
             // send its name as a fresh selection over a missing recorded model.
             let catalog = app.catalog();
             let choice = root.choice();
-            app.choice = if catalog.model(&root.model).is_none() && catalog.offers(&choice) {
-                ModelChoice::Model(root.model.clone())
-            } else {
-                choice
-            };
+            app.choice = Some(
+                if catalog.model(&root.model).is_none() && catalog.offers(&choice) {
+                    ModelChoice::Model(root.model.clone())
+                } else {
+                    choice
+                },
+            );
             if let Some(mode) = &root.mode {
                 app.mode.clone_from(mode);
             }
@@ -522,7 +517,7 @@ impl App {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::state::{self, SavedState};
+    use crate::state::Local;
     use crate::tests::CONFIG;
     pub(super) use crate::tests::bounded;
     use crate::tui::model::View;
@@ -548,7 +543,7 @@ pub(super) mod tests {
     use skyhook_display::product::form::ScopeForm;
     use skyhook_display::product::page::{Disclosed, Page};
     use skyhook_display::provider::ProviderError;
-    use skyhook_display::provider::model::{ModelName, ModelProfile};
+    use skyhook_display::provider::model::ModelRef;
     use skyhook_display::provider::protocol::{
         AssistantItem, BlockRef, Completion, ContextId, ItemKind, ModelRequest, ResponseEvent,
         ToolCall,
@@ -560,17 +555,26 @@ pub(super) mod tests {
         Begin, CancelJob, Load, Loaded, Note, Noted, Opening, Outcome, Outline, Prompt, Read,
         Refusal, Scripted, Shutdown, StartScript, Update, Want,
     };
+    use skyhook_display::{Preferences, Selection};
     use skyhook_media::Attachment;
     use std::sync::Arc;
 
     impl App {
+        /// Back this fixture's preferences with a local database before submitting edits.
+        pub(crate) fn persist_preferences(&mut self) {
+            let local = local_preferences(&self.workspace, &self.drafts.product);
+            let Sessions::Local(sessions) = &self.sessions else {
+                panic!("standalone fixture")
+            };
+            let (prefs, warning) = Prefs::local(sessions, Ok(local), |error| panic!("{error}"));
+            assert_eq!(warning, None);
+            self.prefs = Rc::new(prefs);
+        }
+
         /// A new session opened from what this app opens its sessions from, as the
         /// launch selected its root.
         pub(crate) async fn create(&self) -> Viewer {
-            let mut opening = new_session(&self.sessions).await;
-            if let Opening::New { mode, .. } = &mut opening {
-                *mode = Some(self.mode.clone());
-            }
+            let opening = crate::tests::opening(&self.drafts.catalog(), Some(self.mode.clone()));
             bounded(self.sessions.open(opening)).await.unwrap()
         }
 
@@ -625,26 +629,31 @@ pub(super) mod tests {
         drafts_blocking(sessions, ModeCapabilities::empty()).await
     }
 
+    pub(super) fn local_preferences(workspace: &Path, product: &HostName) -> Local {
+        Local::at(&workspace.join(".preferences.db"), workspace, product).unwrap()
+    }
+
     pub(in super::super) async fn draft_fixture() -> (tempfile::TempDir, App) {
+        draft_of(&skyhook::product::Skyhook, CONFIG).await
+    }
+
+    async fn draft_of(
+        product: &(impl skyhook::product::Product<Launch = ()> + Clone),
+        yaml: &str,
+    ) -> (tempfile::TempDir, App) {
         let root = tempfile::tempdir().unwrap();
-        let skyhook = skyhook::product::Skyhook;
-        let sessions = sessions_of(&skyhook, root.path(), CONFIG).await;
+        let sessions = sessions_of(product, root.path(), yaml).await;
         let (tx, _) = mpsc::unbounded_channel();
-        let (prefs, _) = Prefs::load(root.path(), "state.json");
-        let prefs = Rc::new(prefs);
-        let workspace = std::fs::canonicalize(root.path()).unwrap().into();
+        let workspace: Rc<Path> = std::fs::canonicalize(root.path()).unwrap().into();
         let drafts = drafts(&sessions).await;
-        let app = App::new(None, sessions, workspace, (None, None), prefs, drafts, tx);
-        // Unit fixtures must not change the user's global model preference.
-        let mut saved = app.prefs.saved.borrow_mut();
-        saved.choice = Some(
-            "test/first"
-                .parse::<skyhook_display::provider::model::ModelRef>()
-                .unwrap()
-                .into(),
+        let app = App::new(
+            None,
+            sessions,
+            workspace,
+            Rc::new(Prefs::transient()),
+            drafts,
+            tx,
         );
-        saved.mode = Some("general".parse().unwrap());
-        drop(saved);
         (root, app)
     }
     pub(in super::super) async fn fixture() -> (tempfile::TempDir, App) {
@@ -660,6 +669,23 @@ pub(super) mod tests {
         attach(&mut app, viewer).await;
         (root, app)
     }
+    /// Open the jobs tab on `count` completed scripts. Only their recorded order matters.
+    pub(super) async fn jobs_fixture(
+        budget: model::Budget,
+        count: usize,
+    ) -> (tempfile::TempDir, App) {
+        let (root, mut app) = draft_fixture().await;
+        let viewer = app.create().await;
+        let scripts = (0..count).map(|_| execute(&viewer, "return 1;"));
+        bounded(futures_util::future::try_join_all(scripts))
+            .await
+            .unwrap();
+        app.budget = budget;
+        attach(&mut app, viewer).await;
+        app.tab = Tab::Jobs;
+        (root, app)
+    }
+
     /// An app open on a played session that approves every call, and the session, which
     /// [`asking`] asks through.
     pub(crate) async fn asking_fixture() -> (tempfile::TempDir, App, SessionHandle) {
@@ -700,9 +726,8 @@ pub(super) mod tests {
     }
     /// A session that approves every tool call, attached.
     pub(crate) async fn approving_fixture() -> (tempfile::TempDir, App) {
-        let (root, mut app) = draft_fixture().await;
-        app.reconfigure(&format!("{CONFIG}default_approvals: allow\n"))
-            .await;
+        let yaml = format!("{CONFIG}default_approvals: allow\n");
+        let (root, mut app) = draft_of(&skyhook::product::Skyhook, &yaml).await;
         let viewer = app.create().await;
         attach(&mut app, viewer).await;
         (root, app)
@@ -919,12 +944,7 @@ pub(super) mod tests {
         rx: &mut mpsc::UnboundedReceiver<Work>,
         width: u16,
     ) {
-        let mut screen = Screen::new(width, 24);
-        worked(app, rx, |app| {
-            screen.draw(app);
-            !app.window.as_ref().is_some_and(model::Window::loading)
-        })
-        .await;
+        Screen::new(width, 24).settle(app, rx).await;
     }
     /// Ask the session what `app`'s viewed agent holds, as drawing the sidebar does,
     /// and apply its answer.
@@ -1176,6 +1196,18 @@ pub(super) mod tests {
                 .unwrap();
             self.0.backend().buffer()
         }
+        /// Draw each frame, applying page loads until the view has settled.
+        pub(crate) async fn settle(
+            &mut self,
+            app: &mut App,
+            rx: &mut mpsc::UnboundedReceiver<Work>,
+        ) {
+            worked(app, rx, |app| {
+                self.draw(app);
+                !app.window.as_ref().is_some_and(model::Window::loading)
+            })
+            .await;
+        }
     }
     pub(crate) fn draw_sized_buffer(
         app: &mut App,
@@ -1188,7 +1220,8 @@ pub(super) mod tests {
         draw_sized(app, 60, 24)
     }
     pub(crate) fn draw_sized(app: &mut App, width: u16, height: u16) -> String {
-        draw_sized_buffer(app, width, height)
+        Screen::new(width, height)
+            .draw(app)
             .content
             .chunks(width.into())
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
@@ -1210,16 +1243,12 @@ pub(super) mod tests {
     pub(crate) async fn recv(rx: &mut mpsc::UnboundedReceiver<Work>) -> Work {
         bounded(rx.recv()).await.expect("work channel open")
     }
-    /// The state file once every preference save `app` started has finished.
-    pub(crate) async fn prefs_saved(app: &App) -> SavedState {
-        // A successful save tells the app nothing: its writer going idle is all there is.
-        bounded(async {
-            while !app.prefs.written() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        state::load(&app.prefs.path).0
+    /// Read the database once all saves so far have finished.
+    pub(crate) async fn prefs_saved(app: &App) -> Preferences {
+        bounded(app.prefs.flushed()).await;
+        local_preferences(&app.workspace, &app.drafts.product)
+            .load()
+            .unwrap()
     }
     /// Press `Ctrl+X` followed by `code`.
     pub(super) fn chord(app: &mut App, code: KeyCode) {
@@ -1406,7 +1435,6 @@ pub(super) mod tests {
     /// carrying `extension`.
     struct Playing {
         played: Played,
-        models: Vec<(ModelName, ModelProfile)>,
         policy: Option<Arc<dyn Policy>>,
         extension: Arc<Keeping>,
     }
@@ -1417,14 +1445,15 @@ pub(super) mod tests {
             config: &'a mut HarnessConfig,
             _: SessionContext<'a>,
         ) -> HookFuture<'a, ()> {
-            let played: Arc<dyn skyhook::provider::Provider> = Arc::new(self.played.clone());
-            for (model, profile) in self.models.clone() {
-                let provider = played.clone();
-                let entry = skyhook::provider::ModelEntry { profile, provider };
-                let model =
-                    skyhook_display::provider::model::ModelRef::new("test".parse().unwrap(), model);
-                config.models.insert(model, entry);
-            }
+            let first = config
+                .models
+                .get_mut(&"test/first".parse::<ModelRef>().unwrap())
+                .unwrap();
+            first.provider = Arc::new(self.played.clone());
+            // `test/seeing` is `test/first` taking images, which `first` refuses.
+            let mut seeing = first.clone();
+            seeing.profile.supports_images = true;
+            config.models.insert("test/seeing".parse().unwrap(), seeing);
             if let Some(policy) = &self.policy {
                 config.policy = policy.clone();
             }
@@ -1468,47 +1497,24 @@ pub(super) mod tests {
         }
     }
 
-    /// Open `app`'s next sessions on the model `test/first` of the configuration `yaml`,
-    /// which the test plays, as [`Playing`] says.
-    pub(crate) async fn play(
-        app: &mut App,
+    /// A draft whose sessions run on the model `test/first` of `yaml`, played by the test.
+    pub(crate) async fn played_draft(
         yaml: &str,
         policy: Option<Arc<dyn Policy>>,
         extension: Arc<dyn SessionExtension>,
-    ) -> (Model, Arc<Keeping>) {
+    ) -> (tempfile::TempDir, App, Model, Arc<Keeping>) {
         let (sender, turns) = mpsc::unbounded_channel();
         let refused = Refused::default();
         let played = Played {
             turns: sender,
             refused: refused.clone(),
         };
-        let config = skyhook::config::Config::from_yaml(yaml).unwrap();
-        let model = config.into_runtime().unwrap();
-        let model = model
-            .select(
-                &"test/first"
-                    .parse::<skyhook_display::provider::model::ModelRef>()
-                    .unwrap()
-                    .into(),
-            )
-            .unwrap();
-        let first = model.model().profile().clone();
-        // `test/seeing` is `test/first` taking images, which `first` refuses.
-        let seeing = ModelProfile {
-            supports_images: true,
-            ..first.clone()
-        };
-        let models = vec![
-            ("first".parse().unwrap(), first),
-            ("seeing".parse().unwrap(), seeing),
-        ];
         let extension = Arc::new(Keeping {
             extension,
             session: Default::default(),
         });
         let playing = Playing {
             played,
-            models,
             policy,
             extension: extension.clone(),
         };
@@ -1516,8 +1522,8 @@ pub(super) mod tests {
             factory: Arc::new(playing),
             ..Default::default()
         };
-        app.relaunch(&product, yaml).await;
-        (Model { turns, refused }, extension)
+        let (root, app) = draft_of(&product, yaml).await;
+        (root, app, Model { turns, refused }, extension)
     }
 
     /// Create a session of `app`'s, begin it as the terminal does and attach `app` to it:
@@ -1545,8 +1551,7 @@ pub(super) mod tests {
         policy: Option<Arc<dyn Policy>>,
         extension: Arc<dyn SessionExtension>,
     ) -> (tempfile::TempDir, App, Model, SessionHandle) {
-        let (root, mut app) = draft_fixture().await;
-        let (model, kept) = play(&mut app, CONFIG, policy, extension).await;
+        let (root, mut app, model, kept) = played_draft(CONFIG, policy, extension).await;
         let session = begun(&mut app, &kept).await;
         (root, app, model, session)
     }
@@ -1937,9 +1942,8 @@ pub(super) mod tests {
         execute(viewer, source).await.unwrap();
     }
 
-    /// Only terminal drafts apply the remembered selection, including unavailable choices.
     #[tokio::test]
-    async fn a_draft_keeps_a_remembered_selection_even_when_unavailable() {
+    async fn a_new_draft_defaults_only_the_unavailable_parts_of_the_last_submission() {
         let root = tempfile::tempdir().unwrap();
         let modes = "modes:\n  ops:\n    capabilities: [read]\n";
         let delegations = "default_delegation: quick\ndelegations:\n  quick: {model: test/first, children: {}}\n  deep: {model: test/second, children: {}}\n";
@@ -1947,33 +1951,34 @@ pub(super) mod tests {
         let sessions = sessions_of(&skyhook::product::Skyhook, root.path(), &yaml);
         let sessions = sessions.await;
         let workspace: Rc<Path> = std::fs::canonicalize(root.path()).unwrap().into();
-        for remembered in [
-            ("test/second", "ops"),
-            ("deep", "ops"),
-            ("test/removed", "removed"),
-            ("gone", "ops"),
+        for (name, mode, expected_choice, expected_mode) in [
+            ("test/second", "ops", "test/second", "ops"),
+            ("deep", "removed", "deep", "general"),
+            ("test/removed", "removed", "quick", "general"),
+            ("gone", "ops", "quick", "ops"),
         ] {
-            let model = if remembered.0.contains('/') {
-                ModelChoice::Model(remembered.0.parse().unwrap())
+            let choice = if name.contains('/') {
+                ModelChoice::Model(name.parse().unwrap())
             } else {
-                ModelChoice::Delegation(remembered.0.parse().unwrap())
+                ModelChoice::Delegation(name.parse().unwrap())
             };
-            let mode: ModeName = remembered.1.parse().unwrap();
-            let (prefs, _) = Prefs::load(root.path(), "state.json");
-            let (tx, _) = mpsc::unbounded_channel();
-            let selection = (Some(&model), Some(&mode));
-            let (sessions, workspace) = (sessions.clone(), workspace.clone());
+            let mode = mode.parse().unwrap();
             let drafts = drafts(&sessions).await;
+            let local = local_preferences(&workspace, &drafts.product);
+            local.submit(&Selection { choice, mode }).unwrap();
+            let prefs = Prefs::transient();
+            prefs.saved.send_replace(local.load().unwrap());
+            let (tx, _) = mpsc::unbounded_channel();
             let app = App::new(
                 None,
-                sessions,
-                workspace,
-                selection,
+                sessions.clone(),
+                workspace.clone(),
                 Rc::new(prefs),
                 drafts,
                 tx,
             );
-            assert_eq!((app.choice, app.mode), (model, mode));
+            assert_eq!(app.choice.as_ref().unwrap().to_string(), expected_choice);
+            assert_eq!(app.mode.as_str(), expected_mode);
         }
     }
     #[tokio::test]
@@ -1995,7 +2000,6 @@ pub(super) mod tests {
             Some(observation),
             draft.sessions.clone(),
             draft.workspace.clone(),
-            (None, Some(&"general".parse().unwrap())),
             draft.prefs.clone(),
             drafts,
             tx,

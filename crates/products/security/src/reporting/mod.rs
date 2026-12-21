@@ -272,7 +272,7 @@ mod tests {
             Begin, Edge, FlawStatus, Listed, NewTest, PremiseScope, PremiseStatus, StatusChange,
             TestArtifact, TestResult, Verdict,
             tests::{
-                self, HIGH, Scenario, assess, candidate, flaw, revalidate, text, validated, verdict,
+                self, HIGH, Scenario, candidate, flaw, revalidate, review_at, text, validated,
             },
         },
         tools::tests::{Fixture as Session, Tap, bounded, capabilities},
@@ -301,11 +301,10 @@ mod tests {
         /// the session's own process.
         async fn rooted(served: Option<&std::path::Path>) -> Self {
             let tap = std::sync::Arc::<Tap>::default();
-            let session = match served {
-                Some(served) => Session::served(capabilities([]), served, tap.clone()).await,
-                None => Session::new(capabilities([])).await,
+            let (session, root) = match served {
+                Some(served) => Session::served(served, tap.clone()).await,
+                None => Session::with_files(capabilities([]), tests::harness).await,
             };
-            let root = session.files().await;
             let workspace = served.unwrap_or(session.root.path()).to_owned();
             let store = Store::of_session(session.session.store().extension()).unwrap();
             let actor = session.session.root_agent().clone();
@@ -575,8 +574,7 @@ mod tests {
             premise: code,
         };
         store.relink(actor, &[rests], &[]).unwrap();
-        assess(store, holder, HIGH);
-        verdict(store, holder, Verdict::Unproven);
+        review_at(store, holder, HIGH, Verdict::Unproven);
         fixture.generate().await;
         let row = format!("| {apart} | unbounded copy |");
         assert!(read(HARDENING_MD).contains(&row), "an unproven holder");
@@ -585,8 +583,7 @@ mod tests {
         assert_eq!(index["pending"][0]["unproven"], true);
         tests::decide(store, code, PremiseStatus::Holds);
         for (vector, below) in [(MEDIUM, true), (HIGH, false)] {
-            assess(store, holder, vector);
-            verdict(store, holder, Verdict::Validated);
+            review_at(store, holder, vector, Verdict::Validated);
             fixture.generate().await;
             if below {
                 let page = read(HARDENING_MD);
@@ -613,8 +610,7 @@ mod tests {
         tests::judge(store, other, FlawStatus::Confirmed);
         for _ in 0..2 {
             let id = candidate(store, actor, pending.path, &[root, other]);
-            assess(store, id, HIGH);
-            verdict(store, id, Verdict::Validated);
+            review_at(store, id, HIGH, Verdict::Validated);
         }
         assert!(fixture.generate().await.reports.is_empty());
         let read = |name| fs::read_to_string(fixture.reports().join(name)).unwrap();
@@ -661,8 +657,7 @@ mod tests {
     async fn a_scenarios_row_names_the_premises_it_rests_on() {
         let fixture = Fixture::new().await;
         let (store, actor, scenario) = (&fixture.store, &fixture.actor, &fixture.scenario);
-        assess(store, scenario.candidate, LOCAL);
-        verdict(store, scenario.candidate, Verdict::Validated);
+        review_at(store, scenario.candidate, LOCAL, Verdict::Validated);
         let branch = |name| {
             let path = tests::path(store, actor, name, &[scenario.component]);
             tests::sweep(store, path);
@@ -681,8 +676,7 @@ mod tests {
         };
         store.set_status(actor, left, &text("left open")).unwrap();
         for (id, vector) in [(conditional, LOCAL), (unproven, HIGH)] {
-            assess(store, id, vector);
-            verdict(store, id, Verdict::Unproven);
+            review_at(store, id, vector, Verdict::Unproven);
         }
         let artifacts = fixture.workspace.join(files::artifacts(store.id()));
         fs::create_dir_all(&artifacts).unwrap();
@@ -727,8 +721,7 @@ mod tests {
             premise: code,
         };
         store.relink(actor, &[rests], &[]).unwrap();
-        assess(store, lexer.candidate, HIGH);
-        verdict(store, lexer.candidate, Verdict::Unproven);
+        review_at(store, lexer.candidate, HIGH, Verdict::Unproven);
         let body = text("## Summary\n\nThis report establishes no vulnerability.");
         (store.report(actor, lexer.flaw, &text("Lexer overflow"), &body)).unwrap();
         let live = crate::capabilities::SecurityCapability::Live.capability();

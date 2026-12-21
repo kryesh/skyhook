@@ -28,7 +28,7 @@ pub const PREAMBLE: &[u8] = b"SKYHOOK\0";
 /// The version of the wire a shim serves, [`Operations`]: bumped on every breaking
 /// change to the frames or the handshake, or to an operation of the worker's or
 /// anything one carries.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The flag by which a shim serves one connection over its standard streams.
 pub const SERVE: &str = "--serve";

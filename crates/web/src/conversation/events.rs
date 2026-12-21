@@ -2,11 +2,11 @@
 //! for the message or result this agent received.
 use std::sync::Arc;
 
-use skyhook_display::job::JobView;
+use serde_json::Value;
 use skyhook_display::session::{EventRecord, JobEvent, Message, SessionEvent, UserPart};
-use skyhook_display::tool::hints::{self, Hints, Syntax};
 
 use super::Key;
+use super::tools::{self, OutputPart};
 
 /// One job-events part. Hold its record rather than copying all its results on each fold.
 #[derive(Clone, Debug)]
@@ -53,53 +53,104 @@ pub fn summary(batches: &[Delivery]) -> String {
 }
 
 pub fn heading(event: &JobEvent) -> String {
-    let (tool, name, what) = match event {
-        JobEvent::Message(message) => (
-            "agent",
-            message.name.as_ref(),
-            format!("Message #{}", message.message),
-        ),
-        JobEvent::Job(view) => {
-            let tool = view.tool().unwrap_or("job");
-            let mut what = view.state().word().to_owned();
-            if let Some(outcome) = view
-                .result
-                .as_ref()
-                .and_then(|result| hints::outcome(tool, result))
-            {
-                what.push_str(&format!(" · {outcome}"));
-            }
-            if view
-                .presentation
-                .as_ref()
-                .is_some_and(|shown| !shown.truncated().is_empty())
-            {
-                what.push_str(" · Partial result");
-            }
-            (
-                tool,
-                view.meta.as_ref().and_then(|meta| meta.name.as_ref()),
-                what,
-            )
-        }
-        JobEvent::Host(_) => return "Host event".to_owned(),
-        JobEvent::Edited { paths } => {
-            return match paths.len() {
-                1 => "Saved 1 file".to_owned(),
-                count => format!("Saved {count} files"),
-            };
-        }
+    let description = event.description();
+    let Some(source) = event.source() else {
+        return description;
     };
-    let id = event.job().map_or(String::new(), |id| format!(" #{id}"));
-    let name = name.map_or(String::new(), |name| format!(" · {name}"));
-    format!("{tool}{id}{name} · {what}")
+    let id = source.id.map_or(String::new(), |id| format!(" #{id}"));
+    let name = source
+        .name
+        .map_or(String::new(), |name| format!(" · {name}"));
+    format!("{}{id}{name} · {description}", source.tool)
 }
 
-/// Show a child's final reply alongside the earlier messages, leaving other results to Jobs.
-pub fn reply(view: &JobView) -> Option<&str> {
-    let hints = Hints::new(view.tool()?, &serde_json::Value::Null);
-    let (field, ..) = hints
-        .texts()
-        .find(|(.., syntax)| *syntax == Syntax::Markdown)?;
-    view.result.as_ref()?.get(field)?.as_str()
+/// The recorded view carries the tool name but not its arguments. Use the same
+/// result and preview hints as a call without looking up its current job.
+pub fn output(event: &JobEvent) -> Vec<OutputPart> {
+    match event {
+        JobEvent::Job(view) => tools::shown(view.tool().unwrap_or_default(), &Value::Null, view),
+        JobEvent::Message(message) => vec![OutputPart::Markdown(message.text.clone())],
+        JobEvent::Host(host) => vec![OutputPart::Data(Value::Object(host.view.fields().clone()))],
+        JobEvent::Edited { paths } => vec![OutputPart::Data(serde_json::json!(paths))],
+    }
+}
+
+/// Copy the original payload, including presentation details, not the rendered parts.
+pub fn json(event: &JobEvent) -> String {
+    match event {
+        JobEvent::Job(view) => serde_json::to_string_pretty(view),
+        JobEvent::Message(message) => serde_json::to_string_pretty(message),
+        JobEvent::Host(host) => serde_json::to_string_pretty(&host.view),
+        JobEvent::Edited { paths } => serde_json::to_string_pretty(paths),
+    }
+    .expect("event payload is JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use OutputPart::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_completion_shows_the_recorded_result_and_copies_the_original_view() {
+        let recorded = json!({
+            "id": 7, "meta": {"tool": "exec", "name": "check", "parent": 2},
+            "result": {"exit": {"code": 3}, "stdout": "[1, 2]", "stderr": "missing"}
+        });
+        let event = JobEvent::Job(serde_json::from_value(recorded.clone()).unwrap());
+        assert_eq!(heading(&event), "exec #7 · check · Completed");
+        assert_eq!(
+            output(&event),
+            [
+                Data(json!({"exit": {"code": 3}})),
+                Label("stdout".into()),
+                Data(json!([1, 2])),
+                Label("stderr".into()),
+                Text {
+                    text: "missing".into(),
+                    language: None
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&json(&event)).unwrap(),
+            recorded
+        );
+    }
+
+    #[test]
+    fn presentations_show_questions_and_partial_output_even_without_a_result() {
+        let questions = json!([{
+            "header": "Choice", "prompt": "Which?",
+            "options": [{"label": "One", "description": "First option"}]
+        }]);
+        let waiting = serde_json::from_value(json!({
+            "kind": "job", "id": 1, "meta": {"tool": "agent"}, "state": "waiting_input",
+            "presentation": {"question": {"questions": questions}}
+        }))
+        .unwrap();
+        assert_eq!(
+            output(&waiting),
+            [Label("Questions".into()), Data(questions)]
+        );
+        let partial = serde_json::from_value(json!({
+            "kind": "job", "id": 2, "state": "failed", "error": "stopped",
+            "presentation": {"preview": {
+                "field": "/result/stdout", "lines": ["first"], "total_lines": 7, "next_start": 2
+            }}
+        }))
+        .unwrap();
+        assert_eq!(
+            output(&partial),
+            [
+                Error("stopped".into()),
+                Label("/result/stdout".into()),
+                Text {
+                    text: "first".into(),
+                    language: None
+                },
+            ]
+        );
+    }
 }

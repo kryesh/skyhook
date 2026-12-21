@@ -104,7 +104,7 @@ impl Ignores {
     /// Whether the rules exclude `path`, of the worktree, a directory where so told: what
     /// lies below an excluded directory is excluded too.
     pub(crate) fn ignored(&self, path: &Path, directory: bool) -> bool {
-        let named = path.strip_prefix(&self.top).unwrap_or(path);
+        let named = path.trim_prefix(&self.top);
         let mut rules = (self.rules.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         (rules.as_mut()).is_some_and(|rules| rules.matched(named, directory).is_ignore())
     }

@@ -11,24 +11,24 @@ macro_rules! review_owed {
         concat!(
             "(NOT ",
             $crate::store::work::scope::candidate_outside!($c),
-            " AND EXISTS (SELECT 1 FROM candidate_core vk WHERE vk.candidate=",
+            " AND EXISTS (SELECT 1 FROM candidate_state vk WHERE vk.candidate=",
             $c,
             " AND (NOT vk.assessed_current OR vk.assessment_proposed IS NOT NULL OR \
              (vk.shortlisted AND (NOT vk.reviewed_current OR vk.verdict_proposed IS NOT NULL)))))"
         )
     };
 }
-pub(in crate::store) use review_owed;
 
 /// Candidate `$c`'s settling test settles its testing: a confirmed one while its chain is
 /// uncontradicted, and an unavailable or failed one until an environment its tests rest on is
 /// recorded after it. A verdict of another value or a change of its chain or actions leaves it
 /// unsettled.
 macro_rules! settled {
-    ($c:expr) => {
+    ($c:expr, $demonstrated:expr) => {
         concat!(
-            "ifnull((SELECT CASE st.result WHEN 'confirmed' THEN (SELECT NOT sk.contradicted FROM \
-             candidate_core sk WHERE sk.candidate=st.candidate) ELSE NOT EXISTS (SELECT 1 FROM (",
+            "ifnull((SELECT CASE st.result WHEN 'confirmed' THEN ",
+            $demonstrated,
+            " ELSE NOT EXISTS (SELECT 1 FROM (",
             bearing!("test", "st.candidate"),
             ") sb JOIN event se ON se.id=sb.event WHERE sb.event>st.event AND \
              se.kind='environment') END FROM test st WHERE st.id=",
@@ -37,138 +37,119 @@ macro_rules! settled {
         )
     };
 }
-pub(super) use settled;
 
-/// The facts selecting tests, read once per statement for the root groups `$roots` selects,
-/// every group without it: their [`demonstrations`], the candidates standing validated or
-/// conditional that start within the scope, which no demonstration of their group notes, and of
-/// those the contenders, with no settling test and a test not exhausted, placed in their group
+/// Each selected group's upheld or conditional members, the highest rank they demonstrate,
+/// and those still up for a test: a demonstration covers members of its rank or lower, even
+/// conditional ones that a demonstration does not mark noted. Rank the unexhausted contenders
 /// by severity, then age.
 macro_rules! tested {
-    ($($roots:expr)?) => {
+    ($roots:expr) => {
         concat!(
-            $crate::store::ledger::facts::demonstrations!($($roots)?),
-            ",validated AS MATERIALIZED (SELECT upheld.candidate,upheld.root,upheld.rank FROM \
-             upheld LEFT JOIN demonstration d ON d.root=upheld.root WHERE upheld.shortlisted AND \
-             (upheld.demonstrated OR ifnull(d.rank<upheld.rank,1)) AND NOT ",
-            $crate::store::work::scope::candidate_outside!("upheld.candidate"),
-            "),contender AS MATERIALIZED (SELECT validated.*,row_number() OVER (PARTITION BY root \
-             ORDER BY rank DESC,candidate) AS place FROM validated WHERE NOT ",
-            settled!("validated.candidate"),
-            " AND ",
-            unexhausted!("test", "validated.candidate"),
+            "upheld AS MATERIALIZED (SELECT u.candidate,r.root,u.rank,u.state,u.demonstrated FROM (",
+            $roots,
+            ") r CROSS JOIN candidate_root cr ON cr.root=r.root CROSS JOIN candidate_state u ON \
+             u.candidate=cr.candidate WHERE ",
+            $crate::store::ledger::views::validated_or_conditional!("u"),
+            "),demonstration(root,rank) AS MATERIALIZED (SELECT root,max(rank) FROM upheld WHERE \
+             demonstrated GROUP BY root),unsettled AS MATERIALIZED (SELECT u.candidate,u.root,\
+             u.rank FROM upheld u LEFT JOIN demonstration d ON d.root=u.root WHERE \
+             (d.rank IS NULL OR d.rank<u.rank) AND ",
+            owing!("test", "u.candidate"),
+            "),contender AS MATERIALIZED (SELECT unsettled.*,row_number() OVER (PARTITION BY root \
+             ORDER BY rank DESC,candidate) AS place FROM unsettled WHERE ",
+            unexhausted!("test", "unsettled.candidate"),
             ")"
         )
     };
 }
 pub(super) use tested;
 
-/// Row `$k` of `candidate_core` stands unproven: live, shortlisted and starting within the
-/// scope, its assessment and verdict standing.
+/// Row `$k` has a standing unproven verdict and starts within the scope.
 macro_rules! unproven {
     ($k:literal) => {
         concat!(
-            "NOT ",
-            $crate::store::work::scope::candidate_outside!(concat!($k, ".candidate")),
-            " AND ",
             $k,
-            ".merged_into IS NULL AND ",
-            $k,
-            ".verdict='unproven' AND ",
-            $k,
-            ".assessed_current AND ",
-            $k,
-            ".reviewed_current AND ",
-            $k,
-            ".shortlisted"
+            ".state IN ('unproven','conditional') AND NOT ",
+            $crate::store::work::scope::candidate_outside!(concat!($k, ".candidate"))
         )
     };
 }
 pub(in crate::store) use unproven;
 
-/// Candidate `$c` stands validated, or unproven, starting within the scope.
-macro_rules! testable {
-    ($c:expr) => {
-        concat!(
-            "(EXISTS (SELECT 1 FROM validated tv WHERE tv.candidate=",
-            $c,
-            ") OR EXISTS (SELECT 1 FROM candidate_core tu WHERE tu.candidate=",
-            $c,
-            " AND ",
-            unproven!("tu"),
-            "))"
-        )
-    };
-}
-pub(super) use testable;
-
-/// Candidate `$c` stands validated, or it leads the test of a premise blocking it: an undecided
+/// An unproven `candidate_state` row `tu` leads the test of a premise blocking it: an undecided
 /// code premise of its chain whose settle is exhausted, which no other unproven candidate resting
 /// on it comes before it for, more severe, or as severe and older, with a test not exhausted.
 /// What reading could not settle is tried by one test, and the rest wait for what it decides.
 macro_rules! premise_leads {
-    ($c:expr) => {
+    () => {
         concat!(
-            "(EXISTS (SELECT 1 FROM validated pv WHERE pv.candidate=",
-            $c,
-            ") OR EXISTS (SELECT 1 FROM (",
-            chain_premises!($c),
+            "EXISTS (SELECT 1 FROM (",
+            chain_premises!("tu.candidate"),
             ") cp JOIN premise_standing bq ON bq.node=cp.premise WHERE bq.status='undecided' AND ",
-            settle_owed!("bq.node"),
+            owing!("settle", "bq.node"),
             " AND NOT ",
             unexhausted!("settle", "bq.node"),
-            " AND NOT EXISTS (SELECT 1 FROM candidate_core bo WHERE bo.candidate IN (",
+            " AND NOT EXISTS (SELECT 1 FROM candidate_state bo WHERE bo.candidate IN (",
             $crate::store::ledger::facts::premise_candidates!("bq.node"),
-            ") AND bo.candidate!=",
-            $c,
-            " AND ",
+            ") AND (bo.rank,-bo.candidate)>(tu.rank,-tu.candidate) AND ",
             unproven!("bo"),
-            " AND (bo.rank,-bo.candidate)>(SELECT bk.rank,-bc.candidate FROM candidate_result bc \
-             JOIN severity_kind bk ON bk.name=bc.severity WHERE bc.candidate=",
-            $c,
-            ") AND ",
+            " AND ",
             unexhausted!("test", "bo.candidate"),
-            ")))"
+            "))"
         )
     };
 }
 pub(super) use premise_leads;
 
-/// No candidate of `$c`'s root group comes before it for a test: its group's first contender is
-/// none, `$c` itself, or less severe, or as severe and younger. A group's first demonstration goes to
-/// its most severe scenario, and what it confirms notes the rest; a failed or exhausted one
-/// holds nothing back.
+/// An unsettled validated or conditional candidate owes a test unless a contender of its group
+/// precedes it. Keep exhausted candidates owed too: one can precede the first contender. Join
+/// each member to its group's leader once, not every leader to each candidate in turn.
 macro_rules! leads {
     ($c:expr) => {
         concat!(
-            "NOT EXISTS (SELECT 1 FROM validated lv JOIN contender ll ON ll.root=lv.root AND \
-             ll.place=1 WHERE lv.candidate=",
             $c,
-            " AND ll.candidate!=lv.candidate AND (ll.rank>lv.rank OR (ll.rank=lv.rank AND \
-             ll.candidate<lv.candidate)))"
+            " IN (SELECT lv.candidate FROM unsettled lv LEFT JOIN contender ll ON ll.root=lv.root \
+             AND ll.place=1 WHERE ll.candidate IS NULL OR \
+             (lv.rank,-lv.candidate)>=(ll.rank,-ll.candidate))"
         )
     };
 }
 pub(super) use leads;
 
-/// Candidate `$c` owes a test: it is testable, no test settles it, and it leads its group and a
-/// premise blocking it.
+/// Of the candidates kept by [`test_open`], those leading their group or, for an unproven
+/// candidate, a blocking premise.
 macro_rules! test_owed {
     ($c:expr) => {
         concat!(
             "(",
-            testable!($c),
-            " AND NOT ",
-            settled!($c),
-            " AND ",
             leads!($c),
-            " AND ",
-            premise_leads!($c),
-            ")"
+            " OR EXISTS (SELECT 1 FROM candidate_state tu WHERE tu.candidate=",
+            $c,
+            " AND tu.state='unproven' AND ",
+            premise_leads!(),
+            "))"
         )
     };
 }
 pub(super) use test_owed;
+
+/// A test may be owed for any in-scope, reportable candidate with no test settling it.
+/// [`test_owed`] decides which it goes to as the queue is read.
+macro_rules! test_open {
+    ($c:expr) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM candidate_held tk WHERE tk.candidate=",
+            $c,
+            " AND ",
+            $crate::store::ledger::views::scenarios!("tk.state"),
+            " AND NOT ",
+            $crate::store::work::scope::candidate_outside!("tk.candidate"),
+            " AND NOT ",
+            settled!("tk.candidate", "tk.demonstrated"),
+            ")"
+        )
+    };
+}
 
 /// The sweep or probe of no path candidate `$c` performs is pending.
 macro_rules! structure_settled {
@@ -197,7 +178,7 @@ pub(super) const REVIEW: Sql = phase_sql!(
         chain_premises!("n.id"),
         ") vp JOIN premise_standing vq ON vq.node=vp.premise WHERE vq.status='undecided' AND \
          ((vq.scope='deployment' AND NOT vq.left_open) OR ",
-        settle_pending!("vq.node"),
+        pending!("settle", "vq.node"),
         "))"
     ),
     concat!(
@@ -207,8 +188,8 @@ pub(super) const REVIEW: Sql = phase_sql!(
          json_each(?1)) UNION SELECT pa.candidate FROM ",
         action_premises!("pp.premise IN (SELECT value FROM json_each(?1))")
     ),
-    "SELECT value FROM json_each(?1) UNION SELECT r.candidate FROM candidate_root h JOIN \
-     candidate_root r ON r.root=h.root WHERE h.candidate IN (SELECT value FROM json_each(?1))"
+    "SELECT r.candidate FROM candidate_root h JOIN candidate_root r ON r.root=h.root WHERE \
+     h.candidate=?1"
 );
 
 /// A settling look at a premise candidate `$c`'s chain rests on is pending.
@@ -218,7 +199,7 @@ macro_rules! settling {
             "EXISTS (SELECT 1 FROM (",
             chain_premises!($c),
             ") tp WHERE ",
-            settle_pending!("tp.premise"),
+            pending!("settle", "tp.premise"),
             ")"
         )
     };
@@ -229,7 +210,7 @@ pub(super) use settling;
 pub(super) const TEST: Sql = phase_sql!(
     "test",
     "candidate",
-    test_owed!("n.id"),
+    test_open!("n.id"),
     concat!("NOT ", settling!("n.id")),
     "NULL",
     "NULL"
@@ -240,15 +221,16 @@ pub(super) const TEST: Sql = phase_sql!(
 /// and the more severe candidate tested for one of its blocking premises with that premise
 /// while no test of its own settles it ([`premise_leads`]).
 const BEHIND: &str = concat!(
-    relations!("SELECT value FROM json_each(?1)"),
-    // Read each shared premise once. Drive the join back to the displayed candidates from
-    // the possible tests, so only premises with a test need the costly settle check.
+    relations!("test", "SELECT value FROM json_each(?1)"),
+    // Read each shared premise once, then join back to the displayed candidates.
     ",premise_tests AS MATERIALIZED (SELECT bq.node,bo.candidate,bo.rank FROM premise_standing \
-     bq JOIN candidate_core bo ON bo.candidate IN (",
+     bq JOIN candidate_state bo ON bo.candidate IN (",
     crate::store::ledger::facts::premise_candidates!("bq.node"),
     ") WHERE bq.node IN (",
     chain_premises!(in "SELECT value FROM json_each(?1)"),
-    ") AND bq.status='undecided' AND NOT ",
+    ") AND bq.status='undecided' AND ",
+    owing!("settle", "bq.node"),
+    " AND NOT ",
     unexhausted!("settle", "bq.node"),
     " AND ",
     unproven!("bo"),
@@ -261,18 +243,15 @@ const BEHIND: &str = concat!(
      premise_tests p CROSS JOIN candidate_result bc ON bc.candidate IN (",
     crate::store::ledger::facts::premise_candidates!("p.node"),
     ") JOIN severity_kind bk ON bk.name=bc.severity WHERE bc.candidate IN (SELECT value FROM \
-     json_each(?1)) AND ",
-    settle_owed!("p.node"),
-    " AND NOT ",
-    settled!("bc.candidate"),
+     json_each(?1)) AND NOT ",
+    settled!(
+        "bc.candidate",
+        "(SELECT sk.demonstrated FROM candidate_held sk WHERE sk.candidate=st.candidate)"
+    ),
     " AND p.candidate!=bc.candidate AND (p.rank,-p.candidate)>(bk.rank,-bc.candidate)) ",
-    // A noted candidate still has an upheld verdict, so both members are in upheld.
-    // Check its state only if another member demonstrated the group.
     "SELECT j.value,(SELECT d.candidate FROM upheld r JOIN upheld d ON d.root=r.root \
-     WHERE r.candidate=j.value AND d.demonstrated AND d.candidate!=r.candidate AND EXISTS \
-     (SELECT 1 FROM candidate_core s WHERE s.candidate=r.candidate AND ",
-    crate::store::ledger::facts::state!("ifnull(d.rank>=s.rank,0)"),
-    "='noted') ORDER BY d.rank DESC,d.candidate LIMIT 1),(SELECT ll.candidate FROM contender \
+     WHERE r.candidate=j.value AND r.state='noted' AND d.demonstrated AND d.rank>=r.rank \
+     ORDER BY d.rank DESC,d.candidate LIMIT 1),(SELECT ll.candidate FROM contender \
      lv JOIN contender ll ON ll.root=lv.root AND ll.place=1 WHERE lv.candidate=j.value AND \
      lv.place>1),w.lead,w.node FROM json_each(?1) j LEFT JOIN waiting w ON w.candidate=j.value \
      AND w.place=1"
@@ -280,26 +259,21 @@ const BEHIND: &str = concat!(
 
 /// Which other candidate each of `candidates` waits behind, and why; none for the rest.
 pub(in crate::store) fn behind(db: &Db, candidates: &[NodeId]) -> Result<Vec<(NodeId, Behind)>> {
-    let found = rows(
-        db,
-        BEHIND,
-        Spent::default().bound(params![json_list(candidates)?]),
-        |row| {
-            let lead = |index| -> Result<Option<CandidateId>> {
-                Ok(row.get::<Option<i64>>(index)?.map(CandidateId))
-            };
-            let behind = match (lead(1)?, lead(2)?, lead(3)?) {
-                (Some(lead), _, _) => Some(Behind::Noted { lead }),
-                (None, Some(lead), _) => Some(Behind::Test { lead }),
-                (None, None, Some(lead)) => Some(Behind::PremiseTest {
-                    lead,
-                    premise: PremiseId(row.get(4)?),
-                }),
-                (None, None, None) => None,
-            };
-            Ok((NodeId(row.get(0)?), behind))
-        },
-    )?;
+    let found = rows(db, BEHIND, params![json_list(candidates)?], |row| {
+        let lead = |index| -> Result<Option<CandidateId>> {
+            Ok(row.get::<Option<i64>>(index)?.map(CandidateId))
+        };
+        let behind = match (lead(1)?, lead(2)?, lead(3)?) {
+            (Some(lead), _, _) => Some(Behind::Noted { lead }),
+            (None, Some(lead), _) => Some(Behind::Test { lead }),
+            (None, None, Some(lead)) => Some(Behind::PremiseTest {
+                lead,
+                premise: PremiseId(row.get(4)?),
+            }),
+            (None, None, None) => None,
+        };
+        Ok((NodeId(row.get(0)?), behind))
+    })?;
     Ok(found
         .into_iter()
         .filter_map(|(node, behind)| behind.map(|behind| (node, behind)))
@@ -327,9 +301,9 @@ mod tests {
 
     use super::*;
     use crate::store::tests::{
-        HIGH, NONE, access, assess, begun, candidate, child_of, decide, end_job, fixture,
-        fixture_working, location, path, premise, revalidate, reword, scenario, state, sweep, test,
-        text, validated, verdict, within, workable_blocking,
+        HIGH, NONE, access, assess, begun, candidate, child_of, decide, end_job, fixture, location,
+        path, premise, revalidate, review_at, reword, scenario, state, sweep, test, text,
+        validated, verdict, within, workable_blocking,
     };
     use crate::store::work::queues::tests::{exhaust, queued, status};
 
@@ -427,6 +401,7 @@ mod tests {
                 id: scenario.path,
                 title: None,
                 body: body.clone(),
+                ahead: None,
                 steps: None,
             })),
             Upsert::Edit(NodeEdit::State(StateEdit {
@@ -610,8 +585,7 @@ mod tests {
         );
         sweep(&store, scenario.path);
         for (id, vector) in [(severe, HIGH), (lesser, LOCAL)] {
-            assess(&store, id, vector);
-            verdict(&store, id, Verdict::Validated);
+            review_at(&store, id, vector, Verdict::Validated);
         }
         assert_eq!(queued(&store, Phase::Test), [NodeId::from(severe)]);
         exhaust(&store, &Begin::Test(Listed::of([severe])));
@@ -753,8 +727,7 @@ mod tests {
             sweep(&store, path);
         }
         assess(&store, severe, HIGH);
-        assess(&store, lesser, LOCAL);
-        verdict(&store, lesser, Verdict::Validated);
+        review_at(&store, lesser, LOCAL, Verdict::Validated);
         let deployment = premise(&store, &actor, PremiseScope::Deployment);
         let rests = Edge::PathPremise {
             path: scenario.path,
@@ -790,6 +763,13 @@ mod tests {
             [severe, lesser].map(|id| status(&store, id)),
             [Status::Conditional, Status::Noted]
         );
+        let conditional = candidate(&store, &actor, scenario.path, &[scenario.flaw]);
+        review_at(&store, conditional, LOCAL, Verdict::Unproven);
+        assert_eq!(status(&store, conditional), Status::Conditional);
+        assert!(
+            queued(&store, Phase::Test).is_empty(),
+            "the demonstration covers a lesser conditional member without marking it noted"
+        );
         assert_eq!(queued(&store, Phase::Report), [NodeId::from(scenario.flaw)]);
 
         answer(PremiseStatus::Fails, "not deployed");
@@ -797,7 +777,10 @@ mod tests {
             [severe, lesser].map(|id| status(&store, id)),
             [Status::Shortlisted, Status::Validated]
         );
-        assert_eq!(queued(&store, Phase::Review), [NodeId::from(severe)]);
+        assert_eq!(
+            queued(&store, Phase::Review),
+            [severe, conditional].map(NodeId::from)
+        );
         answer(PremiseStatus::Holds, "deployed after all");
         verdict(&store, severe, Verdict::Validated);
         assert_eq!(queued(&store, Phase::Test), [NodeId::from(severe)]);
@@ -807,19 +790,20 @@ mod tests {
     /// they cannot, its root's report is ready at once.
     #[test]
     fn a_test_is_owed_where_the_session_can_test() {
-        let live = crate::capabilities::SecurityCapability::Live.capability();
-        for (blocked, owing) in [
-            (CapabilitySet::empty(), Phase::Test),
-            (CapabilitySet::from_iter([live]), Phase::Report),
-        ] {
-            let (_session, store, actor) = fixture_working(&workable_blocking(blocked));
-            let scenario = validated(&store, &actor, "decoder");
-            sweep(&store, scenario.path);
-            let ready = Phase::ALL
+        let (_session, store, actor) = fixture();
+        let scenario = validated(&store, &actor, "decoder");
+        sweep(&store, scenario.path);
+        let ready = || {
+            Phase::ALL
                 .into_iter()
-                .filter(|&phase| !queued(&store, phase).is_empty());
-            assert_eq!(ready.collect::<Vec<_>>(), [owing]);
-        }
+                .filter(|&phase| !queued(&store, phase).is_empty())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ready(), [Phase::Test]);
+        let live = crate::capabilities::SecurityCapability::Live.capability();
+        let blocked = workable_blocking(CapabilitySet::from_iter([live]));
+        store.open_run(None, &blocked).unwrap();
+        assert_eq!(ready(), [Phase::Report]);
     }
 
     /// A settled test is owed again only once what it rests on changed after it: an unavailable
@@ -868,8 +852,7 @@ mod tests {
             note: text("the copy is bounded"),
         };
         store.evidence(&actor, id.into(), &[contradicts]).unwrap();
-        assess(&store, id, HIGH);
-        verdict(&store, id, Verdict::Validated);
+        review_at(&store, id, HIGH, Verdict::Validated);
         assert!(!owed(), "a restatement after evidence alone keeps it");
         let code = premise(&store, &actor, PremiseScope::Code);
         let rests = Edge::FlawPremise {

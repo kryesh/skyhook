@@ -73,6 +73,10 @@ pub(crate) enum Error {
 
     #[error("there is no {0} {1}")]
     NoPeer(Role, PeerId),
+    #[error(
+        "could not open that workspace; check that the machine is online and the directory exists"
+    )]
+    UnresolvedWorkspace,
     #[error("the machine name {0} is already in use")]
     MachineTaken(MachineName),
     #[error("the {0} {1} is enrolled: revoke it first")]

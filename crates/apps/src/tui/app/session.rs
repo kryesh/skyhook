@@ -121,16 +121,12 @@ impl App {
     }
     /// What the configuration's loader and the product warned of, then why the saved UI
     /// state could not be read, shown as the session's own warnings are.
-    pub fn show_startup(
-        &mut self,
-        warnings: Vec<String>,
-        unreadable: Option<crate::state::Unreadable>,
-    ) {
+    pub fn show_startup(&mut self, warnings: Vec<String>, unreadable: Option<String>) {
         for warning in warnings {
             self.local_notice(startup_warning(&warning));
         }
         if let Some(unreadable) = unreadable {
-            self.local_notice(unreadable.to_string());
+            self.local_notice(unreadable);
         }
     }
     pub(super) fn set_title(&self, title: &str) {
@@ -257,16 +253,10 @@ impl App {
         tx: mpsc::UnboundedSender<Work>,
     ) -> Self {
         let (workspace, prefs) = (self.workspace.clone(), self.prefs.clone());
-        let open = self.viewer().is_some();
-        let selection = (
-            (open || self.choice_picked).then_some(&self.choice),
-            (open || self.mode_picked).then_some(&self.mode),
-        );
         Self::new(
             observation,
             sessions,
             workspace,
-            selection,
             prefs,
             self.drafts.clone(),
             tx,
@@ -362,14 +352,24 @@ mod tests {
     #[tokio::test]
     async fn host_startup_warnings_show_on_screen() {
         let (_root, mut app) = draft_fixture().await;
-        let unreadable = serde_json::from_str::<()>("x").unwrap_err().into();
+        // A display peer without an account refuses the read, even though this
+        // terminal also has an isolated standalone store.
+        let remote = served(&app.sessions, std::future::pending()).await;
+        let load = crate::state::Prefs::load(
+            &remote,
+            &app.workspace,
+            &app.drafts.product,
+            app.rooting(),
+            |_| {},
+        );
+        let (_, unreadable) = bounded(load).await;
         let warning = "/workspace/product.yaml: fixture warning\u{1b}[31m".into();
-        app.show_startup(vec![warning], Some(unreadable));
+        app.show_startup(vec![warning], unreadable);
         let screen = draw_sized(&mut app, 120, 24);
         let shown = "Status · Startup warning: /workspace/product.yaml: fixture warning[31m";
         assert!(screen.contains(shown), "{screen}");
         assert!(
-            screen.contains("Status · Could not read UI state: "),
+            screen.contains("Status · Could not read preferences: "),
             "{screen}"
         );
         assert!(

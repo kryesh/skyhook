@@ -57,7 +57,7 @@ pub(super) async fn daemon(
             || value
                 .split(',')
                 .map(str::trim)
-                .any(|tag| tag.strip_prefix("W/").unwrap_or(tag) == etag)
+                .any(|tag| tag.trim_prefix("W/") == etag)
     }) {
         return Ok((StatusCode::NOT_MODIFIED, validators).into_response());
     }

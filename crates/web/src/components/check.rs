@@ -1,7 +1,7 @@
 //! The one drawing of a check: a box of several, or one of a group, with its words beside
 //! it or alone.
 
-use leptos::prelude::*;
+use leptos::{either::Either, prelude::*};
 
 /// A check of several, or one of the group this names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,8 +40,9 @@ pub fn Check(
     };
     // Whether it has words is fixed at its creation; the words may change.
     match label.get_untracked() {
-        None => input.into_any(),
-        Some(_) => view! { <label class="check-labelled">{input}<span>{move || label.get()}</span></label> }
-            .into_any(),
+        None => Either::Left(input),
+        Some(_) => Either::Right(
+            view! { <label class="check-labelled">{input}<span>{move || label.get()}</span></label> },
+        ),
     }
 }

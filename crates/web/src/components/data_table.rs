@@ -5,62 +5,84 @@
 //! and checked. A table holding every row sorts them itself by their typed keys; a paged
 //! one, which offers more, hands the sort to its source.
 
-use std::{collections::HashMap, hash::Hash, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use indexmap::IndexMap;
 
-use crate::table::{Direction, SortKey, order};
+use crate::table::{Direction, SortKey, fit_columns, order};
 use leptos::{
     either::{Either, EitherOf3},
     html,
     prelude::*,
 };
-use wasm_bindgen::{JsCast as _, closure::Closure};
-use web_sys::{ResizeObserver, ResizeObserverEntry};
 
 use super::{
     Action, Badge, Check, CheckKind, CodeBlock, CodeLine, Glyph, Icon, IconName, KeyValue,
-    LoadMore, Meter, MeterSize, MoreKind, MoreVariant, Pair, ProductBadge, Readout, SectionLabel,
-    Size, Span, Spans, StateGlyph, Tag, TagTone, Tone,
+    LoadMore, Meter, MeterSize, MoreVariant, Pair, ProductBadge, Readout, SectionLabel, Size, Span,
+    Spans, StateGlyph, Tag, TagTone, Tone, observe_width,
 };
 
-/// A column's width: pixels, or a share of what the fixed columns leave.
+/// A column's width in pixels, or a share of the remaining space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Width {
     Px(u32),
+    /// A pixel width shared by the header and all rows as their content changes.
+    Live(Memo<u32>),
     Fr(f32),
 }
 
 #[derive(Clone)]
-pub struct Column {
-    pub key: String,
+pub struct Column<C> {
     pub title: String,
     /// Inline content in place of the plain title, which still names the sort button.
     pub heading: Option<ViewFn>,
     pub width: Width,
-    /// Whether the column sorts.
-    pub sorts: bool,
+    /// The sort this column offers, if any.
+    pub sort: Option<C>,
     pub right: bool,
     /// Columns that do not fit are dropped, the highest priority first; 0 always stays.
     pub priority: u32,
 }
 
-impl Column {
-    pub fn new(key: impl Into<String>, title: impl Into<String>, width: Width) -> Self {
+impl Column<()> {
+    pub fn headless(width: Width) -> Self {
+        Self::new("", width)
+    }
+}
+
+impl Column<usize> {
+    /// All columns sort by their place in the row, including those hidden for width.
+    pub fn indexed(columns: impl IntoIterator<Item = Self>) -> Vec<Self> {
+        columns
+            .into_iter()
+            .enumerate()
+            .map(|(index, column)| column.sorts(index))
+            .collect()
+    }
+}
+
+impl<C> Column<C> {
+    pub fn new(title: impl Into<String>, width: Width) -> Self {
         Self {
-            key: key.into(),
             title: title.into(),
             heading: None,
             width,
-            sorts: false,
+            sort: None,
             right: false,
             priority: 0,
         }
     }
 
-    pub fn sorts(self) -> Self {
+    pub fn sorts(self, column: C) -> Self {
         Self {
-            sorts: true,
+            sort: Some(column),
             ..self
         }
     }
@@ -68,13 +90,14 @@ impl Column {
     fn px(&self) -> u32 {
         match self.width {
             Width::Px(px) => px,
+            Width::Live(px) => px.get(),
             Width::Fr(_) => 120,
         }
     }
 
     fn track(&self) -> String {
         match self.width {
-            Width::Px(px) => format!("{px}px"),
+            Width::Px(_) | Width::Live(_) => format!("{}px", self.px()),
             Width::Fr(fr) => format!("minmax(0, {fr}fr)"),
         }
     }
@@ -153,6 +176,8 @@ impl PartialEq for Content {
 #[derive(Clone, PartialEq)]
 pub struct Cell {
     pub content: Content,
+    /// Left inset within the cell, in pixels.
+    pub indent: u32,
     /// How many columns it spans.
     pub span: u32,
     pub sort: Option<SortKey>,
@@ -172,6 +197,7 @@ impl Cell {
     pub fn of(content: Content) -> Self {
         Self {
             content,
+            indent: 0,
             span: 1,
             sort: None,
         }
@@ -247,7 +273,9 @@ pub enum Choose {
     #[default]
     None,
     Radio,
-    Check,
+    Check {
+        disabled: Signal<bool>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -272,7 +300,7 @@ pub struct Row {
     /// Its ground's tone, which may change as it is shown; none is the plain ground.
     pub tone: Option<Signal<Option<Tone>>>,
     pub href: Option<String>,
-    pub checked: bool,
+    pub checked: Option<Signal<bool>>,
     /// Its chooser can be neither picked nor checked.
     pub disabled: bool,
     pub on_pick: Option<Callback<()>>,
@@ -287,6 +315,25 @@ impl Row {
             cells,
             ..Self::default()
         }
+    }
+
+    /// The sort key of the cell starting at `index`, if one does.
+    pub(super) fn sort_key(&self, index: usize) -> Option<SortKey> {
+        let mut at = 0;
+        for cell in &self.cells {
+            if at == index {
+                return cell.sort.clone();
+            }
+            at += cell.span.max(1) as usize;
+            if at > index {
+                break;
+            }
+        }
+        None
+    }
+
+    fn checked(&self) -> bool {
+        self.checked.is_some_and(|checked| checked.get())
     }
 
     fn expands(&self) -> bool {
@@ -314,9 +361,9 @@ impl Row {
 }
 
 /// The column a table is sorted by, and which way.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Sorted {
-    pub column: String,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sorted<C> {
+    pub column: C,
     pub direction: Direction,
 }
 
@@ -340,92 +387,66 @@ enum Overlay {
 }
 
 #[component]
-pub fn DataTable(
-    columns: Vec<Column>,
+pub fn DataTable<C>(
+    columns: Vec<Column<C>>,
     #[prop(into)] rows: Signal<Vec<Row>>,
-    /// What `reveal_row` finds it by, and the default name of its radio group.
+    /// The table's name and the default name of its radio group.
     #[prop(into)]
     key: String,
     #[prop(optional)] head: Option<bool>,
     #[prop(optional)] frame: Frame,
     #[prop(optional)] dense: bool,
+    #[prop(default = 12)] gap: u32,
     #[prop(optional)] choose: Choose,
     /// The name of the radio group its chooser is.
     #[prop(optional, into)]
     group: Option<String>,
-    #[prop(optional, into)] sort: MaybeProp<Sorted>,
+    #[prop(optional, into)] sort: MaybeProp<Sorted<C>>,
     /// Told the sort asked for; a table whose columns sort has one.
     #[prop(optional, into)]
-    on_sort: Option<Callback<Sorted>>,
+    on_sort: Option<Callback<Sorted<C>>>,
     #[prop(optional, into)] more: MaybeProp<More>,
+    /// Below the rows, inside the same scroll container even when the table overflows.
+    #[prop(optional, into)]
+    footer: Option<ViewFn>,
     /// Its rows come in the order its source sorted them by its sort: it orders nothing
     /// itself, as a table offering more does not.
     #[prop(optional)]
     sourced: bool,
     #[prop(optional, into)] on_check_all: Option<Callback<bool>>,
-) -> impl IntoView {
-    let list = frame == Frame::List;
+) -> impl IntoView
+where
+    C: Clone + Eq + Send + Sync + 'static,
+{
     let inset: u32 = match frame {
         Frame::Flush => 16,
         Frame::List => 8,
         Frame::Box => 10,
     };
-    let head = head.unwrap_or(!list);
+    let head = head.unwrap_or(frame != Frame::List);
     let group = group.unwrap_or_else(|| key.clone());
     // What the table as a whole draws is held once, read by each row: told again only as
     // it changes, never once for each row as the rows change.
     let expandable = Memo::new(move |_| rows.with(|rows| rows.iter().any(Row::expands)));
 
     // Measures the table's box, so columns can be dropped by priority as it narrows.
-    let width = RwSignal::new(None::<f64>);
+    let width = RwSignal::new(None::<u32>);
     let boxed = NodeRef::<html::Div>::new();
     if columns.iter().any(|column| column.priority > 0) {
-        boxed.on_load(move |element| {
-            let observe = Closure::<dyn Fn(js_sys::Array)>::new(move |entries: js_sys::Array| {
-                if let Ok(entry) = entries.get(0).dyn_into::<ResizeObserverEntry>() {
-                    let next = entry.content_rect().width().round();
-                    if width.get_untracked() != Some(next) {
-                        width.set(Some(next));
-                    }
-                }
-            });
-            if let Ok(observer) = ResizeObserver::new(observe.as_ref().unchecked_ref()) {
-                observer.observe(&element);
-                // The callback lives as long as the observer that calls it, which the table's
-                // end disconnects.
-                let held = StoredValue::new_local((observer, observe));
-                on_cleanup(move || held.with_value(|(observer, _)| observer.disconnect()));
-            }
-        });
+        boxed.on_load(move |element| observe_width(&element, width, |px| Some(px.round() as u32)));
     }
     let chooser = choose != Choose::None;
     let columns = StoredValue::new(columns);
-    let extra =
-        move || 2 * inset + if chooser { 32 } else { 0 } + if expandable.get() { 28 } else { 0 };
-    let need = move |shown: &[usize]| {
-        columns.with_value(|columns| {
-            let px: u32 = shown.iter().map(|&i| columns[i].px()).sum();
-            px + 12 * (shown.len() as u32).saturating_sub(1) + extra()
-        })
+    let extra = move || {
+        2 * inset + if chooser { 20 + gap } else { 0 } + if expandable.get() { 16 + gap } else { 0 }
     };
-    let shown = Memo::new(move |_| {
-        let mut shown: Vec<usize> = (0..columns.with_value(Vec::len)).collect();
-        let Some(room) = width.get() else {
-            return shown;
-        };
-        while f64::from(need(&shown)) > room {
-            let top = columns.with_value(|columns| {
-                (shown.iter().copied())
-                    .filter(|&i| columns[i].priority > 0)
-                    .max_by_key(|&i| columns[i].priority)
-            });
-            match top {
-                Some(top) => shown.retain(|&i| i != top),
-                None => break,
-            }
-        }
-        shown
+    let layout = Memo::new(move |_| {
+        let room = width.get().map(|px| px.saturating_sub(extra()));
+        columns.with_value(|columns| {
+            fit_columns(columns.iter().map(|c| (c.px(), c.priority)), gap, room)
+        })
     });
+    let shown = Memo::new(move |_| layout.with(|(shown, _)| shown.clone()));
     let grid = Memo::new(move |_| {
         let mut tracks: Vec<String> = Vec::new();
         if chooser {
@@ -438,7 +459,16 @@ pub fn DataTable(
         }
         tracks.join(" ")
     });
-    let at_source = Memo::new(move |_| sourced || more.with(Option::is_some));
+    let sorted = Memo::new(move |_| {
+        let sort = sort.read();
+        let sort = sort.as_ref()?;
+        let index = columns.with_value(|columns| {
+            columns
+                .iter()
+                .position(|c| c.sort.as_ref() == Some(&sort.column))
+        })?;
+        Some((index, sort.direction))
+    });
 
     let heads = move || {
         columns.with_value(|columns| {
@@ -447,23 +477,24 @@ pub fn DataTable(
                 .into_iter()
                 .map(|i| {
                     let column = &columns[i];
+                    let button = column.sort.as_ref().zip(on_sort);
                     let label = column.heading.is_none().then(|| {
-                        let tone = if column.sorts { Tone::Current } else { Tone::Muted };
+                        let tone = if button.is_some() { Tone::Current } else { Tone::Muted };
                         view! { <SectionLabel text=column.title.clone() level=None tone/> }
                     });
-                    let key = column.key.clone();
-                    let direction = Signal::derive({
-                        let key = key.clone();
-                        move || sort.get().filter(|sorted| sorted.column == key).map(|sorted| sorted.direction)
+                    let direction = Signal::derive(move || {
+                        let (index, direction) = sorted.get()?;
+                        (index == i).then_some(direction)
                     });
-                    let aria_sort = column.sorts.then_some(move || match direction.get() {
+                    let aria_sort = button.is_some().then_some(move || match direction.get() {
                         Some(Direction::Descending) => "descending",
                         Some(Direction::Ascending) => "ascending",
                         None => "none",
                     });
                     // Inline headings can contain links and controls. Keep them beside the
                     // sort button rather than nesting one control inside another.
-                    let cell = if column.sorts {
+                    let cell = if let Some((key, sort)) = button {
+                        let key = key.clone();
                         Either::Left(view! {
                             <button
                                 type="button"
@@ -473,13 +504,11 @@ pub fn DataTable(
                                 class:data-table-sort-end=column.right
                                 aria-label=column.heading.as_ref().map(|_| column.title.clone())
                                 on:click=move |_| {
-                                    if let Some(sort) = on_sort {
-                                        let direction = match direction.get_untracked() {
-                                            Some(Direction::Ascending) => Direction::Descending,
-                                            _ => Direction::Ascending,
-                                        };
-                                        sort.run(Sorted { column: key.clone(), direction });
-                                    }
+                                    let direction = match direction.get_untracked() {
+                                        Some(Direction::Ascending) => Direction::Descending,
+                                        _ => Direction::Ascending,
+                                    };
+                                    sort.run(Sorted { column: key.clone(), direction });
                                 }
                             >
                                 {label}
@@ -507,26 +536,24 @@ pub fn DataTable(
         })
     };
 
-    let all_checked = Memo::new(move |_| {
-        rows.with(|rows| !rows.is_empty() && rows.iter().all(|row| row.checked))
-    });
+    let all_checked =
+        Memo::new(move |_| rows.with(|rows| !rows.is_empty() && rows.iter().all(Row::checked)));
     // Each row is drawn once for as long as its key is shown, its element kept as the rows
     // change: what it shows is read from the row of its key as it now stands.
     let drawn = drawings(rows, |row| row.key.clone(), Row::draws);
     let ordered = Memo::new(move |_| {
         let rows = drawn.read();
-        let by = sort.get().filter(|_| !at_source.get()).and_then(|sort| {
-            let index = columns.with_value(|columns| {
-                columns.iter().position(|c| c.key == sort.column && c.sorts)
-            })?;
-            Some((index, sort.direction))
-        });
+        let by = if sourced || more.with(Option::is_some) {
+            None
+        } else {
+            sorted.get()
+        };
         let Some((index, direction)) = by else {
             return rows.keys().cloned().collect::<Vec<_>>();
         };
         let keys: Vec<_> = rows
             .values()
-            .map(|row| row.with_untracked(|row| cell_at(row, index)?.sort.clone()))
+            .map(|row| row.with_untracked(|row| row.sort_key(index)))
             .collect();
         order(&keys, direction)
             .into_iter()
@@ -539,12 +566,10 @@ pub fn DataTable(
             .collect()
     });
     let look = RowLook {
-        list,
         choose,
         inset,
         expandable,
         group,
-        grid,
         shown,
         columns,
         rows,
@@ -562,23 +587,30 @@ pub fn DataTable(
         Frame::List => "data-table data-table-list",
     };
     view! {
-        <div node_ref=boxed class=class class:data-table-dense=dense class:data-table-headless=!head style:--table-inset=format!("{inset}px")>
-            <div role="table" data-table=key class="data-table-table" style:min-width=move || format!("{}px", need(&shown.get()))>
+        <div node_ref=boxed class=class class:data-table-dense=dense class:data-table-headless=!head
+            style:--table-inset=format!("{inset}px") style:--table-gap=format!("{gap}px")>
+            <div role="table" data-table=key class="data-table-table"
+                style:--table-grid=grid style:--table-min=move || format!("{}px", layout.read().1 + extra())>
                 {head.then(|| view! {
-                    <div role="row" class="data-table-head" style:grid-template-columns=grid>
+                    <div role="row" class="data-table-head">
                         {chooser.then(|| view! {
                             <div role="columnheader" class="data-table-chooser">
-                                {(choose == Choose::Check).then(|| view! {
-                                    <Check
-                                        kind=CheckKind::Box
-                                        checked=all_checked
-                                        on_toggle=move |next: bool| {
-                                            if let Some(check) = on_check_all {
-                                                check.run(next);
+                                {match choose {
+                                    Choose::Check { disabled } => Some(view! {
+                                        <Check
+                                            kind=CheckKind::Box
+                                            checked=all_checked
+                                            disabled=disabled
+                                            attr:aria-label="Select all"
+                                            on_toggle=move |next: bool| {
+                                                if let Some(check) = on_check_all {
+                                                    check.run(next);
+                                                }
                                             }
-                                        }
-                                    />
-                                })}
+                                        />
+                                    }),
+                                    _ => None,
+                                }}
                             </div>
                         })}
                         {heads}
@@ -587,52 +619,23 @@ pub fn DataTable(
                 })}
                 <div role="rowgroup" class="data-table-rows">{body}</div>
                 {move || more.get().map(|more| view! {
-                    <LoadMore shown=more.shown total=more.total kind=MoreKind::More variant=MoreVariant::Bar on_more=more.on_more/>
+                    <LoadMore shown=more.shown total=more.total variant=MoreVariant::Bar on_more=more.on_more/>
                 })}
             </div>
+            {footer.as_ref().map(ViewFn::run)}
         </div>
     }
 }
 
-/// Bring the row of `row` of the table whose key is `table` into view, once it is drawn.
-pub fn reveal_row(table: &'static str, row: String) {
-    request_animation_frame(move || {
-        request_animation_frame(move || {
-            let selector = format!("[data-table=\"{table}\"] [data-row=\"{row}\"]");
-            let document = web_sys::window().and_then(|window| window.document());
-            let row =
-                document.and_then(|document| document.query_selector(&selector).ok().flatten());
-            if let Some(row) = row {
-                row.scroll_into_view();
-            }
-        })
-    });
-}
-
-/// The cell that starts at column `index`, if one does.
-fn cell_at(row: &Row, index: usize) -> Option<&Cell> {
-    let mut at = 0;
-    for cell in &row.cells {
-        let span = cell.span.max(1) as usize;
-        if index < at + span {
-            return (at == index).then_some(cell);
-        }
-        at += span;
-    }
-    None
-}
-
 /// How the table draws each row.
 #[derive(Clone)]
-struct RowLook {
-    list: bool,
+struct RowLook<C: 'static> {
     choose: Choose,
     inset: u32,
     expandable: Memo<bool>,
     group: String,
-    grid: Memo<String>,
     shown: Memo<Vec<usize>>,
-    columns: StoredValue<Vec<Column>>,
+    columns: StoredValue<Vec<Column<C>>>,
     rows: Signal<Vec<Row>>,
     drawn: Memo<Drawings<String, Row>>,
 }
@@ -673,21 +676,6 @@ where
     })
 }
 
-/// An owner with no parent: what is made under it goes only as it is cleaned up, and
-/// letting it go leaves nothing behind in the owner current as it was made, which a child
-/// would (each child is listed in its parent until the parent is cleaned up).
-fn unparented() -> Owner {
-    let current = Owner::current();
-    if let Some(current) = current.clone() {
-        current.unset();
-    }
-    let unparented = Owner::new();
-    if let Some(current) = current {
-        current.set();
-    }
-    unparented
-}
-
 /// Rows made from `items`, each once per change of its own item and from it alone, under
 /// an owner of its own; a row is found by its key, which its item names. The owner of a
 /// row whose item changed or left is let go as the rows are next made, once the table has
@@ -723,7 +711,7 @@ pub fn by_key<T: PartialEq + 'static>(
                 }
                 retired.push(owner);
             }
-            let owner = unparented();
+            let owner = crate::page::unparented();
             let row = owner.with(|| untrack(|| make(&item)));
             kept.insert(key, (item, owner, rows.len()));
             rows.push(row);
@@ -764,26 +752,23 @@ pub fn by_place(
 /// life, and each of its cells is drawn again only as that cell changes, so a pointer on
 /// it, a focus in its chooser and a selection in its text are kept. What its controls do is
 /// read from the row as it stands when they are used.
-fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
+fn draw_row<C: Send + Sync + 'static>(key: String, look: RowLook<C>) -> impl IntoView {
     let RowLook {
         rows,
-        drawn,
+        drawn: drawings,
         choose,
         ..
     } = look;
-    let current = {
-        let key = key.clone();
-        move || {
-            let at = drawn.with_untracked(|rows| rows.get_index_of(&key))?;
-            rows.with_untracked(|rows| rows.get(at).cloned())
-        }
+    let drawn = RwSignal::from(drawings.with_untracked(|rows| rows[&key].clone()));
+    let current = move || {
+        let at = drawings.with_untracked(|rows| rows.get_index_of(&key))?;
+        rows.with_untracked(|rows| rows.get(at).cloned())
     };
-    let drawn = RwSignal::from(drawn.with_untracked(|rows| rows[&key].clone()));
     let read = move |pick: fn(&Row) -> bool| Signal::derive(move || drawn.with(pick));
     let has_detail = read(Row::expands);
     let open = read(|row| row.shown_detail().is_some());
     let selected = read(|row| row.selected);
-    let checked = read(|row| row.checked);
+    let checked = read(Row::checked);
     let disabled = read(|row| row.disabled);
     let tone = Signal::derive(move || drawn.with(|row| row.tone).and_then(|tone| tone.get()));
     let toned = move || matches!(tone.get(), Some(Tone::Warn | Tone::Bad));
@@ -808,17 +793,23 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
     };
     let expanded = move || has_detail.get().then(|| open.get().to_string());
     let href = move || drawn.with(|row| row.href.clone().unwrap_or_else(|| "#".to_owned()));
+    // Link the controls to the first visible cell, not to a possibly non-unique
+    // name or a key that may contain spaces or be used by a second table.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let row_id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let label = move || format!("table-row-label-{row_id}");
     let overlay_view = {
         let current = current.clone();
         move || match overlay.get() {
-            Overlay::Link => Some(Either::Left(
-                view! { <a href=href class="data-table-overlay"></a> },
-            )),
+            Overlay::Link => Some(Either::Left(view! {
+                <a href=href aria-labelledby=label() class="data-table-overlay"></a>
+            })),
             Overlay::Pick => {
                 let current = current.clone();
                 Some(Either::Right(view! {
                     <button
                         type="button"
+                        aria-labelledby=label()
                         aria-pressed=pressed
                         aria-expanded=expanded
                         class="data-table-overlay"
@@ -839,7 +830,7 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
 
     let RowLook { columns, shown, .. } = look;
     // Where each cell lies among the columns shown: its place in the row, how many shown
-    // columns it covers, and whether it sits at the row's end.
+    // columns it covers, its alignment and its inset.
     let placed = Memo::new(move |_| {
         let visible = shown.get();
         let mut placed = Vec::new();
@@ -852,7 +843,13 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
                         .filter(|k| visible.contains(k))
                         .count();
                     if cover > 0 {
-                        placed.push((index, cover, columns[at].right));
+                        placed.push((
+                            index,
+                            cover,
+                            columns[at].right,
+                            cell.indent,
+                            placed.is_empty(),
+                        ));
                     }
                     at = end;
                 }
@@ -863,12 +860,15 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
     let cells = view! {
         <For each=move || placed.get() key=|placed| *placed let:placed>
             {
-                let (index, cover, right) = placed;
+                let (index, cover, right, indent, first) = placed;
                 let content = Memo::new(move |_| {
                     drawn.with(|row| row.cells.get(index).map(|cell| cell.content.clone()))
                 });
                 view! {
-                    <div role="cell" class="data-table-cell" class:data-table-end=right style:grid-column=format!("span {cover}")>
+                    <div role="cell" id=first.then(label) class="data-table-cell" class:data-table-end=right
+                        style:grid-column=format!("span {cover}")
+                        style:padding-left=(indent > 0).then(|| format!("{indent}px"))
+                    >
                         {move || content.get().map(draw_content)}
                     </div>
                 }
@@ -878,15 +878,18 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
 
     let control = match choose {
         Choose::None => EitherOf3::A(overlay_view),
-        Choose::Check => EitherOf3::B(view! {
+        Choose::Check { disabled: blocked } => EitherOf3::B(view! {
             <div role="cell" class="data-table-chooser">
                 {overlay_view}
                 <span class="data-table-raised">
-                    <Check kind=CheckKind::Box checked=checked disabled=disabled on_toggle=move |next| {
-                        if let Some(check) = current().and_then(|row| row.on_check) {
-                            check.run(next);
+                    <Check kind=CheckKind::Box checked=checked attr:aria-labelledby=label()
+                        disabled=Signal::derive(move || blocked.get() || disabled.get())
+                        on_toggle=move |next| {
+                            if let Some(check) = current().and_then(|row| row.on_check) {
+                                check.run(next);
+                            }
                         }
-                    }/>
+                    />
                 </span>
             </div>
         }),
@@ -898,7 +901,7 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
                         <span aria-hidden="true" class="data-table-overlay"></span>
                     })}
                     <span class="data-table-raised">
-                        <Check kind=CheckKind::Radio(look.group) checked=selected disabled=disabled on_toggle=move |_| {
+                        <Check kind=CheckKind::Radio(look.group) checked=selected attr:aria-labelledby=label() disabled=disabled on_toggle=move |_| {
                             if let Some(pick) = current().and_then(|row| row.on_pick) {
                                 pick.run(());
                             }
@@ -916,7 +919,7 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
         (_, true) => "var(--sk-current)",
         _ => "transparent",
     };
-    let (expandable, list) = (look.expandable, look.list);
+    let expandable = look.expandable;
     // Drawn again only as the detail itself changes, never as another of the row's cells
     // does, so what a caller's view holds stays while its row stays open.
     let detail = Memo::new(move |_| drawn.with(|row| row.shown_detail().map(<[_]>::to_vec)));
@@ -924,12 +927,10 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
         <div class="data-table-group">
             <div
                 role="row"
-                data-row=key
                 aria-selected=move || selected.get().then_some("true")
                 data-sk-hover=move || (overlay.get() != Overlay::None && !lit() && !toned()).to_string()
                 class="data-table-row"
                 class:data-table-lit=move || lit() || toned()
-                style:grid-template-columns=look.grid
                 style:background=bg
             >
                 {control}
@@ -948,7 +949,6 @@ fn draw_row(key: String, look: RowLook) -> impl IntoView + use<> {
                     <div
                         role="cell"
                         class="data-table-detail"
-                        class:data-table-detail-list=list
                         style:padding-left=format!("{detail_inset}px")
                     >
                         {detail.into_iter().map(draw_detail).collect_view()}

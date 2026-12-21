@@ -1,11 +1,6 @@
 /* SessionSection */
 .session-section {
-  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 1px;
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 3px; font-size: var(--sk-text-body);
   font-family: var(--sk-font-body); line-height: var(--sk-leading-body); color: var(--sk-ink);
 }
-.session-section-head { padding: 0 6px 2px; }
-.session-section-compact { gap: 3px; font-size: var(--sk-text-body); }
-.session-section-compact .session-section-head { padding: 0 0 3px; }
-.session-section-more { padding: 0 3px; }
-.session-section-phone { gap: 0; font-size: var(--sk-text-lead); }
-.session-section-phone .session-section-head { padding: 0 12px 2px; }
+.session-section > .section-label { padding-bottom: 3px; }

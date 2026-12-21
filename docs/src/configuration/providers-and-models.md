@@ -6,9 +6,10 @@ model is chosen or recorded—`--model`, the `/model` picker, the `agent` tool, 
 from the two keys, so neither key may contain `/`. The `model` field inside a profile is the
 identifier sent on the wire and stays free-form.
 
-For a new CLI session, `--model` or `--delegation` takes priority. Next comes the last selection
-submitted in the workspace (terminal only), then `default_delegation`, then `default_model`.
-Otherwise Skyhook uses the first model of the first provider.
+Skyhook defaults to `default_delegation`, then `default_model`, then the first model of the
+first provider. For a new interactive session, your last accepted choice for the product
+in this workspace takes precedence if still listed. `--model` or `--delegation` overrides
+both. [Batch](../guide/headless.md) skips personal preferences.
 
 Every provider names a **dialect**, the server's wire conventions. Each model selects a **codec**,
 either directly or from its provider's defaults: `chat_completions`, `responses`, or `messages`.
@@ -430,13 +431,14 @@ A server that spells the key differently selects it with `reasoning_replay: "rea
 replays on Chat, since the official API rejects unknown message keys; `litellm` behind an
 `anthropic` or `bedrock` upstream replays the thinking blocks the proxy returns, and `openrouter` replays its
 `reasoning_details`; signed ones are bound to the exact conversation like Messages thinking. A
-response with readable `reasoning_details` keeps those as its reasoning, in place of any plain-text
-reasoning it also streamed; a response without them keeps its plain text, which `openrouter`
-replays under its `reasoning` field. Once signed reasoning appears in the context, only signed
-thinking blocks are sent, a turn's `reasoning_details` are sent whole, in order, only if one of them
-is signed, and plain-text reasoning stays local. Responses and Messages replay native reasoning
-automatically; a Responses reasoning item that restates its summary as content, or the reverse,
-is kept once, as its final item states.
+response with readable `reasoning_details` replays those instead of plain-text reasoning. If the
+native objects repeat reasoning already shown, it appears only once; distinct text stays visible.
+Without readable details, `openrouter` replays plain text under its `reasoning` field.
+Once signed reasoning appears in the context, only signed thinking blocks are sent, a turn's
+`reasoning_details` are sent whole, in order, only if one of them is signed, and plain-text
+reasoning stays local. Responses and Messages replay native reasoning automatically; a Responses
+reasoning item that restates its summary as content, or the reverse, is kept once, as its final
+item states.
 
 Reasoning is replayed with its owning assistant turn, including turns that only call tools.
 Server-side tool and reasoning parsers/templates must be configured appropriately.

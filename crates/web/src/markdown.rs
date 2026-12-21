@@ -763,52 +763,42 @@ mod tests {
 
     #[test]
     fn the_tree_stays_shallow_and_keeps_every_word_in_the_order_written() {
-        // Past the bound, what nests deeper is gathered once, so even megabytes of it
-        // convert in one pass and leave a tree no deeper than the bound.
-        // Every line of `text` quoted `depth` deep.
-        let quotes = |depth: usize, text: &str| -> String {
-            (text.lines())
-                .map(|line| format!("{}{line}\n", "> ".repeat(depth)))
-                .collect()
+        // Far beyond the tree bound (and a 16-bit nesting counter), both blocks
+        // and inlines must close back up without losing their contents.
+        const DEEP: usize = DEEPEST + (1 << 16);
+        let shallow = |text: &str| {
+            let blocks = nodes(text, untrusted, Picture::of);
+            let levels = depth(&blocks);
+            assert!(levels <= DEEPEST + 2, "{levels}");
+            blocks
         };
-        let table = "| head |\n| --- |\n| cell |\n";
-        let cases = [
-            (quotes(2_000, "deep"), vec!["deep"]),
-            ("- ".repeat(500) + "deep\n", vec!["deep"]),
-            (
-                "*a ".repeat(500) + "deep " + &"b* ".repeat(500),
-                vec!["deep"],
-            ),
-            (">".repeat(1 << 21) + " deep\n", vec!["deep"]),
-            ("- ".repeat(1 << 20) + "deep\n", vec!["deep"]),
-            (
-                "*a ".repeat(350_000) + "deep " + &"b* ".repeat(350_000),
-                vec!["deep"],
-            ),
-        ];
-        for (text, deep) in cases {
-            let blocks = nodes(&text, untrusted, Picture::of);
-            assert!(depth(&blocks) <= DEEPEST + 2, "{}", depth(&blocks));
-            let written = words(&blocks);
-            for word in deep {
-                assert!(written.contains(&word), "{word} of {} bytes", text.len());
-            }
+        for marker in [">", "- "] {
+            let text = marker.repeat(DEEP) + " deep\n";
+            assert_eq!(words(&shallow(&text)), ["deep"]);
         }
+        // Over a megabyte of nested emphasis, including words on both sides of
+        // the deepest point. Check the whole sequence, not just the middle.
+        let emphasis = "*opening ".repeat(DEEP) + "deep " + &"closing* ".repeat(DEEP);
+        let blocks = shallow(&emphasis);
+        let written = words(&blocks);
+        assert_eq!(written.len(), 2 * DEEP + 1);
+        assert!(written[..DEEP].iter().all(|word| *word == "opening"));
+        assert_eq!(written[DEEP], "deep");
+        assert!(written[DEEP + 1..].iter().all(|word| *word == "closing"));
+
         // A table at each depth around the bound keeps its words: four tables, each a head
         // and a cell, each line of each quoted, a quoted blank line before each.
-        let tables: String = (DEEPEST - 2..DEEPEST + 2)
-            .map(|depth| quotes(depth, &format!("\n{table}")))
-            .collect();
-        let blocks = nodes(&tables, untrusted, Picture::of);
-        let written = words(&blocks);
-        assert_eq!(written.iter().filter(|word| **word == "head").count(), 4);
-        assert_eq!(written.iter().filter(|word| **word == "cell").count(), 4);
-        // Emphasis past the bound keeps every word, flat, in the order written.
-        let emphasis = "*a ".repeat(200) + "deep " + &"b* ".repeat(200);
-        let blocks = nodes(&emphasis, untrusted, Picture::of);
-        let written = words(&blocks);
-        assert_eq!(written.len(), 401);
-        assert_eq!(written[200], "deep");
+        let table = "\n| head |\n| --- |\n| cell |\n";
+        let mut tables = String::new();
+        for depth in DEEPEST - 2..DEEPEST + 2 {
+            let quote = "> ".repeat(depth);
+            for line in table.lines() {
+                tables.push_str(&quote);
+                tables.push_str(line);
+                tables.push('\n');
+            }
+        }
+        assert_eq!(words(&shallow(&tables)), ["head", "cell"].repeat(4));
         let blocks = nodes(
             "- first\n  ```\n  code\n  ```\n  after\n",
             untrusted,

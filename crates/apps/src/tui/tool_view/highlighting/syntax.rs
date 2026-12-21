@@ -48,10 +48,7 @@ pub(super) fn highlight_code(key: &CodeKey) -> Option<Vec<Line<'static>>> {
                 style.foreground.g,
                 style.foreground.b,
             ));
-            spans.push(Span::styled(
-                text.strip_suffix('\n').unwrap_or(text).to_owned(),
-                rendered,
-            ));
+            spans.push(Span::styled(text.trim_suffix('\n').to_owned(), rendered));
         }
         lines.push(Line::from(spans));
     }

@@ -1,5 +1,7 @@
 //! Each kind's neighbourhood, read in one snapshot.
 
+use std::{collections::BTreeMap, ops::ControlFlow};
+
 use libsql::Row;
 use skyhook::db::{Db, enum_column, optional_enum_column, params};
 use skyhook_display::identity::SessionId;
@@ -67,59 +69,94 @@ pub(super) fn evidence(db: &Db, node: NodeId) -> Result<Vec<EvidenceView>> {
     )
 }
 
-pub(super) fn steps(db: &Db, path: NodeId) -> Result<Vec<Step>> {
-    rows(
-        db,
-        concat!(
-            "SELECT s.position,s.component,n.title,s.note,",
-            location_columns!(),
-            " FROM path_step s JOIN node n ON n.id=s.component",
-            location_joins!("s.location"),
-            " WHERE s.path=?1 ORDER BY s.position"
-        ),
-        params![path],
-        |row| {
-            Ok(Step {
-                position: row.get(0)?,
-                component: Ref {
-                    id: NodeId(row.get(1)?),
-                    title: row.get(2)?,
-                },
-                note: row.get(3)?,
-                location: location_column(row, 4)?,
-            })
-        },
-    )
+/// A field shared by a node's view and listings. `json_each` reads a single id as
+/// one value, or a page of ids as an array. Order by node first so paths can stream
+/// steps and accesses from their primary keys without sorting the whole page.
+pub(super) struct Members<T> {
+    sql: &'static str,
+    read: fn(&Row) -> Result<T>,
+    field: fn(&mut ListedNode) -> &mut Option<Vec<T>>,
 }
 
-pub(super) fn states(db: &Db, path: NodeId) -> Result<Vec<AccessRef>> {
-    rows(
-        db,
-        concat!(
-            "SELECT s.node,n.title,s.scope,i.trust,s.status,x.access,",
-            location_columns!(),
-            " FROM path_state x JOIN state s ON s.node=x.state JOIN node n ON n.id=s.node LEFT \
-             JOIN input_state i ON i.state=s.node",
-            location_joins!("x.location"),
-            " WHERE x.path=?1 ORDER BY s.node,x.access,x.location"
-        ),
-        params![path],
-        |row| {
-            Ok(AccessRef {
-                id: StateId(row.get(0)?),
-                title: row.get(1)?,
-                scope: StateScoped::of(enum_column(row, 2)?, || {
-                    Ok(Trusted {
-                        trust: enum_column(row, 3)?,
-                    })
-                })?,
-                status: enum_column(row, 4)?,
-                access: enum_column(row, 5)?,
-                location: located(row, 6)?,
-            })
-        },
-    )
+impl<T> Members<T> {
+    fn one(&self, db: &Db, id: NodeId) -> Result<Vec<T>> {
+        rows(db, self.sql, params![id], self.read)
+    }
+
+    pub(super) fn fill(&self, db: &Db, ids: &str, nodes: &mut [ListedNode]) -> Result<()> {
+        let mut lists: Vec<_> = nodes
+            .iter_mut()
+            .map(|node| (node.node.id, (self.field)(node).insert(Vec::new())))
+            .collect();
+        // Both the page and its members are in id order. Skip nodes with no members.
+        let mut at = 0;
+        db.scan(self.sql, params![ids], |row| {
+            let id = NodeId(row.get(0)?);
+            while lists[at].0 != id {
+                at += 1;
+            }
+            lists[at].1.push((self.read)(row)?);
+            Ok(ControlFlow::Continue(()))
+        })
+    }
 }
+
+pub(super) const STEPS: Members<Step> = Members {
+    sql: concat!(
+        "SELECT s.path,s.position,s.component,n.title,s.note,",
+        location_columns!(),
+        " FROM path_step s JOIN node n ON n.id=s.component",
+        location_joins!("s.location"),
+        " WHERE s.path IN (SELECT value FROM json_each(?1)) ORDER BY s.path,s.position"
+    ),
+    field: |node| &mut node.steps,
+    read: |row| {
+        Ok(Step {
+            position: row.get(1)?,
+            component: Ref {
+                id: NodeId(row.get(2)?),
+                title: row.get(3)?,
+            },
+            note: row.get(4)?,
+            location: location_column(row, 5)?,
+        })
+    },
+};
+
+impl Step {
+    /// Split the steps read in position order at the entry, leaving it and its successors.
+    pub(super) fn take_ahead(steps: &mut Vec<Self>) -> Vec<Self> {
+        let entry = steps.partition_point(|step| step.position < 0);
+        steps.drain(..entry).collect()
+    }
+}
+
+pub(super) const STATES: Members<AccessRef> = Members {
+    sql: concat!(
+        "SELECT x.path,s.node,n.title,s.scope,i.trust,s.status,x.access,",
+        location_columns!(),
+        " FROM path_state x JOIN state s ON s.node=x.state JOIN node n ON n.id=s.node LEFT \
+         JOIN input_state i ON i.state=s.node",
+        location_joins!("x.location"),
+        " WHERE x.path IN (SELECT value FROM json_each(?1)) ORDER BY x.path,x.state,\
+         x.access,x.location"
+    ),
+    field: |node| &mut node.states,
+    read: |row| {
+        Ok(AccessRef {
+            id: StateId(row.get(1)?),
+            title: row.get(2)?,
+            scope: StateScoped::of(enum_column(row, 3)?, || {
+                Ok(Trusted {
+                    trust: enum_column(row, 4)?,
+                })
+            })?,
+            status: enum_column(row, 5)?,
+            access: enum_column(row, 6)?,
+            location: located(row, 7)?,
+        })
+    },
+};
 
 pub(super) fn path_premises(db: &Db, path: NodeId) -> Result<Vec<PremiseRef>> {
     rows(
@@ -168,37 +205,34 @@ pub(super) fn environments(
     Ok(environments)
 }
 
-pub(super) fn files(db: &Db, component: NodeId) -> Result<Vec<String>> {
-    rows(
-        db,
-        "SELECT file FROM component_file WHERE component=?1 ORDER BY file",
-        params![component],
-        |row| Ok(row.get(0)?),
-    )
-}
+pub(super) const FILES: Members<String> = Members {
+    sql: "SELECT component,file FROM component_file WHERE component IN \
+          (SELECT value FROM json_each(?1)) ORDER BY component,file",
+    field: |node| &mut node.files,
+    read: |row| Ok(row.get(1)?),
+};
 
-pub(super) fn interfaces(db: &Db, component: NodeId) -> Result<Vec<InterfaceName>> {
-    rows(
-        db,
-        "SELECT interface FROM component_interface WHERE component=?1 ORDER BY interface",
-        params![component],
-        |row| Ok(row.get::<String>(0)?.parse()?),
-    )
-}
+pub(super) const INTERFACES: Members<InterfaceName> = Members {
+    sql: "SELECT component,interface FROM component_interface WHERE component IN \
+          (SELECT value FROM json_each(?1)) ORDER BY component,interface",
+    field: |node| &mut node.interfaces,
+    read: |row| Ok(row.get::<String>(1)?.parse()?),
+};
 
 pub(super) fn component(db: &Db, head: Head) -> Result<ComponentView> {
     let id = head.id;
-    let (status, input) = stored(
+    let (status, input, in_scope) = stored(
         db,
-        "SELECT status,input FROM component WHERE node=?1",
+        "SELECT status,input,in_scope FROM component WHERE node=?1",
         params![id],
-        |row| Ok((enum_column(row, 0)?, row.get(1)?)),
+        |row| Ok((enum_column(row, 0)?, row.get(1)?, row.get(2)?)),
     )?;
     Ok(ComponentView {
         status,
         input,
-        files: files(db, id)?,
-        interfaces: interfaces(db, id)?,
+        in_scope,
+        files: FILES.one(db, id)?,
+        interfaces: INTERFACES.one(db, id)?,
         paths: rows(
             db,
             "SELECT DISTINCT n.id,n.title FROM path_step s JOIN node n ON n.id=s.path WHERE \
@@ -219,15 +253,17 @@ pub(super) fn component(db: &Db, head: Head) -> Result<ComponentView> {
 
 pub(super) fn path(db: &Db, head: Head) -> Result<PathView> {
     let id = head.id;
+    let mut steps = STEPS.one(db, id)?;
     Ok(PathView {
-        steps: steps(db, id)?,
-        states: states(db, id)?,
+        ahead: Step::take_ahead(&mut steps),
+        steps,
+        states: STATES.one(db, id)?,
         premises: path_premises(db, id)?,
         candidates: rows(
             db,
-            "SELECT DISTINCT s.candidate,n.title,s.state FROM candidate_action c JOIN \
-             candidate_state s ON s.candidate=c.candidate JOIN node n ON n.id=c.candidate WHERE \
-             c.path=?1 AND n.merged_into IS NULL ORDER BY c.candidate",
+            "SELECT n.id,n.title,s.state FROM node n CROSS JOIN candidate_held s ON \
+             s.candidate=n.id WHERE n.id IN (SELECT candidate FROM candidate_action WHERE \
+             path=?1) AND n.merged_into IS NULL ORDER BY n.id",
             params![id],
             candidate_ref,
         )?,
@@ -518,24 +554,33 @@ pub(super) fn flaw_premises(db: &Db, flaw: NodeId) -> Result<Vec<PremiseRef>> {
     )
 }
 
-/// The premises candidate `?1`'s chain rests on that `$filter` holds for.
-macro_rules! chain_premise_refs {
-    ($filter:literal) => {
-        premise_refs!(
-            concat!(
-                "(",
-                crate::store::ledger::facts::chain_premises!("?1"),
-                ") x"
-            ),
-            $filter
-        )
-    };
-}
-
-/// The undecided premises candidate `candidate`'s chain rests on.
-pub(in crate::store) fn undecided_premises(db: &Db, candidate: NodeId) -> Result<Vec<PremiseRef>> {
-    let sql = chain_premise_refs!("p.status='undecided'");
-    rows(db, sql, params![candidate], premise_ref)
+/// Each candidate's undecided chain premises, oldest first.
+pub(in crate::store) fn undecided_premises(
+    db: &Db,
+    candidates: impl Iterator<Item = CandidateId>,
+) -> Result<BTreeMap<CandidateId, Vec<PremiseRef>>> {
+    let ids: Vec<_> = candidates.collect();
+    let mut premises = BTreeMap::<CandidateId, Vec<PremiseRef>>::new();
+    if ids.is_empty() {
+        return Ok(premises);
+    }
+    db.scan(
+        concat!(
+            "SELECT p.node,n.title,p.scope,p.status,x.candidate FROM (",
+            crate::store::ledger::facts::chain_premises!(each),
+            ") x CROSS JOIN premise_standing p ON p.node=x.premise CROSS JOIN node n ON \
+             n.id=p.node WHERE p.status='undecided' ORDER BY x.candidate,p.node"
+        ),
+        params![json_list(&ids)?],
+        |row| -> Result<_> {
+            premises
+                .entry(CandidateId(row.get(4)?))
+                .or_default()
+                .push(premise_ref(row)?);
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    Ok(premises)
 }
 
 /// The live deployment premises the user left open.
@@ -657,9 +702,11 @@ pub(super) fn candidate(db: &Db, session: SessionId, head: Head) -> Result<Candi
     )?;
     let actions = (actions.into_iter())
         .map(|path| {
+            let mut steps = STEPS.one(db, path.id)?;
             Ok(ActionView {
-                steps: steps(db, path.id)?,
-                states: states(db, path.id)?,
+                ahead: Step::take_ahead(&mut steps),
+                steps,
+                states: STATES.one(db, path.id)?,
                 premises: path_premises(db, path.id)?,
                 path,
             })
@@ -726,13 +773,10 @@ pub(super) fn candidate(db: &Db, session: SessionId, head: Head) -> Result<Candi
             params![id],
             |row| Ok(row.get::<Option<i64>>(0)?.map(TestId)),
         )?,
-        // An environment's id and event rise together: ordered by event, each arm reads its
-        // index in order.
         environments: environments(
             db,
-            "SELECT id,instructions,candidate,event FROM environment WHERE candidate=?1 UNION ALL \
-             SELECT id,instructions,candidate,event FROM environment WHERE candidate IS NULL \
-             ORDER BY event",
+            "SELECT id,instructions,candidate,event FROM environment WHERE candidate=?1 ORDER BY \
+             event",
             params![id],
             usize::MAX,
         )?,

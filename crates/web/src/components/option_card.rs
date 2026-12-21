@@ -4,7 +4,7 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use super::{Badge, Check, CheckKind, ProductBadge, Tag, TagTone};
+use super::{Check, CheckKind, Tag, TagTone};
 
 #[component]
 pub fn OptionCard(
@@ -18,7 +18,6 @@ pub fn OptionCard(
     #[prop(into)] value: String,
     #[prop(optional)] compact: bool,
     #[prop(optional_no_strip)] tag: Option<(String, TagTone)>,
-    #[prop(optional, into)] badge: MaybeProp<Badge>,
     #[prop(into)] on_pick: Callback<()>,
     /// One of a group pressed again while chosen is picked again, which its holder may
     /// take as taking it back.
@@ -52,7 +51,6 @@ pub fn OptionCard(
             <span class="option-card-words">
                 <span class="option-card-head">
                     <span class="option-card-title">{title}</span>
-                    {move || badge.get().map(|badge| view! { <ProductBadge badge/> })}
                     {tag.map(|(text, tone)| view! { <Tag text=text tone=tone/> })}
                 </span>
                 {description.map(|description| view! { <span class="option-card-description">{description}</span> })}

@@ -1,20 +1,10 @@
-/* ToolCalls */
-.tool-calls {
-  box-sizing: border-box; width: 100%; border: 1px solid var(--sk-hairline); border-radius: var(--sk-radius-frame);
-  overflow: hidden; font-family: var(--sk-font-mono); font-size: var(--sk-text-code); line-height: var(--sk-leading-body);
-  color: var(--sk-ink); background: var(--sk-panel);
+/* ToolCalls: a script and its calls share the same right edge, even in a split pane. */
+.tool-calls, .tool-calls-children { min-width: 0; container: tool-calls / inline-size; }
+.tool-calls-indent { margin-left: 5px; border-left: 1px solid var(--sk-edge); padding-left: 12px; }
+.tool-calls-body { margin: 3px 0 7px; }
+@container tool-calls (max-width: 380px) {
+  .tool-calls-indent { padding-left: 8px; }
 }
-.tool-calls-row { display: flex; flex-direction: column; padding-left: calc(var(--sk-pad-toolbar) * var(--tool-calls-depth, 0)); }
-.tool-calls-row + .tool-calls-row { border-top: 1px solid var(--sk-hairline); }
-.tool-calls-body {
-  display: flex; flex-direction: column; gap: 8px; padding: 7px 9px 10px; background: var(--sk-base);
-  border-top: 1px solid var(--sk-hairline);
+@container tool-calls (max-width: 240px) {
+  .tool-calls-indent { margin-left: 2px; padding-left: 4px; }
 }
-.tool-calls-facts {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 3px 11px; font-family: var(--sk-font-body);
-  font-size: var(--sk-text-caption); color: var(--sk-ink-muted);
-}
-.tool-calls-facts:empty { display: none; }
-.tool-calls-facts > span { min-width: 0; overflow-wrap: anywhere; }
-.tool-calls-more { min-height: 1px; }
-.tool-calls-jobs { margin-left: auto; }

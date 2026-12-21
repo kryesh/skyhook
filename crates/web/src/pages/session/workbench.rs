@@ -2,15 +2,14 @@
 //! the panes fit side by side or not; each view stays mounted once opened.
 
 use leptos::{html, prelude::*};
-use skyhook_base::{enums::NamedEnum, job::JobId};
 use skyhook_display::identity::AgentId;
-use wasm_bindgen::{JsCast as _, closure::Closure};
-use web_sys::{ResizeObserver, ResizeObserverEntry};
+use wasm_bindgen::JsCast as _;
 
-use crate::components::{Kept, SplitPane, Tab, Tabs};
+use crate::components::{Kept, SPLIT_WIDTH, Shortcut, SplitPane, Tab, Tabs, focus, observe_width};
 use crate::workbench::files::absolute;
+use crate::workbench::{Pane, Side, View, adjacent};
 
-use super::agents::AgentsView;
+use super::agents::{Agents, AgentsView};
 use super::changes::ChangesView;
 use super::files::FilesView;
 use super::pane::AgentPane;
@@ -18,35 +17,9 @@ use super::product::ProductPage;
 use super::workspace::{Unreadable, root};
 use super::{AgentTab, Shown};
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Side {
-    Left,
-    Right,
-}
-
-/// A view of the session beside the agent pane.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum View {
-    Agents,
-    Files,
-    Changes,
-    Product(usize),
-}
-
-impl View {
-    fn key(self) -> String {
-        match self {
-            Self::Agents => "agents".to_owned(),
-            Self::Files => "files".to_owned(),
-            Self::Changes => "changes".to_owned(),
-            Self::Product(at) => format!("product-{at}"),
-        }
-    }
-}
-
 impl Shown {
     pub fn show_conversation(self) {
-        self.show_tab(AgentTab::Conversation);
+        self.show(Pane::Agent(AgentTab::Conversation));
     }
 
     pub fn open_agent(self, agent: AgentId) {
@@ -56,24 +29,17 @@ impl Shown {
             if let Ok(Some(pane)) = document().query_selector(".agent-pane-scroll")
                 && let Ok(pane) = pane.dyn_into::<web_sys::HtmlElement>()
             {
-                let _ = pane.focus();
+                focus(&pane);
             }
         });
     }
 
-    pub fn show_jobs(self, job: JobId) {
-        self.bench.jobs.reveal(job);
-        self.show_tab(AgentTab::Jobs);
-    }
-
-    fn show_tab(self, tab: AgentTab) {
-        self.bench.tab.set(tab);
-        self.bench.last.set(Side::Left);
-    }
-
-    fn show_view(self, view: View) {
-        self.bench.view.set(view);
-        self.bench.last.set(Side::Right);
+    fn show(self, pane: Pane) {
+        match pane {
+            Pane::Agent(tab) => self.bench.tab.set(tab),
+            Pane::Session(view) => self.bench.view.set(view),
+        }
+        self.bench.last.set(pane.side());
     }
 
     pub(super) fn visible(self, side: Side) -> bool {
@@ -87,43 +53,22 @@ pub fn open_path(shown: Shown, path: &str, line: Option<std::num::NonZeroU32>) {
     let root = root(shown);
     let path = absolute(root.as_deref().unwrap_or_default(), path);
     (shown.bench.workspace).open_path(root.as_deref(), path, line);
-    shown.show_view(View::Files);
+    shown.show(Pane::Session(View::Files));
 }
 
-const MIN: f64 = 320.0;
-const MIN_END: f64 = 380.0;
+const MIN: f64 = 380.0;
+const MIN_END: f64 = 320.0;
 
-/// Measure the row, not the window: the rail and any other neighbours take space too.
-fn measure(room: RwSignal<bool>) -> NodeRef<html::Div> {
-    let row = NodeRef::<html::Div>::new();
-    row.on_load(move |element| {
-        let observe = Closure::<dyn Fn(js_sys::Array)>::new(move |entries: js_sys::Array| {
-            if let Ok(entry) = entries.get(0).dyn_into::<ResizeObserverEntry>() {
-                // Allow for the handle (--sk-w-split) between the panes.
-                let fits = entry.content_rect().width() >= MIN + MIN_END + 4.0;
-                if fits != room.get_untracked() {
-                    room.set(fits);
-                }
-            }
-        });
-        if let Ok(observer) = ResizeObserver::new(observe.as_ref().unchecked_ref()) {
-            observer.observe(&element);
-            let held = StoredValue::new_local((observer, observe));
-            on_cleanup(move || held.with_value(|(observer, _)| observer.disconnect()));
-        }
-    });
-    row
-}
-
-fn agent_tabs(shown: Shown) -> Signal<Vec<Tab>> {
+fn tab(shown: Shown) -> impl Fn(Pane) -> Tab<Pane> + Copy + Send + Sync + 'static {
     let live = shown.live;
     let counts = Memo::new(move |_| {
         let agent = shown.watched.get()?;
         live.snapshot.with(|snapshot| {
             let snapshot = snapshot.as_ref()?;
-            let requests = (snapshot.requests.latest(&agent))
-                .and_then(|latest| snapshot.requests.get(latest))
-                .map_or(0, |request| request.number.0.get());
+            let requests = snapshot
+                .requests
+                .latest_number(&agent)
+                .map_or(0, |number| number.0.get());
             let jobs = snapshot
                 .views
                 .jobs
@@ -132,72 +77,72 @@ fn agent_tabs(shown: Shown) -> Signal<Vec<Tab>> {
             Some((requests, jobs))
         })
     });
-    Signal::derive(move || {
-        let (requests, jobs) = counts.get().unwrap_or_default();
-        vec![
-            Tab::new(AgentTab::Conversation.as_str(), "Conversation"),
-            Tab {
-                count: Some(requests),
-                ..Tab::new(AgentTab::Requests.as_str(), "Requests")
-            },
-            Tab {
-                count: Some(jobs),
-                ..Tab::new(AgentTab::Jobs.as_str(), "Jobs")
-            },
-        ]
-    })
-}
-
-#[component]
-pub fn Workbench(room: RwSignal<bool>) -> impl IntoView {
-    let shown = expect_context::<Shown>();
-    let row = measure(room);
-    let split = Memo::new(move |_| shown.mode.split());
-    let live = shown.live;
-    let bench = shown.bench;
-    let dock = move || match bench.dock.get() {
-        Some(px) => format!("0 1 {px}px"),
-        None => "1 1 0".to_owned(),
-    };
-    let views = Memo::new(move |_| {
-        let products = live
-            .facts
-            .with(|facts| facts.as_ref().map_or(0, |facts| facts.views.len()));
-        [View::Agents, View::Files, View::Changes]
-            .into_iter()
-            .chain((0..products).map(View::Product))
-            .collect::<Vec<_>>()
-    });
-    let workspace = bench.workspace;
-    workspace.follow();
+    let workspace = shown.bench.workspace;
     let changed = Memo::new(move |_| workspace.diffed(<[_]>::len).unwrap_or(0) as u64);
     let agents = Memo::new(move |_| {
         live.outlines
             .with(|outlines| outlines.iter().count() as u64)
     });
-    let right_tabs = Signal::derive(move || {
-        let (titles, badge) = live.facts.with(|facts| match facts {
-            Some(facts) => (facts.views.clone(), facts.catalog.profile.badge.clone()),
-            None => (Vec::new(), None),
-        });
-        (views.get().into_iter())
-            .map(|view| match view {
-                View::Files => Tab::new(view.key(), "Files"),
-                View::Changes => Tab {
-                    count: Some(changed.get()),
-                    ..Tab::new(view.key(), "Changes")
-                },
-                View::Agents => Tab {
-                    count: Some(agents.get()),
-                    ..Tab::new(view.key(), "Agents")
-                },
-                View::Product(at) => Tab {
-                    badge: badge.clone(),
-                    ..Tab::new(view.key(), titles.get(at).cloned().unwrap_or_default())
-                },
-            })
-            .collect::<Vec<_>>()
+    move |key| match key {
+        Pane::Agent(AgentTab::Conversation) => Tab::new(key, "Conversation"),
+        Pane::Agent(AgentTab::Requests) => Tab {
+            count: Some(counts.get().unwrap_or_default().0),
+            ..Tab::new(key, "Requests")
+        },
+        Pane::Agent(AgentTab::Jobs) => Tab {
+            count: Some(counts.get().unwrap_or_default().1),
+            ..Tab::new(key, "Jobs")
+        },
+        Pane::Session(View::Files) => Tab::new(key, "Files"),
+        Pane::Session(View::Changes) => Tab {
+            count: Some(changed.get()),
+            ..Tab::new(key, "Changes")
+        },
+        Pane::Session(View::Agents) => Tab {
+            count: Some(agents.get()),
+            ..Tab::new(key, "Agents")
+        },
+        Pane::Session(View::Product(at)) => live.facts.with(|facts| {
+            let facts = facts.as_ref();
+            Tab {
+                badge: facts.and_then(|facts| facts.catalog.profile.badge.clone()),
+                ..Tab::new(
+                    key,
+                    facts
+                        .and_then(|facts| facts.views.get(at))
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            }
+        }),
+    }
+}
+
+#[component]
+pub fn Workbench(room: RwSignal<bool>) -> impl IntoView {
+    let shown = expect_context::<Shown>();
+    let row = NodeRef::<html::Div>::new();
+    row.on_load(move |element| {
+        observe_width(&element, room, |px| px >= MIN + MIN_END + SPLIT_WIDTH);
     });
+    let split = Memo::new(move |_| shown.mode.split());
+    let live = shown.live;
+    let bench = shown.bench;
+    let dock = move || {
+        bench.dock.get().map_or_else(
+            || "min(64%, 100% - 344px)".to_owned(),
+            |px| format!("{px}px"),
+        )
+    };
+    let views = Memo::new(move |_| {
+        let products = live
+            .facts
+            .with(|facts| facts.as_ref().map_or(0, |facts| facts.views.len()));
+        View::all(products)
+    });
+    let workspace = bench.workspace;
+    workspace.follow();
+    let agents = Agents::new(shown);
     let shown_view = Memo::new(move |_| {
         let view = bench.view.get();
         if views.with(|views| views.contains(&view)) {
@@ -206,47 +151,60 @@ pub fn Workbench(room: RwSignal<bool>) -> impl IntoView {
             View::Agents
         }
     });
-    let left_tabs = agent_tabs(shown);
-    let tabs = Signal::derive(move || {
-        let mut tabs = left_tabs.get();
-        if !split.get() {
-            let mut right = right_tabs.get().into_iter();
-            // Agents follows Conversation in the single strip.
-            tabs.splice(1..1, right.by_ref().take(1));
-            tabs.extend(right);
-        }
-        tabs
-    });
+    let order = Memo::new(move |_| views.with(|views| Pane::order(views, split.get())));
+    let tab = tab(shown);
+    let strip = move |side| {
+        Signal::derive(move || {
+            let split = split.get();
+            order.with(|order| {
+                order
+                    .iter()
+                    .copied()
+                    .filter(|key| !split || key.side() == side)
+                    .map(tab)
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    let left = strip(Side::Left);
+    let right = strip(Side::Right);
     let active = Signal::derive(move || {
         if shown.visible(Side::Left) {
-            bench.tab.get().as_str().to_owned()
+            Pane::Agent(bench.tab.get())
         } else {
-            shown_view.get().key()
+            Pane::Session(shown_view.get())
         }
     });
-    let pick = move |key: String| {
-        if let Some(tab) = AgentTab::parse(&key) {
-            shown.show_tab(tab);
-        } else if let Some(view) =
-            views.with_untracked(|views| views.iter().copied().find(|view| view.key() == key))
-        {
-            shown.show_view(view);
-        }
-    };
+    let pick = move |key| shown.show(key);
+    // In split mode both strips have a selection. Continue from the last one used.
+    for (key, forward) in [(Shortcut::PREV_TAB, false), (Shortcut::NEXT_TAB, true)] {
+        key.bind(move || {
+            let selected = match bench.last.get_untracked() {
+                Side::Left => Pane::Agent(bench.tab.get_untracked()),
+                Side::Right => Pane::Session(shown_view.get_untracked()),
+            };
+            if let Some(tab) = order
+                .with_untracked(|order| adjacent(order, |tab| *tab == selected, forward).copied())
+            {
+                pick(tab);
+            }
+        });
+    }
     // A file's changes, and a changed file in the editor, each shown from the other view.
     let see = Callback::new(move |path: String| {
         workspace.reveal.set(Some(path));
-        shown.show_view(View::Changes);
+        shown.show(Pane::Session(View::Changes));
     });
     let edit = Callback::new(move |path: String| {
         workspace.open_file(root(shown).as_deref(), path);
-        shown.show_view(View::Files);
+        shown.show(Pane::Session(View::Files));
     });
     view! {
         <div class="session-panes" class:session-split=split data-split node_ref=row
-            style:--session-dock=dock style:--session-min-end=format!("{MIN_END}px")>
+            style:--session-dock=dock style:--session-min=format!("{MIN}px") style:--session-min-end=format!("{MIN_END}px")>
+            {agents.switcher(shown)}
             <div class="session-dock">
-                <Tabs tabs active on_pick=pick/>
+                <Tabs tabs=left active on_pick=pick panel=false inset=0/>
                 <Kept shown=Signal::derive(move || shown.visible(Side::Left)) class="session-agent">
                     <AgentPane/>
                 </Kept>
@@ -256,12 +214,18 @@ pub fn Workbench(room: RwSignal<bool>) -> impl IntoView {
             </Kept>
             <Kept shown=Signal::derive(move || shown.visible(Side::Right)) class="session-side">
                 {move || split.get().then(|| view! {
-                    <Tabs tabs=right_tabs active=Signal::derive(move || shown_view.get().key()) on_pick=pick/>
+                    <Tabs tabs=right inset=0 panel=false active=Signal::derive(move || Pane::Session(shown_view.get())) on_pick=pick/>
                 })}
                 <For each=move || views.get() key=|view| *view let(view)>
-                    <Kept shown=Signal::derive(move || shown_view.get() == view) class="session-pane-view">
+                    <Kept
+                        shown=Signal::derive(move || shown_view.get() == view)
+                        class=match view {
+                            View::Files | View::Changes => "session-pane-view session-workspace",
+                            _ => "session-pane-view",
+                        }
+                    >
                         {match view {
-                            View::Agents => view! { <AgentsView/> }.into_any(),
+                            View::Agents => view! { <AgentsView agents/> }.into_any(),
                             View::Files => view! { <Unreadable workspace=workspace/><FilesView workspace=workspace on_changes=see/> }.into_any(),
                             View::Changes => view! { <Unreadable workspace=workspace/><ChangesView workspace=workspace on_open=edit/> }.into_any(),
                             View::Product(at) => view! { <ProductPage view=at opened=bench.pages/> }.into_any(),

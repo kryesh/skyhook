@@ -294,7 +294,7 @@ fn digest(headers: &header::HeaderMap) -> Option<Sha256> {
     if tags.next().is_some() {
         return None;
     }
-    let tag = tag.strip_prefix("W/").unwrap_or(tag);
+    let tag = tag.trim_prefix("W/");
     Sha256::from_lowercase_hex(tag.strip_prefix("\"sha256-")?.strip_suffix('"')?)
 }
 

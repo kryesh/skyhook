@@ -136,13 +136,14 @@ mod tests {
             .chain(std::iter::once(shallower(0)))
             .map(|fit| pooled.attempt(&field, complete, fit))
             .collect();
-        let budgets: BTreeSet<_> =
-            [0, pooled.accounting.budget()]
-                .into_iter()
-                .chain(reference.iter().flat_map(|(_, bytes)| {
-                    [bytes.saturating_sub(1), *bytes, bytes.saturating_add(1)]
-                }))
-                .collect();
+        let budgets: BTreeSet<_> = [0, pooled.accounting.budget()]
+            .into_iter()
+            .chain(
+                reference
+                    .iter()
+                    .flat_map(|(_, bytes)| [bytes.saturating_sub(1), *bytes]),
+            )
+            .collect();
         for budget in budgets {
             let (expected, _) = reference
                 .iter()

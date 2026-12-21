@@ -19,6 +19,9 @@ use super::{
 #[component]
 pub fn SettingsPane(
     editor: Editor,
+    /// Forms shown side by side need distinct label and input ids.
+    #[prop(optional, into)]
+    key: Option<String>,
     /// What the pane shows beneath the entry's settings, which its kind adds to them.
     #[prop(optional_no_strip)]
     beneath: Option<ViewFn>,
@@ -32,26 +35,33 @@ pub fn SettingsPane(
     };
     let read_only = editor.read_only();
     let refused = Memo::new(move |_| editor.refused());
+    let name_error = Memo::new(move |_| editor.name_error());
     let notes: Signal<Notes> = Signal::derive(move || {
-        refused.with(|refused| {
+        let mut notes = refused.with(|refused| {
             refused
                 .as_ref()
                 .map(|refused| refused.notes.clone())
                 .unwrap_or_default()
-        })
+        });
+        if let Some(error) = name_error.get() {
+            notes.push((Vec::new(), error.to_string()));
+        }
+        notes
     });
     let tabs = Memo::new(move |_| {
         form.with(|form| {
             (form.tabs.iter())
                 .map(|tab| {
                     let noted = notes.with(|notes| {
-                        let mut settings = tab
-                            .rows
+                        tab.rows
                             .iter()
-                            .chain(tab.folds.iter().flat_map(|fold| &fold.rows));
-                        notes
-                            .iter()
-                            .any(|(path, _)| settings.any(|row| path.starts_with(&row.path)))
+                            .chain(tab.folds.iter().flat_map(|fold| &fold.rows))
+                            .any(|row| {
+                                notes.iter().any(|(path, _)| {
+                                    path == &row.path
+                                        || (!row.path.is_empty() && path.starts_with(&row.path))
+                                })
+                            })
                     });
                     // The tab that names the entry marks what stops sessions using it.
                     let names = tab.rows.iter().any(|row| row.path.is_empty());
@@ -62,7 +72,6 @@ pub fn SettingsPane(
                         (false, Note::Set(set)) => Some(TabNote::Set(set)),
                     };
                     PaneTab {
-                        key: super::slug(&tab.label),
                         label: tab.label.clone(),
                         note: (!read_only).then_some(note).flatten(),
                     }
@@ -77,16 +86,19 @@ pub fn SettingsPane(
                 form.tabs
                     .iter()
                     .find(|tab| tab.rows.iter().any(|row| row.path.is_empty()))
-                    .map(|tab| super::slug(&tab.label))
+                    .map(|tab| tab.label.clone())
             })
         })
         .flatten();
     let shown = RwSignal::new(named.unwrap_or_default());
     let tab = Signal::derive(move || {
         let shown = shown.get();
-        tabs.with(|tabs| match tabs.iter().any(|tab| tab.key == shown) {
+        tabs.with(|tabs| match tabs.iter().any(|tab| tab.label == shown) {
             true => shown,
-            false => tabs.first().map(|tab| tab.key.clone()).unwrap_or_default(),
+            false => tabs
+                .first()
+                .map(|tab| tab.label.clone())
+                .unwrap_or_default(),
         })
     });
     // What the kind adds beneath the settings shows on the tab that names the entry.
@@ -95,8 +107,7 @@ pub fn SettingsPane(
         form.with(|form| {
             form.tabs.is_empty()
                 || (form.tabs.iter()).any(|held| {
-                    super::slug(&held.label) == tab
-                        && held.rows.iter().any(|row| row.path.is_empty())
+                    held.label == tab && held.rows.iter().any(|row| row.path.is_empty())
                 })
         })
     });
@@ -106,10 +117,7 @@ pub fn SettingsPane(
     };
     let rows = part(|form, tab| {
         let mut rows = form.rows.clone();
-        let picked = form
-            .tabs
-            .iter()
-            .find(|held| super::slug(&held.label) == tab);
+        let picked = form.tabs.iter().find(|held| held.label == tab);
         rows.extend(picked.into_iter().flat_map(|tab| tab.rows.clone()));
         // A text of many lines closes the entry, after every other setting.
         rows.sort_by_key(|row| {
@@ -126,10 +134,7 @@ pub fn SettingsPane(
     let folds = Signal::derive(move || {
         form.with(|form| {
             let tab = tab.get();
-            let picked = form
-                .tabs
-                .iter()
-                .find(|held| super::slug(&held.label) == tab);
+            let picked = form.tabs.iter().find(|held| held.label == tab);
             let mut folds = picked.map(|tab| tab.folds.clone()).unwrap_or_default();
             folds.extend(form.folds.iter().cloned());
             folds
@@ -156,7 +161,9 @@ pub fn SettingsPane(
                 tag=untrack(|| editor.picked()).map(|key| key.owner()).filter(|owner| *owner != Owner::You).map(|owner| owner.words())
                 placeholder=editor.placeholder()
                 dirty=Signal::derive(move || !read_only && editor.dirty())
+                save_disabled=Signal::derive(move || name_error.get().is_some() || editor.saving())
                 deletable=!read_only
+                confirm_name=Signal::derive(move || editor.saved_name())
                 tabs=tabs
                 tab=tab
                 on_tab=move |next: String| shown.set(next)
@@ -173,9 +180,9 @@ pub fn SettingsPane(
                 {move || editor.owners().map(|(choices, layer)| view! {
                     <OwnerChoice choices=choices value=layer on_change=move |next| editor.reown(next)/>
                 })}
-                <SettingRows key="Settings" rows=rows notes=notes read_only=read_only placed=placed.clone() on_edit=on_edit/>
+                <SettingRows key=key.clone().unwrap_or_else(|| "Settings".to_owned()) rows=rows notes=notes read_only=read_only placed=placed.clone() on_edit=on_edit/>
                 {move || naming.get().then(|| beneath.as_ref().map(ViewFn::run))}
-                <SettingFolds folds=folds notes=notes read_only=read_only placed=placed on_edit=on_edit/>
+                <SettingFolds key=key.unwrap_or_default() folds=folds notes=notes read_only=read_only placed=placed on_edit=on_edit/>
             </div>
         </section>
     }

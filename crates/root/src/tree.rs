@@ -23,12 +23,11 @@ use crate::{
 };
 
 /// List one directory, `dir`, each entry marked with how it differs from the `HEAD` of the
-/// directory's repository, as [`Listing`] names it, and whether Git ignores it: only those
-/// that differ when `changed_only`. `dir` resolves in the workspace when it is not absolute.
+/// directory's repository, as [`Listing`] names it, and whether Git ignores it. `dir`
+/// resolves in the workspace when it is not absolute.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Tree {
     pub dir: TargetPath,
-    pub changed_only: bool,
 }
 
 impl Operation for Tree {
@@ -49,14 +48,14 @@ impl Operation for Tree {
         }
         let Ok(entries) = list(local, &dir.path).await;
         let entries = entries.map_err(Refusal::Path)?;
-        let (root, changed_only) = (root.clone(), self.changed_only);
+        let root = root.clone();
         skyhook_base::blocking(move || {
             let (dir, stopped) = (dir.path.native(), || events.is_closed());
             let Some(reading) = Reading::of(&root, dir)? else {
-                return Ok(Below::default().listing(entries, changed_only, |_| false));
+                return Ok(Below::default().listing(entries, |_| false));
             };
             let below = reading.below(dir, &stopped)?;
-            Ok(below.listing(entries, changed_only, |entry| reading.ignored(dir, entry)))
+            Ok(below.listing(entries, |entry| reading.ignored(dir, entry)))
         })
         .await
     }
@@ -167,21 +166,12 @@ impl Below {
             true => &mut child.below,
             false => &mut child.own,
         };
-        *held = Some(match *held {
-            Some(was) if was != mark => Mark::Modified,
-            _ => mark,
-        });
+        *held = Some(held.map_or(mark, |was| was.combine(mark)));
     }
 
-    /// The directory's `entries` marked, each answered marked as `ignored` tells: only those
-    /// marked when `changed_only`, and after them what `HEAD` holds there that is gone, up
-    /// to [`NODES`].
-    fn listing(
-        self,
-        entries: Vec<Entry>,
-        changed_only: bool,
-        mut ignored: impl FnMut(&Entry) -> bool,
-    ) -> Listing {
+    /// The directory's `entries` marked, including which Git ignores, followed by what
+    /// `HEAD` holds there that is gone, up to [`NODES`].
+    fn listing(self, entries: Vec<Entry>, mut ignored: impl FnMut(&Entry) -> bool) -> Listing {
         let Self {
             mut children,
             changed,
@@ -200,7 +190,7 @@ impl Below {
             let replaced = directory && child.own == Some(Mark::Deleted);
             let mark = child.own.filter(|_| !replaced).or(child.below);
             let name = entry.name.clone();
-            if (!changed_only || mark.is_some()) && room(&nodes) {
+            if room(&nodes) {
                 let ignored = ignored(&entry);
                 nodes.push(Node::Held {
                     entry,
@@ -255,7 +245,6 @@ mod tests {
         for dir in asked {
             let tree = Tree {
                 dir: TargetPath::new(&dir),
-                changed_only: false,
             };
             let Ok(listing) = bounded(root.run(tree).end()).await;
             let names: Vec<_> = (listing.unwrap().nodes.into_iter())
@@ -284,7 +273,6 @@ mod tests {
         let ignored = async |dir: &str| {
             let tree = Tree {
                 dir: TargetPath::new(dir),
-                changed_only: false,
             };
             let Ok(listing) = bounded(root.run(tree).end()).await;
             let mut ignored: Vec<_> = (listing.unwrap().nodes.into_iter())
@@ -337,7 +325,6 @@ mod tests {
         let marked = async |dir: &str| {
             let tree = Tree {
                 dir: TargetPath::new(dir),
-                changed_only: false,
             };
             let Ok(listing) = bounded(root.run(tree).end()).await;
             let listing = listing.unwrap();
@@ -379,8 +366,7 @@ mod tests {
 
     /// A listing marks each entry by the changes at or below it, and lists what is gone:
     /// a deleted file or directory, and a file a directory replaced beside that
-    /// directory. Only marked nodes are listed when only changes are asked, and no more
-    /// than [`NODES`].
+    /// directory. It lists no more than [`NODES`].
     #[test]
     fn a_listing_marks_its_entries_and_lists_what_is_gone() {
         let entry = |name: &str, kind| Entry {
@@ -388,29 +374,24 @@ mod tests {
             kind,
         };
         let file = EntryKind::File { bytes: 1 };
-        let entries = || {
-            vec![
-                entry("same", file.clone()),
-                entry("edited", file.clone()),
-                entry("swapped", EntryKind::Directory),
-                entry("mixed", EntryKind::Directory),
-            ]
-        };
-        let below = || {
-            let mut below = Below::default();
-            for (path, mark) in [
-                ("edited", Mark::Modified),
-                ("swapped", Mark::Deleted),
-                ("swapped/inner", Mark::Untracked),
-                ("mixed/a", Mark::Added),
-                ("mixed/b", Mark::Untracked),
-                ("gone", Mark::Deleted),
-                ("emptied/a", Mark::Deleted),
-            ] {
-                below.add(path.into(), mark);
-            }
-            below
-        };
+        let entries = vec![
+            entry("same", file.clone()),
+            entry("edited", file.clone()),
+            entry("swapped", EntryKind::Directory),
+            entry("mixed", EntryKind::Directory),
+        ];
+        let mut below = Below::default();
+        for (path, mark) in [
+            ("edited", Mark::Modified),
+            ("swapped", Mark::Deleted),
+            ("swapped/inner", Mark::Untracked),
+            ("mixed/a", Mark::Added),
+            ("mixed/b", Mark::Untracked),
+            ("gone", Mark::Deleted),
+            ("emptied/a", Mark::Deleted),
+        ] {
+            below.add(path.into(), mark);
+        }
         let held = |name: &str, kind, mark| Node::Held {
             entry: entry(name, kind),
             mark,
@@ -420,7 +401,8 @@ mod tests {
             name: name.to_owned(),
             directory,
         };
-        let changed = [
+        let nodes = [
+            held("same", file.clone(), None),
             held("edited", file.clone(), Some(Mark::Modified)),
             held("swapped", EntryKind::Directory, Some(Mark::Untracked)),
             deleted("swapped", false),
@@ -428,17 +410,15 @@ mod tests {
             deleted("emptied", true),
             deleted("gone", false),
         ];
-        let listing = below().listing(entries(), true, |_| false);
+        let listing = below.listing(entries, |_| false);
         assert_eq!(
             (listing.nodes, listing.more, listing.changed),
-            (changed.into(), false, Some(7))
+            (nodes.into(), false, Some(7))
         );
-        let all = below().listing(entries(), false, |_| false);
-        assert_eq!(all.nodes[0], held("same", file.clone(), None));
         let many = (0..=NODES)
             .map(|at| entry(&at.to_string(), file.clone()))
             .collect();
-        let capped = Below::default().listing(many, false, |_| false);
+        let capped = Below::default().listing(many, |_| false);
         assert_eq!(
             (capped.nodes.len(), capped.more, capped.changed),
             (NODES, true, None)

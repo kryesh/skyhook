@@ -13,9 +13,9 @@
 //! never becomes live under one. A descriptor that reached another file by the time it
 //! opened is decided about under the lock instead, and one that turns out to be a live
 //! database's is parked on that database until its last connection closes: closing it
-//! sooner would release SQLite's locks. Replacing or removing a file decides and acts
-//! under the lock. Removing a tree reserves it under the lock and removes it outside: no database
-//! registers inside a reserved tree meanwhile.
+//! sooner would release SQLite's locks. File replacement, removal and entry renames
+//! check and act under the lock. Removing a tree reserves it under the lock and removes
+//! it outside: no database registers inside a reserved tree meanwhile.
 //!
 //! Deadlock rule: a [`Hold`] or [`Reservation`] is never dropped while its thread holds the
 //! lock (handles are created last and dropped outside it), and a database open waits for handles at most
@@ -268,10 +268,18 @@ impl Registry {
         })
     }
 
+    /// Whether a live database lies in the canonical directory `tree`.
+    pub(crate) fn holds_tree(&self, tree: &Path) -> bool {
+        self.0
+            .databases
+            .iter()
+            .any(|database| database.path.starts_with(tree))
+    }
+
     /// Reserve the tree at the canonical path `tree` for its removal, unless an open
     /// database lives anywhere below it.
     pub(crate) fn reserve(mut self, tree: PathBuf) -> Option<Reservation> {
-        if (self.0.databases.iter()).any(|database| database.path.starts_with(&tree)) {
+        if self.holds_tree(&tree) {
             return None;
         }
         self.0.reserved.push(tree.clone());

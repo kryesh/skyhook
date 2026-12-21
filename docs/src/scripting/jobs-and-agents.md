@@ -64,9 +64,9 @@ the child's job:
 
 or its foreground `script` call, when the script's `tool.agent(...)` waits on the child, which
 returns the script's job, `{id, state: "running", presentation: {notice}}`. The script keeps
-running, and its completion arrives as a job event. A script's own `tool.agent(...)` call never
-moves: in a foreground or background script it keeps waiting until the child finishes and
-resolves with the child's result.
+running, and its completion arrives as a job event. Unless you pass `bg: true` to `tool.agent`
+itself, `await tool.agent(...)` keeps waiting for the child's final `JobView`, even through
+questions and even in a background script.
 
 The question goes to the child's parent agent, the agent whose model or script made the call,
 never the script itself or a further ancestor. It arrives as the same job event a background
@@ -78,9 +78,13 @@ message events. Nothing repeats a reply.
 
 Child names are scoped to their caller: `A` and `B` may each create a child named `worker`, but
 all scripts owned by `A` share `A`'s child-name scope. A child retains its name even after
-termination; send follow-ups to its existing job instead of launching a duplicate. A launch
-that created no child holds no name: of two launches taking one name at once, the first to start
-its child keeps it.
+termination; send follow-ups to its existing job instead of launching a duplicate. If a child
+already has the name, even `bg: true` returns a failed `JobView` immediately, without an `id`
+or a new workspace. The error identifies the original job.
+
+A background job ID means the launch is underway, not that the child started. Later failures
+reach the calling agent as job events. For example, two concurrent launches may both get IDs
+for the same name. Only the first to start its child keeps the name; the other fails.
 
 Each model-facing `ask` contains one question: `{header, prompt, options?, multiple?}`.
 - `header` is a short title, up to 24 characters. It is the question's tab in the terminal and
@@ -164,8 +168,13 @@ payloads.
 `agent`, `exec`, and `fetch` accept an optional `name` describing the work. Names must use
 lowercase kebab-case: start with a letter, then use lowercase ASCII letters, digits, and single
 hyphens between nonempty words. Examples include `inspect-config`, `run-tests`, and `build-v2`.
-Names are descriptive labels and do not replace job IDs. Tool job names need not be unique;
-child-agent names must be unique within their caller's scope, as described above.
+
+Once a named child starts, its parent can use `control({job: "inspect-config", send: instructions})`
+for follow-ups or answers, or `control({job: "inspect-config", cancel: true})` to cancel it.
+The same name works in the parent's scripts and still identifies the child after it finishes.
+If the caller has no such child, `control` fails without acting. Names on `exec` and `fetch`
+are display labels only and need not be unique. Use numeric IDs to control those jobs and
+to inspect any job with `jobs({job: id})`.
 
 ```js
 return tool.exec({command: ["cargo", "test"], name: "run-tests", bg: true});

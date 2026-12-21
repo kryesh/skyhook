@@ -77,7 +77,7 @@ fn zone_name(
     let Some(tz) = tz else {
         return system();
     };
-    let name = tz.strip_prefix(':').unwrap_or(tz);
+    let name = tz.trim_prefix(':');
     is_zone(name).then(|| name.to_owned())
 }
 

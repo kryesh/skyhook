@@ -45,11 +45,11 @@ now, or no choice if that delegation is gone.
 
 ## Selecting one
 
-The terminal's `/model` picker lists the delegations first, each marked with the model it starts
-on, then the models. `--delegation NAME` selects a delegation as `--model` selects a model; the
-two cannot be given together. A new session starts on, in order: what the command line names,
-the last selection submitted in the workspace (terminal only), `default_delegation`,
-`default_model`, and the first model of the first provider.
+The terminal's [`/model` picker](../guide/terminal-interface.md#model-selection-and-ui-state)
+marks each delegation with the model it starts on. Recent choices come first, followed by
+the remaining delegations, then models. `--delegation NAME` selects a delegation as `--model`
+selects a model; the two cannot be given together. Both override your last accepted choice
+and the [configured defaults](providers-and-models.md).
 
 ## Layering
 
@@ -61,8 +61,8 @@ command line's file defines no delegations.
 ## What is left out
 
 A delegation whose `model` is not configured is not offered. A child that is not configured is
-left out of its delegation. A `default_delegation` that names no offered delegation leaves new
-sessions on `default_model`. None of these refuses the configuration: each session it opens
+left out of its delegation. A `default_delegation` that names no offered delegation falls
+back to `default_model`. None of these refuses the configuration: each session it opens
 starts with a warning naming what was left out, which the terminal shows as the session opens
 and a batch job records as a startup warning.
 

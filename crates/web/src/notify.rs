@@ -12,7 +12,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Event, Notification, NotificationOptions, NotificationPermission};
 
 use crate::{
-    listing::{Detail, Line, moment::Moment},
+    listing::{Compose, Detail, Line, moment::Moment},
     live::{self, Subject},
     page::{self, Tasks},
     pages::shell::Held,
@@ -123,7 +123,8 @@ pub fn follow(held: Held, open: Callback<Detail>) -> Switches {
         let detail = notification
             .data()
             .as_string()
-            .and_then(|path| Detail::at(&path));
+            .and_then(|path| Compose::at(&path))
+            .and_then(Compose::detail);
         if let Some(detail) = detail {
             if let Some(window) = web_sys::window() {
                 let _ = window.focus();

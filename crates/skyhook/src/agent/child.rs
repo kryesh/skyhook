@@ -85,7 +85,7 @@ pub(super) fn register_child_agent(
     let modes = modes.modes.clone();
     builder.register(
         skyhook_display::tool::names::AGENT,
-        "Start a child agent. Names are unique among your own installed children, including terminal children; other callers may reuse the same names. Send follow-ups or answers (keyed by question header for merged questions) with control({job: id, send: ...}); they arrive at its next model-request boundary. Earlier replies arrive as events; a foreground call's result carries them in `messages` instead. When a child asks, your own foreground call blocked on it moves to the background, so you can answer: an agent call returns the child's job in state waiting_input, a script call the script's job, still running; its question arrives as an event. Sending input to a completed, failed, interrupted or cancelled child resumes its retained history under the same job ID",
+        "Start a child agent. Names are unique among your installed children, even after they finish. Reusing an installed name fails immediately and identifies its job. With `bg:true`, a job ID means the launch is underway, not that the child started. Later failures arrive as job events. Send follow-ups or answers (keyed by question header for merged questions) with control({job: id_or_name, send: ...}); they arrive at its next model-request boundary. Earlier replies arrive as events; a foreground call's result carries them in `messages` instead. Foreground calls normally wait for the final JobView. If the child asks, you get a question event and your blocked call moves to the background: `agent` returns the child job in state waiting_input; `script` returns the running script job while its `tool.agent` keeps waiting. Sending input to a completed, failed, interrupted or cancelled child resumes its retained history under the same job ID",
         ToolOptions::default().job_role(skyhook_display::job::JobRole::Agent)
             .result::<crate::job::ChildResult>()
             .named()
@@ -155,11 +155,7 @@ fn launch_error(error: HarnessError, child: &skyhook_display::identity::AgentId)
         error if stopped_starting(&error) => (ToolError::interrupted()
             .operation(Operation::Prepare, subject))
         .effects(Effects::NotStarted),
-        // A reused name is a follow-up aimed at the wrong tool.
-        HarnessError::Job(error @ crate::job::JobError::NameTaken { job, .. }) => {
-            (ToolError::invalid_arguments(error).operation(Operation::Validate, Subject::Job(job)))
-                .effects(Effects::NotStarted)
-        }
+        HarnessError::Job(error @ crate::job::JobError::NameTaken { .. }) => error.into(),
         error => {
             (harness_error(error).operation(Operation::Create, subject)).effects(Effects::Unknown)
         }
@@ -837,7 +833,8 @@ mod tests {
     /// the tool runs; the child runs where it resolves.
     #[tokio::test]
     async fn background_child_handle_reports_the_childs_workspace() {
-        use skyhook_base::failure::Effects;
+        use crate::tool::catalog::InvocationKind;
+        use skyhook_base::failure::{Effects, Subject};
         let root = tempfile::tempdir().unwrap();
         let provider = scripted_provider(&Requests::default(), [answer("child done")]);
         // No turn is scripted for the completion: the held window keeps it.
@@ -851,6 +848,17 @@ mod tests {
         std::os::unix::fs::symlink("sub", workspace.join("alias")).unwrap();
         let arguments = json!({"prompt":"work", "workspace":"alias", "bg":true, "name":"worker"});
         let executor = session.runtime.executor();
+        // Plan one call before its competitor installs the child. Neither planning
+        // nor creating the job reserves the name.
+        let duplicate = json!({"prompt":"work", "workspace":"fresh", "name":"worker"});
+        let racing = executor.create(
+            InvocationKind::Host,
+            session.root.clone(),
+            "agent",
+            duplicate.clone(),
+            None,
+        );
+        let racing = bounded(racing).await.unwrap();
         let launched = executor.execute(session.root.clone(), "agent", arguments, None);
         let launched = launched.await.unwrap();
         let written = workspace.join("alias");
@@ -865,23 +873,21 @@ mod tests {
         let started = events!(&records, SessionEvent::AgentStarted { owner_job: Some(_), location, .. } => location.workspace.clone());
         let resolved = std::fs::canonicalize(workspace.join("sub")).unwrap();
         assert_eq!(started, [crate::tests::text(resolved)]);
-        // A launch its checks refuse creates no workspace; one refused once
-        // the workspace is created reports it.
         let fresh = workspace.join("fresh");
-        for (arguments, effects) in [
-            (json!({"depth": 99}), Effects::NotStarted),
-            (json!({"name": "worker"}), Effects::PartialChange),
-        ] {
-            let mut launch = json!({"prompt":"work", "workspace":"fresh"});
-            launch
-                .as_object_mut()
-                .unwrap()
-                .extend(arguments.as_object().unwrap().clone());
+        let invalid = json!({"prompt":"work", "workspace":"fresh", "depth":99});
+        for launch in [invalid, duplicate] {
             let refused = executor.execute(session.root.clone(), "agent", launch, None);
             let refused = bounded(refused).await.unwrap_err();
-            assert_eq!(refused.diagnostic().context.effects, effects, "{refused:?}");
-            assert_eq!(fresh.is_dir(), effects == Effects::PartialChange);
+            assert_eq!(refused.diagnostic().context.effects, Effects::NotStarted);
+            assert!(!fresh.exists());
         }
+        // A call that passed planning can still lose at installation, after
+        // creating its workspace. It reports what it changed.
+        let refused = bounded(executor.run(racing)).await.unwrap_err();
+        let diagnostic = refused.diagnostic();
+        assert_eq!(diagnostic.context.subject, Subject::Job(launched.job));
+        assert_eq!(diagnostic.context.effects, Effects::PartialChange);
+        assert!(fresh.is_dir());
         shutdown_session(session).await;
     }
 

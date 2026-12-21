@@ -46,7 +46,7 @@ pub(in crate::session) fn project(
         let (at, summary, retained) =
             compaction(db, entry)?.ok_or_else(|| corrupt("checkpoint is not a compaction"))?;
         frontier = at;
-        let summary = Messages::load(db, Scope::Only(&[summary]))?.take(summary)?;
+        let summary = Messages::load(db, &[summary])?.take(summary)?;
         images = Projection::has_images(&summary);
         projection.checkpoint = Some(entry);
         projection.messages.push(Projected::unbound(entry, summary));
@@ -186,7 +186,7 @@ pub(in crate::session) fn exchanges(
     }
     // Exchanges can overlap. Move each distinct payload out of the batch,
     // copying only if another exchange needs that same message.
-    let mut messages = Messages::load(db, Scope::Only(&ids))?;
+    let mut messages = Messages::load(db, &ids)?;
     let mut positions = HashMap::new();
     let mut exchanges: Vec<(MessageSeq, Message)> = Vec::with_capacity(ids.len());
     for (member, id) in members.into_iter().zip(ids) {

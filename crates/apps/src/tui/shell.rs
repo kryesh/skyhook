@@ -38,6 +38,7 @@ pub struct Opened {
 pub enum HostEvent {
     Slot(usize, SlotEvent),
     Opened(Box<Opened>),
+    Preferences,
     /// The drafts' catalog is this now, as what new sessions launch from changed.
     Drafted(Box<Result<DraftCatalog, Refusal>>),
 }
@@ -62,6 +63,7 @@ pub struct Host {
     /// What keeps the drafts' catalog as what new sessions launch from changes, until it
     /// ends.
     drafting: Option<DraftSubscription>,
+    preferences: tokio::sync::watch::Receiver<skyhook_display::Preferences>,
     /// Where the sessions the terminal opens are rooted.
     rooting: Rooting,
 }
@@ -100,6 +102,7 @@ impl Host {
         let (opened_tx, opened) = mpsc::unbounded_channel();
         let mut host = Self {
             drafting: app.drafts_following(),
+            preferences: app.prefs.saved.subscribe(),
             rooting: app.rooting().clone(),
             process: app.sessions.clone(),
             slots: Vec::new(),
@@ -189,6 +192,7 @@ impl Host {
             opened,
             turn,
             drafting,
+            preferences,
             ..
         } = self;
         *turn = turn.wrapping_add(1);
@@ -204,6 +208,7 @@ impl Host {
                 HostEvent::Slot(index, event)
             }
             Some(opened) = opened.recv() => HostEvent::Opened(Box::new(opened)),
+            Ok(()) = preferences.changed() => HostEvent::Preferences,
             drafted = redrafted(drafting) => HostEvent::Drafted(Box::new(drafted)),
         }
     }
@@ -236,6 +241,7 @@ impl Host {
                     }
                 }
             }
+            HostEvent::Preferences => self.redrafted(),
             HostEvent::Opened(opened) => self.opened(*opened).await,
             HostEvent::Drafted(drafted) => {
                 self.app().drafted(*drafted);
@@ -421,6 +427,7 @@ mod tests {
     use super::*;
     use crate::tui::app::tests::{draft_fixture, sessions_directory, shut_down, shutdown};
     use crate::tui::{commands::Command, editor::TextField};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use skyhook::session::SessionStore;
     use skyhook_display::Attendance::Attended;
 
@@ -463,7 +470,6 @@ mod tests {
     /// Choose `id` from the session switcher, which must show it locked.
     async fn choose_locked(host: &mut Host, id: SessionId) {
         use crate::tui::app::{MenuKind, SavedStatus, SessionRef};
-        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
         host.app().command(Command::Sessions);
         let slot = &mut host.slots[host.active];
         let row = SessionRef::Saved(id, SavedStatus::Locked);
@@ -514,7 +520,7 @@ mod tests {
         let (tx, _) = mpsc::unbounded_channel();
         let app = host.slots[0].app.sibling(Some(prepared), sessions, tx);
         assert!(app.snapshot.phase.runs());
-        assert_eq!(app.choice, second);
+        assert_eq!(app.choice, Some(second));
         shut_down(&app).await;
     }
 
@@ -849,7 +855,7 @@ mod tests {
         let process = host.process.clone();
         let second = host.app().sibling(None, process.clone(), tx);
         host.push(second, work);
-        let first = host.app().choice.clone();
+        let first = host.app().choice.clone().unwrap();
         let general = host.app().mode.clone();
         let original = crate::tui::app::tests::drafts(&process).await.catalog();
         let picked = crate::tui::app::StartOn::offered(
@@ -859,7 +865,7 @@ mod tests {
         )
         .unwrap();
         host.app().start_on(picked);
-        let other = crate::tests::CONFIG.replace("first:", "other:")
+        let other = crate::tests::models(&["third"]).replace("first:", "other:")
             + "default_mode: look\nmodes:\n  look:\n    capabilities: [read]\n";
         let skyhook = skyhook::product::Skyhook;
         let workspace = host.app().workspace.clone();
@@ -875,16 +881,62 @@ mod tests {
         let selections = |host: &Host| {
             host.slots
                 .iter()
-                .map(|slot| (slot.app.choice.clone(), slot.app.mode.clone()))
+                .map(|slot| (slot.app.choice.clone().unwrap(), slot.app.mode.clone()))
                 .collect::<Vec<_>>()
         };
         let picked = (first, general);
-        assert_eq!(selections(&host), [picked.clone(), (other, look)]);
+        let initial = (other, look);
+        assert_eq!(selections(&host), [picked.clone(), initial.clone()]);
         assert!(!host.app().catalog().offers(&picked.0));
+        // A saved selection follows the workspace. Neither typing nor an open
+        // picker permits a change behind the person's back.
+        let update = skyhook_display::Selection {
+            choice: skyhook_display::config::delegation::ModelChoice::Model(
+                "test/third".parse().unwrap(),
+            ),
+            mode: picked.1.clone(),
+        };
+        host.app()
+            .prefs
+            .saved
+            .send_modify(|prefs| prefs.last = Some(update.clone()));
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        host.slots[1].app.event(key(KeyCode::Char('x')));
+        host.handle(HostEvent::Preferences).await;
+        assert_eq!(selections(&host), [picked.clone(), initial.clone()]);
+        host.slots[1].app.event(key(KeyCode::Backspace));
+        let updated = (update.choice, update.mode);
+        assert_eq!(selections(&host), [picked.clone(), updated.clone()]);
+
+        host.slots[1]
+            .app
+            .editor
+            .attach(skyhook_media::Attachment::Text {
+                file: None,
+                content: "note".into(),
+            });
+        host.app()
+            .prefs
+            .saved
+            .send_modify(|prefs| prefs.last = None);
+        host.handle(HostEvent::Preferences).await;
+        assert_eq!(selections(&host), [picked.clone(), updated.clone()]);
+        host.slots[1].app.command(Command::Attachments);
+        host.slots[1].app.event(key(KeyCode::Delete));
+        assert_eq!(selections(&host), [picked.clone(), updated]);
+        host.slots[1].app.event(key(KeyCode::Esc));
+        assert_eq!(selections(&host), [picked.clone(), initial.clone()]);
+
+        // The model returns but the newly picked mode disappears.
+        assert!(host.app().select_mode(&initial.1));
         host.handle(HostEvent::Drafted(Box::new(Ok((*original).clone()))))
             .await;
         assert!(host.app().catalog().offers(&picked.0));
-        assert_eq!(selections(&host), [picked.clone(), picked]);
+        assert_eq!(selections(&host), [(picked.0.clone(), initial.1), picked]);
+        let screen = crate::tui::app::tests::draw_sized(host.app(), 100, 24);
+        assert!(screen.contains("look · unavailable"), "{screen}");
+        host.app().submit("keep this".into());
+        assert_eq!(host.app().editor.text(), "keep this");
         host.close().await.unwrap();
     }
 }

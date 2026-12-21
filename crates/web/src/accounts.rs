@@ -2,13 +2,46 @@
 //! words of an account's row, what an admin may do to it, what deleting it takes with it,
 //! and when a sign-in began and was last used.
 
-use skyhook_display::accounts::{Access, AccountRecord, Role};
+use std::collections::BTreeSet;
+
+use crate::settings::Edit;
+use skyhook_display::accounts::{Access, AccountName, AccountRecord, InvalidAccountName, Role};
 use skyhook_display::{Hosts, MachineOwner};
 
 /// A recreated account may reuse a name. Changes to the role, password or
 /// provider's nickname, on the other hand, do not change whose drafts these are.
 pub fn same_account(original: &AccountRecord, current: &AccountRecord) -> bool {
     original.name == current.name && original.created == current.created
+}
+
+/// An account list edits one grant at a time. Removing its last chip clears the field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Grant {
+    Add(AccountName),
+    Withdraw(AccountName),
+}
+
+impl Grant {
+    pub fn change<'a>(
+        accounts: impl IntoIterator<Item = &'a str>,
+        edit: Edit,
+    ) -> Result<Option<Self>, InvalidAccountName> {
+        let items = match edit {
+            Edit::Put(serde_json::Value::Array(items)) => items,
+            Edit::Clear => Vec::new(),
+            _ => return Ok(None),
+        };
+        let before: BTreeSet<_> = accounts.into_iter().collect();
+        let after: BTreeSet<_> = items.iter().filter_map(serde_json::Value::as_str).collect();
+        if let Some(added) = after.difference(&before).next() {
+            return added.parse().map(Self::Add).map(Some);
+        }
+        before
+            .difference(&after)
+            .next()
+            .map(|name| name.parse().map(Self::Withdraw))
+            .transpose()
+    }
 }
 
 /// Whether an account has a password: an OIDC account never does.
@@ -133,7 +166,31 @@ fn listed(names: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::listing::host;
-    use skyhook_display::{Client, ClientId, Machine, MachineId, PeerStatus};
+    use host::tests::client;
+    use skyhook_display::{Machine, MachineId, PeerStatus};
+
+    #[test]
+    fn grants_diff_by_account_including_the_last_removal() {
+        let list = |names: &[&str]| Edit::Put(serde_json::json!(names));
+        let change = |names| Grant::change(["ann", "bob"], list(names));
+        assert_eq!(change(&["bob", "ann"]), Ok(None));
+        assert_eq!(
+            change(&["ann", "bob", "carol"]),
+            Ok(Some(Grant::Add("carol".parse().unwrap())))
+        );
+        assert_eq!(
+            change(&["bob"]),
+            Ok(Some(Grant::Withdraw("ann".parse().unwrap())))
+        );
+        assert_eq!(
+            Grant::change(["bob"], Edit::Clear),
+            Ok(Some(Grant::Withdraw("bob".parse().unwrap())))
+        );
+        assert_eq!(
+            change(&["ann", "bob", "invalid name"]),
+            Err(InvalidAccountName)
+        );
+    }
 
     fn record(name: &str, role: Role, access: Access) -> AccountRecord {
         AccountRecord {
@@ -189,22 +246,6 @@ mod tests {
             owner,
             grants: grants.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
             ..host::tests::machine(true, PeerStatus::Enrolled, false)
-        }
-    }
-
-    fn client(id: i64, name: &str, account: &str) -> Client {
-        let held = machine(id, name, MachineOwner::System, None);
-        Client {
-            id: ClientId(id),
-            name: name.to_owned(),
-            account: account.parse().unwrap(),
-            platform: held.platform,
-            key: String::new(),
-            status: PeerStatus::Enrolled,
-            enrolled: 0,
-            out_of_date: None,
-            terminals: Vec::new(),
-            totals: None,
         }
     }
 

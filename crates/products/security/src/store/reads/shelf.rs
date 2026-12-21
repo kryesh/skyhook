@@ -1,7 +1,10 @@
 //! The Research page's rows: the first live nodes of one kind, each with what it owes now and
 //! its latest task, on it or on a node merged into it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+};
 
 use skyhook::db::{Db, enum_column, optional_enum_column, params};
 use skyhook_display::Direction;
@@ -72,43 +75,25 @@ pub(crate) enum Currency {
     Stale,
 }
 
-/// The latest task of each of `nodes`, on it or on a node merged into it, with its job's state.
-fn last_tasks(db: &Db, nodes: &[NodeId]) -> Result<BTreeMap<NodeId, LastTask>> {
-    let found = rows(
-        db,
+/// The latest task on each row's node or on one merged into it.
+fn last_tasks(db: &Db, rows: &mut [ShelfRow]) -> Result<()> {
+    let ids: Vec<_> = rows.iter().map(|row| row.node.id).collect();
+    db.scan(
         concat!(
-            "SELECT j.value,t.id,t.phase,s.state FROM json_each(?1) j JOIN task t ON t.id=(",
+            "SELECT j.key,t.id,t.phase,s.state FROM json_each(?1) j JOIN task t ON t.id=(",
             tasks::newest_tasks!("j.value", "1"),
             ") JOIN job_status s ON s.job=t.job"
         ),
-        params![json_list(nodes)?],
+        params![json_list(&ids)?],
         |row| {
-            Ok((
-                NodeId(row.get(0)?),
-                LastTask {
-                    id: TaskId(row.get(1)?),
-                    phase: enum_column(row, 2)?,
-                    state: enum_column(row, 3)?,
-                },
-            ))
+            rows[row.get::<i64>(0)? as usize].last = Some(LastTask {
+                id: TaskId(row.get(1)?),
+                phase: enum_column(row, 2)?,
+                state: enum_column(row, 3)?,
+            });
+            Ok(ControlFlow::Continue(()))
         },
-    )?;
-    Ok(found.into_iter().collect())
-}
-
-/// The live nodes of `kind` a section lists. Candidate standing is expensive and not
-/// needed for a count or a column sort; read it with the latest tasks below.
-fn shelved(kind: NodeKind) -> (&'static str, Vec<libsql::Value>) {
-    if kind == NodeKind::Candidate {
-        return (
-            "SELECT n.id,n.title,NULL FROM candidate c CROSS JOIN node n ON n.id=c.node WHERE \
-             n.merged_into IS NULL",
-            Vec::new(),
-        );
-    }
-    let (_, sql, filters) = list::every(kind);
-    // Every filter binds unset: a kept statement holds what it last bound until bound again.
-    (sql, [params![0_i64, kind], filters].concat())
+    )
 }
 
 /// The first `limit` rows of `kind`, most relevant first or in `order`.
@@ -118,21 +103,30 @@ fn shelf(
     (kind, order): (NodeKind, Option<(NodeOrder, Direction)>),
     limit: usize,
 ) -> Result<Shelf> {
-    let (sql, bound) = shelved(kind);
-    let mut rows = rows(db, sql, bound, |row| {
+    // The live-node index streams either end by id. Other orders need the whole kind.
+    let (direction, take) = match order {
+        Some((NodeOrder::Id, direction)) => (direction, limit),
+        _ => (Direction::Ascending, usize::MAX),
+    };
+    let sql = list::shelved(kind, direction);
+    let mut rows = first_rows(db, sql, params![0_i64, kind], take, |row| {
         Ok(ShelfRow {
             node: list::summary(row, kind)?,
             owing: Vec::new(),
             last: None,
         })
     })?;
-    let total = rows.len() as u64;
-    // Column sorts need neither standing nor work. Sort first, to read those only
-    // for the visible prefix. A score sort needs all assessments, but only once.
+    let total = if rows.len() < take {
+        rows.len() as u64
+    } else {
+        shelf_total(db, kind)?
+    };
+    // Sort by column before reading tasks for just the visible prefix. A score sort needs
+    // all assessments, but only once.
     let mut assessed = None;
     if let Some((order, direction)) = order {
         match order {
-            NodeOrder::Id => rows.sort_by_key(|row| row.node.id),
+            NodeOrder::Id => {}
             NodeOrder::Title => {
                 rows.sort_by_cached_key(|row| (row.node.title.to_lowercase(), row.node.id))
             }
@@ -146,25 +140,28 @@ fn shelf(
                 assessed = Some(all);
             }
         }
-        if direction == Direction::Descending {
+        if order != NodeOrder::Id && direction == Direction::Descending {
             rows.reverse();
         }
         rows.truncate(limit);
     }
-    let ids: Vec<NodeId> = rows.iter().map(|row| row.node.id).collect();
-    if kind == NodeKind::Candidate {
-        standings(db, &ids, &mut rows)?;
-    }
-    let mut owing = summary.owing(kind);
-    let mut last = last_tasks(db, &ids)?;
-    for row in &mut rows {
-        row.owing = owing.remove(&row.node.id).unwrap_or_default();
-        row.last = last.remove(&row.node.id);
+    // Components and findings rank independently of work, so only the visible rows
+    // need their tasks and obligations.
+    let fill = |rows: &mut [ShelfRow]| {
+        summary.fill_owing(kind, rows);
+        last_tasks(db, rows)
+    };
+    let rank_work = order.is_none() && !matches!(kind, NodeKind::Component | NodeKind::Finding);
+    if rank_work {
+        fill(&mut rows)?;
     }
     if order.is_none() {
-        let facts = Facts::read(db, kind, &ids)?;
+        let facts = Facts::read(db, kind)?;
         rows.sort_by_cached_key(|row| facts.rank(kind, row));
         rows.truncate(limit);
+    }
+    if !rank_work {
+        fill(&mut rows)?;
     }
     let assessed = match (assessed, kind) {
         (Some(assessed), _) => assessed,
@@ -178,25 +175,11 @@ fn shelf(
     })
 }
 
-/// A candidate shows its standing as its results last left it, not its current state.
-fn standings(db: &Db, ids: &[NodeId], candidates: &mut [ShelfRow]) -> Result<()> {
-    let sql = "SELECT j.key,s.standing FROM json_each(?1) j JOIN candidate_state s ON \
-               s.candidate=j.value";
-    rows(db, sql, params![json_list(ids)?], |row| {
-        let index = row.get::<i64>(0)? as usize;
-        candidates[index].node.status = Some(NodeStatus::Candidate(enum_column(row, 1)?));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// Keep `stale` in a predicate so SQLite can skip the expensive review checks for
-/// candidates without a verdict. Projecting the boolean evaluates both branches.
 fn assessments(db: &Db, candidates: &[ShelfRow]) -> Result<BTreeMap<NodeId, Assessed>> {
     let ids: Vec<_> = candidates.iter().map(|row| row.node.id).collect();
-    let sql = "SELECT c.candidate,c.vector,EXISTS (SELECT 1 FROM candidate_state s WHERE \
-               s.candidate=c.candidate AND s.stale) FROM candidate_result c WHERE c.candidate IN \
-               (SELECT value FROM json_each(?1)) AND c.vector IS NOT NULL";
+    let sql = "SELECT c.candidate,c.vector,h.stale FROM candidate_result c JOIN candidate_held h \
+               ON h.candidate=c.candidate WHERE c.candidate IN (SELECT value FROM json_each(?1)) \
+               AND c.vector IS NOT NULL";
     let found = rows(db, sql, params![json_list(&ids)?], |row| {
         let vector = vector_column(row, 1)?;
         let currency = match row.get::<bool>(2)? {
@@ -221,87 +204,72 @@ struct Facts {
     demonstrated: BTreeSet<NodeId>,
     /// Paths reaching each component, or accessing each state.
     paths: BTreeMap<NodeId, i64>,
-    premise_scopes: BTreeMap<NodeId, PremiseScope>,
-    state_scopes: BTreeMap<NodeId, StateScope>,
+    deployment: BTreeSet<NodeId>,
+    checkable: BTreeSet<NodeId>,
 }
 
 impl Facts {
-    fn read(db: &Db, kind: NodeKind, ids: &[NodeId]) -> Result<Self> {
+    /// Relevance always ranks the entire live kind, never a page or a filtered subset.
+    fn read(db: &Db, kind: NodeKind) -> Result<Self> {
         let mut facts = Self::default();
-        let ids = json_list(ids)?;
-        let vectors = |sql: &'static str| -> Result<BTreeMap<NodeId, i64>> {
-            let mut best = BTreeMap::new();
-            for (node, vector) in rows(db, sql, params![ids.clone()], |row| {
-                Ok((NodeId(row.get(0)?), vector_column(row, 1)?))
-            })? {
-                let tenths = (vector.score() * 10.0).round() as i64;
-                let held = best.entry(node).or_insert(tenths);
-                *held = (*held).max(tenths);
-            }
-            Ok(best)
+        let members = |sql: &'static str| -> Result<BTreeSet<NodeId>> {
+            let ids = rows(db, sql, Vec::new(), |row| Ok(NodeId(row.get(0)?)))?;
+            Ok(ids.into_iter().collect())
         };
         let counts = |sql: &'static str| -> Result<BTreeMap<NodeId, i64>> {
-            let found = rows(db, sql, params![ids.clone()], |row| {
+            let found = rows(db, sql, Vec::new(), |row| {
                 Ok((NodeId(row.get(0)?), row.get(1)?))
             })?;
             Ok(found.into_iter().collect())
         };
+        let vectors = |sql: &'static str| -> Result<BTreeMap<NodeId, i64>> {
+            let mut best = BTreeMap::new();
+            db.scan(sql, Vec::new(), |row| -> Result<_> {
+                let node = NodeId(row.get(0)?);
+                let tenths = (vector_column(row, 1)?.score() * 10.0).round() as i64;
+                let held = best.entry(node).or_insert(tenths);
+                *held = (*held).max(tenths);
+                Ok(ControlFlow::Continue(()))
+            })?;
+            Ok(best)
+        };
         match kind {
             NodeKind::Candidate => {
                 facts.scores = vectors(
-                    "SELECT candidate,vector FROM candidate_result WHERE candidate IN (SELECT value \
-                     FROM json_each(?1)) AND vector IS NOT NULL",
+                    "SELECT c.candidate,c.vector FROM candidate_result c JOIN node n ON \
+                     n.id=c.candidate WHERE n.kind='candidate' AND n.merged_into IS NULL AND \
+                     c.vector IS NOT NULL",
                 )?;
-                let sql = "SELECT candidate FROM candidate_core WHERE candidate IN (SELECT value \
-                           FROM json_each(?1)) AND demonstrated";
                 facts.demonstrated =
-                    rows(db, sql, params![ids.clone()], |row| Ok(NodeId(row.get(0)?)))?
-                        .into_iter()
-                        .collect();
+                    members("SELECT candidate FROM candidate_held WHERE demonstrated")?;
             }
             NodeKind::Flaw => {
                 facts.scores = vectors(
                     "SELECT cf.flaw,c.vector FROM candidate_flaw cf JOIN candidate_result c ON \
-                     c.candidate=cf.candidate JOIN node cn ON cn.id=c.candidate AND cn.merged_into IS NULL \
-                     WHERE cf.flaw IN (SELECT value FROM json_each(?1)) AND c.vector IS NOT NULL",
+                     c.candidate=cf.candidate JOIN node n ON n.id=c.candidate \
+                     WHERE n.merged_into IS NULL AND c.vector IS NOT NULL",
                 )?;
             }
             NodeKind::Finding => {
                 facts.scores = vectors(
-                    "SELECT f.node,c.vector FROM finding f JOIN candidate_root r ON r.root=f.root \
-                     JOIN candidate_result c ON c.candidate=r.candidate JOIN node cn ON \
-                     cn.id=c.candidate AND \
-                     cn.merged_into IS NULL WHERE f.node IN (SELECT value FROM json_each(?1)) AND \
-                     c.vector IS NOT NULL",
+                    "SELECT f.node,c.vector FROM finding f CROSS JOIN candidate_root r ON \
+                     r.root=f.root JOIN candidate_result c ON c.candidate=r.candidate JOIN node n \
+                     ON n.id=c.candidate WHERE n.merged_into IS NULL AND c.vector IS NOT NULL",
                 )?;
             }
             NodeKind::Premise => {
-                let sql = "SELECT node,scope FROM premise_standing WHERE node IN (SELECT value \
-                           FROM json_each(?1))";
-                facts.premise_scopes = rows(db, sql, params![ids.clone()], |row| {
-                    Ok((NodeId(row.get(0)?), enum_column(row, 1)?))
-                })?
-                .into_iter()
-                .collect();
+                facts.deployment = members("SELECT node FROM premise WHERE scope='deployment'")?;
             }
             NodeKind::Component => {
                 facts.paths = counts(
-                    "SELECT component,count(DISTINCT path) FROM path_step WHERE component IN \
-                     (SELECT value FROM json_each(?1)) GROUP BY component",
+                    "SELECT component,count(DISTINCT path) FROM path_step GROUP BY component",
                 )?;
             }
             NodeKind::State => {
-                facts.paths = counts(
-                    "SELECT state,count(DISTINCT path) FROM path_state WHERE state IN (SELECT \
-                     value FROM json_each(?1)) GROUP BY state",
-                )?;
-                let sql = "SELECT node,scope FROM state WHERE node IN (SELECT value FROM \
-                           json_each(?1))";
-                facts.state_scopes = rows(db, sql, params![ids.clone()], |row| {
-                    Ok((NodeId(row.get(0)?), enum_column(row, 1)?))
-                })?
-                .into_iter()
-                .collect();
+                facts.checkable =
+                    members("SELECT node FROM state WHERE scope IN ('instance','handed')")?;
+                facts.paths =
+                    counts("SELECT state,count(DISTINCT path) FROM path_state GROUP BY state")?;
             }
             NodeKind::Path => {}
         }
@@ -351,28 +319,25 @@ impl Facts {
                 [standing, work, score, id.0]
             }
             (NodeKind::Premise, Some(NodeStatus::Premise(status))) => {
-                let scope = self.premise_scopes.get(&id).copied();
-                let standing = match (status, scope) {
-                    (PremiseStatus::Undecided, Some(PremiseScope::Deployment)) => 0,
+                let deployment = self.deployment.contains(&id);
+                let standing = match (status, deployment) {
+                    (PremiseStatus::Undecided, true) => 0,
                     (PremiseStatus::Undecided, _) => 1,
                     // A decided premise owing its settle again is disputed.
                     (_, _) if work != RowWork::None as i64 => 2,
                     (PremiseStatus::Holds, _) => 3,
                     (PremiseStatus::Fails, _) => 4,
                 };
-                let scope = i64::from(scope == Some(PremiseScope::Deployment));
-                [standing, work, scope, id.0]
+                [standing, work, i64::from(deployment), id.0]
             }
             (NodeKind::Component, status) => {
                 let retracted = status == Some(NodeStatus::Record(RecordStatus::Retracted));
                 [i64::from(retracted), paths, id.0, 0]
             }
             (NodeKind::State, status) => {
-                let scope = self.state_scopes.get(&id).copied();
-                let checkable = matches!(scope, Some(StateScope::Instance | StateScope::Handed));
                 let standing = match status {
                     Some(NodeStatus::Record(RecordStatus::Retracted)) => 2,
-                    _ if checkable => 0,
+                    _ if self.checkable.contains(&id) => 0,
                     _ => 1,
                 };
                 [standing, work, paths, id.0]
@@ -403,10 +368,17 @@ fn work(row: &ShelfRow) -> RowWork {
     }
 }
 
+fn shelf_total(db: &Db, kind: NodeKind) -> Result<u64> {
+    count(
+        db,
+        "SELECT count(*) FROM node WHERE kind=?1 AND merged_into IS NULL",
+        params![kind],
+    )
+}
+
 impl Store {
     /// The first `limit` live nodes of `kind`, most relevant first or in `order`, each with
-    /// what `summary` finds it owes and its latest task. Every live node of the kind is read
-    /// to order them, so no order needs an index of its own.
+    /// what `summary` finds it owes and its latest task.
     pub(crate) fn shelf(
         &self,
         summary: &Summary,
@@ -418,8 +390,7 @@ impl Store {
 
     /// How many live nodes of `kind` its section lists: all a closed section shows.
     pub(crate) fn shelf_total(&self, kind: NodeKind) -> Result<u64> {
-        let (sql, bound) = shelved(kind);
-        self.read(|db| count(db, format!("SELECT count(*) FROM ({sql})"), bound))
+        self.read(|db| shelf_total(db, kind))
     }
 
     /// Which other candidate each of `candidates` waits behind, and why.
@@ -450,8 +421,8 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::tests::{
-        HIGH, assess, begun, candidate, decide, fixture, flaw, judge, premise, scenario, test,
-        text, verdict,
+        HIGH, assess, begun, candidate, decide, fixture, flaw, judge, premise, review_at, reword,
+        scenario, test, text,
     };
 
     /// The first rows of `kind`, with what the run's summary finds they owe.
@@ -503,6 +474,35 @@ mod tests {
         );
     }
 
+    /// A stale assessment still sets the candidate's standing on the shelf, but not the
+    /// current state a listing shows.
+    #[test]
+    fn the_shelf_keeps_the_last_standing_when_an_assessment_goes_stale() {
+        let (_session, store, actor) = fixture();
+        let id = scenario(&store, &actor, "decoder").candidate;
+        assess(&store, id, HIGH);
+        reword(&store, &actor, id, "changed");
+
+        let shelf = first(&store, NodeKind::Candidate);
+        assert_eq!(shelf.assessed[&NodeId::from(id)].currency, Currency::Stale);
+        assert_eq!(
+            shelf.rows[0].node.status,
+            Some(NodeStatus::Candidate(Status::Shortlisted))
+        );
+        let query = ListQuery::Candidate {
+            root: None,
+            state: None,
+        };
+        let listed = store.list(&query, Page::default()).unwrap();
+        let ListItem::Node(row) = &listed[0] else {
+            panic!("a candidate")
+        };
+        assert_eq!(
+            row.node.status,
+            Some(NodeStatus::Candidate(Status::Identified))
+        );
+    }
+
     /// Within a status group, rows owing work come first, then those whose work is exhausted,
     /// then those owing none.
     #[test]
@@ -522,6 +522,30 @@ mod tests {
         assert_eq!(order, [owed, exhausted, idle].map(NodeId::from));
     }
 
+    /// Both ends of an id-ordered shelf count the same live nodes, including those off the page.
+    #[test]
+    fn id_order_starts_at_either_end_of_the_live_nodes() {
+        let (_session, store, actor) = fixture();
+        let [old, merged, middle, new] =
+            [(); 4].map(|_| premise(&store, &actor, PremiseScope::Code));
+        let merge = Merge {
+            node: merged.into(),
+            into: middle.into(),
+            note: text("same"),
+        };
+        store.merge(&actor, &merge).unwrap();
+        let summary = store.run_facts().unwrap().summary;
+        for (direction, first) in [(Direction::Ascending, old), (Direction::Descending, new)] {
+            let order = Some((NodeOrder::Id, direction));
+            let shelf = store
+                .shelf(&summary, (NodeKind::Premise, order), 2)
+                .unwrap();
+            assert_eq!(shelf.total, 3);
+            let ids: Vec<_> = shelf.rows.iter().map(|row| row.node.id).collect();
+            assert_eq!(ids, [first, middle].map(NodeId::from));
+        }
+    }
+
     /// A validated candidate waits behind its root group's first contender for a test while it
     /// contends for one, and once that one is demonstrated at its severity it is noted behind it.
     #[test]
@@ -531,8 +555,7 @@ mod tests {
         let other = flaw(&store, &actor, lead.component);
         let variant = candidate(&store, &actor, lead.path, &[lead.flaw, other]);
         for id in [lead.candidate, variant] {
-            assess(&store, id, HIGH);
-            verdict(&store, id, Verdict::Validated);
+            review_at(&store, id, HIGH, Verdict::Validated);
         }
         let behind = |id: CandidateId| store.behind(&[id.into()]).unwrap().remove(&id.into());
         let first = lead.candidate;
@@ -555,8 +578,7 @@ mod tests {
             premise: code,
         };
         store.relink(&actor, &[rests], &[]).unwrap();
-        assess(&store, id, HIGH);
-        verdict(&store, id, Verdict::Unproven);
+        review_at(&store, id, HIGH, Verdict::Unproven);
         test(&store, &actor, id, TestResult::Confirmed);
         let [member] = store.root_group(id.into()).unwrap()[..] else {
             panic!("one member")

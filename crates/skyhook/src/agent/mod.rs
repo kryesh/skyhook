@@ -30,7 +30,7 @@ use skyhook_display::session::{TodoItem, TurnFailure};
 use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_display::{
     provider::model::ModelRef,
-    session::{EventRecord, Message, RecordSeq, SessionEvent},
+    session::{AttemptRef, Message, RecordSeq, SessionEvent},
 };
 
 mod activation;
@@ -229,6 +229,9 @@ impl RequestCompletion {
     }
 }
 
+/// Run at admission, before replying, even if the caller has stopped waiting.
+pub(crate) type Accepted = Box<dyn FnOnce() + Send + Sync>;
+
 enum AgentCommand {
     Input {
         input: queue::Input,
@@ -256,6 +259,7 @@ enum AgentCommand {
     /// with its answer to come, or why it does not.
     Continue {
         resting: Box<agents::Resting>,
+        accepted: Option<Accepted>,
         taken: oneshot::Sender<Result<Answer, HarnessError>>,
     },
 }
@@ -271,6 +275,7 @@ enum Submitted {
     Released,
     Queued {
         inputs: Vec<queue::Input>,
+        accepted: Option<Accepted>,
         seen: skyhook_display::agent::Seen,
     },
 }
@@ -379,59 +384,55 @@ impl SessionRuntime {
         self.store.read(|state| read(&state.agents))
     }
 
-    /// Journal the `events` of `agent`'s turn as `command`, given the state they
-    /// commit to: a model request, an attempt at one, or the state it carries.
-    /// Only a busy turn does: one an interrupt stopped, held or cancelled is
-    /// refused, and ends interrupted. The last event's record, or none when
-    /// steering displaced a retry before it started.
-    pub(super) async fn journal_turn(
+    /// Only a busy turn can journal its request, an attempt or the state it
+    /// carries. A turn an interrupt stopped, held or cancelled ends interrupted.
+    async fn journal_turn<T: Send + 'static>(
         &self,
         agent: &AgentId,
         command: Command,
-        events: impl FnOnce(&CoreState) -> Vec<SessionEvent> + Send + 'static,
-    ) -> Result<Option<RecordSeq>, HarnessError> {
+        plan: impl FnOnce(&CoreState, AgentId) -> Result<Plan<T>, HarnessError> + Send + 'static,
+    ) -> Result<T, HarnessError> {
         let agent = agent.clone();
         let journal = move |state: &CoreState| {
             if !state.agents.busy(&agent) {
                 return Err(HarnessError::Interrupted);
             }
-            let entries = events(state)
-                .into_iter()
-                .map(|event| (agent.clone(), event));
-            let journaled = |_: &mut CoreState, records: &[Arc<EventRecord>]| {
-                records.last().map(|record| record.sequence)
-            };
-            Ok(Plan::new(entries.collect(), journaled))
+            plan(state, agent)
         };
         self.store.commit(command, journal).await
     }
 
     /// Journal `agent`'s model request, made under `context`, with a record of
-    /// that context unless it is the agent's latest, in one commit: requests
-    /// sharing a record keep their reported prompts comparable.
-    pub(super) async fn journal_request(
+    /// that context unless it is the agent's latest, and the request's first
+    /// attempt, in one commit: requests sharing a record keep their reported
+    /// prompts comparable. The commit authorizes the invocation; it does not
+    /// transmit the request. Returns the attempt, or none if steering displaced a retry.
+    async fn journal_request<'a>(
         &self,
         agent: &AgentId,
         context: skyhook_display::session::ModelContext,
         requested: impl FnOnce(RecordSeq) -> SessionEvent + Send + 'static,
-    ) -> Result<skyhook_display::session::RequestSeq, HarnessError> {
-        let author = agent.clone();
-        let events = move |state: &CoreState| {
-            let latest = (state.contracts.get(&author))
+        todos: Option<RecordSeq>,
+        last: &'a mut Option<AttemptRef>,
+    ) -> Result<Option<&'a mut AttemptRef>, HarnessError> {
+        let events = move |state: &CoreState, agent: &AgentId| {
+            let latest = (state.contracts.get(agent))
                 .and_then(|contract| contract.context.as_deref())
                 .filter(|(_, latest)| *latest == context);
-            match latest {
-                Some((recorded, _)) => vec![requested(*recorded)],
+            let next = state.next_sequence();
+            let mut entries = Vec::with_capacity(if latest.is_some() { 2 } else { 3 });
+            let (context, request) = match latest {
+                Some((recorded, _)) => (*recorded, next),
                 None => {
-                    let recorded = state.next_sequence();
-                    vec![SessionEvent::ModelContext { context }, requested(recorded)]
+                    entries.push((agent.clone(), SessionEvent::ModelContext { context }));
+                    (next, next.next())
                 }
-            }
+            };
+            entries.push((agent.clone(), requested(context)));
+            (entries, request.request())
         };
-        let requested = self.journal_turn(agent, Command::Start, events).await?;
-        Ok(requested
-            .expect("the request is always journaled")
-            .request())
+        let started = self.start_attempt(agent, events, todos, *last).await?;
+        Ok(started.map(|first| last.insert(first)))
     }
 
     /// Commit a call's result with the acknowledgement of the delivery it
@@ -694,7 +695,7 @@ pub(crate) mod tests {
             model::{ModelProfile, ProviderName},
             protocol::{CutReason, ModelRequest, ToolResult, Usage},
         },
-        session::{Failure, MessageSeq, RuntimeEvent, Settlement},
+        session::{EventRecord, Failure, MessageSeq, RuntimeEvent, Settlement},
         tool::policy::Capability,
     };
     pub(super) use tokio::fs;
@@ -811,7 +812,7 @@ pub(crate) mod tests {
     /// A provider answering from `steps`, shared by every context it opens.
     pub(crate) struct Script {
         steps: Vec<Step>,
-        served: StdMutex<Vec<Option<ModelRequest>>>,
+        served: StdMutex<Vec<Option<Arc<Served>>>>,
         /// Midstream steps whose stream reached its held terminal event.
         held: StdMutex<Vec<usize>>,
         changed: tokio::sync::Notify,
@@ -854,7 +855,7 @@ pub(crate) mod tests {
         /// The request that `step` served, once it arrives.
         pub(crate) async fn request(&self, step: usize) -> ModelRequest {
             let served = |script: &Self| script.served.lock().unwrap()[step].clone();
-            self.when(served).await
+            self.when(served).await.request.clone()
         }
 
         /// Once midstream `step` has streamed all but its held terminal event.
@@ -944,10 +945,11 @@ pub(crate) mod tests {
                     .enumerate()
                     .find(free)
                     .expect("scripted response");
-                script.requests.lock().unwrap().push(Arc::new(Served {
+                let request = Arc::new(Served {
                     context_id: self.1.clone(),
-                    request: request.clone(),
-                }));
+                    request,
+                });
+                script.requests.lock().unwrap().push(request.clone());
                 served[step] = Some(request);
                 step
             };
@@ -1131,16 +1133,6 @@ pub(crate) mod tests {
             }
         })
         .await;
-    }
-
-    /// Every usage report the session journaled, as its requests' ledger folds it.
-    pub(super) async fn journaled_usage(session: &SessionHandle) -> Usage {
-        let ledger = crate::session::tests::ledger(&session.runtime.store);
-        let mut usage = Usage::default();
-        for request in ledger.requests.values() {
-            usage.accumulate(request.usage);
-        }
-        usage
     }
 
     pub(super) fn turn(session: &SessionHandle, agent: &AgentId) -> Turn {
@@ -1455,11 +1447,10 @@ pub(crate) mod tests {
         let keys: Vec<_> = std::iter::once(Key::Agent(owner.clone()))
             .chain(keys)
             .collect();
-        let read = move |journal: &_| crate::job::tests::Shown::read(journal, owner);
-        let wait = move |shown: crate::job::tests::Shown| {
+        let found = session.store().until_read(move |journal| {
+            let shown = crate::job::tests::Shown::read(journal, owner);
             Wait::on(keys, move |state| find(state, shown.jobs(state)))
-        };
-        let found = session.runtime.store.until_read(read, wait);
+        });
         bounded(found).await.unwrap()
     }
 
@@ -1752,7 +1743,7 @@ pub(crate) mod tests {
         prompts: Vec<Queued>,
         seen: Seen,
     ) -> Result<Vec<RowId>, HarnessError> {
-        session.enqueue(prompts, seen).await
+        session.enqueue(prompts, seen, None).await
     }
 
     pub(super) fn recoverable() -> ProviderError {
@@ -1959,7 +1950,7 @@ pub(crate) mod tests {
             redirect(&dot);
             let diffed = files.diff(Base::Head, Default::default()).await.unwrap();
             assert!(matches!(diffed, Ok(Diffed::NotARepository)), "{diffed:?}");
-            let listing = files.tree(dir.clone(), false).await.unwrap().unwrap();
+            let listing = files.tree(dir.clone()).await.unwrap().unwrap();
             assert_eq!(listing.changed, None);
             let mut names: Vec<_> = (listing.nodes.iter())
                 .map(|node| match node {

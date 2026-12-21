@@ -12,7 +12,7 @@ use crate::{
 };
 use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_base::job::JobId;
-use skyhook_display::job::{JobListing, output::PageUnit};
+use skyhook_display::job::{JobListing, JobName, output::PageUnit};
 use skyhook_tools::{diagnostic::PartialContext, error::AdmissionError, output::FieldPointer};
 
 pub(crate) fn register(
@@ -23,7 +23,7 @@ pub(crate) fn register(
     builder.register(
         "jobs",
         "Without `job`, list this agent's active jobs, excluding this call and its containing script; `older` counts those `limit` leaves out. With `job`, read, page, search or query that job's saved output and status immediately, returning its JobView in place of this call's. Whole-output reads attach saved images; field reads return one page in preview, without images",
-        ToolOptions::default().output_schema(skyhook_display::job::JOB_VIEW_SCHEMAS.listing.clone()),
+        ToolOptions::default().result::<JobListing>(),
         move |args: JobsArgs| {
             let (jobs, schemas) = (admitted.clone(), &skyhook_display::job::JOB_VIEW_SCHEMAS);
             let (schema, invocation) = match JobsRequest::try_from(args)? {
@@ -53,21 +53,28 @@ pub(crate) fn register(
     )?;
     builder.register(
         "control",
-        "Send input to a job or cancel it",
+        "Send input to a job or cancel it. Pass its numeric job ID or the name of one of your installed child agents, including a finished child",
         ToolOptions::default(),
         move |args: ControlArgs| {
+            let (job, action) = args.split()?;
             let jobs = jobs.clone();
-            Ok(Admitted::host(match Control::try_from(args)? {
-                Control::Send { job, value } => Invocation::unit(move |_| async move {
-                    (jobs.send(job, value).await)
-                        .map_err(|error| job_failure(error, Operation::Send, job))
-                }),
-                Control::Cancel { job } => Invocation::unit(move |_| async move {
-                    (jobs.cancel(job).await)
+            Ok(Admitted::host(Invocation::unit(move |context| async move {
+                let job = match job {
+                    ControlJob::Id(id) => id,
+                    ControlJob::Name(name) => jobs.named_child(context.agent(), name).map_err(|error| {
+                        ToolError::from(error)
+                            .operation(Operation::Lookup, Subject::argument(["job"]))
+                            .effects(Effects::NotStarted)
+                    })?,
+                };
+                match action {
+                    Control::Send(value) => jobs.send(job, value).await
+                        .map_err(|error| job_failure(error, Operation::Send, job)),
+                    Control::Cancel => jobs.cancel(job).await
                         .map(drop)
-                        .map_err(|error| job_failure(error, Operation::Terminate, job))
-                }),
-            }))
+                        .map_err(|error| job_failure(error, Operation::Terminate, job)),
+                }
+            })))
         },
     )?;
     Ok(())
@@ -232,7 +239,7 @@ impl TryFrom<JobsArgs> for JobsRequest {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ControlArgs {
-    job: JobId,
+    job: ControlJob,
     /// JSON input
     send: Option<Value>,
     /// Cancel the job and its descendants
@@ -240,18 +247,23 @@ struct ControlArgs {
     cancel: bool,
 }
 
-enum Control {
-    Send { job: JobId, value: Value },
-    Cancel { job: JobId },
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum ControlJob {
+    Id(JobId),
+    Name(JobName),
 }
 
-impl TryFrom<ControlArgs> for Control {
-    type Error = AdmissionError;
+enum Control {
+    Send(Value),
+    Cancel,
+}
 
-    fn try_from(ControlArgs { job, send, cancel }: ControlArgs) -> Result<Self, Self::Error> {
-        match (send, cancel) {
-            (Some(value), false) => Ok(Self::Send { job, value }),
-            (None, true) => Ok(Self::Cancel { job }),
+impl ControlArgs {
+    fn split(self) -> Result<(ControlJob, Control), AdmissionError> {
+        match (self.send, self.cancel) {
+            (Some(value), false) => Ok((self.job, Control::Send(value))),
+            (None, true) => Ok((self.job, Control::Cancel)),
             (Some(_), true) => Err(AdmissionError::invalid_arguments(
                 "send and cancel are alternatives; pass one",
             )),
@@ -322,22 +334,27 @@ mod tests {
         let action = |value: Value| {
             serde_json::from_value::<ControlArgs>(value)
                 .map_err(AdmissionError::invalid_arguments)
-                .and_then(Control::try_from)
+                .and_then(ControlArgs::split)
         };
         assert!(matches!(
             action(json!({"job":3, "send":{"a":[1]}})),
-            Ok(Control::Send { job, value }) if job.get() == 3 && value == json!({"a":[1]})
+            Ok((ControlJob::Id(job), Control::Send(value))) if job.get() == 3 && value == json!({"a":[1]})
         ));
         assert!(matches!(
-            action(json!({"job":3, "cancel":true, "send":null})),
-            Ok(Control::Cancel { job }) if job.get() == 3
+            action(json!({"job":"worker-2", "cancel":true, "send":null})),
+            Ok((ControlJob::Name(name), Control::Cancel)) if name.as_str() == "worker-2"
         ));
-        for value in [
-            json!({"job":3}),
-            json!({"job":3, "send":1, "cancel":true}),
-            json!({"send":1}),
-        ] {
+        for value in [json!({"job":3}), json!({"job":3, "send":1, "cancel":true})] {
             assert!(action(value.clone()).is_err(), "{value}");
+        }
+        let schema = skyhook_tools::schema::shared_input_schema::<ControlArgs>();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for value in [
+            json!({"send":1}),
+            json!({"job":"3", "send":1}),
+            json!({"job":0, "cancel":true}),
+        ] {
+            assert!(!validator.is_valid(&value), "{value}");
         }
     }
 
@@ -380,6 +397,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_resolves_only_the_callers_installed_children() {
+        let runtime = TestRuntime::new().await;
+        let (root, jobs) = (&runtime.agent, &runtime.jobs);
+        let (executor, _slot) = tool_executor(jobs.clone(), runtime.root.path());
+        let name = Some("worker".parse().unwrap());
+        let spec = JobSpec {
+            name: name.clone(),
+            ..crate::tests::job_spec("exec")
+        };
+        let label = jobs.test_running(root, spec).await;
+        let agent = JobSpec {
+            name,
+            role: JobRole::Agent,
+            accepts_input: true,
+            ..crate::tests::job_spec("agent")
+        };
+        let first = jobs.test_running(root, agent.clone()).await;
+        let cancel = json!({"job":"worker", "cancel":true});
+        let send = json!({"job":"worker", "send":"task"});
+        let refused = async |owner: &skyhook_display::identity::AgentId, args| {
+            let error = executor.run_host(owner, "control", args).await.unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("no installed child named `worker`"),
+                "{message}"
+            );
+            let context = error.diagnostic().context;
+            assert_eq!(context.effects, Effects::NotStarted);
+            assert_eq!(context.subject, Subject::argument(["job"]));
+        };
+        refused(root, cancel.clone()).await;
+        let child = jobs.test_install(first.id()).await;
+        refused(&child, send.clone()).await;
+        let second = jobs.test_running(&child, agent).await;
+        jobs.test_install(second.id()).await;
+
+        for (owner, args) in [(root, send), (&child, cancel)] {
+            let ack = executor.run_model(owner, "control", args).await.unwrap();
+            assert!(!ack.is_error && ack.output.value.get("result").is_none());
+        }
+        let mut mailbox = jobs.test_mailbox(first.id()).try_lock_owned().unwrap();
+        assert_eq!(mailbox.try_recv().unwrap(), "task");
+        assert!(second.cancellation_token().is_cancelled());
+        assert!(!first.cancellation_token().is_cancelled());
+        assert!(!label.cancellation_token().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn job_listing_projects_approval_and_defaults_to_other_active_jobs() {
         let runtime = TestRuntime::new().await;
         let (agent, jobs) = (&runtime.agent, &runtime.jobs);
@@ -392,7 +457,6 @@ mod tests {
             .create(agent, crate::tests::job_spec("pending"))
             .await
             .unwrap();
-        let pending_lease = pending_lease.pending().await.unwrap();
         let pending = pending_lease.id();
         let completed_lease = jobs.create(agent, spec("completed")).await.unwrap();
         let completed = completed_lease.id();

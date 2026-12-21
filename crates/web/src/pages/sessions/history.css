@@ -1,0 +1,4 @@
+/* History */
+.history-header { min-width: 0; overflow-wrap: anywhere; }
+.history-header .page-header-large-title { font-size: var(--sk-text-heading); }
+.history-notice { padding: 16px; font-size: var(--sk-text-small); }

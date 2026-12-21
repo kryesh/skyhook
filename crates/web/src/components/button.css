@@ -1,8 +1,8 @@
 /* Button: a step's height, text, padding and corner; a variant's ground, edge and ink. */
 .button {
-  box-sizing: border-box; flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  box-sizing: border-box; flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   width: auto; padding: 0 var(--button-pad); background: transparent; border: 1px solid transparent;
-  font-family: var(--sk-font-body); font-weight: 400; line-height: 1; white-space: nowrap; text-decoration: none; cursor: pointer;
+  font-family: var(--sk-font-body); font-weight: 480; line-height: 1; white-space: nowrap; text-decoration: none; cursor: pointer;
 }
 .button:disabled, .button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
 .button-row { height: var(--sk-h-row); font-size: var(--sk-text-row); --button-pad: var(--sk-pad-row); border-radius: var(--sk-radius-control); }
@@ -15,15 +15,22 @@
 .button-toolbar.button-icon-only { width: var(--sk-h-toolbar); }
 .button-form.button-icon-only { width: var(--sk-h-form); }
 .button-touch.button-icon-only { width: var(--sk-h-touch); }
-.button-primary { padding: 0 calc(var(--button-pad) + 2px); background: var(--sk-accent); border-color: var(--sk-accent); color: var(--sk-on-accent); font-weight: 600; }
+.button-primary, .button-danger-solid {
+  padding: 0 calc(var(--button-pad) + 2px); font-weight: 600;
+  background: var(--button-fill, var(--sk-accent)); color: var(--sk-on-accent);
+}
 .button-secondary { border-color: var(--sk-accent); color: var(--sk-accent); font-weight: 600; }
 .button-neutral { border-color: var(--sk-edge); color: var(--sk-ink); }
-.button-chip { background: var(--sk-panel); border-color: var(--sk-edge); color: var(--sk-ink); }
+.button-chip { background: var(--sk-input); border-color: var(--sk-edge); color: var(--sk-ink-2); }
 .button-danger { border-color: var(--sk-bad-mark); color: var(--sk-bad); font-weight: 600; }
-.button-danger-solid { padding: 0 calc(var(--button-pad) + 2px); background: var(--sk-bad-mark); border-color: var(--sk-bad-mark); color: var(--sk-on-accent); font-weight: 600; }
+.button-danger-solid { --button-fill: var(--sk-bad-mark); }
 .button-text { padding: 0 3px; color: var(--sk-link); }
 .button-ghost { color: var(--sk-ink-muted); }
-.button-pressed { background: var(--sk-selected); border-color: var(--sk-edge); color: var(--sk-ink-strong); font-weight: var(--sk-weight-selected); }
+.button-pressed { background: var(--sk-current); border-color: transparent; color: var(--sk-accent); font-weight: var(--sk-weight-selected); }
 .button-icon-only.button-primary, .button-icon-only.button-danger-solid, .button-icon-only.button-text { padding: 0; }
-.button-action { display: contents; }
-.button-action-wide { display: var(--sk-wide); }
+.button:is(.button-primary, .button-danger-solid):hover:not(:disabled, [aria-disabled="true"]) {
+  background: color-mix(in srgb, var(--button-fill, var(--sk-accent)), var(--sk-ink-strong) 15%); color: var(--sk-on-accent);
+}
+.button:is(.button-primary, .button-danger-solid):focus-visible { outline-color: var(--sk-on-accent); }
+.button:is(.button-ghost, .button-neutral)[data-sk-hover="true"]:hover { color: var(--sk-ink-strong); }
+.button-chip:hover:not(:disabled, [aria-disabled="true"], .button-pressed) { background: var(--sk-selected); }

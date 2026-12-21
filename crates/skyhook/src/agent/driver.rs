@@ -534,7 +534,11 @@ impl SessionRuntime {
                 // A `continue` runs as a turn from the moment it claims the root,
                 // so an interrupt stops it and a second `continue` leaves it alone;
                 // one refused rests as it was.
-                Work::Command(AgentCommand::Continue { resting, taken }) => {
+                Work::Command(AgentCommand::Continue {
+                    resting,
+                    taken,
+                    accepted,
+                }) => {
                     let continued = self.take_queued(&mut turn, &mut context, Intake::Continue);
                     if let Err(error) = continued.await {
                         self.unwind(&id, *resting).await;
@@ -542,6 +546,9 @@ impl SessionRuntime {
                         continue;
                     }
                     let (done, answer) = tokio::sync::oneshot::channel();
+                    if let Some(accepted) = accepted {
+                        accepted();
+                    }
                     let _ = taken.send(Ok(answer));
                     Some((Ok(()), Some(RequestCompletion::Root(done))))
                 }
@@ -1667,8 +1674,9 @@ mod tests {
                 true => vec![false],
                 false => vec![true, false],
             };
-            let ledger = crate::session::tests::ledger(store);
-            assert_eq!(reports(&ledger, &store.records()), expected);
+            let records = store.records();
+            let ledger = crate::session::tests::fold(&records);
+            assert_eq!(reports(&ledger, &records), expected);
             assert_matches!(ledger.requests[&request].phase, RequestPhase::Failed { .. });
             assert_eq!(provider.requests.lock().unwrap().len(), 1);
             session.shutdown().await.unwrap();

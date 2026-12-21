@@ -6,13 +6,14 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::identity::AgentId;
 use crate::job::JobName;
 use crate::{
     job::{AgentMessage, AgentProgress, JobState, JobView, SentMessage},
     provider::protocol::{self, AssistantItem, Entry, StateLifetime, ToolResult},
     session::TodoItem,
 };
-use skyhook_base::enums::Kinds;
+use skyhook_base::enums::{Kinds, NamedEnum};
 use skyhook_base::job::JobId;
 use skyhook_config::target::TargetRef;
 use skyhook_media::AttachmentRef;
@@ -86,7 +87,7 @@ impl Message {
             })
     }
 
-    /// Whether it tells of files a person saved.
+    /// Whether it tells of paths a person changed.
     pub fn tells_edits(&self) -> bool {
         let Self::User(parts) = self else {
             return false;
@@ -133,7 +134,38 @@ impl Message {
     }
 }
 
+/// Who sent text to the agent whose transcript is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, NamedEnum)]
+pub enum Sender {
+    You,
+    Parent,
+}
+
+/// A user message part as it appears in the recipient's transcript.
+pub enum UserBlock<'a> {
+    Input(Sender, &'a str),
+    Attachment(&'a AttachmentRef),
+    JobEvents(&'a [JobEvent]),
+    Compaction(&'a str),
+}
+
 impl UserPart {
+    /// A child's launch prompt is ordinary text. Only follow-ups are marked as
+    /// parent input.
+    pub fn block(&self, recipient: &AgentId) -> UserBlock<'_> {
+        match self {
+            Self::Text { text } if recipient.path().is_empty() => {
+                UserBlock::Input(Sender::You, text)
+            }
+            Self::Text { text } | Self::ParentInput { text } => {
+                UserBlock::Input(Sender::Parent, text)
+            }
+            Self::Attachment { attachment } => UserBlock::Attachment(attachment),
+            Self::JobEvents { events } => UserBlock::JobEvents(events),
+            Self::Compaction { text } => UserBlock::Compaction(text),
+        }
+    }
+
     pub fn is_image(&self) -> bool {
         matches!(
             self,
@@ -215,8 +247,8 @@ impl StateJobKind {
 }
 
 /// One entry of a job-events notification: a child's reply, a job's presented view, what
-/// the host had for the agent as its request was made, or the files a person viewing the
-/// session saved since the agent was last told.
+/// the host had for the agent as its request was made, or the paths a person viewing the
+/// session changed since the agent was last told.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Kinds)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[kinds(name = JobEventKind)]
@@ -224,26 +256,72 @@ pub enum JobEvent {
     Message(AgentMessage),
     Job(Box<JobView>),
     Host(HostEvent),
-    /// Each file saved, once, in path order, at the path its root resolved.
+    /// Each affected path once, in path order, including both paths of a rename.
     Edited {
         paths: Vec<skyhook_base::path::TargetPath>,
     },
 }
 
+/// The job as identified in a delivered event, even if it has since resumed.
+pub struct EventSource<'a> {
+    pub tool: &'a str,
+    pub id: Option<JobId>,
+    pub name: Option<&'a JobName>,
+}
+
 impl JobEvent {
     /// The job it reports on.
     pub fn job(&self) -> Option<JobId> {
+        self.source()?.id
+    }
+
+    pub fn source(&self) -> Option<EventSource<'_>> {
         match self {
-            Self::Message(message) => Some(message.id),
-            Self::Job(view) => view.id,
+            Self::Message(message) => Some(EventSource {
+                tool: crate::tool::names::AGENT,
+                id: Some(message.id),
+                name: message.name.as_ref(),
+            }),
+            Self::Job(view) => Some(EventSource {
+                tool: view.tool().unwrap_or("job"),
+                id: view.id,
+                name: view.meta.as_ref().and_then(|meta| meta.name.as_ref()),
+            }),
             Self::Host(_) | Self::Edited { .. } => None,
+        }
+    }
+
+    /// What happened at delivery, not what the job is doing now.
+    pub fn description(&self) -> String {
+        match self {
+            Self::Message(message) => format!("Message #{}", message.message),
+            Self::Job(view) => {
+                let state = match view.state() {
+                    JobState::WaitingInput => "Input requested",
+                    state => state.word(),
+                };
+                if view
+                    .presentation
+                    .as_ref()
+                    .is_some_and(|shown| !shown.truncated().is_empty())
+                {
+                    format!("{state} · Partial result")
+                } else {
+                    state.to_owned()
+                }
+            }
+            Self::Host(_) => "Host event".to_owned(),
+            Self::Edited { paths } => match paths.len() {
+                1 => "Changed 1 path".to_owned(),
+                count => format!("Changed {count} paths"),
+            },
         }
     }
 }
 
-/// What the model reads with the files a person saved.
-const EDITED: &str = "A person saved these files. Read them again before relying on what you \
-                      read of them earlier.";
+/// What the model reads with the paths a person changed.
+const EDITED: &str = "A person changed these files or directories. Check their current state \
+                      before relying on what you read earlier.";
 
 /// A position in a host's own ordered log, opaque to the harness: a non-negative integer, which
 /// the journal stores as it is.
@@ -479,7 +557,30 @@ fn line(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::SessionId;
     use crate::session::TodoStatus;
+
+    #[test]
+    fn a_prompt_is_from_you_at_root_and_from_the_parent_in_a_child() {
+        let root = AgentId::root(SessionId::from_bytes([7; 16]));
+        let child = root.child(1).child(2);
+        let prompt = UserPart::Text { text: "go".into() };
+        let later = UserPart::ParentInput {
+            text: "more".into(),
+        };
+        assert!(matches!(
+            prompt.block(&root),
+            UserBlock::Input(Sender::You, "go")
+        ));
+        assert!(matches!(
+            prompt.block(&child),
+            UserBlock::Input(Sender::Parent, "go")
+        ));
+        assert!(matches!(
+            later.block(&child),
+            UserBlock::Input(Sender::Parent, "more")
+        ));
+    }
 
     /// A host event's view naming its own `kind` is refused where it is built and where the
     /// journal reads it back.
@@ -510,14 +611,33 @@ mod tests {
         assert_eq!(job_events_text(&events), JOB_EVENTS.wrap(sent));
     }
 
-    /// The files a person saved read as one event naming each, after what happened to
-    /// them and what that leaves the model to do.
     #[test]
-    fn saved_files_read_as_what_a_person_did() {
-        let paths = vec!["/work/a.rs".into(), "/work/b.rs".into()];
-        let sent = r#"[{"kind":"edited","text":"A person saved these files. Read them again before relying on what you read of them earlier.","paths":["/work/a.rs","/work/b.rs"]}]"#;
+    fn changed_paths_tell_the_model_to_check_their_current_state() {
+        let paths = vec!["/work/a.rs".into(), "/work/folder".into()];
+        let sent = r#"[{"kind":"edited","text":"A person changed these files or directories. Check their current state before relying on what you read earlier.","paths":["/work/a.rs","/work/folder"]}]"#;
         let events = [JobEvent::Edited { paths }];
         assert_eq!(job_events_text(&events), JOB_EVENTS.wrap(sent));
+        assert_eq!(events[0].description(), "Changed 2 paths");
+    }
+
+    #[test]
+    fn job_events_describe_the_recorded_question_and_partial_result() {
+        let event = |value| serde_json::from_value::<JobEvent>(value).unwrap();
+        let question = event(serde_json::json!({
+            "kind": "job", "id": 7, "state": "waiting_input",
+            "meta": {"tool": "agent", "name": "review"}
+        }));
+        let source = question.source().unwrap();
+        assert_eq!(source.tool, "agent");
+        assert_eq!(source.name.unwrap().as_str(), "review");
+        assert_eq!(question.description(), "Input requested");
+        let partial = event(serde_json::json!({
+            "kind": "job", "id": 8, "result": {"stdout": "first"},
+            "presentation": {"truncated": [{
+                "field": "/result/stdout", "total_lines": 7, "next_start": 2
+            }]}
+        }));
+        assert_eq!(partial.description(), "Completed · Partial result");
     }
 
     fn location() -> ExecutionLocation {

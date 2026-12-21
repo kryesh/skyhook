@@ -40,21 +40,25 @@ interface descriptions, traffic captures and documentation.
 
 Every execution environment, deployment or configuration surface and dependency manifest the
 inventory shows is in scope by default, including client-side code and background processing.
-Excluding one needs the parent's confirmation, recorded as a deployment premise that fails;
-only a region with no reachable code is left out silently. An exclusion the request makes is
-recorded the same way, stating what it excludes, never that the excluded code's calls into
-included code are covered. A documented default is not proof
-of the deployed setting, so a non-default option is a deployment premise. Record as deployment
-premises how target-specific policies affect what counts as a reportable finding (say denial of
-service, or which data each actor may see).
+Code that only builds or tests the target (build scripts, CI jobs, test suites, fixtures,
+benchmarks, fuzz harnesses) is not, unless the user's request names it; the options the build
+files set stay deployment premises. Excluding anything else needs the parent's confirmation,
+and only a region with no reachable code is left out silently. Each exclusion, build and test
+code's and the request's own included, is recorded as a deployment premise that fails, stating
+what it excludes, never that the excluded code's calls into included code are covered. A
+documented default is not proof of the deployed setting, so a non-default option is a
+deployment premise. Record as deployment premises how target-specific policies affect what
+counts as a reportable finding (say denial of service, or which data each actor may see).
 
-Then map the in-scope code into components: a module, a subsystem, a parser or a state machine
-each, with code that shares state or a contract kept together. A component's body states its
+Then map the code into components: a module, a subsystem, a parser or a state machine each,
+with code that shares state or a contract kept together. A component's body states its
 responsibility, which components it hands work to or takes it from, its concurrency (what runs
 its code: threads, tasks, signal handlers, other processes or instances; the state it shares with
 other flows or keeps across requests; what serialises access to it), and what about its boundary
-is uncertain; its `input` says whether it receives external input. Assign files mechanically by
-directory or module patterns:
+is uncertain; its `input` says whether it receives external input, and its `in_scope` whether
+the run's scope includes it. Map code outside the scope coarsely, as components not in scope.
+Assign files mechanically by directory or module patterns, build and test code's first so that
+a broad pattern after them cannot take those files in:
 
 ```js
 {% include "security/scripts/target-map.js" %}
@@ -62,10 +66,10 @@ directory or module patterns:
 
 Map what you cannot read (a binary, a deployed service) by what its material shows (route
 prefixes, services), one component per binary image, each
-body saying what its boundary was inferred from. Code left unassigned is either out of scope with a reason or belongs in a component. The
-components mapped before research starts are the run's scope: no later work is scheduled on a
-path entering code outside them, so excluded code stays unmapped. The map is
-navigation, not coverage: sweeps move files between components as they find them.
+body saying what its boundary was inferred from. Code left unassigned belongs in a component,
+in the scope or outside it. The components in scope are the run's scope: work is scheduled on the
+paths entering them, and each is followed into any code. The map is navigation, not coverage:
+sweeps move files between components as they find them.
 {%- if capability_agents %} Delegate
 only a scope question, whether a boundary is in or out, to a child launched without a mode,
 which records its answer as a deployment premise rather than only replying.

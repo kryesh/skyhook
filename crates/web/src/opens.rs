@@ -15,25 +15,12 @@ use std::borrow::Cow;
 use skyhook_base::{files::ReadFrom, hex::Sha256};
 use skyhook_display::{FileRead, PageEnd};
 
-/// What a save of a file names as what it saves over.
-pub trait Version: Clone + PartialEq + Default {
-    /// Whether the file is saved at all: a new file is not, until its first save.
-    fn stored(&self) -> bool;
-}
-
-/// A digest of what was read, which a save expects the file still to hold.
-impl Version for [u8; 32] {
-    fn stored(&self) -> bool {
-        true
-    }
-}
-
 /// What is read of a file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Read<V> {
     Loading,
-    /// Its whole text, and what a save of it saves over.
-    Text(String, V),
+    /// Its whole text, and the version to save over (none for a new file).
+    Text(String, Option<V>),
     /// Its bytes from its start as far as they are read, each page of them text, and where
     /// the rest begins.
     Partial {
@@ -65,6 +52,32 @@ impl Refused {
     }
 }
 
+/// A workspace notification names only the file; a skill also names its revision.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change<V> {
+    Unknown,
+    At(V),
+}
+
+/// The actions on a complete text file. A new file can be saved even before typing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Controls {
+    pub dirty: bool,
+    pub saving: bool,
+    pub refused: Option<Refused>,
+    pub revert: bool,
+}
+
+impl Controls {
+    pub fn save(&self) -> bool {
+        self.dirty && !self.saving
+    }
+
+    pub fn overwrite(&self) -> bool {
+        self.save() && self.refused == Some(Refused::Changed)
+    }
+}
+
 /// A file open.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Open<K, V> {
@@ -72,18 +85,26 @@ pub struct Open<K, V> {
     id: u64,
     pub read: Read<V>,
     /// What is typed, none while it is as read.
-    pub draft: Option<String>,
-    pub refused: Option<Refused>,
+    draft: Option<String>,
+    refused: Option<Refused>,
     /// A save of it is under way.
     saving: bool,
     /// It changed elsewhere since it was read, and is to be read again.
-    stale: bool,
+    stale: Option<Change<V>>,
     /// Its reader holds it open beside others, as a tab.
     held: bool,
-    /// A page after those held is being read.
-    paging: bool,
+    /// A read is in flight, including a refresh over text that can still be edited.
+    reading: bool,
     /// Its reader chose to read it whole: each page asks for the next.
     whole: bool,
+}
+
+/// Only an explicit overwrite skips the check at the destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveMode<V> {
+    Create,
+    Update(V),
+    Overwrite,
 }
 
 /// A save of an open file: which it is, its text and what it saves over.
@@ -92,14 +113,16 @@ pub struct Sent<K, V> {
     open: u64,
     pub key: K,
     pub text: String,
-    pub over: V,
+    pub mode: SaveMode<V>,
+    /// A successful save supersedes earlier notifications, a refusal does not.
+    stale: bool,
 }
 
 /// A read of an open file asked for, which no answer for another finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reading(u64);
 
-impl<K, V: Version> Open<K, V> {
+impl<K, V: PartialEq> Open<K, V> {
     /// The text shown: as typed, else as far as it is read.
     pub fn text(&self) -> Cow<'_, str> {
         match (&self.draft, &self.read) {
@@ -113,19 +136,29 @@ impl<K, V: Version> Open<K, V> {
     /// Whether it writes other than what is saved, or is not saved yet.
     pub fn dirty(&self) -> bool {
         match (&self.draft, &self.read) {
-            (_, Read::Text(_, over)) if !over.stored() => true,
+            (_, Read::Text(_, None)) => true,
             (Some(draft), Read::Text(read, _)) => draft != read,
             _ => false,
         }
     }
 
-    pub fn saving(&self) -> bool {
-        self.saving
+    /// Even a new file saved without typing can conflict with someone else's creation.
+    fn has_draft_or_conflict(&self) -> bool {
+        self.draft.is_some() || self.refused == Some(Refused::Changed)
+    }
+
+    pub fn controls(&self) -> Controls {
+        Controls {
+            dirty: self.dirty(),
+            saving: self.saving,
+            refused: self.refused.clone(),
+            revert: !self.saving && self.has_draft_or_conflict(),
+        }
     }
 
     /// What is typed is no draft once it is the text as read again, unless a save is under
     /// way: what was typed then is weighed against the text the save's answer settles.
-    fn settle(&mut self) {
+    fn settle_draft(&mut self) {
         if self.saving {
             return;
         }
@@ -133,6 +166,9 @@ impl<K, V: Version> Open<K, V> {
             && draft == read
         {
             self.draft = None;
+        }
+        if self.refused == Some(Refused::Changed) && !self.dirty() {
+            self.refused = None;
         }
     }
 
@@ -145,19 +181,34 @@ impl<K, V: Version> Open<K, V> {
     /// Whether a read's answer lands now, no page of it being read any longer: under typing
     /// it does not, and the file is to be read again, so what the answer told is not lost.
     fn lands(&mut self) -> bool {
-        self.paging = false;
-        self.stale |= self.draft.is_some();
-        self.draft.is_none()
+        self.reading = false;
+        if self.has_draft_or_conflict() {
+            self.stale = Some(Change::Unknown);
+            return false;
+        }
+        self.refused = None;
+        true
     }
 
     /// A read of it as it now is, where it changed elsewhere and nothing typed in it or a
     /// save under way would be read over: no earlier answer finds it.
     fn again(&mut self, begun: &mut u64) -> Option<Reading> {
-        if !self.stale || self.draft.is_some() || self.saving {
+        let change = self.stale.as_ref()?;
+        if self.saving {
             return None;
         }
-        self.stale = false;
-        self.paging = false;
+        // A subscription can announce our own write before its answer arrives.
+        if let (Change::At(now), Read::Text(_, Some(read))) = (change, &self.read)
+            && now == read
+        {
+            self.stale = None;
+            return None;
+        }
+        if self.has_draft_or_conflict() {
+            return None;
+        }
+        self.stale = None;
+        self.reading = true;
         *begun += 1;
         self.id = *begun;
         Some(Reading(self.id))
@@ -169,7 +220,7 @@ impl<K, V: Version> Open<K, V> {
 pub struct Opens<K, V> {
     files: Vec<Open<K, V>>,
     shown: Option<K>,
-    /// Counts the reads asked for, which names each.
+    /// Each read or save supersedes earlier answers for that file.
     begun: u64,
 }
 
@@ -183,7 +234,7 @@ impl<K, V> Default for Opens<K, V> {
     }
 }
 
-impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
+impl<K: Clone + PartialEq, V: Clone + PartialEq> Opens<K, V> {
     pub fn files(&self) -> &[Open<K, V>] {
         &self.files
     }
@@ -193,7 +244,7 @@ impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
         self.files.iter().find(|open| open.key == *shown)
     }
 
-    pub fn shown_mut(&mut self) -> Option<&mut Open<K, V>> {
+    fn shown_mut(&mut self) -> Option<&mut Open<K, V>> {
         let shown = self.shown.clone()?;
         self.files.iter_mut().find(|open| open.key == shown)
     }
@@ -208,7 +259,7 @@ impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
     pub fn typed(&mut self, key: &K, text: String) -> Option<Reading> {
         let open = self.files.iter_mut().find(|open| open.key == *key)?;
         open.draft = Some(text);
-        open.settle();
+        open.settle_draft();
         open.again(&mut self.begun)
     }
 
@@ -226,7 +277,7 @@ impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
     }
 
     pub fn unfinished(&self) -> bool {
-        self.files.iter().any(|open| open.dirty() || open.saving())
+        self.files.iter().any(|open| open.dirty() || open.saving)
     }
 
     /// The files kept: each holding what was typed, a save under way or a refusal, whatever
@@ -253,16 +304,16 @@ impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
         let open = Open {
             key,
             id: self.begun,
-            read: fresh.map_or(Read::Loading, |text| Read::Text(text, V::default())),
+            reading: fresh.is_none(),
+            read: fresh.map_or(Read::Loading, |text| Read::Text(text, None)),
             draft: None,
             refused: None,
             saving: false,
-            stale: false,
+            stale: None,
             held: false,
-            paging: false,
             whole: false,
         };
-        let reading = matches!(open.read, Read::Loading).then_some(Reading(open.id));
+        let reading = open.reading.then_some(Reading(open.id));
         self.files.push(open);
         reading
     }
@@ -303,7 +354,8 @@ impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
     pub fn retain_drafts(&mut self) {
         self.files.retain_mut(|open| {
             open.saving = false;
-            open.stale = true;
+            open.reading = false;
+            open.stale = Some(Change::Unknown);
             open.dirty()
         });
         if self.shown().is_none() {
@@ -325,42 +377,41 @@ impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
     pub fn forget(&mut self, gone: impl Fn(&K) -> bool) {
         self.files.retain(|open| !gone(&open.key));
         if self.shown.as_ref().is_some_and(gone) {
-            self.shown = None;
+            self.show_last_tab();
         }
     }
 
-    /// The file shown, as it is saved: what was typed and refused goes, and it is read again
-    /// as another file, which no earlier answer finds. Answers the read to ask for.
-    pub fn revert(&mut self) -> Option<Reading> {
-        let key = self.shown.clone()?;
-        let held = self.shown().is_some_and(|open| open.held);
-        self.files.retain(|open| open.key != key);
-        self.shown = None;
-        let reading = self.open(key, None);
-        if let Some(open) = self.shown_mut() {
-            open.held = held;
+    /// Discard edits. A new file reverts to its initial text unless another
+    /// viewer has created the file to reload.
+    pub fn revert(&mut self, key: &K) -> Option<Reading> {
+        let open = self.files.iter_mut().find(|open| open.key == *key)?;
+        if !open.controls().revert {
+            return None;
         }
-        reading
+        open.draft = None;
+        open.refused = None;
+        if matches!(open.read, Read::Text(_, Some(_))) {
+            open.read = Read::Loading;
+            open.stale = Some(Change::Unknown);
+        }
+        open.again(&mut self.begun)
     }
 
-    /// The file `key` names changed elsewhere: it is read again once nothing is typed in it
-    /// and no save of it is under way. Answers the reads to ask for now.
-    pub fn changed(&mut self, key: &K) -> Vec<(K, Reading)> {
-        self.changed_where(|held| held == key)
-    }
-
-    /// The reads to ask for now: of each file that changed elsewhere, with nothing typed in
-    /// it and no save of it under way.
-    pub fn again(&mut self) -> Vec<(K, Reading)> {
-        self.changed_where(|_| false)
+    /// Workspace notifications identify a file, not a particular version.
+    pub fn changed_where(&mut self, changed: impl Fn(&K) -> bool) -> Vec<(K, Reading)> {
+        self.changes(|key| changed(key).then_some(Change::Unknown))
     }
 
     /// Mark a batch of changes and ask for the reads that can land now, in tab order.
-    pub fn changed_where(&mut self, changed: impl Fn(&K) -> bool) -> Vec<(K, Reading)> {
+    pub fn changes(&mut self, changed: impl Fn(&K) -> Option<Change<V>>) -> Vec<(K, Reading)> {
         self.files
             .iter_mut()
             .filter_map(|open| {
-                open.stale |= changed(&open.key);
+                let change = changed(&open.key)?;
+                if matches!(change, Change::At(_)) && !matches!(open.read, Read::Text(..)) {
+                    return None;
+                }
+                open.stale = Some(change);
                 let reading = open.again(&mut self.begun)?;
                 Some((open.key.clone(), reading))
             })
@@ -378,49 +429,54 @@ impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
         }
     }
 
-    /// The save of the file shown, as it is typed now, marked under way: none while one is,
-    /// or where it is not read whole as text. What changed elsewhere before it is sent, its
-    /// answer tells.
-    pub fn save(&mut self) -> Option<Sent<K, V>> {
-        let open = self.shown_mut()?;
+    /// A save supersedes outstanding reads: even an answer that arrives
+    /// after this save settles must not replace the newly saved text.
+    pub fn save(&mut self, key: &K, overwrite: bool) -> Option<Sent<K, V>> {
+        let open = self.files.iter_mut().find(|open| open.key == *key)?;
         let Read::Text(_, over) = &open.read else {
             return None;
         };
-        if open.saving {
+        let controls = open.controls();
+        if !controls.save() || (overwrite && !controls.overwrite()) {
             return None;
         }
-        let over = over.clone();
+        self.begun += 1;
+        open.id = self.begun;
+        let stale = open.stale.take().is_some() || open.reading;
+        open.reading = false;
         open.saving = true;
-        open.stale = false;
         open.refused = None;
         Some(Sent {
             open: open.id,
             key: open.key.clone(),
             text: open.text().into_owned(),
-            over,
+            mode: if overwrite {
+                SaveMode::Overwrite
+            } else {
+                over.clone().map_or(SaveMode::Create, SaveMode::Update)
+            },
+            stale,
         })
     }
 
-    /// `sent` was saved, the file now at `written`, for the file it was sent from: what was
-    /// typed since it was sent stays, unsaved, where it is other than what was saved. A change
-    /// made elsewhere while it was under way is read by [`again`](Self::again).
-    pub fn saved(&mut self, sent: Sent<K, V>, written: V) {
-        let Some(open) = self.files.iter_mut().find(|open| open.id == sent.open) else {
-            return;
-        };
+    /// Settle the save against the latest typing, wherever its file is now.
+    /// Either answer may release a deferred read. A conflict is itself notice
+    /// of a change, even outside a watched tree.
+    pub fn settle(&mut self, sent: Sent<K, V>, answer: Result<V, Refused>) -> Option<(K, Reading)> {
+        let open = self.files.iter_mut().find(|open| open.id == sent.open)?;
         open.saving = false;
-        open.read = Read::Text(sent.text, written);
-        open.settle();
-    }
-
-    /// `sent` was refused so, for the file it was sent from: what was typed stays, where it
-    /// is other than what was read.
-    pub fn refused(&mut self, sent: &Sent<K, V>, refused: Refused) {
-        if let Some(open) = self.files.iter_mut().find(|open| open.id == sent.open) {
-            open.saving = false;
-            open.refused = Some(refused);
-            open.settle();
+        match answer {
+            Ok(written) => open.read = Read::Text(sent.text, Some(written)),
+            Err(refused) => {
+                if sent.stale || refused == Refused::Changed {
+                    open.stale = Some(Change::Unknown);
+                }
+                open.refused = Some(refused);
+            }
         }
+        open.settle_draft();
+        let reading = open.again(&mut self.begun)?;
+        Some((open.key.clone(), reading))
     }
 
     /// The page after those held of the file `key` names, marked as being read: none while
@@ -430,10 +486,10 @@ impl<K: Clone + PartialEq, V: Version> Opens<K, V> {
         let Read::Partial { next, .. } = open.read else {
             return None;
         };
-        if open.paging {
+        if open.reading {
             return None;
         }
-        open.paging = true;
+        open.reading = true;
         Some((Reading(open.id), next))
     }
 
@@ -471,7 +527,7 @@ impl<K: Clone + PartialEq> Opens<K, [u8; 32]> {
             None => match String::from_utf8(held) {
                 Ok(text) => {
                     let digest = *Sha256::of(text.as_bytes()).as_bytes();
-                    Read::Text(text, digest)
+                    Read::Text(text, Some(digest))
                 }
                 Err(cut) => Read::Bytes(cut.into_bytes().len() as u64),
             },
@@ -487,14 +543,7 @@ impl<K: Clone + PartialEq> Opens<K, [u8; 32]> {
 mod tests {
     use super::*;
 
-    /// A version saved over: none for a file not saved yet.
-    type Revision = Option<&'static str>;
-
-    impl Version for Option<&'static str> {
-        fn stored(&self) -> bool {
-            self.is_some()
-        }
-    }
+    type Revision = &'static str;
 
     fn text(text: &str, at: &'static str) -> Read<Revision> {
         Read::Text(text.to_owned(), Some(at))
@@ -521,17 +570,18 @@ mod tests {
         let mut opens = Opens::<&str, Revision>::default();
         let first = opens.open("a", None).unwrap();
         opens.read(first, text("one", "1"));
+        assert!(opens.save(&"a", false).is_none(), "nothing changed");
         opens.typed(&"a", "two".to_owned());
-        let sent = opens.save().unwrap();
-        assert_eq!(sent.over, Some("1"));
-        assert!(opens.save().is_none(), "one save at a time");
+        assert!(opens.save(&"a", true).is_none(), "no conflict to overwrite");
+        let sent = opens.save(&"a", false).unwrap();
+        assert_eq!(sent.mode, SaveMode::Update("1"));
+        assert!(opens.save(&"a", false).is_none(), "one save at a time");
         opens.typed(&"a", "three".to_owned());
         assert!(
-            opens.changed(&"a").is_empty(),
+            opens.changed_where(|key| *key == "a").is_empty(),
             "no read while a save is out"
         );
-        opens.saved(sent, Some("2"));
-        assert!(opens.again().is_empty(), "no read under typing");
+        assert_eq!(opens.settle(sent, Ok("2")), None, "no read under typing");
         assert_eq!(
             (
                 opens.shown().unwrap().text().into_owned(),
@@ -539,32 +589,27 @@ mod tests {
             ),
             ("three".to_owned(), true)
         );
-        let sent = opens.save().unwrap();
+        let sent = opens.save(&"a", false).unwrap();
         assert_eq!(
-            sent.over,
-            Some("2"),
+            sent.mode,
+            SaveMode::Update("2"),
             "the next save names its own save's answer"
         );
-        assert!(opens.changed(&"a").is_empty());
-        opens.saved(sent, Some("4"));
-        let again = opens.again();
-        assert_eq!(
-            again.len(),
-            1,
-            "a change made during the save is read as it is answered"
-        );
+        assert!(opens.changed_where(|key| *key == "a").is_empty());
+        let (key, again) = opens.settle(sent, Ok("4")).unwrap();
+        assert_eq!(key, "a");
         assert!(!opens.shown().unwrap().dirty());
         opens.typed(&"a", "over it".to_owned());
-        opens.read(again[0].1, text("theirs", "5"));
+        opens.read(again, text("theirs", "5"));
         assert_eq!(
-            opens.save().unwrap().over,
-            Some("4"),
+            opens.save(&"a", false).unwrap().mode,
+            SaveMode::Update("4"),
             "a read under typing moves nothing"
         );
         let mut opens = Opens::<&str, Revision>::default();
         let first = opens.open("a", None).unwrap();
         opens.read(first, text("one", "1"));
-        let renewed = opens.changed(&"a")[0].1;
+        let renewed = opens.changed_where(|key| *key == "a")[0].1;
         assert_ne!(renewed, first);
         opens.read(first, text("an earlier answer", "0"));
         assert_eq!(
@@ -578,14 +623,14 @@ mod tests {
         // read then. Typed back to it during a save, it is typing until the save's answer
         // settles the text it is weighed against.
         opens.typed(&"a", "then".to_owned());
-        assert!(opens.changed(&"a").is_empty());
+        assert!(opens.changed_where(|key| *key == "a").is_empty());
         let reading = opens.typed(&"a", "now".to_owned());
         assert!(reading.is_some(), "as read, a change elsewhere is read");
         opens.read(reading.unwrap(), text("later", "3"));
         opens.typed(&"a", "mine".to_owned());
-        let sent = opens.save().unwrap();
+        let sent = opens.save(&"a", false).unwrap();
         assert_eq!(opens.typed(&"a", "later".to_owned()), None);
-        opens.saved(sent, Some("4"));
+        opens.settle(sent, Ok("4"));
         assert_eq!(
             (
                 opens.shown().unwrap().text().into_owned(),
@@ -594,10 +639,10 @@ mod tests {
             ("later".to_owned(), true)
         );
         opens.typed(&"a", "mine".to_owned());
-        assert_eq!(opens.shown().unwrap().draft, None);
+        assert!(!opens.shown().unwrap().dirty());
         // A read answered under typing does not land, and the file is still to be read: typed
         // back to the text as read, it is read then.
-        let again = opens.changed(&"a");
+        let again = opens.changed_where(|key| *key == "a");
         opens.typed(&"a", "mine, typed".to_owned());
         opens.read(again[0].1, text("theirs", "5"));
         let reading = opens.typed(&"a", "mine".to_owned());
@@ -606,14 +651,41 @@ mod tests {
         // Typed back to the text as read during a save that is refused, a change marked
         // meanwhile is read as the refusal lands.
         opens.typed(&"a", "ours".to_owned());
-        let sent = opens.save().unwrap();
+        let sent = opens.save(&"a", false).unwrap();
         opens.typed(&"a", "theirs".to_owned());
-        assert!(opens.changed(&"a").is_empty());
-        opens.refused(&sent, Refused::Said("no".to_owned()));
-        assert_eq!(opens.again().len(), 1);
+        assert!(opens.changed_where(|key| *key == "a").is_empty());
+        let (key, again) = opens
+            .settle(sent, Err(Refused::Said("no".to_owned())))
+            .unwrap();
+        assert_eq!(key, "a");
+        opens.read(again, text("updated", "6"));
+        assert_eq!(opens.shown().unwrap().text(), "updated");
+
+        // Saving cancels a refresh in flight. A refusal still owes that refresh on undo.
+        let cancelled = opens.changed_where(|_| true)[0].1;
+        opens.typed(&"a", "another edit".into());
+        let sent = opens.save(&"a", false).unwrap();
+        assert_eq!(opens.settle(sent, Err(Refused::Said("no".into()))), None);
+        let again = opens.typed(&"a", "updated".into()).unwrap();
+        opens.read(again, text("latest", "8"));
+        opens.read(cancelled, text("earlier", "7"));
+        assert_eq!(opens.shown().unwrap().text(), "latest");
     }
 
-    /// A save answered after its file was reverted finds no file, nor does an earlier read;
+    #[test]
+    fn creating_an_empty_file_can_conflict_before_typing() {
+        let mut opens = Opens::<&str, Revision>::default();
+        opens.open("new", Some(String::new()));
+        let sent = opens.save(&"new", false).unwrap();
+        assert_eq!(sent.mode, SaveMode::Create);
+        assert_eq!(opens.settle(sent, Err(Refused::Changed)), None);
+        assert!(opens.shown().unwrap().controls().overwrite());
+        let reload = opens.revert(&"new").unwrap();
+        opens.read(reload, text("theirs", "1"));
+        assert_eq!(opens.shown().unwrap().text(), "theirs");
+    }
+
+    /// A read answered after its file was reverted finds no file;
     /// typing in a file is kept as another is shown, and a file as read is not; a tab closed
     /// on typing keeps the typing, which opening it again brings back; a refusal keeps the
     /// typing.
@@ -623,9 +695,11 @@ mod tests {
         let reading = opens.open("one", None).unwrap();
         opens.read(reading, text("read", "1"));
         opens.typed(&"one", "typed".to_owned());
-        let sent = opens.save().unwrap();
-        let again = opens.revert().unwrap();
-        opens.saved(sent, Some("2"));
+        let sent = opens.save(&"one", false).unwrap();
+        assert!(!opens.shown().unwrap().controls().revert);
+        assert_eq!(opens.revert(&"one"), None);
+        opens.settle(sent, Err(Refused::Changed));
+        let again = opens.revert(&"one").unwrap();
         assert_eq!(opens.shown().unwrap().read, Read::Loading);
         opens.read(reading, text("stale", "1"));
         assert_eq!(
@@ -674,8 +748,8 @@ mod tests {
         }
         assert!(opens.tab("a").is_none());
         assert_eq!(opens.shown().unwrap().text(), "typed in a");
-        let sent = opens.save().unwrap();
-        opens.refused(&sent, Refused::Changed);
+        let sent = opens.save(&"a", false).unwrap();
+        opens.settle(sent, Err(Refused::Changed));
         assert_eq!(
             (
                 opens.shown().unwrap().text().into_owned(),
@@ -686,6 +760,13 @@ mod tests {
         opens.close(&"b");
         opens.close(&"a");
         assert_eq!(opens.kept(), ["a"], "a refusal keeps the file");
+        opens.tab("a");
+        let controls = opens.shown().unwrap().controls();
+        assert!(controls.overwrite() && controls.revert);
+        let sent = opens.save(&"a", true).unwrap();
+        assert_eq!(sent.mode, SaveMode::Overwrite);
+        assert_eq!(opens.settle(sent, Ok("3")), None);
+        assert!(opens.kept().is_empty());
     }
 
     #[test]
@@ -696,9 +777,9 @@ mod tests {
             opens.read(reading, text("original", key));
             if key != "clean" {
                 opens.typed(&key, "edited".into());
-                let sent = opens.save().unwrap();
+                let sent = opens.save(&key, false).unwrap();
                 if key == "a" {
-                    opens.refused(&sent, Refused::Changed);
+                    opens.settle(sent, Err(Refused::Changed));
                 }
             }
         }
@@ -706,15 +787,15 @@ mod tests {
         opens.retain_drafts();
         assert_eq!(opens.tabs(), ["a", "b"]);
         assert_eq!(opens.shown().unwrap().text(), "edited");
-        let retry = opens.save().unwrap();
-        assert_eq!((retry.key, retry.over), ("b", Some("b")));
+        let retry = opens.save(&"b", false).unwrap();
+        assert_eq!((retry.key, retry.mode), ("b", SaveMode::Update("b")));
         opens.tab("a");
         assert_eq!(opens.shown().unwrap().refused, Some(Refused::Changed));
         let read = opens.typed(&"a", "original".into()).unwrap();
         opens.read(read, text("changed while away", "new"));
         assert_eq!(opens.shown().unwrap().text(), "changed while away");
         assert!(opens.unfinished());
-        opens.saved(retry, Some("saved"));
+        opens.settle(retry, Ok("saved"));
         assert!(!opens.unfinished());
     }
 
@@ -722,12 +803,27 @@ mod tests {
     #[test]
     fn typing_goes_with_its_file() {
         let mut opens = Opens::<String, Revision>::default();
-        let reading = opens.open("docs/one".to_owned(), None).unwrap();
+        let path = "docs/one".to_owned();
+        let reading = opens.tab(path.clone()).unwrap();
         opens.read(reading, text("read", "1"));
-        opens.typed(&"docs/one".to_owned(), "typed".to_owned());
-        opens.open("other".to_owned(), None);
+        let old = opens.changed_where(|_| true)[0].1;
+        opens.typed(&path, "typed".to_owned());
+        let sent = opens.save(&path, false).unwrap();
+        opens.tab("other".to_owned());
         opens.rename(|key| key.replace("docs/", "notes/"));
         assert_eq!(opens.kept(), ["notes/one".to_owned()]);
+        assert!(
+            opens
+                .changed_where(|key| key.starts_with("notes/"))
+                .is_empty()
+        );
+        let (renamed, reading) = opens.settle(sent, Ok("2")).unwrap();
+        assert_eq!(renamed, "notes/one");
+        opens.read(old, text("old name", "1"));
+        assert_eq!(opens.get(&renamed).unwrap().text(), "typed");
+        opens.read(reading, text("changed", "3"));
+        assert_eq!(opens.get(&renamed).unwrap().text(), "changed");
+        opens.typed(&renamed, "draft".to_owned());
         opens.forget(|key| key.starts_with("notes/"));
         assert!(opens.kept().is_empty());
         assert_eq!(opens.shown().unwrap().key, "other");
@@ -743,7 +839,7 @@ mod tests {
         let first = opens.tab("big").unwrap();
         assert_eq!(opens.page(first, page(0, b"one\n", Some(14))), None);
         assert_eq!(opens.shown().unwrap().text(), "one\n");
-        assert_eq!(opens.save(), None);
+        assert_eq!(opens.save(&"big", false), None);
         assert_eq!(opens.more(&"big"), Some((first, ReadFrom::Byte(4))));
         assert_eq!(opens.more(&"big"), None, "one page at a time");
         assert_eq!(opens.page(first, page(4, b"two\n", Some(14))), None);
@@ -763,16 +859,23 @@ mod tests {
         let digest = *Sha256::of(whole.as_bytes()).as_bytes();
         assert_eq!(
             opens.shown().unwrap().read,
-            Read::Text(whole.to_owned(), digest)
+            Read::Text(whole.to_owned(), Some(digest))
         );
-        assert_eq!(opens.save().unwrap().over, digest);
+        opens.typed(&"big", format!("{whole}more"));
+        assert_eq!(
+            opens.save(&"big", false).unwrap().mode,
+            SaveMode::Update(digest)
+        );
         // A read answered after typing began keeps the digest the typing was made on.
         let mut opens = Opens::<&str, [u8; 32]>::default();
         let first = opens.tab("a").unwrap();
         opens.page(first, page(0, b"one\n", None));
-        let again = opens.changed(&"a")[0].1;
+        let again = opens.changed_where(|key| *key == "a")[0].1;
         opens.typed(&"a", "one\ntyped\n".to_owned());
         opens.page(again, page(0, b"the session's\n", None));
-        assert_eq!(opens.save().unwrap().over, *Sha256::of(b"one\n").as_bytes());
+        assert_eq!(
+            opens.save(&"a", false).unwrap().mode,
+            SaveMode::Update(*Sha256::of(b"one\n").as_bytes())
+        );
     }
 }

@@ -7,7 +7,7 @@ use crate::tui::theme::theme;
 use crate::tui::wrapping::clipped;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use skyhook_display::session::RequestPhase;
+use skyhook_display::session::RequestStatus;
 use unicode_width::UnicodeWidthStr;
 
 /// Numeric fields share their own right edge, not just the footer's right edge.
@@ -358,11 +358,11 @@ impl RequestColumns {
             header_width.saturating_sub(gutter)
         };
         let widths = self.metadata_widths(left_width.into());
-        let status = match row.phase {
-            RequestPhase::Completed { .. } => theme().ui.success,
-            RequestPhase::Failed { .. } => theme().ui.error,
-            RequestPhase::Interrupted { .. } | RequestPhase::Retrying { .. } => theme().ui.warning,
-            RequestPhase::Requested | RequestPhase::Open { .. } => theme().ui.emphasis,
+        let status = match row.status {
+            RequestStatus::Completed => theme().ui.success,
+            RequestStatus::Failed => theme().ui.error,
+            RequestStatus::Interrupted | RequestStatus::Retrying { .. } => theme().ui.warning,
+            RequestStatus::Pending | RequestStatus::Receiving => theme().ui.emphasis,
         };
         let styles = [
             Some(theme().ui.emphasis),
@@ -414,7 +414,7 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use ratatui::widgets::{Paragraph, Widget};
-    use skyhook_display::session::{RequestNumber, RequestSeq};
+    use skyhook_display::session::{RequestNumber, RequestPhase, RequestSeq};
 
     /// Every row formats to the columns' width, right-aligned, however many of its
     /// values are empty; short of room, every row drops the same leftmost columns
@@ -479,7 +479,7 @@ mod tests {
             number: RequestNumber::FIRST,
             purpose: skyhook_display::session::ModelPurpose::Agent,
             model: "model".into(),
-            phase,
+            status: phase.status(),
             usage: skyhook_display::provider::protocol::Usage::prompted(80, 20, 0, output),
             sent: "14:02:31".into(),
             timing,
@@ -586,7 +586,7 @@ mod tests {
         let width = EntryGeometry::new(&entry, 70).body_width;
         assert!(columns.header(width).is_none());
         let header_width = width - COUNTER_WIDTH - 1;
-        for (row, status) in [(&running, "Running"), (&completed, "Completed")] {
+        for (row, status) in [(&running, "Pending"), (&completed, "Completed")] {
             let text = columns.line(row, width, header_width).to_string();
             assert!(text.contains("Agent") && text.contains(status), "{text}");
         }
@@ -596,7 +596,7 @@ mod tests {
             number: RequestNumber::FIRST,
             purpose: skyhook_display::session::ModelPurpose::Compaction,
             model: "long model 界界 😀".into(),
-            phase: RequestPhase::Requested,
+            status: RequestStatus::Pending,
             usage: Default::default(),
             sent: "Sep 28 23:59:10".into(),
             timing: format::Timing::Since(0),
@@ -619,7 +619,7 @@ mod tests {
                 assert!(header.to_string().contains("Input (uncached)"));
                 assert!(text.ends_with(&columns.format_statistics(&row.statistics())));
                 // The sent time gives way before the purpose and status do.
-                assert!(text.contains("Compaction · ") && text.contains(" · Running"));
+                assert!(text.contains("Compaction · ") && text.contains(" · Pending"));
                 shown.push((width, text.contains(&row.sent)));
             }
         }

@@ -27,8 +27,12 @@ impl Store {
             audit(db, actor, EventKind::Evidence, None, |event| {
                 let mut ids = Vec::with_capacity(items.len());
                 let mut effect = EventEffect::Concerns;
+                let mut parts = SearchParts::Words;
                 for item in items {
                     let location = optional_location(db, item.location.as_ref())?;
+                    if location.is_some() {
+                        parts = SearchParts::Both;
+                    }
                     if let Some(environment) = item.environment {
                         known_environment(db, environment)?;
                     }
@@ -48,7 +52,9 @@ impl Store {
                         effect = EventEffect::Changed;
                     }
                 }
-                Ok((ids, Marks::of(node, effect)))
+                let mut marks = Marks::of(node, effect);
+                marks.text(node, parts);
+                Ok((ids, marks))
             })
         })
     }

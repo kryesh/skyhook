@@ -2,14 +2,54 @@
 .disclosure {
   box-sizing: border-box; width: 100%; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 0 8px;
   background: transparent; border: 0; text-align: left; font-family: var(--sk-font-body); font-size: var(--sk-text-small);
-  line-height: var(--sk-leading-body); color: var(--sk-ink); cursor: pointer; --spans-mono: inherit;
+  line-height: var(--sk-leading-body); color: var(--sk-ink-2); cursor: pointer; --spans-mono: inherit;
 }
 .disclosure-row { min-height: var(--sk-h-row); }
 .disclosure-toolbar { min-height: var(--sk-h-toolbar); }
-.disclosure-form { min-height: var(--sk-h-form); }
-.disclosure-touch { min-height: var(--sk-h-touch); }
-.disclosure-panel { background: var(--sk-panel); }
-.disclosure-mono { font-family: var(--sk-font-mono); font-size: var(--sk-text-code); }
+.disclosure-panel {
+  min-height: var(--sk-h-form); background: var(--sk-panel); font-family: var(--sk-font-mono); font-size: var(--sk-text-code);
+}
+.disclosure-panel > .icon { order: 1; }
+.disclosure-panel:hover { background: var(--sk-input); }
+.disclosure-panel[aria-expanded="true"] { background: var(--sk-current); }
+.disclosure:hover, .disclosure[aria-expanded="true"] { color: var(--sk-ink-strong); }
+.disclosure[aria-expanded="true"] > .icon { transform: rotate(90deg); }
 .disclosure > .state-glyph { flex: none; }
 .disclosure-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .disclosure-meta { flex: 0 var(--sk-meta-shrink) auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Inline disclosures put the caret immediately after the label and keep the time at the far edge. */
+.disclosure-inline {
+  min-height: var(--sk-h-row); padding-inline: 0; gap: 5px; line-height: 18px; border-radius: var(--sk-radius-tag);
+  font-size: calc(var(--sk-text-small) + .5px);
+}
+.disclosure-inline:is(:hover, :focus-visible) {
+  color: var(--sk-ink-strong); background: var(--sk-hover); box-shadow: 5px 0 var(--sk-hover), -5px 0 var(--sk-hover);
+}
+.disclosure-inline > .icon { order: 1; transform: rotate(90deg); }
+.disclosure-inline[aria-expanded="true"] > .icon { transform: rotate(-90deg); }
+.disclosure-inline .disclosure-summary { flex-grow: 0; }
+.disclosure-inline .disclosure-meta {
+  order: 2; flex: none; margin-left: auto; color: var(--sk-ink-muted); font-size: var(--sk-text-caption);
+  font-variant-numeric: tabular-nums; letter-spacing: 0;
+}
+.disclosure-heading {
+  padding-block: 4px; color: var(--sk-ink); font-size: calc(var(--sk-text-body) + .5px); letter-spacing: -.012em;
+}
+.disclosure-heading .disclosure-summary { white-space: normal; overflow-wrap: anywhere; }
+.disclosure-compact {
+  min-height: 24px; padding: 3px 0; gap: 6px; border-radius: 3px;
+  font-size: 12.5px; color: var(--sk-ink-reader); --spans-mono: var(--sk-text-code);
+}
+.disclosure-compact .disclosure-summary { font-variant-ligatures: none; }
+.disclosure-compact .disclosure-meta { display: flex; gap: 14px; }
+.disclosure-compact .disclosure-meta > span:first-child:not(:only-child) {
+  max-width: 28cqi; overflow: hidden; text-overflow: ellipsis;
+}
+@container (max-width: 380px) {
+  .disclosure-compact { gap: 4px; font-size: var(--sk-text-small); --spans-mono: 11.5px; }
+  .disclosure-compact .disclosure-meta { gap: 6px; }
+}
+@container (max-width: 240px) {
+  .disclosure-compact .disclosure-meta > span:first-child:not(:only-child) { display: none; }
+}

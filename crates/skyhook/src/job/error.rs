@@ -28,6 +28,7 @@ impl<O> From<JobError> for skyhook_tools::error::OperationError<O> {
 /// By reference, so one refusal of several calls fails each of them alike.
 impl<O> From<&JobError> for skyhook_tools::error::OperationError<O> {
     fn from(error: &JobError) -> Self {
+        use skyhook_base::failure::{Effects, Operation, Subject};
         use skyhook_tools::diagnostic::Cause;
         match error {
             JobError::Session(error) => error.into(),
@@ -35,6 +36,9 @@ impl<O> From<&JobError> for skyhook_tools::error::OperationError<O> {
             JobError::Output(error) => Self::from_facts(error.facts().clone(), None),
             JobError::Unknown(job) => Self::cause(Cause::UnknownJob { job: *job }),
             JobError::AlreadyTerminal(job) => Self::cause(Cause::JobAlreadyTerminal { job: *job }),
+            JobError::NameTaken { job, .. } => Self::invalid_arguments(error)
+                .operation(Operation::Validate, Subject::Job(*job))
+                .effects(Effects::NotStarted),
             JobError::Interrupted => Self::interrupted(),
             error => Self::failed(error),
         }
@@ -47,6 +51,8 @@ pub enum JobError {
     Session(#[from] SessionError),
     #[error("unknown job {0}")]
     Unknown(JobId),
+    #[error("you have no installed child named `{0}`")]
+    UnknownChild(JobName),
     #[error("job {0} already has a terminal result")]
     AlreadyTerminal(JobId),
     #[error("job {job} input unavailable: {reason}")]

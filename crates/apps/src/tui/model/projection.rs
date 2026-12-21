@@ -2,11 +2,9 @@
 
 use super::entries::Dep;
 use crate::tui::format::Timing;
-use serde_json::Value;
 use skyhook_base::job::JobId;
-use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
-use skyhook_display::job::{JobEnvelope, JobRole, JobState, RunTiming};
+use skyhook_display::job::{JobEnvelope, JobState, RunTiming};
 use skyhook_display::session::{AgentOutline, ObservationSnapshot, SessionEvent};
 use skyhook_display::session::{AgentsPage, EventRecord, RecordSeq, Turns};
 use skyhook_display::session::{Folded, Outlines};
@@ -72,11 +70,15 @@ pub struct AgentInfo {
 }
 impl AgentInfo {
     /// `agent`, just started: named after the product when it is the root.
-    fn started(agent: AgentId, host: &skyhook_display::identity::HostName) -> Self {
+    fn started(
+        agent: AgentId,
+        host: &skyhook_display::identity::HostName,
+        owner: Option<&JobEnvelope>,
+    ) -> Self {
         Self {
             name: match agent.path().is_empty() {
                 true => host.to_string(),
-                false => agent.default_name(),
+                false => agent.display_name(owner),
             },
             id: agent,
             lifecycle: AgentLifecycle::Active,
@@ -260,8 +262,6 @@ impl Projection {
         match folded {
             Folded::Started => {
                 self.contract = record.sequence;
-                // The owner job's card shows where its agent runs.
-                (self.changes).extend(held.and_then(|outline| outline.owner_job).map(Dep::Job));
             }
             Folded::Later => {
                 if held.is_some() && matches!(record.event, SessionEvent::ModeChanged { .. }) {
@@ -278,20 +278,18 @@ impl Projection {
         // Outlines only grow between reads. A new id can sort before an old one;
         // insert there without giving the newcomer its neighbour's grace.
         for (index, (id, outline)) in self.outlines.iter().enumerate() {
+            let job = outline
+                .owner_job
+                .and_then(|owner| self.outlines.owner(live, &self.seen, &owner));
             if self.agents.get(index).is_none_or(|row| &row.id != id) {
                 self.agents
-                    .insert(index, AgentInfo::started(id.clone(), &self.host));
+                    .insert(index, AgentInfo::started(id.clone(), &self.host, job));
+            } else if let Some(name) = job.and_then(|job| job.spec.name.as_ref()) {
+                // The outline can arrive before its owner's job.
+                name.as_str().clone_into(&mut self.agents[index].name);
             }
-            let Some(owner) = outline.owner_job else {
-                continue;
-            };
-            let Some(job) = self.outlines.owner(live, &self.seen, &owner) else {
-                continue;
-            };
+            let Some(job) = job else { continue };
             let agent = &mut self.agents[index];
-            if let Some(name) = &job.spec.name {
-                name.as_str().clone_into(&mut agent.name);
-            }
             let until = match job.timing {
                 RunTiming::Took { until, .. } => Some(until),
                 _ => None,
@@ -307,38 +305,6 @@ impl Projection {
         self.agents
             .iter()
             .any(|agent| !agent.id.path().is_empty() && !agent.terminal())
-    }
-    /// Where a child of `caller` runs, given the agent call's `target` argument;
-    /// a requested target that does not parse is returned as given.
-    pub(super) fn child_target<'a>(
-        &self,
-        caller: &AgentId,
-        target: Option<&'a Value>,
-    ) -> Result<TargetRef, &'a str> {
-        match target.and_then(Value::as_str) {
-            Some(requested) => requested.parse().map_err(|_| requested),
-            None => Ok(self
-                .outline(caller)
-                .map_or(TargetRef::Root, |outline| outline.location.target.clone())),
-        }
-    }
-    pub(super) fn job_target<'a>(&self, job: &'a JobEnvelope) -> Result<TargetRef, &'a str> {
-        if job.spec.role == JobRole::Agent {
-            self.outlines
-                .iter()
-                .find(|(_, outline)| outline.owner_job == Some(job.id))
-                .map_or_else(
-                    || {
-                        self.child_target(
-                            &job.agent,
-                            job.spec.arguments.get(skyhook::tool::catalog::TARGET),
-                        )
-                    },
-                    |(_, outline)| Ok(outline.location.target.clone()),
-                )
-        } else {
-            Ok(job.spec.location.target.clone())
-        }
     }
     /// Why `job` failed, as its agent's capabilities render it.
     pub(super) fn job_error(&self, job: &JobEnvelope) -> Option<String> {

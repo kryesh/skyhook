@@ -21,15 +21,16 @@ use skyhook_display::provider::{
 use skyhook_media::BlobDigest;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Delta,
+    Message,
+}
+
 enum Block {
     Text(String),
     Reasoning(String),
-    /// A native reasoning object retained whole for replay, its text field
-    /// holding the text so far.
-    Native {
-        object: Map<String, Value>,
-        shape: NativeShape,
-    },
+    Native(reasoning::Native),
     Tool(tools::Tool),
     /// An omitted call leaves a hole: later blocks have already streamed under their IDs.
     Omitted,
@@ -54,6 +55,13 @@ enum NativeShape {
 }
 
 impl NativeShape {
+    fn detail_kind(self) -> Option<wire::DetailKind> {
+        match self {
+            Self::Detail { kind, .. } => Some(kind),
+            _ => None,
+        }
+    }
+
     fn text_field(self) -> Option<&'static str> {
         match self {
             Self::Thinking { .. } => Some("thinking"),
@@ -76,6 +84,7 @@ pub(crate) struct Decoder {
     scope: Scope,
     format: ReasoningFormat,
     blocks: Vec<Block>,
+    reasoning: reasoning::Reasoning,
     tool_ids: BTreeMap<u64, usize>,
     last_tool: Option<u64>,
     /// The server's response ID, from which missing call IDs are derived.
@@ -102,6 +111,7 @@ impl Decoder {
             errors,
             request,
             blocks: Vec::new(),
+            reasoning: reasoning::Reasoning::Plain,
             tool_ids: BTreeMap::new(),
             last_tool: None,
             response_id: None,
@@ -122,12 +132,12 @@ impl Decoder {
         }
         let mut events = Vec::new();
         if let Some(choice) = choice {
-            self.delta(&choice.delta, &mut events)?;
+            self.output(Source::Delta, &choice.delta, &mut events)?;
             if let Some(mut message) = choice.message {
                 let calls = message.tool_calls.take();
                 let has_content = !message.is_noop(self.format);
                 if has_content {
-                    self.delta(&self.unstreamed(message), &mut events)?;
+                    self.output(Source::Message, &self.unstreamed(message), &mut events)?;
                 }
                 if has_content || calls.is_some() {
                     self.whole_calls(calls.unwrap_or_default(), &mut events)?;

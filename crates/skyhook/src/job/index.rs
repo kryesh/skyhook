@@ -468,10 +468,9 @@ impl Jobs {
     }
 
     /// The ids the next `count` created jobs take, in order.
-    pub(super) fn next_ids(&self, count: usize) -> Vec<JobId> {
+    pub(super) fn next_ids(&self, count: usize) -> impl Iterator<Item = JobId> {
         (self.last..self.last + count as u64)
             .map(|id| JobId::new(id + 1).expect("ids after the last are nonzero"))
-            .collect()
     }
 
     /// What every change since the last take touched.

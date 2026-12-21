@@ -16,9 +16,9 @@ state can take, check that every site yielding it leaves the target's own state 
 what a caller acting on that value may do next as the contract permits (follow a cursor, retry a
 request, reuse a token). Record the accesses you find that are not recorded,
 and a flaw where a writer can leave the state breaking what a reader relies on, linked with
-`flaw_state`. An entry point inside the run's scope reaching the state that no path records is
-recorded as a path, its step at the entry, with the access you saw: its component's inventory
-completes it, and your check goes on. Hold
+`flaw_state`. An entry point reaching the state that no path records is recorded as a path, its
+step at the entry, with the access you saw, one starting outside the scope as the scope rule
+says: the inventory of a component in scope completes it, and your check goes on. Hold
 the invariant from the accesses themselves, not from the status of the premises listed with the
 state: where what you find contradicts one, record `contradicts` evidence on that premise, which
 reopens its settling.

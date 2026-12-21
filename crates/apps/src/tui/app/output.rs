@@ -30,15 +30,12 @@ mod tests {
     #[tokio::test]
     async fn open_cards_load_at_most_the_capped_outputs_at_once() {
         use crate::tui::app::tests::*;
-        let (_root, app) = fixture().await;
-        let viewer = app.viewer().unwrap().clone();
-        for _ in 0..2 * MAX_LOADS {
-            bounded(execute(&viewer, "return 1;")).await.unwrap();
-        }
-        let mut app = viewing(&app, model::Tab::Jobs).await;
-        let _work = capture_work(&mut app);
+        let (_root, mut app) = jobs_fixture(model::Budget::DEFAULT, 2 * MAX_LOADS).await;
+        let mut work = capture_work(&mut app);
+        let mut screen = Screen::new(80, 200);
+        screen.settle(&mut app, &mut work).await;
         app.command(crate::tui::commands::Command::Details);
-        draw_sized(&mut app, 80, 200);
+        screen.draw(&mut app);
         let open = |entry: &crate::tui::model::Entry| entry.open();
         let shown = crate::tui::render::tests::visible(&app);
         assert!(
@@ -49,7 +46,7 @@ mod tests {
                 > MAX_LOADS
         );
         assert_eq!(app.outputs.loading(), MAX_LOADS);
-        draw_sized(&mut app, 80, 200);
+        screen.draw(&mut app);
         assert_eq!(app.outputs.loading(), MAX_LOADS);
     }
     /// A shown card follows what its running job writes, with nothing but the

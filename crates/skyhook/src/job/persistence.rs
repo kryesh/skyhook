@@ -749,7 +749,7 @@ mod tests {
         let (_root, jobs, agent) = crate::job::tests::runtime().await;
         let capabilities = CapabilitySet::default();
         let job = jobs
-            .test_pending(&agent, crate::tests::job_spec("exec"))
+            .test_lease(&agent, crate::tests::job_spec("exec"))
             .await
             .into_test_id();
         for jobs in [jobs.clone(), jobs.test_replay()] {
@@ -862,8 +862,10 @@ mod tests {
         let ended = jobs
             .test_running(&agent, crate::tests::job_spec("write"))
             .await;
-        let asked = jobs.create(&agent, crate::tests::job_spec("write")).await;
-        let asked = asked.unwrap().pending().await.unwrap();
+        let asked = jobs
+            .test_lease(&agent, crate::tests::job_spec("write"))
+            .await;
+        let asked = asked.pending().await.unwrap();
         let asked = asked
             .run(changes())
             .await
@@ -1038,6 +1040,39 @@ mod tests {
             (read.journaled(script), jobs.snapshot(script).await.unwrap()),
             before
         );
+    }
+
+    /// A model call can still be in planning when its parent is cancelled. If
+    /// the process stops as the job is created, a continue must not launch it.
+    #[tokio::test]
+    async fn a_call_created_under_a_cancelled_agent_stays_cancelled_on_reopen() {
+        use skyhook_display::session::Message;
+
+        let (root, jobs, agent) = runtime().await;
+        let spec = crate::tests::job_spec("agent");
+        let (parent, child) = jobs.test_agent(&agent, spec, resumes()).await;
+        let call = crate::agent::tests::tool_call(0, "late", "agent", serde_json::json!({}));
+        let message = Message::Assistant(vec![call]);
+        let committed = SessionEvent::MessageCommitted { message };
+        let origin = ModelCallOrigin {
+            message: jobs.test_append(child.clone(), committed).await.message(),
+            call_id: "late".into(),
+        };
+        jobs.cancel(parent.id()).await.unwrap();
+        let spec = JobSpec {
+            parent: Some(parent.id()),
+            origin: Some(origin),
+            role: JobRole::Agent,
+            accepts_input: true,
+            ..crate::tests::job_spec("agent")
+        };
+        let late = jobs.test_lease(&child, spec).await;
+        let id = late.id();
+        jobs.supervisor().stop();
+        abandon((parent, late));
+        let jobs = reopen(jobs, root.path()).await;
+        jobs.test_resume_with(id, resumes());
+        assert_eq!(continued(&jobs).await, []);
     }
 
     /// A process exit records no cancellation: reopened, a continue restarts the

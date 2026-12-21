@@ -11,8 +11,8 @@ pub use super::ops::files::FilesSubscription;
 pub use super::ops::pages::PageSubscription;
 pub use aside::{Aside, reopening};
 pub use host::{
-    AccountsListing, ConfigurationListing, Host, HostFuture, HostsListing, HostsTold, Kept,
-    Listing, Presents, Resumed, RowChanges, RowStream,
+    AccountsListing, ConfigurationListing, Following, Host, HostFuture, HostsListing, HostsTold,
+    Kept, Listing, Presents, Resumed, RowChanges, RowStream, WorkspaceListing,
 };
 pub use open::{Deleting, OpenSessions};
 pub use output::OutputSubscription;
@@ -34,7 +34,7 @@ use skyhook_display::identity::{HostName, SessionId};
 use skyhook_display::product::form::ScopeReply;
 use skyhook_display::{
     Attendance, Closure, Entry, FirstMessage, Found, Held, Offered, Opening, Perform, Place,
-    PlaceKind, Refusal, ViewerFacts,
+    PlaceKind, Refusal, Selection, ViewerFacts,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,12 +45,28 @@ use tokio_util::sync::CancellationToken;
 /// connection may take before it is given up.
 pub(crate) const SESSIONLESS: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The directory a host's root actually serves, without opening a session or
+/// running an operation there. Like directory completion, give up after the
+/// sessionless timeout. Only the remote root can interpret the path it was given.
+pub async fn resolve_workspace(
+    root: &dyn crate::remote::RootConnector,
+) -> Option<skyhook_base::path::TargetPath> {
+    let connection = tokio::time::timeout(SESSIONLESS, Sessionless::open(root))
+        .await
+        .ok()?
+        .ok()?;
+    Some(connection.facts().authorization_root.clone())
+}
+
 /// What a front end opens a host's sessions from. Clones share the host and what it
 /// offers.
 #[derive(Clone)]
 pub struct Sessions(pub(super) Arc<Local>);
 
+type Selections = Arc<std::sync::OnceLock<Box<dyn Fn(&HostName, &Place, Selection) + Send + Sync>>>;
+
 pub(super) struct Local {
+    selections: Selections,
     host: Arc<dyn Host>,
     /// The products whose sessions these are, each with the kind of place a new session
     /// of it is opened in, whether its configuration launches it or not: what is kept of
@@ -71,7 +87,8 @@ struct Creation {
 
 pub(super) struct Open {
     host: Arc<dyn Host>,
-    place: PlaceKind,
+    rooted: Option<Place>,
+    selections: Selections,
     pub(super) sessions: PathBuf,
     pub(super) session: SessionHandle,
     /// The schema its journal is read back with once it closed.
@@ -138,9 +155,19 @@ impl Sessions {
         let products = products.map(|(held, place)| (held.profile().host, (held, place)));
         Self(Arc::new(Local {
             host,
+            selections: Default::default(),
             products: products.collect(),
             open,
         }))
+    }
+
+    /// Tell the serving host when an attended session accepts a selection, including
+    /// from a joining viewer. Register once; this runs before the reply and must not block.
+    pub fn on_selection(
+        &self,
+        accepted: impl Fn(&HostName, &Place, Selection) + Send + Sync + 'static,
+    ) {
+        assert!(self.0.selections.set(Box::new(accepted)).is_ok());
     }
 
     /// Each product whose sessions these are, in the kind of place it is opened in.
@@ -161,9 +188,8 @@ impl Sessions {
         self.0.host.admit().await
     }
 
-    /// Refuse a new session of `product` in a place of `kind`, or its catalog, unless
-    /// these sessions offer it there: a front end opens what it was offered and nothing
-    /// else, whatever its opening names.
+    /// Refuse a new session of `product` in a place of `kind`, its catalog or its
+    /// preferences unless these sessions offer it there.
     pub(super) fn offers(&self, product: &HostName, kind: PlaceKind) -> Result<(), Refusal> {
         match self.0.products.get(product) {
             Some((_, place)) if *place == kind => Ok(()),
@@ -260,27 +286,29 @@ impl Sessions {
             scope: new.scope,
             begun: OnceCell::new(),
         };
-        let open = self.instance(&claim, &new.launch, kind, opened, setup);
+        let mut open = self.instance(&claim, &new.launch, kind, opened, setup);
         claim.hosted(&self.0.host, &new.product, kind);
         if gone.is_cancelled() {
             discard(open).await;
             return Ok(None);
         }
-        let prepare = async {
-            let rooted = host::rooted(&open.session, new.place).await?;
-            if first.is_some() {
-                open.begin().await?;
-            }
-            Ok::<_, Refusal>(rooted)
-        };
         let keep = async {
+            let prepare = async {
+                let rooted = host::rooted(&open.session, new.place).await?;
+                if first.is_some() {
+                    open.begin().await?;
+                }
+                Ok::<_, Refusal>(rooted)
+            };
             let rooted = tokio::select! {
                 biased;
                 closure = claim.ended() => return Err(Refusal::Closed(closure)),
                 rooted = prepare => rooted?,
             };
             let host = self.host();
-            host.created(claim.id(), &new.product, &rooted).await
+            host.created(claim.id(), &new.product, &rooted).await?;
+            open.rooted = Some(rooted);
+            Ok(())
         };
         let Some(kept) = claim.keep(keep).await else {
             let _ = open::shut(&open.session).await;
@@ -290,7 +318,12 @@ impl Sessions {
             discard(open).await;
             return Err(refused);
         }
+        let open = Arc::new(open);
         if let Some(first) = first {
+            open.accepted(Selection {
+                choice: new.launch.choice.choice().clone(),
+                mode: new.launch.mode,
+            });
             first.begin().await;
         }
         claim.publish(open, !gone.is_cancelled()).await
@@ -308,12 +341,13 @@ impl Sessions {
                 }
                 Entered::Claimed(claim) => claim,
             };
-            let (product, place, launch) = match resumed {
+            let (product, place, rooted, launch) = match resumed {
                 Resumed::Reopened {
                     product,
                     place,
+                    rooted,
                     launch,
-                } => (product, place, launch),
+                } => (product, place, rooted, launch),
                 Resumed::Joined(refusal) => return Err(refusal),
             };
             claim.hosted(&local.host, &product, place);
@@ -328,8 +362,9 @@ impl Sessions {
                 closure = claim.ended() => return Err(Refusal::Closed(closure)),
                 opened = opened => opened?,
             };
-            let open = self.instance(&claim, &launch, place, opened, Setup::Reopened);
-            let viewer = claim.publish(open, true).await?;
+            let mut open = self.instance(&claim, &launch, place, opened, Setup::Reopened);
+            open.rooted = rooted;
+            let viewer = claim.publish(Arc::new(open), true).await?;
             return Ok(viewer.expect("a resume publishes to its opener"));
         }
     }
@@ -342,7 +377,7 @@ impl Sessions {
         place: PlaceKind,
         opened: OpenedSession,
         setup: Setup,
-    ) -> Arc<Open> {
+    ) -> Open {
         let OpenedSession {
             session,
             extension,
@@ -362,9 +397,10 @@ impl Sessions {
         };
         let posts = session.store().posts();
         let asked = asked.map(|asked| Broker::attend(posts, asked, approvals));
-        Arc::new(Open {
+        Open {
             host: self.0.host.clone(),
-            place,
+            selections: self.0.selections.clone(),
+            rooted: None,
             sessions: launch.product.sessions.clone(),
             session,
             schema: launch.product.schema,
@@ -376,7 +412,7 @@ impl Sessions {
             followed: Default::default(),
             ending: claim.ending(),
             woken: Notify::new(),
-        })
+        }
     }
 
     pub(super) fn host(&self) -> &dyn Host {
@@ -442,11 +478,22 @@ impl Sessions {
 
 /// Shut `open`, which nothing else holds, down and remove it from its sessions, its
 /// journal and files with it: nothing would ever reach it again.
-async fn discard(open: Arc<Open>) {
+async fn discard(open: Open) {
     let _ = open::shut(&open.session).await;
     let directory = open.sessions.join(open.facts.id.to_string());
     drop(open);
     let _ = tokio::fs::remove_dir_all(directory).await;
+}
+
+impl Open {
+    fn accepted(&self, selection: Selection) {
+        if self.facts.attendance == Attendance::Attended
+            && let Some(accepted) = self.selections.get()
+            && let Some(place) = &self.rooted
+        {
+            accepted(&self.facts.catalog.profile.host, place, selection);
+        }
+    }
 }
 
 impl Viewer {
@@ -479,6 +526,11 @@ impl Viewer {
 
     pub(super) fn saves(&self) -> &super::ops::files::Saves {
         &self.0.saves
+    }
+
+    pub(super) fn accepting(&self, selection: Selection) -> Option<crate::agent::Accepted> {
+        let open = self.open().clone();
+        Some(Box::new(move || open.accepted(selection)))
     }
 
     pub(super) fn owner(&self) -> &OpenSessions {
@@ -668,6 +720,7 @@ pub(super) mod tests {
                 Ok(Resumed::Reopened {
                     product: self.own.startup.host.product.profile.host.clone(),
                     place: self.place.kind(),
+                    rooted: Some(self.place.clone()),
                     launch: Box::pin(async { Ok(self.own.started()) }),
                 })
             })
@@ -1043,6 +1096,12 @@ pub(super) mod tests {
                 if let Some(other) = other {
                     *product = other;
                 }
+                let preferences = skyhook_display::PreferencesFor {
+                    product: product.clone(),
+                    place: place.clone(),
+                };
+                let refused = bounded(sessions.subscribe_selection(preferences)).await;
+                assert!(matches!(refused, Err(Refusal::NotOffered { .. })));
                 *asked = place;
             }
             let refused = bounded(sessions.open(request)).await.err();
@@ -1500,6 +1559,8 @@ pub(super) mod tests {
                 let open = OpenSessions::default();
                 let offered = vec![(skyhook(), PlaceKind::Scratch)];
                 let sessions = Sessions::hosted(host.clone(), offered, open.clone());
+                let (accepted, mut selections) = mpsc::unbounded_channel();
+                sessions.on_selection(move |_, _, selection| accepted.send(selection).unwrap());
                 let opening = match message {
                     Some(text) => carrying(&sessions, text, Vec::new()).await,
                     None => opening(&sessions).await,
@@ -1551,6 +1612,10 @@ pub(super) mod tests {
                         assert!(!host.sessions().join(id.to_string()).exists());
                     }
                 }
+                assert_eq!(
+                    selections.try_recv().is_ok(),
+                    message.is_some() && matches!(finish, Close)
+                );
                 if let Some(mut updates) = updates {
                     let mut events = std::iter::from_fn(|| updates.try_recv().ok());
                     let ran = events.any(|update| match update.event {

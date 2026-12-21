@@ -21,6 +21,8 @@ pub(crate) const SCHEMA: Schema = Schema::extended(
         "research",
         concat!(
             include_str!("schema.sql"),
+            include_str!("derived.sql"),
+            include_str!("search.sql"),
             crate::store::ledger::views::derived_views!()
         ),
         &[],
@@ -50,7 +52,37 @@ fn seed(db: &Db, seeding: Seeding) -> DbResult<()> {
     dictionaries.names("artifact_role", &ArtifactRole::ALL)?;
     dictionaries.names("event_kind", &EventKind::ALL)?;
     dictionaries.ranked("event_effect", &EventEffect::ALL)?;
-    dictionaries.names("bearing_role", &BearingRole::ALL)
+    dictionaries.names("bearing_role", &BearingRole::ALL)?;
+    dictionaries.names("candidate_status", &Status::ALL)?;
+    dictionaries.names("confidence_tier", &ConfidenceTier::ALL)?;
+    dictionaries.names("fact_kind", &crate::store::work::synthesis::Fact::ALL)?;
+    bearing_rules(db, seeding)
+}
+
+/// `bearing_rule` holds exactly the rules of a phase's bearing.
+fn bearing_rules(db: &Db, seeding: Seeding) -> DbResult<()> {
+    let mut rules: Vec<_> = crate::store::ledger::bearing::rules().collect();
+    rules.sort_unstable();
+    if let Seeding::Fill = seeding {
+        for [phase, kind, effect, role] in &rules {
+            db.execute(
+                "INSERT INTO bearing_rule(phase,kind,effect,role) VALUES (?1,?2,?3,?4)",
+                params![*phase, *kind, *effect, *role],
+            )?;
+        }
+    }
+    let held = db.query_as(
+        "SELECT phase,kind,effect,role FROM bearing_rule ORDER BY phase,kind,effect",
+        Vec::new(),
+        |row| -> DbResult<_> {
+            let cell = |at| row.get::<String>(at);
+            Ok([cell(0)?, cell(1)?, cell(2)?, cell(3)?])
+        },
+    )?;
+    match held == rules {
+        true => Ok(()),
+        false => Err(skyhook::db::DbError::Dictionary("bearing_rule")),
+    }
 }
 
 /// The run: its session, when it began, and its options.
@@ -140,6 +172,15 @@ impl Store {
                     params![now(), options.threshold, options.workers.get()],
                 )?;
             }
+            let probed = |db: &Db| {
+                rows(
+                    db,
+                    "SELECT kind FROM run_probe ORDER BY kind",
+                    Vec::new(),
+                    |row| Ok(row.get::<String>(0)?),
+                )
+            };
+            let before = probed(db)?;
             db.execute("DELETE FROM run_phase", Vec::new())?;
             db.execute("DELETE FROM run_probe", Vec::new())?;
             db.execute(
@@ -150,6 +191,9 @@ impl Store {
                 "INSERT INTO run_probe(kind) SELECT value FROM json_each(?1)",
                 params![probes],
             )?;
+            if probed(db)? != before {
+                crate::store::ledger::fold::probes(db)?;
+            }
             Ok(())
         })
     }

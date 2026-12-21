@@ -6,12 +6,13 @@ use super::super::requests::{request_entry, request_timing};
 use super::super::{Entry, EntryKey, EntryView, ResponseRef, Surface, Tab, Title};
 use super::{Built, Dep, Inputs, Place, Source, ToolGroup, status_entry};
 use crate::tui::format::{Clean, Timing, pretty, span};
+use serde_json::Value;
 use skyhook_base::job::JobId;
-use skyhook_display::provider::protocol::{AssistantItem, BlockRef};
+use skyhook_display::provider::protocol::AssistantItem;
 use skyhook_display::reasoning::ReasoningStatus;
 use skyhook_display::session::{
-    CompactionCheckpoint, CompactionFailure, EventRecord, Message, PageFacts, SessionEvent,
-    UserPart,
+    CompactionCheckpoint, CompactionFailure, EventRecord, JobEvent, Message, PageFacts,
+    SessionEvent, UserBlock, UserPart,
 };
 use skyhook_display::session::{CompactionFault, Failure};
 use std::fmt::Write as _;
@@ -25,7 +26,14 @@ fn job_card(
 ) -> Option<(Entry, Option<ToolGroup>)> {
     built.deps.push(Dep::Job(job));
     let info = inputs.job(&job)?;
-    let mut entry = job_entry(info, inputs.projection, inputs.outputs, inputs.presentation);
+    let approving = inputs.live.views.approval_jobs().any(|asked| asked == job);
+    let mut entry = job_entry(
+        info,
+        approving,
+        inputs.projection,
+        inputs.outputs,
+        inputs.presentation,
+    );
     entry.indent = place.indent();
     Some((entry, group(place, inputs)))
 }
@@ -167,23 +175,16 @@ fn conversation(
                 }
             }
         }
-        Presented::User(blocks) => {
-            for (i, block) in blocks.iter().enumerate() {
-                let (title, text, surface) = match block {
-                    UserPart::Text { text } => (
-                        if agent.path().is_empty() {
-                            "You"
-                        } else {
-                            "Parent"
-                        },
-                        text.clone(),
-                        Surface::User,
-                    ),
-                    UserPart::ParentInput { text } => ("Parent", text.clone(), Surface::User),
-                    UserPart::Attachment { attachment } => {
+        Presented::User(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                let (title, text, surface) = match part.block(agent) {
+                    UserBlock::Input(sender, text) => {
+                        (sender.as_str(), text.to_owned(), Surface::User)
+                    }
+                    UserBlock::Attachment(attachment) => {
                         ("Attachment", pretty(attachment), Surface::User)
                     }
-                    UserPart::JobEvents { events } => {
+                    UserBlock::JobEvents(events) => {
                         let group = ToolGroup::Notification(record.sequence, i);
                         for (index, event) in events.iter().enumerate() {
                             let key = EntryKey::Notification {
@@ -191,16 +192,18 @@ fn conversation(
                                 block: i,
                                 event: index,
                             };
-                            let job = event.job().and_then(|id| {
-                                built.deps.push(Dep::Job(id));
-                                inputs.job(&id)
-                            });
                             let open = view.is_expanded(&key, all_details);
-                            built.push(job_event_entry(key, event, job, open), Some(group));
+                            // Only the immutable launch arguments inform syntax highlighting.
+                            let args = match event {
+                                JobEvent::Job(job) if open => job.id.and_then(|id| inputs.job(&id)),
+                                _ => None,
+                            }
+                            .map_or(&Value::Null, |job| &job.spec.arguments);
+                            built.push(job_event_entry(key, event, args, open), Some(group));
                         }
                         continue;
                     }
-                    UserPart::Compaction { text } => ("Compaction", text.clone(), Surface::Muted),
+                    UserBlock::Compaction(text) => ("Compaction", text.to_owned(), Surface::Muted),
                 };
                 let key = EntryKey::UserBlock {
                     record: record.sequence,
@@ -270,10 +273,7 @@ fn assistant(
         match item {
             AssistantItem::Text { id, blocks, .. } => {
                 for block in blocks.iter().filter(|block| !block.text.trim().is_empty()) {
-                    let block_ref = BlockRef {
-                        item: id.clone(),
-                        block: block.id.clone(),
-                    };
+                    let block_ref = block.reference(id);
                     let entry = Entry::titled(
                         block_key(response, &block_ref),
                         Title::plain(agent_name),
@@ -286,10 +286,7 @@ fn assistant(
             }
             AssistantItem::Reasoning { id, blocks, .. } => {
                 for block in blocks {
-                    let block_ref = BlockRef {
-                        item: id.clone(),
-                        block: block.id.clone(),
-                    };
+                    let block_ref = block.reference(id);
                     let status = ReasoningStatus::Complete;
                     for entry in reasoning_entries(response, &block_ref, &block.text, view, status)
                     {
@@ -309,8 +306,7 @@ fn assistant(
                         call: made.1,
                     };
                     let open = view.is_expanded(&key, all_details);
-                    let call = (call.name(), Some(call.arguments()), result);
-                    let entry = call_entry(key, call, agent, projection, open);
+                    let entry = call_entry(key, call, result, agent, projection, open);
                     built.push(entry, Some(ToolGroup::Response(message)));
                 }
             }

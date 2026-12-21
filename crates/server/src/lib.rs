@@ -337,10 +337,7 @@ pub async fn run(
         );
     }
     if !server.web.has_page() {
-        tracing::warn!(
-            "no web client is staged, so no page is served: a debug server reads target/web as \
-             it starts, which `just build-web` stages"
-        );
+        tracing::warn!("no web client is staged: run `just build-web` and refresh the page");
     }
     tracing::info!(%address, url = %server.public_url.server(), "listening");
     serve(server, held, listener, stop).await
@@ -384,7 +381,10 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::account::tests::account;
+    use crate::account::{
+        Caller, Role,
+        tests::{caller, insert, name},
+    };
 
     // The hash of `root`, at the least cost Argon2 has.
     pub(crate) const ROOT_PASSWORD: (&str, &str) = (
@@ -422,21 +422,46 @@ pub(crate) mod tests {
     /// each with its name for a password, `daemons` for its daemon binaries, and the
     /// [fixture products](crate::config::tests::products).
     pub(crate) async fn server(data: &Path, public_url: &str, daemons: Option<PathBuf>) -> Server {
+        seeded_server(data, public_url, daemons, None).await
+    }
+
+    /// As [`server`], seeding the local model provider when hosting sessions.
+    pub(crate) async fn seeded_server(
+        data: &Path,
+        public_url: &str,
+        daemons: Option<PathBuf>,
+        local: Option<String>,
+    ) -> Server {
         let shims = EmbeddedShimCatalog::default();
         let mut system = Database::open(data.join("system.db")).unwrap();
         let first = system.first_start.take().unwrap();
-        let started = first.write(&system, |_| Ok::<_, skyhook::db::DbError>(()));
-        started.await.unwrap();
+        first
+            .write(&system, move |db| {
+                insert(db, name("root"), Role::Admin)?;
+                insert(db, name("alice"), Role::User)?;
+                if let Some(body) = local {
+                    crate::config::tests::seed_local(db, &body)?;
+                }
+                Ok::<_, Error>(())
+            })
+            .await
+            .unwrap();
         let products = crate::config::tests::products();
         let url = public_url.parse().unwrap();
         let daemons = daemons.map(|daemons| Daemons::listed(daemons).unwrap());
         let (daemons, passwords) = (daemons.unwrap_or_default(), SignInMethods::Passwords(None));
         let web = WebClient::default();
         let files = (daemons, shims, web);
-        let server = Server::over(system, data, products, url, files, passwords);
-        account(&server.accounts, "root", account::Role::Admin).await;
-        account(&server.accounts, "alice", account::Role::User).await;
-        server
+        Server::over(system, data, products, url, files, passwords)
+    }
+
+    /// A server with the admin `root` and the user `alice`, and the caller of each.
+    pub(crate) async fn fixture() -> (tempfile::TempDir, Server, Caller, Caller) {
+        let data = tempfile::tempdir().unwrap();
+        let server = server(data.path(), "http://skyhook.example", None).await;
+        let root = caller(&server.accounts, "root").await;
+        let alice = caller(&server.accounts, "alice").await;
+        (data, server, root, alice)
     }
 
     /// The settings of a deployment on `data` that names no more than it must.

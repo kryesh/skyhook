@@ -1,7 +1,11 @@
 /* FailureCard */
 .failure-card-body { display: flex; flex-direction: column; gap: 8px; padding: 8px 9px; }
-.failure-card-wide { display: var(--sk-wide); }
-.failure-card-narrow { display: var(--sk-narrow); }
+.failure-card-wide { display: contents; }
+.failure-card-narrow { display: none; }
+@container card (max-width: 600px) {
+  .failure-card-wide { display: none; }
+  .failure-card-narrow { display: contents; }
+}
 .failure-card-lapsed { margin: 0; font-size: var(--sk-text-small); color: var(--sk-ink-2); }
 .failure-card-provider { font-family: var(--sk-font-mono); font-size: var(--sk-text-code); }
 .failure-card-sign-in { font-weight: 500; color: var(--sk-link); text-decoration: none; }

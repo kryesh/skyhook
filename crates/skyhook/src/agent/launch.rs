@@ -715,6 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn child_names_are_owner_scoped_and_survive_completion_but_not_failed_launches() {
+        use skyhook_display::job::JobState;
         let (_root, tracking, session) = start(false).await;
         let runtime = &session.runtime;
         let root_inbox = quiet_root(&session);
@@ -739,6 +740,7 @@ mod tests {
             |view: &serde_json::Value| serde_json::from_value::<JobId>(view["id"].clone()).unwrap();
         let refused = |view: &serde_json::Value, existing: JobId| {
             assert_eq!(view["state"], "failed");
+            assert!(view["id"].is_null(), "{view}");
             let error = view["error"].as_str().unwrap();
             assert!(error.contains("already exists"), "{error}");
             assert!(
@@ -747,22 +749,28 @@ mod tests {
             );
         };
 
-        // An admitted tool job that never installs a child must not manufacture
-        // a permanent name reservation, even though it has role Agent and a name.
+        // A background handle is for the job, not proof the child was installed.
+        // A later launch failure reaches the owner and leaves the name free.
         let invalid = call(
             &session.root,
-            "return await tool.agent({prompt:'bad-depth',name:'worker',depth:999});",
+            "return await tool.agent({prompt:'bad-depth',name:'worker',depth:999,bg:true});",
         )
         .await;
-        assert_eq!(invalid["state"], "failed");
-        assert!(invalid["error"].as_str().unwrap().contains("depth"));
-        assert!(runtime.jobs.snapshot(id(&invalid)).await.is_ok());
+        assert_eq!(invalid["state"], "running");
+        let invalid = id(&invalid);
+        until_pending(&session, &session.root).await;
+        let pending = runtime.jobs.pending_delivery(&session.root).await;
+        let event = pending.views().next().unwrap();
+        assert_eq!(event.id, Some(invalid));
+        assert_eq!(event.state, Some(JobState::Failed));
+        assert!(event.error.as_ref().unwrap().contains("depth"));
+        runtime.jobs.test_claim(invalid).await.unwrap();
         let first = call(&session.root, &launch("worker")).await;
         assert_ne!(first["state"], "failed", "{first}");
         let first = id(&first);
         tracking.request(0).await;
         let duplicate = "return await tool.agent({prompt:'duplicate',name:'worker'});";
-        refused(&call(&session.root, duplicate).await, first);
+        refused(&call(&session.root, &launch("worker")).await, first);
 
         // A second caller may install its own worker while the root's worker is
         // still active. Resolve its identity from the actual installation record.
@@ -789,12 +797,12 @@ mod tests {
         assert_ne!(first, second);
         tracking.request(2).await;
         let completed = bounded(runtime.jobs.wait(second, true)).await.unwrap();
-        assert_eq!(completed.state, skyhook_display::job::JobState::Completed);
+        assert_eq!(completed.state, JobState::Completed);
         refused(&call(&manager, duplicate).await, second);
 
         tracking.release(0);
         let completed = bounded(runtime.jobs.wait(first, true)).await.unwrap();
-        assert_eq!(completed.state, skyhook_display::job::JobState::Completed);
+        assert_eq!(completed.state, JobState::Completed);
         // A parked child keeps its name.
         until_parked(&session, &runtime.jobs.child_agent(first).await.unwrap()).await;
         refused(&call(&session.root, duplicate).await, first);

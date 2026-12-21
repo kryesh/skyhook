@@ -2,7 +2,7 @@
 //! and jobs by id.
 
 use super::{JobError, JobManager, Settled};
-use crate::session::SessionError;
+use crate::session::{CoreState, SessionError};
 use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::JobEnvelope;
@@ -18,8 +18,12 @@ impl JobManager {
         sorted: SortedPage<JobColumn, JobAt>,
         limit: usize,
     ) -> Result<(Vec<JobEnvelope>, Option<JobAt>), JobError> {
-        self.listed_with(move |journal| journal.root_jobs(&owner, sorted, limit))
-            .await
+        let store = self.store().clone();
+        self.listed_with(move |journal| {
+            let stopped = store.read(CoreState::stopped_at);
+            journal.root_jobs(&owner, sorted, limit, stopped)
+        })
+        .await
     }
 
     /// A parent's children, whoever created them, in id order.
@@ -63,7 +67,14 @@ impl JobManager {
             let (listed, read) = list(&journal)?;
             // Only held jobs move: one a commit not yet applied moves is held until then.
             let (mut jobs, settled) = manager.inner.store.read(|state| {
-                let held = |id: &JobId| state.jobs.get(*id).map(|entry| entry.envelope(*id));
+                let stopped = state.stopped_at();
+                let held = |id: &JobId| {
+                    let mut job = state.jobs.view(*id)?;
+                    if let Some(at) = stopped {
+                        job.stop(at);
+                    }
+                    Some(job)
+                };
                 let jobs: Vec<_> = listed.iter().filter_map(held).collect();
                 let settled = listed.iter().filter(|id| !state.jobs.contains(**id));
                 (jobs, settled.copied().collect::<Vec<_>>())

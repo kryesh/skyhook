@@ -458,6 +458,55 @@ fn failed_move(mode: CommitMode, error: &io::Error) -> AtomicWriteStage {
     }
 }
 
+/// Move one entry without replacing another. As for a staged commit, the check
+/// and move share the lock with every database open and file commit.
+pub(crate) fn rename(path: &TargetPath, to: &TargetPath) -> Result<(), Failure> {
+    let registry = super::live::lock();
+    let from = path.native();
+    let kind = super::guarded::movable(&registry, from)
+        .map_err(|error| Failure::unchanged(Operation::Rename, path, error))?;
+    if kind.is_dir() {
+        let tree = fs::canonicalize(from)
+            .map_err(|error| Failure::unchanged(Operation::Inspect, path, error))?;
+        if registry.holds_tree(&tree) {
+            return Err(Failure::unchanged(Operation::Rename, path, Fault::Live));
+        }
+    }
+    if registry.holds(&super::live::Probe::path(to.native())) {
+        return Err(Failure::unchanged(Operation::Rename, to, Fault::Live));
+    }
+    move_new(from, to.native()).map_err(|error| {
+        let stage = failed_move(CommitMode::NoClobber, &error);
+        AtomicWriteError::at(stage)(error).failure(to)
+    })
+}
+
+#[cfg(unix)]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
+#[cfg(windows)]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        Ok(name)
+    };
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both paths are NUL-terminated and live through the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// What an atomic replacement writes.
 pub(crate) enum Contents {
     Bytes(Vec<u8>),

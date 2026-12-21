@@ -23,18 +23,14 @@ mod workspace;
 use std::collections::HashMap;
 
 use leptos::prelude::*;
-use leptos_router::{NavigateOptions, hooks::use_navigate};
-use skyhook_base::enums::NamedEnum;
 use skyhook_display::identity::{AgentId, SessionId};
 use skyhook_display::product::Presentation;
-use skyhook_display::{HostId, Refusal, Site};
+use skyhook_display::{Refusal, Site};
 
 use crate::components::{FileLinks, FilePictures, Notice, NoticeTone};
-use crate::listing::{
-    Detail,
-    host::{Host, HostState},
-};
+use crate::listing::{Detail, host::Host};
 use crate::pages::shell::Held;
+use crate::workbench::{AgentTab, Side, View};
 
 pub use state::{Live, Phase};
 
@@ -42,7 +38,6 @@ use asks::Asks;
 use composer::Draft;
 use pictures::{Pictures, Source};
 use view_mode::ViewMode;
-use workbench::{Side, View};
 
 /// Only unfinished work belongs to the signed-in tab. The viewer, subscriptions and
 /// transcript windows belong to a single visit.
@@ -97,10 +92,13 @@ pub struct Shown {
     pub root: Memo<Option<AgentId>>,
     /// The agent the pane shows.
     pub watched: Memo<Option<AgentId>>,
+    /// The watched agent when inspecting a child.
+    pub child: Memo<Option<AgentId>>,
     /// The session reads as a chat.
     pub chat: Memo<bool>,
     /// The time live clocks read at, each second.
     pub now: Signal<i64>,
+    dismissed_warnings: RwSignal<crate::conversation::DismissedWarnings>,
     pub asks: Asks,
     pub pending: asks::Pending,
     pub active_jobs: jobs::Active,
@@ -114,6 +112,18 @@ pub struct Shown {
     pub host: Memo<Option<Host>>,
     /// The images of the session shown, held for the visit.
     pub pictures: Pictures,
+    outputs: output::Outputs,
+}
+
+impl Shown {
+    /// The host the session runs on when a call names no other target.
+    fn machine(self) -> Option<String> {
+        self.site.with(|site| match site.as_ref()? {
+            Site::Machine { name, .. } => name.clone(),
+            Site::Client { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+    }
 }
 
 /// The jobs whose cancelling is under way, held with the screen: a job takes no second
@@ -131,42 +141,21 @@ impl Cancels {
     pub fn cancel(
         self,
         live: Live,
-        tasks: crate::page::Tasks,
         job: skyhook_base::job::JobId,
         refused: RwSignal<Option<String>>,
         done: impl FnOnce() + 'static,
     ) {
-        if self.0.with_untracked(|held| held.contains(&job)) {
+        if !self.0.try_update(|held| held.insert(job)).unwrap_or(false) {
             return;
         }
-        let Some(viewer) = live.viewer() else {
-            refused.set(Some(Refusal::Disconnected.to_string()));
-            return;
-        };
-        self.0.update(|held| {
-            held.insert(job);
-        });
-        refused.set(None);
-        tasks.spawn(async move {
-            let cancelled = viewer.call(skyhook_display::CancelJob { job }).await;
-            self.0.update(|held| {
-                held.remove(&job);
-            });
-            match cancelled {
-                Ok(_) => done(),
-                Err(refusal) => refused.set(Some(refusal.to_string())),
+        // The request must release the job even if its row closes before the reply.
+        live.call(skyhook_display::CancelJob { job }, refused, move |reply| {
+            self.0.try_update(|held| held.remove(&job));
+            if reply.is_some() {
+                done();
             }
         });
     }
-}
-
-/// What the agent pane shows of the agent watched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-enum AgentTab {
-    Conversation,
-    Requests,
-    Jobs,
 }
 
 /// What a person set of the screen for the session's visit, kept as the session is
@@ -231,20 +220,18 @@ fn visit(held: Held, detail: Detail) -> impl IntoView {
     });
     let root = Memo::new(move |_| live.facts.with(|facts| Some(facts.as_ref()?.root.clone())));
     let watched = Memo::new(move |_| live.watched.get().or_else(|| root.get()));
+    let child = Memo::new(move |_| {
+        let (watched, root) = (watched.get()?, root.get()?);
+        (watched != root).then_some(watched)
+    });
     let actual = Memo::new(move |_| live.facts.with(|facts| facts.as_ref().map(Detail::from)));
-    let navigate = use_navigate();
+    let history = expect_context::<crate::page::History>();
     Effect::new(move |_| {
         if let Some(actual) = actual.get()
             && held.detail.get() == Some(detail)
             && detail.presentation != actual.presentation
         {
-            navigate(
-                &format!("/{actual}"),
-                NavigateOptions {
-                    replace: true,
-                    ..Default::default()
-                },
-            );
+            history.replace(&actual.to_string());
         }
     });
     let chat =
@@ -275,29 +262,16 @@ fn visit(held: Held, detail: Detail) -> impl IntoView {
     let site = Memo::new(move |_| held.shown(|row| row.site.clone()));
     let host = Memo::new(move |_| {
         let host = site.with(|site| site.as_ref()?.host())?;
-        held.hosts.held.with(|hosts| {
-            let hosts = hosts.as_ref()?;
-            match host {
-                HostId::Machine(id) => {
-                    let machine = hosts.machines.iter().find(|machine| machine.id == id)?;
-                    Some(Host::machine(machine, 0))
-                }
-                HostId::Client(id) => {
-                    let client = hosts.clients.iter().find(|client| client.id == id)?;
-                    Some(Host::client(client, 0))
-                }
-            }
-        })
+        held.hosts
+            .held
+            .with(|hosts| Host::of(hosts.as_ref()?, host))
     });
     // Whether the session's host can be reached, as the hosts pushed tell it: one not
     // known to be offline is taken as reachable, as a session rooted in the server's own
     // place or in scratch always is.
     Effect::new(move |_| {
-        let unreached = host.with(|host| match host {
-            Some(host) if host.state != HostState::Online => Some(unreached(&host.name)),
-            _ => None,
-        });
-        live.unreached.set(unreached);
+        live.unreached
+            .set(host.with(|host| host.as_ref()?.unreached()));
     });
     let mode = ViewMode::read(detail.presentation);
     let pictures = Pictures::new(live);
@@ -310,8 +284,10 @@ fn visit(held: Held, detail: Detail) -> impl IntoView {
         live,
         root,
         watched,
+        child,
         chat,
         now,
+        dismissed_warnings: RwSignal::new(Default::default()),
         asks,
         pending: asks::Pending::of(live, asks),
         active_jobs: jobs::Active::new(live, watched),
@@ -321,8 +297,10 @@ fn visit(held: Held, detail: Detail) -> impl IntoView {
         site,
         host,
         pictures,
+        outputs: output::Outputs::new(),
     };
     provide_context(shown);
+    provide_context(composer::choosers(shown));
     // A chat has no view of its files.
     let open =
         Callback::new(move |(path, line): (String, _)| workbench::open_path(shown, &path, line));
@@ -337,7 +315,6 @@ fn visit(held: Held, detail: Detail) -> impl IntoView {
             .into_any(),
             None => view! {
                 <header::SessionHeader deleting/>
-                {move || (!chat.get()).then(|| view! { <asks::InlineAsks/> })}
                 {match mode {
                     ViewMode::Chat(_) => view! { <pane::AgentPane/> }.into_any(),
                     ViewMode::Workbench { room, .. } => view! { <workbench::Workbench room/> }.into_any(),
@@ -349,14 +326,6 @@ fn visit(held: Held, detail: Detail) -> impl IntoView {
         }
     };
     view! {
-        <div class="session" class:session-chat=chat>{body}</div>
-    }
-}
-
-/// Why the host named `name` cannot be reached, in the server's words.
-fn unreached(name: &str) -> String {
-    match name.parse::<skyhook_config::target::MachineName>() {
-        Ok(name) => Refusal::Offline(name).to_string(),
-        Err(_) => skyhook_display::Closure::MachineStopped.to_string(),
+        <div class="session">{body}</div>
     }
 }

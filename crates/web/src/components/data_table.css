@@ -2,28 +2,40 @@
 .data-table {
   box-sizing: border-box; width: 100%; min-width: 0; overflow-x: auto; border-top: 1px solid var(--sk-hairline);
   border-bottom: 1px solid var(--sk-hairline); font-family: var(--sk-font-body); font-size: var(--sk-text-small);
-  line-height: var(--sk-leading-body); color: var(--sk-ink); --table-row: var(--sk-h-table); --table-head: var(--sk-panel);
+  line-height: var(--sk-leading-body); color: var(--sk-ink);
+  --table-row: var(--sk-h-table); --table-head: var(--sk-input); --table-rule: 1px solid var(--sk-hairline);
 }
 .data-table-flush { border-bottom: 0; }
 .data-table-list { --table-head: transparent; }
 .data-table-dense { --table-row: var(--sk-h-table-dense); }
-.data-table-table { display: flex; flex-direction: column; }
+.data-table-dense .data-table-row { padding-block: 2px; }
+/* A compact list of records uses the active row and its inset detail rather than a grid of lines. */
+.data-table-dense:not(.data-table-box) {
+  border: 0; --table-head: transparent; --table-rule: 0; --spans-mono: var(--sk-text-caption);
+}
+.data-table-dense:not(.data-table-box) > .data-table-table > .data-table-head { box-shadow: inset 0 -1px var(--sk-hairline); }
+.data-table-table { display: flex; flex-direction: column; min-width: var(--table-min); }
+.data-table-head, .data-table-row { grid-template-columns: var(--table-grid); }
 .data-table-head {
-  display: grid; align-items: center; column-gap: 8px; min-height: var(--sk-h-toolbar); padding: 0 var(--table-inset);
+  display: grid; align-items: center; column-gap: var(--table-gap); min-height: var(--table-row); padding: 0 var(--table-inset);
   background: var(--table-head);
 }
 .data-table-head-cell { min-width: 0; display: flex; justify-content: flex-start; color: var(--sk-ink-muted); }
+.data-table-head .section-label {
+  text-transform: none; letter-spacing: normal; font-size: var(--sk-text-caption); font-weight: 500;
+}
 .data-table-sort {
-  display: inline-flex; align-items: center; gap: 3px; height: 24px; margin: 0 -4px; padding: 0 4px; background: transparent;
-  border: 0; border-radius: var(--sk-radius-tag); color: var(--sk-ink-muted); cursor: pointer;
+  display: inline-flex; align-items: center; gap: 3px; height: var(--sk-h-table-dense); margin: 0 -4px; padding: 0 4px;
+  background: transparent; border: 0; border-radius: var(--sk-radius-tag); color: var(--sk-ink-muted); cursor: pointer;
 }
 .data-table-sort-end { flex-direction: row-reverse; }
-.data-table-sort-on, .data-table-inline:has(.data-table-sort-on) { color: var(--sk-ink); }
+.data-table-sort:hover { color: var(--sk-ink); }
+.data-table-sort-on, .data-table-inline:has(.data-table-sort-on) { color: var(--sk-accent); }
 .data-table-rows { display: flex; flex-direction: column; }
 .data-table-group { display: flex; flex-direction: column; }
 .data-table-row {
-  box-sizing: border-box; position: relative; display: grid; align-items: center; column-gap: 8px; min-height: var(--table-row);
-  padding: 3px var(--table-inset); border-top: 1px solid var(--sk-hairline); color: var(--sk-ink);
+  box-sizing: border-box; position: relative; display: grid; align-items: center; column-gap: var(--table-gap); min-height: var(--table-row);
+  padding: 3px var(--table-inset); border-top: var(--table-rule); color: var(--sk-ink-2);
   --table-dim: var(--sk-ink-muted);
 }
 .data-table-headless .data-table-group:first-child > .data-table-row { border-top: 0; }
@@ -41,8 +53,10 @@
 /* A check keeps its own width, at the start of its cell as its heading is. */
 .data-table-view > .check { justify-self: start; }
 .data-table-chevron { display: flex; justify-content: flex-end; }
-.data-table-detail { display: flex; flex-direction: column; gap: 7px; padding: 3px var(--table-inset) 9px; background: var(--sk-current); }
-.data-table-detail-list { background: var(--sk-code); }
+.data-table-detail {
+  display: flex; flex-direction: column; gap: 8px; padding: 8px var(--table-inset);
+  background: var(--sk-panel); box-shadow: inset 2px 0 var(--sk-current); overflow-wrap: anywhere;
+}
 .data-table-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .data-table-head-cell.data-table-end, .data-table-cell.data-table-end { justify-content: flex-end; text-align: right; }
 /* An inline heading sits beside its sort button. The button covers the words, not their links. */

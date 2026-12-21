@@ -50,14 +50,10 @@ pub struct Action {
     pub label: String,
     pub variant: Variant,
     pub icon: Option<IconName>,
-    pub icon_end: Option<IconName>,
     pub icon_only: bool,
     pub href: Option<String>,
     /// Where its variant can stand pressed, whether it does, which may change.
     pub pressed: MaybeProp<bool>,
-    pub disabled: bool,
-    /// Left out on a narrow screen, where its holder offers it another way.
-    pub wide: bool,
     /// Its own step, where it is not drawn at its holder's.
     pub size: Option<Size>,
     pub on_press: Option<Callback<()>>,
@@ -73,34 +69,17 @@ impl Action {
     }
 
     pub fn button(self, size: Size) -> impl IntoView {
-        let Action {
-            label,
-            variant,
-            icon,
-            icon_end,
-            icon_only,
-            href,
-            pressed,
-            disabled,
-            wide,
-            size: own,
-            on_press,
-        } = self;
         view! {
-            <span class="button-action" class:button-action-wide=wide>
-                <Button
-                    label=label
-                    variant=variant
-                    size=own.unwrap_or(size)
-                    icon=icon
-                    icon_end=icon_end
-                    icon_only=icon_only
-                    href=href.map(Signal::from)
-                    pressed=pressed
-                    disabled=disabled
-                    on_press=super::forward(on_press)
-                />
-            </span>
+            <Button
+                label=self.label
+                variant=self.variant
+                size=self.size.unwrap_or(size)
+                icon=self.icon
+                icon_only=self.icon_only
+                href=self.href.map(Signal::from)
+                pressed=self.pressed
+                on_press=super::forward(self.on_press)
+            />
         }
     }
 }
@@ -111,7 +90,6 @@ pub fn Button(
     #[prop(optional)] variant: Variant,
     #[prop(optional)] size: Size,
     #[prop(optional, into)] icon: Signal<Option<IconName>>,
-    #[prop(optional, into)] icon_end: Signal<Option<IconName>>,
     /// The label is the icon's name and the button's tip, not shown.
     #[prop(optional)]
     icon_only: bool,
@@ -160,7 +138,6 @@ pub fn Button(
         view! {
             {move || icon.get().map(|icon| view! { <Icon icon=icon size=size/> })}
             {move || (!icon_only.get()).then(|| view! { <span>{label}</span> })}
-            {move || icon_end.get().filter(|_| !icon_only.get()).map(|end| view! { <Icon icon=end size=10/> })}
         }
     };
     match href {
@@ -173,11 +150,6 @@ pub fn Button(
                 title=tip
                 data-sk-hover=hover
                 class=class
-                on:click=move |_| {
-                    if let Some(press) = on_press.filter(|_| !disabled.get_untracked()) {
-                        press.run(());
-                    }
-                }
             >
                 {inner()}
             </a>

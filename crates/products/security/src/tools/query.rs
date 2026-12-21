@@ -147,13 +147,13 @@ pub(super) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
     })?;
     read(
         "research_synthesis",
-        "What the run owes\n\nResult: `JobView<{owed: per phase, running, exhausted: [{phase, node, title, tasks?, reply?}] (two tasks tried without settling, spent entries included), asked: [{premise, title}] (deployment premises put to the user), unproven: [{candidate, title, premises}], unreached: component ids no path reaches, uncovered: [{interface, paths}] (interfaces no recorded environment serves), outside: {paths, candidates} counts outside the scope}>`",
+        "What the run owes\n\nResult: `JobView<{owed: per phase, running, exhausted: [{phase, node, title, tasks?, reply?}] (two tasks tried without settling, spent entries included), asked: [{premise, title}] (deployment premises put to the user), unproven: [{candidate, title, premises}], unreached: ids of the components in scope no path reaches, uncovered: [{interface, paths}] (interfaces no recorded environment serves), outside: {paths, candidates} counts outside the scope}>`",
         Documented::Described,
     )
     .reads(builder, |store, a: SynthesisArgs| store.synthesis(&a.spent))?;
     read(
         "research_node",
-        "Read a node, merged or not: the node of its kind with its neighbours, evidence, latest task ids and, for a premise or flaw, any status proposed outside its phase, for a state, its accesses by path, the flaws leaving it wrong, their decided premises and its latest check with the premises it rests on, for a candidate, its actions, chain, assessment, verdict and any proposed outside their phase, status, confidence and tests",
+        "Read a node, merged or not: the node of its kind with its neighbours, evidence, latest task ids and, for a premise or flaw, any status proposed outside its phase, for a state, its accesses by path, the flaws leaving it wrong, their decided premises and its latest check with the premises it rests on, for a candidate, its actions, chain, assessment, verdict and any proposed outside their phase, status, confidence, tests and the environments recorded for it; research_list lists those for any candidate",
         Documented::Described,
     )
     .reads(builder, |store, a: NodeArgs| store.node(a.id))?;

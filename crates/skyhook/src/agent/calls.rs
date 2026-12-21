@@ -276,6 +276,7 @@ mod tests {
                 let rule = "BEFORE INSERT ON job WHEN NEW.id = 2";
                 crate::session::tests::refuse(&session.runtime.store, rule)
             });
+            let mut updates = session.store().published();
             assert_eq!(session.prompt("run").await.is_ok(), commits);
             drop(refused);
             let created = |jobs: Vec<skyhook_display::job::JobEnvelope>| {
@@ -284,6 +285,18 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             if commits {
+                use skyhook_display::job::JobState::{Pending, Queued};
+                let first = std::iter::from_fn(|| updates.try_recv().ok())
+                    .filter_map(|update| match update.event {
+                        RuntimeEvent::Job(job) => Some((job.id.get(), job.state)),
+                        _ => None,
+                    })
+                    .take(4)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    first,
+                    [(1, Queued), (2, Queued), (1, Pending), (2, Pending)]
+                );
                 let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
                 let expected = [(1, "first".to_owned()), (2, "third".to_owned())];
                 assert_eq!(created(jobs), expected);

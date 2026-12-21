@@ -82,47 +82,42 @@ fn changes(
     since: Option<EventId>,
 ) -> Result<Option<(EventId, ResearchChanges)>> {
     let agent = agent_row(db, actor)?;
-    // A subject merged away is told of the node it was merged into from its retirement on.
-    let subjects = rows(
+    // Merged subjects follow the survivor from retirement on. One read from the earliest
+    // such cursor covers every visit. Only environments can bear on work after its kept basis.
+    let mut subjects = rows(
         db,
         concat!(
-            "SELECT tn.phase,coalesce(n.merged_into,n.id),t.began,ifnull(",
+            "WITH visits AS (SELECT tn.phase,coalesce(n.merged_into,n.id) AS node,\
+             max(t.began,ifnull(?2,0),ifnull(",
             crate::store::ledger::bearing::retirement!("n.id"),
-            ",0) FROM agent a JOIN task t ON t.job=a.owner_job JOIN task_node tn ON tn.task=t.id \
-             JOIN node n ON n.id=tn.node WHERE a.id=?1 ORDER BY t.id,tn.node"
+            ",0)-1) AS since FROM agent a JOIN task t ON t.job=a.owner_job JOIN task_node tn ON \
+             tn.task=t.id JOIN node n ON n.id=tn.node WHERE a.id=?1) \
+             SELECT v.phase,v.node,min(v.since) FROM visits v LEFT JOIN subject_basis b \
+             USING(node,phase) WHERE v.since<b.latest OR v.since<(SELECT max(event) FROM \
+             environment) GROUP BY v.phase,v.node"
         ),
-        params![agent],
+        params![agent, since],
         |row| {
             Ok((
                 enum_column::<Phase>(row, 0)?,
                 NodeId(row.get(1)?),
                 EventId(row.get(2)?),
-                row.get::<i64>(3)?,
             ))
         },
     )?;
-    if subjects.is_empty() {
-        return Ok(None);
-    }
-    let mut found = BTreeMap::<(Phase, NodeId), BTreeMap<EventId, EventKind>>::new();
-    for (phase, node, began, merged) in subjects {
-        let after = (since.map_or(began, |since| since.max(began)).0).max(merged - 1);
-        let mut events = noticed(db, phase, node, EventId(after))?;
+    subjects.sort_unstable();
+    let (mut research_changes, mut read) = (Vec::new(), Read::default());
+    for (phase, node, after) in subjects {
+        let mut events = noticed(db, phase, node, after)?;
         events.retain(|&(_, kind)| !matches!(kind, EventKind::Linked | EventKind::Unlinked));
-        if !events.is_empty() {
-            found.entry((phase, node)).or_default().extend(events);
-        }
+        research_changes.extend(read.digest(db, phase, node, &events)?);
     }
-    if found.is_empty() {
+    if research_changes.is_empty() {
         return Ok(None);
     }
     let through = stored(db, "SELECT max(id) FROM event", Vec::new(), |row| {
         Ok(EventId(row.get(0)?))
     })?;
-    let mut research_changes = Vec::with_capacity(found.len());
-    for ((phase, node), events) in found {
-        research_changes.extend(digest(db, phase, node, &events)?);
-    }
     Ok(Some((through, ResearchChanges { research_changes })))
 }
 
@@ -138,65 +133,92 @@ pub(in crate::store) fn noticed(
     })
 }
 
-/// The digest of `events` on `phase`'s work on `node`; none when there are none.
-pub(in crate::store) fn digest(
-    db: &Db,
-    phase: Phase,
-    node: NodeId,
-    events: &BTreeMap<EventId, EventKind>,
-) -> Result<Option<SubjectChanges>> {
-    let Some((&latest, _)) = events.last_key_value() else {
-        return Ok(None);
-    };
-    let older: Vec<EventId> = events.keys().rev().skip(RECENT).copied().collect();
-    let earlier = rows(
-        db,
-        "SELECT en.node,n.title,en.effect,max(k.rank) FROM json_each(?1) j JOIN event_node en ON \
-         en.event=j.value JOIN event_effect k ON k.name=en.effect JOIN node n ON n.id=en.node \
-         WHERE en.effect!='concerns' GROUP BY en.node ORDER BY max(k.rank) DESC,en.node",
-        params![json_list(&older)?],
-        touched,
-    )?;
-    let mut recent = Vec::with_capacity(RECENT);
-    for (&id, &kind) in events.iter().rev().take(RECENT).rev() {
-        let nodes = first_rows(
+/// What the digests of one call read of the events they name, each read once: an event that
+/// moved a hub bears on every subject of a bundle through it.
+#[derive(Default)]
+pub(in crate::store) struct Read {
+    notices: BTreeMap<EventId, Notice>,
+    earlier: BTreeMap<Vec<EventId>, Vec<Touched>>,
+}
+
+impl Read {
+    /// The digest of the distinct `events` on `phase`'s work on `node`, passed oldest first.
+    pub(in crate::store) fn digest(
+        &mut self,
+        db: &Db,
+        phase: Phase,
+        node: NodeId,
+        events: &[(EventId, EventKind)],
+    ) -> Result<Option<SubjectChanges>> {
+        let Some(&(latest, _)) = events.last() else {
+            return Ok(None);
+        };
+        let (past, last) = events.split_at(events.len().saturating_sub(RECENT));
+        let older: Vec<EventId> = past.iter().map(|&(id, _)| id).collect();
+        let earlier = match self.earlier.get(&older) {
+            Some(earlier) => earlier.clone(),
+            None if older.is_empty() => Vec::new(),
+            None => {
+                let earlier = rows(
+                    db,
+                    "SELECT en.node,n.title,en.effect,max(k.rank) FROM json_each(?1) j JOIN \
+                     event_node en ON en.event=j.value JOIN event_effect k ON k.name=en.effect \
+                     JOIN node n ON n.id=en.node WHERE en.effect!='concerns' GROUP BY en.node \
+                     ORDER BY max(k.rank) DESC,en.node",
+                    params![json_list(&older)?],
+                    touched,
+                )?;
+                self.earlier.insert(older, earlier.clone());
+                earlier
+            }
+        };
+        let mut recent = Vec::with_capacity(last.len());
+        for &(id, kind) in last {
+            if let Some(notice) = self.notices.get(&id) {
+                recent.push(notice.clone());
+                continue;
+            }
+            let nodes = first_rows(
+                db,
+                "SELECT en.node,n.title,en.effect FROM event_node en JOIN event_effect k ON \
+                 k.name=en.effect JOIN node n ON n.id=en.node WHERE en.event=?1 AND \
+                 en.effect!='concerns' ORDER BY k.rank DESC,en.node",
+                params![id],
+                NODES,
+                touched,
+            )?;
+            let note = stored(
+                db,
+                "SELECT note FROM event WHERE id=?1",
+                params![id],
+                |row| Ok(row.get::<Option<String>>(0)?),
+            )?;
+            let notice = Notice {
+                id,
+                kind,
+                note,
+                nodes,
+            };
+            self.notices.insert(id, notice.clone());
+            recent.push(notice);
+        }
+        let title = stored(
             db,
-            "SELECT en.node,n.title,en.effect FROM event_node en JOIN event_effect k ON \
-             k.name=en.effect JOIN node n ON n.id=en.node WHERE en.event=?1 AND \
-             en.effect!='concerns' ORDER BY k.rank DESC,en.node",
-            params![id],
-            NODES,
-            touched,
+            "SELECT title FROM node WHERE id=?1",
+            params![node],
+            |row| Ok(row.get::<String>(0)?),
         )?;
-        let note = stored(
-            db,
-            "SELECT note FROM event WHERE id=?1",
-            params![id],
-            |row| Ok(row.get::<Option<String>>(0)?),
-        )?;
-        recent.push(Notice {
-            id,
-            kind,
-            note,
-            nodes,
-        });
+        Ok(Some(SubjectChanges {
+            phase,
+            node,
+            title,
+            count: events.len() as u64,
+            latest,
+            kinds: events.iter().map(|&(_, kind)| kind).collect(),
+            recent,
+            earlier,
+        }))
     }
-    let title = stored(
-        db,
-        "SELECT title FROM node WHERE id=?1",
-        params![node],
-        |row| Ok(row.get::<String>(0)?),
-    )?;
-    Ok(Some(SubjectChanges {
-        phase,
-        node,
-        title,
-        count: events.len() as u64,
-        latest,
-        kinds: events.values().copied().collect(),
-        recent,
-        earlier,
-    }))
 }
 
 /// A node an event moved, as a row of its id, title and effect.
@@ -325,6 +347,7 @@ mod tests {
             id: decoder.path,
             title: None,
             body: Some(text("socket to inflate")),
+            ahead: None,
             steps: None,
         }));
         store.upsert(&root, &edit).unwrap();
@@ -346,7 +369,9 @@ mod tests {
         );
         let (merged, merged_flaw) = (merged.candidate, merged.flaw);
         let (reviewer, _, _) = begun(&store, &Begin::Review(Listed::of([merged])));
+        let (both, _, _) = begun(&store, &Begin::Review(Listed::of([merged, kept])));
         evidence(&store, &root, kept, Stance::Contradicts);
+        let before = last_event(&store);
         let merge = Merge {
             node: merged.into(),
             into: kept.into(),
@@ -362,12 +387,19 @@ mod tests {
             note: text("same"),
         };
         store.merge(&root, &rechained).unwrap();
-        let told = store.changes(&reviewer, None).unwrap().unwrap().1;
-        assert_eq!(
+        let notices = |agent| {
+            let told = store.changes(agent, None).unwrap().unwrap().1;
             (told.research_changes.iter())
                 .map(|subject| (subject.node, subject.recent.iter().map(|n| n.id).collect()))
-                .collect::<Vec<(NodeId, Vec<EventId>)>>(),
+                .collect::<Vec<(NodeId, Vec<EventId>)>>()
+        };
+        assert_eq!(
+            notices(&reviewer),
             [(kept.into(), vec![merged_at, disputed])]
+        );
+        assert_eq!(
+            notices(&both),
+            [(kept.into(), vec![before, merged_at, disputed])]
         );
     }
 

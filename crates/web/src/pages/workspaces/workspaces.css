@@ -1,0 +1,35 @@
+/* Workspaces: a directory stays readable even when its title is short or shared. */
+.workspaces { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.workspaces-header {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: var(--sk-h-touch); padding: 0 12px 0 8px;
+  border-bottom: 1px solid var(--sk-hairline);
+}
+.workspaces-header h1 {
+  flex: 1; margin: 0; font-family: var(--sk-font-display); font-size: var(--sk-text-heading); font-weight: 600;
+}
+.workspaces-body { min-height: 0; overflow: auto; padding: 18px clamp(12px, 2.2cqw, 28px); }
+.workspaces-body > * { max-width: 848px; margin: 0 auto; }
+.workspaces-body > * + * { margin-top: 14px; }
+.workspaces-body > [role="status"] { display: block; color: var(--sk-ink-muted); }
+.workspaces-list { padding: 0; list-style: none; }
+.workspaces-list:not(:empty) { border: 1px solid var(--sk-hairline); border-radius: var(--sk-radius-frame); }
+.workspaces-row, .workspaces-forget {
+  display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; padding: 12px;
+}
+.workspaces-row + .workspaces-row, .workspaces-forget { border-top: 1px solid var(--sk-hairline); }
+.workspaces-location {
+  min-width: 0; flex: 1 1 240px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px;
+  overflow-wrap: anywhere; color: var(--sk-ink-muted); font-size: var(--sk-text-small);
+}
+.workspaces-location strong { font-size: var(--sk-text-body); font-weight: 600; color: var(--sk-ink-strong); }
+.workspaces-location a { color: inherit; text-decoration: none; }
+.workspaces-location a:hover { color: var(--sk-link); }
+.workspaces-location code {
+  width: 100%; font-family: var(--sk-font-mono); font-size: var(--sk-text-code); color: var(--sk-ink-2);
+}
+.workspaces-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.workspaces-form { max-width: 560px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
+.workspaces-inline { min-width: 0; max-width: none; gap: 10px; }
+.workspaces-form .workspaces-actions { justify-content: flex-end; }
+.workspaces-forget { padding: 16px 0; color: var(--sk-ink-muted); font-size: var(--sk-text-small); }
+.workspaces-forget > span { flex: 1 1 260px; }

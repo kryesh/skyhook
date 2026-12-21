@@ -12,8 +12,8 @@ use crate::store::*;
 /// by and the Research page draws.
 #[derive(Clone, Debug)]
 pub(crate) struct Summary {
-    /// Per phase, every subject owing it with no task of it live: one read serves the counts and
-    /// what each of the Research page's rows owes.
+    /// Per phase, the subjects owing it with no task of it live, in node id order. One read
+    /// serves the counts and what each of the Research page's rows owes.
     pub(in crate::store) owed: BTreeMap<Phase, Vec<(NodeId, bool)>>,
     /// Per phase, the subjects of live tasks.
     pub(in crate::store) running: BTreeMap<Phase, Vec<NodeId>>,
@@ -68,22 +68,21 @@ impl Summary {
             .map_or(0, |owed| owed.len() as u64 - self.owed(phase))
     }
 
-    /// Each subject of `kind` owing work, with what it owes.
-    pub(crate) fn owing(&self, kind: NodeKind) -> BTreeMap<NodeId, Vec<Owing>> {
-        let mut owing = BTreeMap::<NodeId, Vec<Owing>>::new();
-        for (phase, owed) in self
-            .owed
-            .iter()
-            .filter(|(phase, _)| phase.subject() == kind)
-        {
-            for &(node, exhausted) in owed {
-                owing.entry(node).or_default().push(Owing {
-                    phase: *phase,
-                    exhausted,
-                });
+    /// Look up just the rows on the shelf, in phase order.
+    pub(super) fn fill_owing(&self, kind: NodeKind, rows: &mut [ShelfRow]) {
+        for (&phase, owed) in &self.owed {
+            if phase.subject() != kind || owed.is_empty() {
+                continue;
+            }
+            for row in rows.iter_mut() {
+                if let Ok(index) = owed.binary_search_by_key(&row.node.id, |&(node, _)| node) {
+                    row.owing.push(Owing {
+                        phase,
+                        exhausted: owed[index].1,
+                    });
+                }
             }
         }
-        owing
     }
 
     /// Whether the run's work is done: nothing owed, running, exhausted, asked or uncovered.
@@ -137,8 +136,9 @@ pub(crate) struct Coverage {
     pub(crate) states: u64,
     pub(crate) paths: u64,
     pub(crate) swept: u64,
+    /// Components in scope.
     pub(crate) components: u64,
-    /// Components no path steps through.
+    /// Components in scope no path steps through.
     pub(crate) unreached: u64,
     /// Live premises by status.
     pub(crate) premises: BTreeMap<PremiseStatus, u64>,
@@ -161,43 +161,26 @@ pub(crate) struct Coverage {
 fn coverage(db: &Db) -> Result<Coverage> {
     let (states, paths, swept, components) = stored(
         db,
-        "SELECT (SELECT count(*) FROM state s JOIN node n ON n.id=s.node WHERE n.merged_into IS \
-         NULL AND s.status='recorded'),(SELECT count(*) FROM path p JOIN node n ON n.id=p.node \
-         WHERE n.merged_into IS NULL AND p.status!='retracted'),\
-         (SELECT count(*) FROM path p JOIN node n ON n.id=p.node WHERE n.merged_into IS NULL AND \
-         p.status='swept'),(SELECT count(*) FROM component c JOIN node n ON n.id=c.node WHERE \
-         n.merged_into IS NULL AND c.status='recorded')",
+        concat!(
+            "SELECT (SELECT count(*) FROM state s JOIN node n ON n.id=s.node WHERE n.merged_into \
+             IS NULL AND s.status='recorded'),count(*),count(*) FILTER (WHERE p.status='swept'),\
+             (SELECT count(*)",
+            scope::scoped_components!(),
+            ") FROM path p JOIN node n ON n.id=p.node WHERE n.merged_into IS NULL AND \
+             p.status!='retracted'"
+        ),
         Vec::new(),
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    // Both totals need the state of the same candidates. Shadow the two views so that
-    // the grouping and every current-finding check share one evaluation of each state.
-    let mut candidates = BTreeMap::new();
-    let (mut findings, mut unproven) = (0, 0);
-    rows(
+    let (current, findings) = stored(
         db,
         concat!(
-            "WITH candidate_state AS MATERIALIZED (SELECT candidate,state FROM \
-             main.candidate_state WHERE merged_into IS NULL), \
-             finding_scenario AS MATERIALIZED (SELECT r.root,s.candidate,s.state ",
-            crate::store::ledger::views::scenarios!(),
-            ") SELECT state,count(*),0 FROM candidate_state GROUP BY state UNION ALL \
-             SELECT NULL,coalesce(sum(e),0),coalesce(sum(NOT e),0) FROM (SELECT EXISTS (SELECT 1 FROM \
-             finding_scenario s WHERE s.root=f.root AND s.state!='unproven') AS e FROM finding f \
-             WHERE ",
-            queues::current_finding!("f.node"),
-            ")"
+            "SELECT count(*),count(*) FILTER (WHERE EXISTS (SELECT 1 FROM finding_scenario s \
+             WHERE s.root=f.root AND s.state!='unproven')) FROM finding f WHERE ",
+            queues::current_finding!("f.node")
         ),
         Vec::new(),
-        |row| {
-            match skyhook::db::optional_enum_column(row, 0)? {
-                Some(status) => {
-                    candidates.insert(status, row.get(1)?);
-                }
-                None => (findings, unproven) = (row.get(1)?, row.get(2)?),
-            }
-            Ok(())
-        },
+        |row| Ok((row.get::<u64>(0)?, row.get(1)?)),
     )?;
     Ok(Coverage {
         states,
@@ -211,7 +194,7 @@ fn coverage(db: &Db) -> Result<Coverage> {
         )?,
         premises: counts(
             db,
-            "SELECT p.status,count(*) FROM premise_standing p JOIN node n ON n.id=p.node WHERE \
+            "SELECT p.status,count(*) FROM premise_held p JOIN node n ON n.id=p.premise WHERE \
              n.merged_into IS NULL GROUP BY p.status",
         )?,
         disputed: count(
@@ -225,12 +208,16 @@ fn coverage(db: &Db) -> Result<Coverage> {
         )?,
         flaws: counts(
             db,
-            "SELECT f.status,count(*) FROM flaw_standing f JOIN node n ON n.id=f.node WHERE \
+            "SELECT f.status,count(*) FROM flaw_held f JOIN node n ON n.id=f.flaw WHERE \
              n.merged_into IS NULL GROUP BY f.status",
         )?,
-        candidates,
+        candidates: counts(
+            db,
+            "SELECT h.state,count(*) FROM candidate_held h JOIN node n ON n.id=h.candidate WHERE \
+             n.merged_into IS NULL GROUP BY h.state",
+        )?,
         findings,
-        unproven,
+        unproven: current - findings,
         tasks: counts(db, "SELECT phase,count(*) FROM task GROUP BY phase")?,
         outside: scope::outside(db)?,
     })

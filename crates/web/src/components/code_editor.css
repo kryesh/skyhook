@@ -15,5 +15,6 @@
 }
 .code-editor-failed { border: 0; background: transparent; }
 .code-editor-failed > .code-editor-text { display: none; }
-.code-editor-path-name { font-family: var(--sk-font-mono); }
+.code-editor-path-name { font-family: var(--sk-font-mono); overflow-wrap: anywhere; }
+.code-editor-status [role=status] { color: var(--sk-ink-2); }
 .code-editor-spacer { flex: 1; }

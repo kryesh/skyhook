@@ -8,9 +8,9 @@ macro_rules! finding_pending {
     ($c:expr) => {
         concat!(
             "(",
-            pending!("review", $c, review_owed!($c)),
+            pending!("review", $c),
             " OR ",
-            pending!("test", $c, test_owed!($c)),
+            pending!("test", $c),
             " OR EXISTS (SELECT 1 FROM live ot WHERE ot.phase='test' AND ot.node=",
             $c,
             " AND ",
@@ -56,45 +56,47 @@ macro_rules! current_finding {
 }
 pub(in crate::store) use current_finding;
 
-/// Owed while some scenario of the root's group starting within the scope is reportable and its
-/// finding does not report them as they stand; ready once no member owes finding work that is
-/// not exhausted, and none stands unproven while a premise of its chain is [`settling`], whose
-/// decision sends it back to review. The premise is read first: a member's currency costs far
-/// more.
+/// Root `$f` owes a report: some scenario of its group starting within the scope is reportable
+/// and its finding does not report them as they stand.
+macro_rules! report_owed {
+    ($f:expr) => {
+        concat!(
+            "(EXISTS (SELECT 1 FROM finding_scenario fx WHERE fx.root=",
+            $f,
+            " AND NOT ",
+            $crate::store::work::scope::candidate_outside!("fx.candidate"),
+            ") AND NOT ",
+            reported!($f),
+            ")"
+        )
+    };
+}
+
+/// Ready once no member owes unexhausted finding work and none stands unproven while a
+/// premise of its chain is [`settling`], whose decision sends it back to review.
 pub(super) const REPORT: Sql = phase_sql!(
     "report",
     "flaw",
-    concat!(
-        "EXISTS (SELECT 1 FROM finding_scenario fx WHERE fx.root=n.id AND NOT ",
-        crate::store::work::scope::candidate_outside!("fx.candidate"),
-        ") AND NOT ",
-        reported!("n.id")
-    ),
+    report_owed!("n.id"),
     concat!(
         "NOT EXISTS (SELECT 1 FROM candidate_root rr JOIN node rn ON rn.id=rr.candidate WHERE \
          rr.root=n.id AND rn.merged_into IS NULL AND (",
         finding_pending!("rr.candidate"),
         " OR (",
         settling!("rr.candidate"),
-        " AND EXISTS (SELECT 1 FROM candidate_core rk WHERE rk.candidate=rr.candidate AND ",
+        " AND EXISTS (SELECT 1 FROM candidate_held rk WHERE rk.candidate=rr.candidate AND ",
         unproven!("rk"),
         "))))"
     ),
     "NULL",
-    "NULL",
-    // The whole listing checks the same membership for eligibility, publication and task bases.
-    // Only an owned verdict of one of these kinds can put a candidate in the view. Let the
-    // view decide whether it still stands, without computing states for every candidate.
-    "finding_scenario AS MATERIALIZED (SELECT root,candidate FROM main.finding_scenario \
-     WHERE candidate IN (SELECT candidate FROM candidate_verdict WHERE owned AND \
-     verdict IN ('validated','unproven')))"
+    "NULL"
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::tests::{
-        HIGH, assess, begun, candidate, end_job, fixture, flaw, premise, revalidate, reword,
+        HIGH, begun, candidate, end_job, fixture, flaw, premise, revalidate, review_at, reword,
         scenario, sweep, test, text, validated, verdict,
     };
     use crate::store::work::queues::tests::{exhaust, queued};
@@ -156,8 +158,7 @@ mod tests {
 
         let joined = candidate(&store, &actor, scenario.path, &[root]);
         for member in [id, joined] {
-            assess(&store, member, HIGH);
-            verdict(&store, member, Verdict::Validated);
+            review_at(&store, member, HIGH, Verdict::Validated);
         }
         test(&store, &actor, joined, TestResult::Confirmed);
         assert!(owed(), "a member joined");
@@ -186,8 +187,7 @@ mod tests {
         let root = reported.flaw;
         test(&store, &actor, reported.candidate, TestResult::Confirmed);
         let member = candidate(&store, &actor, reported.path, &[root]);
-        assess(&store, member, HIGH);
-        verdict(&store, member, Verdict::Validated);
+        review_at(&store, member, HIGH, Verdict::Validated);
         reword(&store, &actor, member, "narrower than stated");
         for _ in 0..2 {
             let (_, job, _) = begun(&store, &Begin::Review(Listed::of([member])));
@@ -224,8 +224,7 @@ mod tests {
             premise: code,
         };
         store.relink(&actor, &[rests], &[]).unwrap();
-        assess(&store, id, HIGH);
-        verdict(&store, id, Verdict::Unproven);
+        review_at(&store, id, HIGH, Verdict::Unproven);
         let owed = || queued(&store, Phase::Report) == [NodeId::from(root)];
         assert!(!owed(), "its premise's settle comes first");
         exhaust(&store, &Begin::Settle(Listed::of([code])));
@@ -280,8 +279,7 @@ mod tests {
             validated(&store, &actor, "parser"),
         );
         let sibling = candidate(&store, &actor, here.path, &[here.flaw]);
-        assess(&store, sibling, HIGH);
-        verdict(&store, sibling, Verdict::Validated);
+        review_at(&store, sibling, HIGH, Verdict::Validated);
         let finding = report(here.flaw);
         assert!(current(&store, finding));
         let merge = Merge {

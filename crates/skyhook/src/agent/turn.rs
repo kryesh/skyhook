@@ -11,6 +11,7 @@ use crate::provider::{ProviderContext, ResponseStream};
 use crate::session::{Command, CoreState, Plan};
 use chrono::{SubsecRound, Utc};
 use futures_util::StreamExt as _;
+use skyhook_display::identity::AgentId;
 use skyhook_display::provider::ProviderError;
 use skyhook_display::provider::model::StateMode;
 use skyhook_display::provider::protocol::{CutReason, Outcome, ToolCall, Usage, visible_text};
@@ -38,7 +39,7 @@ impl SessionRuntime {
         let (agent, owner_job) = (turn.agent, turn.owner_job);
         let (cancellation, location) = (turn.cancellation, turn.location);
         let mut final_text = String::new();
-        let mut provider_attempt = 0u64;
+        let mut provider_attempt = None;
         let mut context_failures = 0u8;
         let mut overflowed = None;
         let mut taking = Intake::Queued;
@@ -50,7 +51,7 @@ impl SessionRuntime {
             };
             if consumed {
                 taking = Intake::Queued;
-                provider_attempt = 0;
+                provider_attempt = None;
                 context_failures = 0;
                 // More input still needs the summary. A switch of model, delegation
                 // or mode lets the new settings try the history first.
@@ -84,7 +85,7 @@ impl SessionRuntime {
                 // normal request, rather than delaying it by another request.
                 continue 'requests;
             }
-            let tail = self.state_tail(turn, agent_context).await?;
+            let (tail, todos) = self.state_tail(turn, agent_context).await?;
             let (model, mut request) = agent_context.request(tail.as_ref());
             self.store
                 .load_blobs(&mut request, &mut agent_context.blobs)
@@ -102,7 +103,14 @@ impl SessionRuntime {
                 tail,
                 history_lifetime,
             };
-            let sequence = self.journal_request(agent, model, requested).await?;
+            let provider = agent_context.provider()?;
+            let journaled =
+                self.journal_request(agent, model, requested, todos, &mut provider_attempt);
+            let Some(current) = journaled.await? else {
+                taking = Intake::Retry;
+                continue 'requests;
+            };
+            let sequence = current.request;
             // The attempt that answers is the last to end its stream.
             let mut reasoning = Vec::new();
             let observe = |event: &ResponseEvent| {
@@ -111,15 +119,7 @@ impl SessionRuntime {
                     reasoning = timed.unwrap_or_default();
                 }
             };
-            let provider = agent_context.provider()?;
-            let attempted = self.attempt(
-                turn,
-                provider,
-                request,
-                sequence,
-                &mut provider_attempt,
-                observe,
-            );
+            let attempted = self.attempt(turn, provider, request, current, observe);
             let (attempt, completion) = match attempted.await? {
                 Attempted::Completed(attempt, completion) => (attempt, completion),
                 Attempted::Steered => {
@@ -280,7 +280,7 @@ impl SessionRuntime {
                 };
                 committed?;
             }
-            provider_attempt = 0;
+            provider_attempt = None;
             context_failures = 0;
             // A response without tools is a request boundary too: what waits for
             // the turn then precedes a stale answer.
@@ -329,13 +329,13 @@ impl SessionRuntime {
         &self,
         turn: &TurnContext<'_>,
         context: &mut AgentContext,
-    ) -> Result<Option<Message>, HarnessError> {
+    ) -> Result<(Option<Message>, Option<RecordSeq>), HarnessError> {
         if !context.sends_state() {
-            return Ok(None);
+            return Ok((None, None));
         }
-        let state = self.runtime_state(turn).await?;
+        let (state, todos) = self.runtime_state(turn).await?;
         if context.profile.profile.state_mode != StateMode::Persist {
-            return Ok(Some(Message::State(state)));
+            return Ok((Some(Message::State(state)), todos));
         }
         // Persisted state joins history so later requests extend the conversation
         // signed reasoning is bound to. A change of time alone doesn't repeat it.
@@ -347,54 +347,58 @@ impl SessionRuntime {
             let state = SessionEvent::MessageCommitted {
                 message: Message::State(state),
             };
-            self.journal_turn(turn.agent, Command::Journal, move |_| vec![state])
-                .await?;
+            self.journal_turn(turn.agent, Command::Journal, move |core, agent| {
+                Ok(Plan::journal(vec![(agent, state)]).state_todos(core.next_sequence(), todos))
+            })
+            .await?;
             context.refresh(&self.store, turn.agent).await?;
         }
-        Ok(None)
+        Ok((None, None))
     }
 
-    /// A response to the frozen `request` journaled as `sequence`, retrying
-    /// transient failures until success, steering or permanent failure (returned
-    /// with its unjournaled record). Each attempt starts as a busy-gated commit, so an
-    /// interrupt landing first sends nothing; `attempts` counts those that
-    /// committed, the audit numbering of the logical response. The failed stream
-    /// is dropped before any recovery wait, as it may own the connection. Nothing
-    /// from a failed attempt becomes history or executes.
+    /// Attempt numbers span the logical response, including fresh requests
+    /// after overflow or a failed summary. Steering displaces the whole retry
+    /// before any of its records commit.
+    pub(super) async fn start_attempt(
+        &self,
+        agent: &AgentId,
+        requested: impl FnOnce(&CoreState, &AgentId) -> (Vec<(AgentId, SessionEvent)>, RequestSeq)
+        + Send
+        + 'static,
+        todos: Option<RecordSeq>,
+        last: Option<AttemptRef>,
+    ) -> Result<Option<AttemptRef>, HarnessError> {
+        self.journal_turn(agent, Command::Start, move |state, agent| {
+            if last.is_some() && recovery::steering(state, &agent) {
+                return Ok(Plan::new(Vec::new(), |_, _| None));
+            }
+            let (mut entries, request) = requested(state, &agent);
+            let attempt = last.map_or(1, |last| last.attempt.saturating_add(1));
+            let id = AttemptRef { request, attempt };
+            entries.push((agent, SessionEvent::ModelAttemptStarted(id)));
+            Ok(Plan::new(entries, move |_, _| Some(id)).state_todos(request.into(), todos))
+        })
+        .await
+    }
+
+    /// A response to the frozen `request`, starting at `current` and
+    /// retrying transient failures until success, steering or permanent failure
+    /// (returned with its unjournaled record). The failed stream is dropped before
+    /// any recovery wait, as it may own the connection. Nothing from a failed
+    /// attempt becomes history or executes.
     pub(super) async fn attempt(
         &self,
         turn: &mut TurnContext<'_>,
         provider: &mut dyn ProviderContext,
         request: ModelRequest,
-        sequence: RequestSeq,
-        attempts: &mut u64,
+        current: &mut AttemptRef,
         mut observe: impl FnMut(&ResponseEvent),
     ) -> Result<Attempted, HarnessError> {
         let mut transient = 0u64;
         loop {
-            let id = AttemptRef {
-                request: sequence,
-                attempt: attempts.saturating_add(1),
-            };
-            let agent = turn.agent.clone();
-            let retry = *attempts > 0;
-            let start = move |state: &CoreState| {
-                if retry && recovery::steering(state, &agent) {
-                    return Vec::new();
-                }
-                vec![SessionEvent::ModelAttemptStarted(id)]
-            };
-            if self
-                .journal_turn(turn.agent, Command::Start, start)
-                .await?
-                .is_none()
-            {
-                return Ok(Attempted::Steered);
-            }
-            *attempts = id.attempt;
             let stream = provider.invoke(request.clone());
             let streaming = turn.streaming.insert(Attempt {
-                id,
+                id: *current,
                 usage: Usage::default(),
             });
             let result = streaming
@@ -416,6 +420,13 @@ impl SessionRuntime {
                     }
                 }
             }
+            let request = current.request;
+            let retry = move |_: &CoreState, _: &AgentId| (Vec::new(), request);
+            let retried = self.start_attempt(turn.agent, retry, None, Some(*current));
+            let Some(retry) = retried.await? else {
+                return Ok(Attempted::Steered);
+            };
+            *current = retry;
         }
     }
 }
@@ -490,7 +501,7 @@ impl SessionRuntime {
     pub(super) async fn runtime_state(
         &self,
         turn: &TurnContext<'_>,
-    ) -> Result<RuntimeState, HarnessError> {
+    ) -> Result<(RuntimeState, Option<RecordSeq>), HarnessError> {
         let root = &self.router.root_files(turn.agent);
         // Only a session with the host's tables, its own, has a host section.
         let host = match self.store.extension() {
@@ -501,10 +512,10 @@ impl SessionRuntime {
             },
             None => None,
         };
-        let todos = self.store.inspect_todos(turn.agent);
+        let (todos, edition) = self.store.capture_todos(turn.agent);
         // The journal keeps milliseconds, so a replayed state is the one sent.
         let now = Utc::now().trunc_subsecs(3);
-        Ok(RuntimeState {
+        let state = RuntimeState {
             time: now,
             jobs: self
                 .jobs
@@ -512,7 +523,8 @@ impl SessionRuntime {
             todos,
             location: turn.location.clone(),
             host,
-        })
+        };
+        Ok((state, edition))
     }
 }
 
@@ -552,27 +564,31 @@ mod tests {
                 ),
             ),
         ];
-        for (events, expected) in cases {
-            let (_root, requests, session) =
-                scripted_session([events, answer("must not be requested")]).await;
-            let failure = session.prompt("hello").await.unwrap_err();
-            assert_eq!(Failure::from(&failure), expected);
-            assert_eq!(requests.lock().unwrap().len(), 1, "{expected}: retried");
-            let records = session.runtime.store.records();
-            // An error state, never conversation history.
-            assert_eq!(assistant_commits(&records), 0);
-            let failed = events!(&records, SessionEvent::ModelFailed {
-                failure: AttemptFailure::Final(failure), ..
-            } => failure.clone());
-            assert_eq!(failed, [expected]);
-            let agent = events!(&records, SessionEvent::AgentFailed { failure } => failure.clone());
-            assert_eq!(agent, failed);
+        let (responses, expected): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+        let (_root, requests, session) = scripted_session(responses).await;
+        for (index, failure) in expected.iter().enumerate() {
+            let error = session.prompt("hello").await.unwrap_err();
+            assert_eq!(&Failure::from(&error), failure);
             assert_eq!(
-                count!(&records, SessionEvent::ModelAttemptStarted { .. }),
-                1
+                requests.lock().unwrap().len(),
+                index + 1,
+                "{failure}: retried"
             );
-            shutdown_session(session).await;
         }
+        // One failed attempt per turn, never conversation history.
+        let records = session.store().records();
+        assert_eq!(assistant_commits(&records), 0);
+        assert_eq!(
+            count!(&records, SessionEvent::ModelAttemptStarted { .. }),
+            expected.len()
+        );
+        let failed = events!(&records, SessionEvent::ModelFailed {
+            failure: AttemptFailure::Final(failure), ..
+        } => failure.clone());
+        assert_eq!(failed, expected);
+        let agent = events!(&records, SessionEvent::AgentFailed { failure } => failure.clone());
+        assert_eq!(agent, expected);
+        shutdown_session(session).await;
     }
 
     #[tokio::test]
@@ -1206,12 +1222,19 @@ mod tests {
     }
 
     /// An interrupt, the user's or one giving up a child's tree, that lands before
-    /// an attempt starts sends nothing; one that lands after ends that attempt
-    /// interrupted. Either way nothing more is sent, and the request is closed.
+    /// a request and its first attempt commit sends nothing and journals neither;
+    /// one that lands after ends that attempt interrupted and closes the request.
+    /// Either way nothing more is sent.
     #[tokio::test]
     async fn an_interrupt_either_side_of_an_attempt_start_sends_nothing_after_it() {
-        let requested: fn(&SessionEvent) -> bool =
-            |event| matches!(event, SessionEvent::ModelRequested { .. });
+        let input: fn(&SessionEvent) -> bool = |event| {
+            matches!(
+                event,
+                SessionEvent::MessageCommitted {
+                    message: Message::User(_)
+                }
+            )
+        };
         for (tree, started) in [(false, false), (false, true), (true, false), (true, true)] {
             let requests = Requests::default();
             let script = Script::new([Step::new(answer("unsent")).gated()], &requests);
@@ -1235,7 +1258,7 @@ mod tests {
             };
             let behind = match started {
                 true => None,
-                false => Some(on_commit(&store, &agent, requested, interrupt.clone()).await),
+                false => Some(on_commit(&store, &agent, input, interrupt.clone()).await),
             };
             let ended: futures_util::future::BoxFuture<bool> = if tree {
                 let (done, ended) = oneshot::channel();
@@ -1256,23 +1279,31 @@ mod tests {
             let records = store.records();
             let own = || records.iter().filter(|record| record.agent == agent);
             let attempts = (
+                count!(own(), SessionEvent::ModelRequested { .. }),
                 count!(own(), SessionEvent::ModelAttemptStarted(_)),
                 count!(own(), SessionEvent::ModelAttemptInterrupted(_)),
                 requests.lock().unwrap().len(),
             );
             let once = usize::from(started);
-            assert_eq!(attempts, (once, once, once), "{tree} {started}");
+            assert_eq!(attempts, (once, once, once, once), "{tree} {started}");
             let phase = store.read(|state| {
                 let request = state.requests.latest(&agent);
                 request
                     .and_then(|request| state.requests.get(request))
                     .map(|r| r.phase.clone())
             });
-            assert!(
-                matches!(phase, Some(skyhook_display::session::RequestPhase::Interrupted { attempt, .. })
-                    if attempt == started.then_some(1)),
-                "{tree} {started}: {phase:?}"
-            );
+            use skyhook_display::session::RequestPhase;
+            let closed = match started {
+                true => matches!(
+                    phase,
+                    Some(RequestPhase::Interrupted {
+                        attempt: Some(1),
+                        ..
+                    })
+                ),
+                false => phase.is_none(),
+            };
+            assert!(closed, "{tree} {started}: {phase:?}");
             session.shutdown().await.unwrap();
         }
     }
@@ -1384,6 +1415,19 @@ mod tests {
             assert_eq!(inspected.name, "todo");
             assert!(!inspected.is_error, "todo failed: {inspected:?}");
             assert_eq!(inspected.result["result"], json!({"items": items}));
+            // Reconstruct both the history and the current tail after the list changes.
+            let store = &session.runtime.store;
+            store
+                .replace_todos(&session.root, Vec::new())
+                .await
+                .unwrap();
+            let records = store.records();
+            let last = records
+                .iter()
+                .rfind(|record| matches!(record.event, SessionEvent::ModelRequested { .. }))
+                .unwrap();
+            let replay = store.reconstruct_model_request(last.sequence.request());
+            assert_eq!(replay.await.unwrap().1, captured[2].request, "{mode:?}");
             shutdown_session(session).await;
         }
     }
@@ -1465,13 +1509,8 @@ mod tests {
             let prompt = spawn_prompt(&session, "run");
             provider.request(0).await;
             if reads {
-                let arguments = json!({"source": "return 1", "bg": true});
-                let executor = session.runtime.executor();
-                let script = executor.execute(session.root.clone(), "script", arguments, None);
-                let script = script.await.unwrap().job;
-                bounded(session.runtime.jobs.wait_settled(script))
-                    .await
-                    .unwrap();
+                crate::agent::wait::tests::complete_background(&session, &session.root, "saved")
+                    .await;
             }
             let store = &session.runtime.store;
             let refused = (!commits)
@@ -1508,7 +1547,7 @@ mod tests {
             assert_eq!(result.is_error, ends == Failed);
             if reads {
                 assert_eq!(result.result["id"], 1);
-                assert_eq!(result.result["result"]["value"], 1);
+                assert_eq!(result.result["result"]["value"], "saved");
             } else if ends == Failed {
                 assert_eq!(result.result["meta"]["code"], "permission_denied");
             } else {
@@ -1533,7 +1572,8 @@ mod tests {
         let summary = with_usage(summary, &[usage(1_000_000, 0, 1)]);
         let root = tempfile::tempdir().unwrap();
         let requests = Requests::default();
-        let provider = scripted_provider(&requests, [final_answer, summary, answer("next")]);
+        let responses = [final_answer, summary.clone(), summary, answer("next")];
+        let provider = scripted_provider(&requests, responses);
         let harness = test_harness(root.path(), &root.path().join("sessions"), provider).await;
         let session = harness.new_session(new_id()).await.unwrap();
         let interrupted = interrupt_on(&session, &session.root, assistant_committed).await;
@@ -1555,8 +1595,8 @@ mod tests {
         assert_eq!(bounded(interrupted).await, 1);
         let interrupted = bounded(prompt).await.unwrap();
         assert_matches!(interrupted, Err(HarnessError::Interrupted));
-        // The summary's context commits with its request, which the interrupt
-        // leaves unsent: `continue` compacts afresh.
+        // The summary's context commits with its request and first attempt, which
+        // the interrupt ends: `continue` compacts afresh.
         let records = session.runtime.store.records();
         let expected = [ModelPurpose::Agent, ModelPurpose::Compaction];
         assert_eq!(purposes(&records), expected);

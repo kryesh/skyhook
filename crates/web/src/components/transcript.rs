@@ -1,27 +1,24 @@
 //! An agent's conversation as a column of what it holds: messages, reasoning, runs of tool
 //! calls and job events, failures and its host's statuses, then where its turn stands. In a
-//! chat each run of reasoning and finished calls is one row of steps. Each answer ends with its model,
-//! how long it took and a way to copy it. Each item is drawn once for as long as the
-//! conversation holds it, as it now stands. Its holder owns what is open.
+//! chat, finished steps share a summary. Each answer ends with its model, how long it took
+//! and a way to copy it. Its holder owns what is open.
 
 use std::collections::HashMap;
 
 use leptos::prelude::*;
 use skyhook_base::job::JobId;
-use skyhook_display::code::Language;
-use skyhook_display::session::JobEvent;
 use skyhook_display::words;
 use skyhook_display::words::Precision;
 use skyhook_media::AttachmentRef;
 
-use crate::conversation::chat::{self, Progress};
+use crate::conversation::chat;
 use crate::conversation::events::{self, Delivery};
 use crate::conversation::tools::{RowKey, ToolRow};
-use crate::conversation::{Failure, Item, Key, Kind, Lapsed, ReasoningShown, Time, Under};
+use crate::conversation::{Failure, Item, Items, Key, Kind, Lapsed, ReasoningShown, Time, Under};
 
 use super::{
-    Author, Button, Code, CodeBlock, CopyButton, Disclosure, Elapsed, FailureCard, Glyph, Markdown,
-    MarkdownSize, Message, Reasoning, Size, Span, StateGlyph, Tone, ToolCalls, Variant,
+    CallPages, CopyButton, Disclosure, DisclosureStyle, Elapsed, FailureCard, Glyph, Message,
+    Reasoning, Span, StateGlyph, Tone, ToolCalls, ToolSection, output_part,
 };
 
 /// What the column's holder owns and tells it: what is open, and how a row's output and an
@@ -32,12 +29,12 @@ pub struct Opened {
     pub chosen: RwSignal<HashMap<Key, bool>>,
     pub rows: RwSignal<Vec<RowKey>>,
     pub panel: Callback<Memo<Option<ToolRow>>, AnyView>,
+    pub families: Memo<crate::workbench::jobs::Running>,
+    pub cards: Memo<chat::Cards>,
     /// What shows under the row of the job a script runs, and the way to read more of its
     /// calls.
     pub under: Callback<JobId, Memo<Vec<Under>>>,
-    pub more: Callback<JobId>,
-    /// Told to show a row's job where its agent's jobs are listed; none where none are.
-    pub jobs: Signal<Option<Callback<JobId>>>,
+    pub pages: CallPages,
     pub attachment: Callback<AttachmentRef, AnyView>,
     /// The login a failure lapsed for lack of, while it has.
     pub lapsed: Callback<Failure, Signal<Option<Lapsed>>>,
@@ -54,22 +51,62 @@ pub struct Standing {
 
 #[component]
 pub fn Transcript(
-    #[prop(into)] items: Signal<Vec<Item>>,
-    #[prop(optional, into)] tail: Signal<Vec<Item>>,
-    /// Whether it reads as a chat, which a session says once it is joined.
-    #[prop(optional, into)]
-    chat: Signal<bool>,
+    items: Memo<Vec<ArcRwSignal<Items>>>,
+    tail: impl Fn(&Items) -> Vec<Item> + Copy + Send + Sync + 'static,
+    #[prop(into)] chat: Signal<bool>,
     opened: Opened,
-    #[prop(optional, into)] standing: Signal<Option<Standing>>,
+    #[prop(into)] standing: Signal<Option<Standing>>,
 ) -> impl IntoView {
     let working = Memo::new(move |_| standing.with(Option::is_some));
+    view! {
+        <div class="transcript">
+            {move || {
+                let chat = chat.get();
+                view! {
+                    <For each=move || items.get() key=Clone::clone let:range>
+                        {
+                            let range = RwSignal::from(range);
+                            let show = move |items: &Items, rows| {
+                                if !chat {
+                                    return rows;
+                                }
+                                let working = items.last && working.get();
+                                // Only resident jobs can have active descendants or prompts.
+                                if items.resident {
+                                    chat::fold(rows, working, &opened.families.read(), &opened.cards.read())
+                                } else {
+                                    chat::fold(rows, working, &Default::default(), &Default::default())
+                                }
+                            };
+                            let history = Memo::new(move |_| range.with(|items| show(items, items.settled(chat).to_vec())));
+                            let tail = Memo::new(move |_| range.with(|items| show(items, tail(items))));
+                            entries(history, tail, chat, opened)
+                        }
+                    </For>
+                }
+            }}
+            {move || standing.get().map(|standing| {
+                let time = standing.since.map(|since| view! { <Elapsed time=Time::Since(since)/> });
+                view! {
+                    <div class="transcript-standing" class:transcript-working=standing.glyph == Glyph::Working>
+                        <span class="transcript-standing-words"><StateGlyph glyph=standing.glyph text=standing.text.clone() size=12/></span>
+                        <span class="transcript-standing-time">{time}</span>
+                    </div>
+                }
+            })}
+        </div>
+    }
+}
+
+fn entries(
+    items: Memo<Vec<Item>>,
+    tail: Memo<Vec<Item>>,
+    chat: bool,
+    opened: Opened,
+) -> impl IntoView {
     // A response keeps its keys when it commits. Only a change to the keys in the
     // tail needs to tell the list, and only the rows in the tail read it.
-    let rows = move |items: Signal<Vec<Item>>| {
-        let rows = Memo::new(move |_| match chat.get() {
-            true => chat::fold(items.get(), working.get()),
-            false => items.get(),
-        });
+    let rows = move |rows: Memo<Vec<Item>>| {
         let keys = Memo::new(move |_| {
             rows.with(|rows| rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>())
         });
@@ -92,25 +129,9 @@ pub fn Transcript(
         })
     };
     view! {
-        <div class="transcript" class:transcript-chat=chat>
-            {move || {
-                let chat = chat.get();
-                view! {
-                    <ForEnumerate each=move || past.get().into_iter().chain(next.get()) key=Clone::clone let(index, key)>
-                        <Entry item=at(index, key.clone()) key=key chat=chat opened=opened/>
-                    </ForEnumerate>
-                }
-            }}
-            {move || standing.get().map(|standing| {
-                let time = standing.since.map(|since| view! { <Elapsed time=Time::Since(since)/> });
-                view! {
-                    <div class="transcript-standing" class:transcript-working=standing.glyph == Glyph::Working>
-                        <span class="transcript-standing-words"><StateGlyph glyph=standing.glyph text=standing.text.clone() size=12/></span>
-                        <span class="transcript-standing-time">{time}</span>
-                    </div>
-                }
-            })}
-        </div>
+        <ForEnumerate each=move || past.get().into_iter().chain(next.get()) key=Clone::clone let(index, key)>
+            <Entry item=at(index, key.clone()) key=key chat=chat opened=opened/>
+        </ForEnumerate>
     }
 }
 
@@ -125,30 +146,27 @@ fn Entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> impl
 fn entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> AnyView {
     let text = Signal::derive(move || {
         item.with(|item| match item {
-            Some(
-                Kind::User { text, .. }
-                | Kind::Brief { text, .. }
-                | Kind::Text(text)
-                | Kind::Answered { text, .. },
-            ) => text.clone(),
+            Some(Kind::User { text, .. } | Kind::Text(text) | Kind::Answered { text, .. }) => {
+                text.clone()
+            }
             _ => String::new(),
         })
     });
     match &*item.read_untracked() {
-        Some(Kind::User { .. }) => {
+        Some(Kind::User { sender, .. }) => {
             let meta = Signal::derive(move || {
-                item.with(|item| match item {
-                    Some(Kind::User { ran, at, .. }) => Some(match ran {
-                        Some(ran) => format!("{} · {}", crate::page::local_time(*at, Precision::Minutes), ran.words()),
-                        None => crate::page::local_time(*at, Precision::Minutes),
-                    }),
-                    _ => None,
+                item.with(|item| {
+                    let Some(Kind::User { at, ran, .. }) = item else {
+                        return String::new();
+                    };
+                    let time = crate::page::local_time(*at, Precision::Minutes);
+                    match ran {
+                        Some(ran) => format!("{time} · {}", ran.words()),
+                        None => time,
+                    }
                 })
             });
-            view! { <div class="transcript-item"><Message author=Author::Person text=text meta=meta chat=chat/></div> }.into_any()
-        }
-        Some(Kind::Brief { from, .. }) => {
-            view! { <div class="transcript-item"><Message author=Author::Parent(from.clone()) text=text/></div> }.into_any()
+            view! { <div class="transcript-item"><Message text=text input=(*sender, meta) chat=chat/></div> }.into_any()
         }
         Some(Kind::Text(_)) => {
             // What it was made from is named, its record or the request that streamed
@@ -158,12 +176,12 @@ fn entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> AnyV
                 Key::Response(request, _) => Some(request.to_string()),
                 _ => None,
             };
-            view! { <div class="transcript-item" data-record=record><Message author=Author::Agent text=text chat=chat/></div> }.into_any()
+            view! { <div class="transcript-item" data-record=record><Message text=text chat=chat/></div> }.into_any()
         }
         Some(Kind::Attachment(attachment)) => {
             view! { <div class="transcript-item transcript-attachment">{opened.attachment.run(attachment.clone())}</div> }.into_any()
         }
-        Some(Kind::Reasoning(_)) => reasoning(key, item, opened).into_any(),
+        Some(Kind::Reasoning(_)) => reasoning(key, item, chat, opened).into_any(),
         Some(Kind::Steps { .. }) => steps_row(key, item, opened),
         Some(Kind::Events(_)) => events_row(key, item, opened),
         Some(Kind::Tools(_)) => {
@@ -180,8 +198,8 @@ fn entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> AnyV
                 })
             });
             view! {
-                <div class="transcript-item">
-                    <ToolCalls rows=rows open=opened.rows on_toggle=toggle panel=opened.panel under=opened.under on_more=opened.more jobs=opened.jobs/>
+                <div class="transcript-item transcript-tools">
+                    <ToolCalls rows=rows open=opened.rows on_toggle=toggle panel=opened.panel under=opened.under pages=opened.pages/>
                 </div>
             }
             .into_any()
@@ -230,78 +248,81 @@ fn chosen(opened: Opened, key: Key, starts: Signal<bool>) -> (Signal<bool>, Call
     (open, toggle)
 }
 
-/// A part of reasoning, a line of its own or folded: open while it streams until its reader
-/// closes it, closed once finished until its reader opens it.
-fn reasoning(key: Key, item: Memo<Option<Kind>>, opened: Opened) -> impl IntoView {
-    let reasoning = Memo::new(move |_| {
-        item.with(|item| match item {
-            Some(Kind::Reasoning(reasoning)) => Some(reasoning.clone()),
-            _ => None,
-        })
-    });
-    let live = Signal::derive(move || reasoning.with(|r| r.as_ref().is_some_and(|r| r.live)));
-    let (open, toggle) = chosen(opened, key.clone(), live);
-    let title = Signal::derive(move || {
-        reasoning.with(|r| match &r.as_ref()?.shown {
-            ReasoningShown::Folded { title, suffix, .. } => Some((title.clone(), *suffix)),
-            ReasoningShown::Inline(_) => None,
+/// Reasoning starts open in agent sessions and folded in chat, even inside a summary.
+fn reasoning(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> impl IntoView {
+    let live =
+        Memo::new(move |_| item.with(|item| matches!(item, Some(Kind::Reasoning(r)) if r.live)));
+    let (open, toggle) = chosen(opened, key.clone(), Signal::stored(!chat));
+    let title = Memo::new(move |_| {
+        item.with(|item| {
+            let Some(Kind::Reasoning(r)) = item else {
+                return None;
+            };
+            match &r.shown {
+                ReasoningShown::Folded { title, suffix, .. } => Some((title.clone(), *suffix)),
+                ReasoningShown::Inline(_) => None,
+            }
         })
     });
     let text = Signal::derive(move || {
-        reasoning.with(|r| match r.as_ref().map(|r| &r.shown) {
-            Some(ReasoningShown::Inline(text) | ReasoningShown::Folded { body: text, .. }) => {
-                text.clone()
+        item.with(|item| {
+            let Some(Kind::Reasoning(r)) = item else {
+                return String::new();
+            };
+            match &r.shown {
+                ReasoningShown::Inline(text) | ReasoningShown::Folded { body: text, .. } => {
+                    text.clone()
+                }
             }
-            None => String::new(),
         })
     });
-    let time = Memo::new(move |_| reasoning.with(|r| r.as_ref()?.time()));
+    let time = Memo::new(move |_| {
+        item.with(|item| match item {
+            Some(Kind::Reasoning(r)) => r.time(),
+            _ => None,
+        })
+    });
     let id = format!("reasoning-{}", super::slug(&format!("{key:?}")));
     view! {
-        <div class="transcript-item">
+        <div class="transcript-item transcript-reasoning">
             <Reasoning title=title text=text time=time live=live open=open on_toggle=toggle id=id/>
         </div>
     }
 }
 
-/// A chat's row of steps, folded until its reader opens it onto them, working while it
-/// runs.
+/// Chat groups completed steps under a single disclosure.
 fn steps_row(key: Key, item: Memo<Option<Kind>>, opened: Opened) -> AnyView {
-    let (open, toggle) = chosen(opened, key.clone(), Signal::stored(false));
+    let id = format!("steps-{}", super::slug(&format!("{key:?}")));
+    let (open, toggle) = chosen(opened, key, Signal::stored(false));
     let header = Memo::new(move |_| {
         item.with(|item| match item {
-            Some(Kind::Steps {
-                count, progress, ..
-            }) => (*count, *progress),
-            _ => (0, Progress::Done),
+            Some(Kind::Steps { count, steps }) => chat::summary(steps, *count),
+            _ => Default::default(),
         })
     });
-    let glyph = Memo::new(move |_| {
-        matches!(header.get().1, Progress::Running { .. }).then_some(Glyph::Working)
+    let summary = Signal::derive(move || vec![Span::new(header.read().0.clone())]);
+    let meta = Signal::derive(move || {
+        let took = header.read().1;
+        took.into_iter()
+            .map(|ms| Span::time(Time::Took(ms)).mono())
+            .collect::<Vec<_>>()
     });
-    let meta = Signal::derive(move || match header.get().1 {
-        Progress::Running { since: Some(since) } => {
-            vec![Span::time(Time::Since(since)).tone(Tone::Muted).mono()]
-        }
-        Progress::Running { since: None } | Progress::Done => Vec::new(),
-    });
-    let summary =
-        Signal::derive(move || vec![Span::new(chat::steps(header.get().0)).tone(Tone::Muted)]);
-    let inner = Signal::derive(move || {
+    let inner = Memo::new(move |_| {
         item.with(|item| match item {
             Some(Kind::Steps { steps, .. }) => steps.clone(),
             _ => Vec::new(),
         })
     });
-    let id = format!("steps-{}", super::slug(&format!("{key:?}")));
     view! {
-        <div class="transcript-item transcript-steps">
-            <Disclosure open=open summary=summary meta=meta glyph=glyph size=Size::Row controls=id.clone() on_toggle=toggle/>
-            {move || open.get().then(|| view! {
+        <div class="transcript-item">
+            <Disclosure open=open summary=summary meta=meta style=DisclosureStyle::Inline controls=id.clone() on_toggle=toggle/>
+            <Show when=move || open.get()>
                 <div id=id.clone() class="transcript-steps-inner">
-                    <Transcript items=inner opened=opened/>
+                    <div class="transcript">
+                        {entries(inner, Memo::new(|_| Vec::new()), true, opened)}
+                    </div>
                 </div>
-            })}
+            </Show>
         </div>
     }
     .into_any()
@@ -331,11 +352,11 @@ fn events_row(key: Key, item: Memo<Option<Kind>>, opened: Opened) -> AnyView {
     let id = format!("events-{}", super::slug(&format!("{key:?}")));
     view! {
         <div class="transcript-item">
-            <Disclosure open=open summary=summary size=Size::Row controls=id.clone() on_toggle=toggle/>
+            <Disclosure open=open summary=summary style=DisclosureStyle::Inline controls=id.clone() on_toggle=toggle/>
             <Show when=move || open.get()>
                 <div id=id.clone() class="transcript-events">
                     <For each=move || batches.get() key=Delivery::key let(batch)>
-                        {batch.events().iter().map(|event| job_event(event, opened)).collect_view()}
+                        {job_events(batch)}
                     </For>
                 </div>
             </Show>
@@ -343,60 +364,16 @@ fn events_row(key: Key, item: Memo<Option<Kind>>, opened: Opened) -> AnyView {
     }.into_any()
 }
 
-fn job_event(event: &JobEvent, opened: Opened) -> impl IntoView + use<> {
-    let literal = |text, language| {
-        let code = Code::Text {
-            text,
-            language,
-            mark: None,
-        };
-        view! { <CodeBlock code=code plain=true wrap=true/> }.into_any()
-    };
-    let markdown = |text: &str| view! { <Markdown text=text.to_owned() size=MarkdownSize::Small/> };
-    let heading = events::heading(event);
-    let mut job = None;
-    let body = match event {
-        JobEvent::Message(message) => markdown(&message.text).into_any(),
-        JobEvent::Job(view) => {
-            // A script's calls nest under its row rather than having their own entry in Jobs.
-            if view.meta.as_ref().and_then(|meta| meta.parent).is_none() {
-                job = view.id;
-            }
-            let error = view
-                .error
-                .clone()
-                .map(|error| view! { <span class="transcript-event-error">{error}</span> });
-            let questions = view
-                .presentation
-                .iter()
-                .flat_map(|p| p.questions())
-                .map(|question| markdown(question.prompt.as_str()))
-                .collect_view();
-            let reply = events::reply(view).map(markdown);
-            view! { {error} {questions} {reply} }.into_any()
-        }
-        JobEvent::Host(host) => literal(
-            serde_json::to_string_pretty(host.view.fields()).unwrap_or_default(),
-            Some(Language::Named("json".into())),
-        ),
-        JobEvent::Edited { paths } => literal(
-            paths
-                .iter()
-                .map(|path| path.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            None,
-        ),
-    };
-    view! {
-        <div class="transcript-event">
-            <div class="transcript-event-head">
-                <span>{heading}</span>
-                {move || job.zip(opened.jobs.get()).map(|(job, jobs)| view! {
-                    <Button label="Open in Jobs" variant=Variant::Text size=Size::Row on_press=move |()| jobs.run(job)/>
-                })}
+fn job_events(batch: Delivery) -> impl IntoView {
+    batch.events().iter().enumerate().map(|(index, event)| {
+        let title = events::heading(event);
+        let parts = events::output(event);
+        let batch = batch.clone();
+        let json = Signal::derive(move || events::json(&batch.events()[index]));
+        view! {
+            <div class="transcript-event">
+                <ToolSection title json>{parts.into_iter().map(output_part).collect_view()}</ToolSection>
             </div>
-            {body}
-        </div>
-    }
+        }
+    }).collect_view()
 }

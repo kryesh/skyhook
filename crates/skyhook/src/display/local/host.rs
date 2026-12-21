@@ -7,6 +7,7 @@ use crate::launch::startup::Startup;
 use crate::session::{Schema, SessionStore};
 use futures_util::stream::BoxStream;
 use skyhook_display::accounts::{AccountRecord, AccountsPush};
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::effective::{Configuration, ConfigurationPush};
 use skyhook_display::config::row::Named;
 use skyhook_display::config::skill::TheirSkills;
@@ -14,14 +15,16 @@ use skyhook_display::identity::{HostName, SessionId};
 use skyhook_display::product::Presentation;
 use skyhook_display::session::{FirstPrompt, SessionSummary};
 use skyhook_display::{
-    Account, Accounted, DraftPlace, Held, HostDelta, Hosts, ListPage, ListQuery, MachineId, Missed,
-    Place, PlaceKind, Refusal, RowChange, SessionRow, Site, WorkspacesAfter, WorkspacesPage,
+    Account, Accounted, DraftPlace, ForgetWorkspace, Held, HostDelta, Hosts, ListPage, ListQuery,
+    Missed, Place, PlaceKind, PreferencesFor, RecentPush, Refusal, RowChange, SaveWorkspace,
+    SavedWorkspace, Selection, SessionRow, Site, WorkspacePush,
 };
 use std::path::Path;
 use std::sync::Arc;
 use std::{future::Future, pin::Pin};
 use tokio::sync::broadcast;
 
+pub type Following<T, Change = T> = (T, BoxStream<'static, Result<Change, Missed>>);
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Refusal>> + Send + 'a>>;
 
 pub struct Kept {
@@ -86,6 +89,9 @@ pub struct HostsListing {
     pub told: broadcast::Receiver<HostsTold>,
 }
 
+/// Saved directories in peer and path order, and every change after them.
+pub type WorkspaceListing = (Vec<SavedWorkspace>, broadcast::Receiver<WorkspacePush>);
+
 /// How a host lets its front end resume one of the sessions it keeps for it.
 pub enum Resumed<'a> {
     /// Joined where it is open here; else opened afresh as `product`'s in a place of the
@@ -94,6 +100,8 @@ pub enum Resumed<'a> {
     Reopened {
         product: HostName,
         place: PlaceKind,
+        /// The resolved place, absent when opening for history alone.
+        rooted: Option<Place>,
         launch: HostFuture<'a, (Startup, Hosting)>,
     },
     /// Joined where it is open here, but never opened afresh from this front end, for
@@ -199,14 +207,17 @@ pub trait Host: Send + Sync + 'static {
         None
     }
 
-    /// A page of the workspaces the front end's sessions were last rooted in on `machine`,
-    /// newest first, as [`Workspaces`](skyhook_display::Workspaces) asks for it.
-    fn workspaces(
-        &self,
-        _machine: MachineId,
-        _after: Option<WorkspacesAfter>,
-    ) -> HostFuture<'_, WorkspacesPage> {
-        Box::pin(async { Ok(WorkspacesPage::default()) })
+    /// The signed-in account's saved directories and changes from that snapshot on.
+    fn subscribe_saved_workspaces(&self) -> HostFuture<'_, WorkspaceListing> {
+        Box::pin(async { Err(Refusal::NoAccount) })
+    }
+
+    fn save_workspace(&self, _save: SaveWorkspace) -> HostFuture<'_, SavedWorkspace> {
+        Box::pin(async { Err(Refusal::NoAccount) })
+    }
+
+    fn forget_workspace(&self, _forget: ForgetWorkspace) -> HostFuture<'_, ()> {
+        Box::pin(async { Err(Refusal::NoAccount) })
     }
 
     /// The root a new session of the front end's in `place` would have, refused as its
@@ -226,6 +237,25 @@ pub trait Host: Send + Sync + 'static {
     /// Whether the front end may still act: every call it makes asks first.
     fn admit(&self) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn subscribe_selection(
+        &self,
+        _request: PreferencesFor,
+    ) -> HostFuture<'_, Following<Option<Selection>>> {
+        Box::pin(async { Err(Refusal::NoAccount) })
+    }
+
+    fn subscribe_recent(&self) -> HostFuture<'_, Following<Vec<ModelChoice>, RecentPush>> {
+        Box::pin(async { Err(Refusal::NoAccount) })
+    }
+
+    fn sidebar(&self) -> HostFuture<'_, bool> {
+        Box::pin(async { Err(Refusal::NoAccount) })
+    }
+
+    fn set_sidebar(&self, _shown: bool) -> HostFuture<'_, ()> {
+        Box::pin(async { Err(Refusal::NoAccount) })
     }
 
     /// Perform `chore` for the front end's account, where the host keeps it, reading what
@@ -344,6 +374,7 @@ impl Host for Own {
             Ok(Resumed::Reopened {
                 product: self.host().clone(),
                 place: PlaceKind::Own,
+                rooted: Some(Place::Own),
                 launch: Box::pin(async move { Ok(self.started()) }),
             })
         })

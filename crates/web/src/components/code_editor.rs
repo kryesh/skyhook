@@ -10,7 +10,8 @@ use skyhook_display::code::Language;
 use wasm_bindgen::{JsCast as _, JsValue, closure::Closure, prelude::wasm_bindgen};
 
 use super::code_block::word;
-use super::{Action, Notice, NoticeTone, Span, Tone, Variant};
+use super::file_view::FileControls;
+use super::{Action, Mark, Notice, NoticeTone, Span, Variant};
 
 #[wasm_bindgen(inline_js = "export function editor() { \
     return import(new URL('../../editor/editor.js', import.meta.url).href); }")]
@@ -26,12 +27,11 @@ type Cursor = Closure<dyn FnMut(u32, u32)>;
 /// What the editor tells of each change of the text: the text.
 type Change = Closure<dyn FnMut(String)>;
 
-/// A line barred in the gutter: which, counted from 1, in what tone, and what it stands for.
+/// A change marked in the gutter, lines counted from 1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bar {
     pub line: u32,
-    pub tone: Tone,
-    pub title: String,
+    pub mark: Mark,
 }
 
 /// What the editor tells as it is scrolled near the text's end.
@@ -91,9 +91,9 @@ pub fn CodeEditor(
     /// What the text is written in, which the bar names where the highlighter knows it.
     #[prop(optional_no_strip)]
     language: Option<Language>,
-    /// The bar says where the cursor stands, as an editor of files does.
+    /// An open file also shows the cursor position and its save controls.
     #[prop(optional)]
-    cursor: bool,
+    file: Option<FileControls>,
     #[prop(into)] on_change: Callback<String>,
     /// Nothing can be typed in it, while this holds.
     #[prop(optional, into)]
@@ -107,9 +107,6 @@ pub fn CodeEditor(
     /// What the line naming the text ends with.
     #[prop(optional)]
     head: Option<ChildrenFn>,
-    /// What the bar ends with.
-    #[prop(optional)]
-    foot: Option<ChildrenFn>,
     /// Told whether the editor has loaded, each time that changes: until it has, nothing of
     /// the text can be changed.
     #[prop(optional, into)]
@@ -223,8 +220,8 @@ pub fn CodeEditor(
         load.track();
         let marks: js_sys::Array = (marks.into_iter())
             .map(|bar| {
-                let tone = JsValue::from_str(bar.tone.mark());
-                js_sys::Array::of3(&bar.line.into(), &tone, &bar.title.into())
+                let tone = JsValue::from_str(bar.mark.tone().mark());
+                js_sys::Array::of3(&bar.line.into(), &tone, &bar.mark.words().into())
             })
             .collect();
         mounted.with_value(|mounted| {
@@ -259,7 +256,12 @@ pub fn CodeEditor(
     };
     let failed = move || load.get() == Load::Failed;
     view! {
-        <div class="code-editor" class:code-editor-failed=failed>
+        {file.map(FileControls::notice)}
+        <div class="code-editor" class:code-editor-failed=failed on:keydown=move |event| {
+            if let Some(file) = file {
+                file.shortcut(event);
+            }
+        }>
             {(path.is_some() || head.is_some()).then(|| view! {
                 <div class="code-editor-path">
                     <span class="code-editor-path-name">{path.clone()}</span>
@@ -274,13 +276,14 @@ pub fn CodeEditor(
                 <div class="code-editor-status">
                     {move || named.get().map(|language| view! { <span>{language}</span> })}
                     <span>{move || size(length.get())}</span>
-                    {cursor.then(|| view! {
+                    {file.map(|file| view! {
                         <span>{move || {
                             let (line, column) = at.get();
                             format!("Ln {line}, Col {column}")
                         }}</span>
+                        <span class="code-editor-spacer"></span>
+                        {file.foot()}
                     })}
-                    {foot.clone().map(|foot| view! { <span class="code-editor-spacer"></span>{foot()} })}
                 </div>
             })}
         </div>

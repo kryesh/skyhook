@@ -46,7 +46,7 @@ pub(crate) unsafe fn load_invocation_env() -> Result<(), LoadError> {
 /// The variables `source` sets, in order.
 fn entries(source: &str) -> impl Iterator<Item = Result<(String, String), LoadError>> {
     // The iterator does not strip a UTF-8 BOM, unlike dotenvy's load helpers.
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let source = source.trim_prefix('\u{feff}');
     dotenvy::from_read_iter(source.as_bytes()).map(|entry| {
         let (key, value) = entry.map_err(|_| LoadError::Parse)?;
         // set_var panics on NUL; reject it without exposing a secret in a panic.

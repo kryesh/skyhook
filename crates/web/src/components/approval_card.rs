@@ -7,6 +7,7 @@
 use leptos::prelude::*;
 use serde_json::Value;
 use skyhook_display::code::Language;
+use skyhook_display::words::{ALLOW_SCOPE, APPROVAL_LIFETIME};
 
 use crate::conversation::asking::{Approval, Grant, On};
 
@@ -89,7 +90,10 @@ pub fn ApprovalCard(
     };
     let scope = approval.scope;
     let allow_all = match scope.as_slice() {
-        [grant] if grant.under => Some(format!("Allow all of {} until unload", grant.on.subject)),
+        [grant] if grant.under => Some(format!(
+            "Allow all of {} {APPROVAL_LIFETIME}",
+            grant.on.subject
+        )),
         _ => None,
     };
     let scoped = !scope.is_empty();
@@ -115,8 +119,7 @@ pub fn ApprovalCard(
             </div>
         }
     };
-    let scope_label =
-        (allow_all.filter(|_| compact)).unwrap_or_else(|| "Allow scope until unload".to_owned());
+    let scope_label = (allow_all.filter(|_| compact)).unwrap_or_else(|| ALLOW_SCOPE.to_owned());
     view! {
         <CardFrame labelled="approval-title">
             <CardHeader glyph=Glyph::Needs id="approval-title" title="Approval needed" text=if compact { String::new() } else { format!("from {from}") } meta=meta actions=nav/>
@@ -144,7 +147,7 @@ pub fn ApprovalCard(
 
 /// What a grant lets an agent do, as words: its verb, what it is used on in the code face,
 /// everything under it where it covers that, and the machine it is on, until the session
-/// closes where it is a proposal.
+/// unloads where it is a proposal.
 pub fn scope_words(
     grant: &Grant,
     machine: Signal<Option<String>>,
@@ -163,7 +166,7 @@ pub fn scope_words(
             rest.push_str(&format!(", on {machine}"));
         }
         if proposed {
-            rest.push_str(", until this session closes.");
+            rest.push_str(&format!(", {APPROVAL_LIFETIME}."));
         }
         rest
     };

@@ -125,15 +125,16 @@ mod tests {
             let store = SessionStore::open(&sessions, id, &host(), Schema::JOURNAL)
                 .await
                 .unwrap();
+            let mut records = store.records();
             for (command, expected) in chain.iter().cloned() {
                 let phase = store.read(|state| state.phase().clone());
                 let closes = expected == Some(Closed);
                 let journaled = expected.is_some() && !closes;
                 if journaled {
                     // Strictly later, so a record dated now would show.
-                    crate::tests::past(store.records().last().unwrap().timestamp_millis).await;
+                    crate::tests::past(records.last().unwrap().timestamp_millis).await;
                 }
-                let before = store.records().len();
+                let before = records.len();
                 let status = SessionEvent::Status {
                     message: format!("{command:?}"),
                 };
@@ -147,7 +148,7 @@ mod tests {
                     }
                     (committed, _) => panic!("{phase} {command:?}: {committed:?}"),
                 }
-                let records = store.records();
+                records = store.records();
                 assert_eq!(records.len(), before + usize::from(journaled));
                 if journaled {
                     let (new, earlier) = records.split_last().unwrap();

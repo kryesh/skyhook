@@ -5,13 +5,13 @@
 use skyhook_base::{
     failure::{Effects, Failure, Operation, Subject},
     files::{Expected, ReadFrom},
-    path::{ResolvedPath, TargetPath},
+    path::TargetPath,
 };
 use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::{ChangeAuthor, ChangeKind, FileChange, SessionEvent};
 use skyhook_display::tool::policy::Capability;
-use skyhook_display::{FileRead, PageEnd};
+use skyhook_display::{FileRead, PageEnd, WorkspaceEdit};
 use skyhook_root::{Base, Diff, Diffed, Digest, Find, Found, Listing, Refusal, Tree};
 use skyhook_worker::{
     op::{self, Answer, Content, Input, PathKind, RemoveKind, Written},
@@ -36,7 +36,7 @@ pub use crate::target::files::Sought;
 /// connector reaches it. Each operation reaches the root anew, so one whose connection
 /// failed runs over the next, and only dropping it stops its wait for a connection.
 /// What a write, copy, publication or removal may have changed is journaled as the host's, and what a
-/// viewer's save may have changed as the viewer's, in the journal of the agent the files
+/// viewer's edit may have changed as the viewer's, in the journal of the agent the files
 /// were handed for, once the root answers, unless its answer proves the path unchanged.
 #[derive(Clone)]
 pub struct RootFiles(std::sync::Arc<Handed>);
@@ -118,7 +118,7 @@ impl RootFiles {
             expected: None,
         };
         let written = self.0.root.machine().call(write).await;
-        self.changed(&written, ChangeAuthor::Host, path, ChangeKind::Written)
+        self.changed(&written, ChangeAuthor::Host, [(path, ChangeKind::Written)])
             .await?;
         written.map_err(ToolError::from)
     }
@@ -134,18 +134,17 @@ impl RootFiles {
             recursive,
         };
         let removed = self.0.root.machine().call(remove).await;
-        self.changed(&removed, ChangeAuthor::Host, path, ChangeKind::Removed)
+        self.changed(&removed, ChangeAuthor::Host, [(path, ChangeKind::Removed)])
             .await?;
         removed.map_err(ToolError::from)
     }
 
-    /// Journal one change unless the answer proves the root left the path as it was.
+    /// Journal the paths together unless the answer proves the root left them as they were.
     async fn changed<T>(
         &self,
         answer: &Answer<T, Failure, RemoteError>,
         by: ChangeAuthor,
-        path: TargetPath,
-        kind: ChangeKind,
+        changes: impl IntoIterator<Item = (TargetPath, ChangeKind)>,
     ) -> Result<(), crate::session::SessionError> {
         let unchanged = match answer {
             Ok(Ok(_)) => false,
@@ -161,7 +160,10 @@ impl RootFiles {
         let changed = SessionEvent::FilesChanged {
             by,
             target: TargetRef::Root,
-            changes: vec![FileChange { path, kind }],
+            changes: changes
+                .into_iter()
+                .map(|(path, kind)| FileChange { path, kind })
+                .collect(),
         };
         self.0.store.append(self.0.agent.clone(), changed).await?;
         Ok(())
@@ -192,7 +194,7 @@ impl RootFiles {
             _ => ChangeKind::Written,
         };
         let recorded = self
-            .changed(&published, ChangeAuthor::Host, path, kind)
+            .changed(&published, ChangeAuthor::Host, [(path, kind)])
             .await;
         match (published, recorded) {
             // The core has already stopped the session and reported its journal
@@ -239,10 +241,10 @@ impl RootFiles {
         content: impl AsyncRead + Send + 'static,
         expected: Option<Expected>,
     ) -> Result<Answer<(), Failure, Unviewed>, crate::session::SessionError> {
-        let found = self.reached(path, PathKind::Writable, Capability::Write);
-        let (target, path) = match found.await {
-            Ok((target, Ok(found))) => (target, found.path),
-            Ok((_, Err(failure))) => return Ok(Ok(Err(failure))),
+        let reached = self.reached([(path, PathKind::Writable)], Capability::Write);
+        let (target, [path]) = match reached.await {
+            Ok(Ok(found)) => found,
+            Ok(Err(failure)) => return Ok(Ok(Err(failure))),
             Err(refusal) => return Ok(Err(refusal)),
         };
         let ended = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -263,22 +265,79 @@ impl RootFiles {
             (Ok(Ok(_)), Some(Some(digest))) if expected == Some(Expected::Digest(*digest)) => {}
             (Err(_), None) => {}
             _ => {
-                self.changed(&saved, ChangeAuthor::Viewer, path, ChangeKind::Written)
+                self.changed(&saved, ChangeAuthor::Viewer, [(path, ChangeKind::Written)])
                     .await?;
             }
         }
         Ok(saved.map(|saved| saved.map(drop)).map_err(Unviewed::from))
     }
 
+    /// Apply one viewer edit. Both names of a rename resolve in one call, under the
+    /// same policy and on the same connection that performs the move.
+    pub(crate) async fn edit(
+        &self,
+        edit: WorkspaceEdit,
+    ) -> Result<Answer<(), Failure, Unviewed>, SessionError> {
+        use PathKind::{NewEntry, Removable};
+        match edit {
+            WorkspaceEdit::CreateFile { path } => {
+                self.modify([(path, NewEntry)], |[path]| op::Write {
+                    path,
+                    content: Content::Inline(Vec::new()),
+                    mode: None,
+                    expected: Some(Expected::Absent),
+                })
+                .await
+            }
+            WorkspaceEdit::CreateFolder { path } => {
+                self.modify([(path, NewEntry)], |[path]| op::CreateDir { path })
+                    .await
+            }
+            WorkspaceEdit::Rename { path, to } => {
+                self.modify([(path, Removable), (to, NewEntry)], |[path, to]| {
+                    op::Rename { path, to }
+                })
+                .await
+            }
+            WorkspaceEdit::Delete { path } => {
+                self.modify([(path, Removable)], |[path]| op::Remove {
+                    path,
+                    recursive: true,
+                })
+                .await
+            }
+        }
+    }
+
+    async fn modify<
+        const N: usize,
+        O: skyhook_worker::protocol::Wire<Event = op::Never, Error = Failure>,
+    >(
+        &self,
+        paths: [(TargetPath, PathKind); N],
+        operation: impl FnOnce([TargetPath; N]) -> O,
+    ) -> Result<Answer<(), Failure, Unviewed>, SessionError> {
+        let kinds = paths
+            .each_ref()
+            .map(|(_, kind)| super::admission::change_kind(*kind));
+        let (target, paths) = match self.reached(paths, Capability::Write).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(failure)) => return Ok(Ok(Err(failure))),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let answer = target.call(operation(paths.clone())).await;
+        self.changed(&answer, ChangeAuthor::Viewer, paths.into_iter().zip(kinds))
+            .await?;
+        Ok(answer
+            .map(|answer| answer.map(drop))
+            .map_err(Unviewed::from))
+    }
+
     /// The directory `dir`, as [`Tree`] lists it: a viewer's read, as a
     /// [`save`](Self::save) is.
-    pub async fn tree(
-        &self,
-        dir: TargetPath,
-        changed_only: bool,
-    ) -> Answer<Listing, Refusal, Unviewed> {
+    pub async fn tree(&self, dir: TargetPath) -> Answer<Listing, Refusal, Unviewed> {
         let dir = self.within(dir).await?;
-        self.viewed(Tree { dir, changed_only }).await
+        self.viewed(Tree { dir }).await
     }
 
     /// How the workspace differs from `base`, as [`Diff`] answers it.
@@ -310,10 +369,9 @@ impl RootFiles {
         limit: u64,
     ) -> Answer<FileRead, Failure, Unviewed> {
         let read = async {
-            let found = self.reached(path, PathKind::Existing, Capability::Read);
-            let (target, found) = found.await?;
-            let path = match found {
-                Ok(found) => found.path,
+            let reached = self.reached([(path, PathKind::Existing)], Capability::Read);
+            let (target, [path]) = match reached.await? {
+                Ok(found) => found,
                 Err(failure) => return Ok(Err(failure)),
             };
             let read = op::Read {
@@ -360,34 +418,38 @@ impl RootFiles {
         if self.bound().is_none() {
             return Ok(dir);
         }
-        let found = self.reached(dir.clone(), PathKind::Existing, Capability::Read);
-        let (_, found) = found.await?;
-        Ok(found.map_or(dir, |found| found.path))
+        let found = self.reached([(dir.clone(), PathKind::Existing)], Capability::Read);
+        Ok(found.await?.map_or(dir, |(_, [path])| path))
     }
 
-    /// The root, reached as a viewer's read reaches it, and what `path` names there, in
-    /// its workspace when it is not absolute, as `kind` is used, or why it names none:
-    /// refused where it is outside the root and the session's policy keeps its viewers
-    /// from using it for `capability`.
-    async fn reached(
+    /// Resolve every path on the viewer's connection before acting on any of them.
+    /// The session's policy bounds what the viewer reaches outside the workspace.
+    async fn reached<const N: usize>(
         &self,
-        path: TargetPath,
-        kind: PathKind,
+        paths: [(TargetPath, PathKind); N],
         capability: Capability,
-    ) -> Result<(ExecutionTarget, Result<ResolvedPath, Failure>), Unviewed> {
+    ) -> Answer<(ExecutionTarget, [TargetPath; N]), Failure, Unviewed> {
         let machine = self.0.root.machine();
         let target = machine
             .reached(&CancellationToken::new(), Caller::Viewer)
             .await?;
         let workspace = target.facts().authorization_root;
-        let [found] = files::resolve_each(&target, &workspace, [(path, kind)]).await?;
-        if let (Ok(found), Some(bound)) = (&found.found, self.bound())
-            && found.outside
-        {
-            let permission = path_permission(capability, &TargetRef::Root, found);
-            bound(&permission).map_err(Unviewed::Refused)?;
+        let resolved = files::resolved_each(&target, workspace, paths).await?;
+        let found = resolved.map(skyhook_base::path::Resolved::found);
+        for result in &found {
+            let path = match result {
+                Ok(path) => path,
+                Err(failure) => return Ok(Err(failure.clone())),
+            };
+            if path.outside
+                && let Some(bound) = self.bound()
+            {
+                let permission = path_permission(capability.clone(), &TargetRef::Root, path);
+                bound(&permission).map_err(Unviewed::Refused)?;
+            }
         }
-        Ok((target, found.found))
+        let paths = found.map(|result| result.expect("each path resolved").path);
+        Ok(Ok((target, paths)))
     }
 
     /// What the session's policy lets its viewers use outside the root, where it bounds
@@ -847,11 +909,7 @@ pub(crate) mod tests {
             crate::target::TargetRouter::connected(&runtime.jobs, connector.clone(), policy);
         let files = router.root_files(&runtime.agent);
         let path = || TargetPath::new("/work/a");
-        assert!(
-            crate::tests::bounded(files.tree(path(), false))
-                .await
-                .is_err()
-        );
+        assert!(crate::tests::bounded(files.tree(path())).await.is_err());
         assert!(
             crate::tests::bounded(files.diff(Base::Head, Default::default()))
                 .await

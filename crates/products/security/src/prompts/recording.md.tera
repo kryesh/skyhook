@@ -16,8 +16,9 @@ Record:
 
 Link and chain the recorded flaws your work reaches: read those on the components the code you
 read belongs to (`research_list` `{record: {kind: "flaw", component}}`) and the premises
-they need. A route entering through code outside the components in the run's scope is out of
-scope: record no component, path or candidate for it.
+they need.
+
+{% include "security/scope.md" %}
 
 A dangerous-looking operation alone is not a flaw, and a check a documented contract leaves to
 a trusted caller is not a flaw in the callee (a caller that skips it is); one left to an

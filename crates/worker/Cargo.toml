@@ -20,8 +20,8 @@ iana-time-zone.workspace = true
 ignore.workspace = true
 picky-asn1 = "0.10"
 picky-asn1-der = "0.5"
-picky-asn1-x509 = "0.15"
-quick-xml = "0.42"
+picky-asn1-x509 = "0.16"
+quick-xml = "0.43"
 reqwest.workspace = true
 rmp-serde.workspace = true
 rustls.workspace = true
@@ -32,7 +32,7 @@ serde_bytes.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 skyhook-base.workspace = true
-sspi = { version = "0.23.1", default-features = false }
+sspi = { version = "0.24", default-features = false }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "net", "process"] }
@@ -44,6 +44,7 @@ zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 getrandom.workspace = true

@@ -3,8 +3,6 @@
 //! `compatible` is the flexible one: standards-following servers need only an
 //! endpoint, and its entry may still select each placement dimension.
 
-use std::convert::Infallible;
-
 use reqwest::header::{ACCEPT, HeaderName, HeaderValue};
 use serde::Serialize;
 
@@ -203,7 +201,7 @@ pub(crate) fn build(
     resources: &mut Resources,
 ) -> Result<HttpProvider, BuildError> {
     let endpoint = connection.url(&wire.path());
-    let ready = |value| Ok::<_, Infallible>(Pending::Ready(value));
+    let ready = |value| Ok::<_, !>(Pending::Ready(value));
     let Ok(mut headers) = wire.headers.try_map(ready);
     headers.extend(connection.headers.pending());
     headers.extend(credentials);

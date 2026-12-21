@@ -17,21 +17,104 @@ use futures_util::{
 };
 use leptos::prelude::*;
 use skyhook_display::{
-    Draft, DraftCatalog, DraftPlace, Hosts, HostsPush, ListPush, ListQuery, Missed, PageRows,
-    Refusal, SessionList,
+    Attendance, Draft, DraftCatalog, DraftPlace, Hosts, HostsPush, ListPush, ListQuery, Missed,
+    PageRows, PreferencesFor, RecentPush, Refusal, SavedWorkspace, SessionList, WorkspacePush,
     accounts::{self, AccountRecord, AccountsPush},
+    config::delegation::ModelChoice,
     config::effective::{Configuration, ConfigurationPush},
     config::row::Named,
     config::skill::TheirSkills,
     remote::{
         AccountsSubscription, ConfigurationSubscription, DraftSubscription, HostsSubscription,
-        ListSubscription, Sessions,
+        ListSubscription, RecentSubscription, SavedWorkspacesSubscription, SelectionSubscription,
+        Sessions,
     },
+    tool::policy::ModeCapabilities,
 };
+
+use crate::{api, page::Tasks};
 
 /// The page's connection as its screens hold it: the sessions it reaches while it stands.
 #[derive(Clone, Copy)]
 pub struct Link(pub RwSignal<Option<Sessions>, LocalStorage>);
+
+/// Signed-in server metadata is read on demand and shared across screens, but
+/// never across connections. A replacement server may carry different binaries.
+#[derive(Clone, Copy)]
+pub struct About {
+    answer: RwSignal<Option<api::Server>>,
+    connection: RwSignal<Option<Tasks>>,
+    pending: StoredValue<bool>,
+}
+
+impl About {
+    pub fn new(link: Link) -> Self {
+        let answer = RwSignal::new(None);
+        let connection = RwSignal::new(None);
+        let pending = StoredValue::new(false);
+        Effect::new(move |_| {
+            answer.set(None);
+            pending.set_value(false);
+            // Cleaning up the previous effect cancels its HTTP read.
+            connection.set(link.0.with(Option::is_some).then(Tasks::here));
+        });
+        Self {
+            answer,
+            connection,
+            pending,
+        }
+    }
+
+    fn read(self, needed: Memo<bool>, admin: bool) {
+        Effect::new(move |_| {
+            if !needed.get() {
+                return;
+            }
+            let Some(tasks) = self.connection.get() else {
+                return;
+            };
+            // A promotion can make more information available without a reconnect.
+            let enough = self.answer.with_untracked(|answer| {
+                answer
+                    .as_ref()
+                    .and_then(|answer| answer.held.as_ref())
+                    .is_some_and(|held| !admin || held.roles_follow_oidc.is_some())
+            });
+            if enough || self.pending.get_value() && !admin {
+                return;
+            }
+            tasks.end();
+            self.pending.set_value(true);
+            tasks.spawn(async move {
+                let answer = api::server().await;
+                self.pending.set_value(false);
+                if let Ok(answer) = answer {
+                    self.answer.set(Some(answer));
+                }
+            });
+        });
+    }
+
+    pub fn daemons(self, needed: Memo<bool>) -> Memo<Option<api::Held>> {
+        self.read(needed, false);
+        Memo::new(move |_| self.answer.with(|answer| answer.as_ref()?.held.clone()))
+    }
+
+    pub fn administration(self, admin: Memo<bool>) -> Memo<Option<(bool, bool)>> {
+        self.read(admin, true);
+        Memo::new(move |_| {
+            if !admin.get() {
+                return None;
+            }
+            let answer = self.answer.read();
+            let server = answer.as_ref()?;
+            Some((
+                server.sign_in.password(),
+                server.held.as_ref()?.roles_follow_oidc?,
+            ))
+        })
+    }
+}
 
 /// What a screen subscribes to: how its subscription is made, what it is pushed, and what
 /// its holder may ask of it while it stands.
@@ -45,7 +128,7 @@ pub trait Subject: Clone + PartialEq + Send + Sync + 'static {
 
     /// How long it waits for the next change, in milliseconds, before it is subscribed to
     /// in place of `before`: a search is typed a character at a time.
-    fn settle_ms(&self, _before: &Self) -> i32 {
+    fn settle_ms(&self, _before: Option<&Self>) -> i32 {
         0
     }
 
@@ -69,6 +152,7 @@ pub trait Subject: Clone + PartialEq + Send + Sync + 'static {
 pub struct Followed<S: Subject> {
     pub held: RwSignal<Option<S::Held>, LocalStorage>,
     pub refused: RwSignal<Option<Refusal>, LocalStorage>,
+    retry: Trigger,
     asks: StoredValue<Option<mpsc::UnboundedSender<PageRows>>, LocalStorage>,
     /// The subject named now, and the one what it holds answers.
     subject: Memo<Option<S>>,
@@ -95,6 +179,12 @@ impl Followed<ListQuery> {
 }
 
 impl<S: Subject> Followed<S> {
+    /// Retry an initial answer the server refused, keeping any older rows visible.
+    pub fn retry(self) {
+        self.refused.set(None);
+        self.retry.notify();
+    }
+
     /// What `read` reads of what it holds while that answers the subject named now: none
     /// while what is held is an older subject's, kept until the newer is answered.
     pub fn now<T>(&self, read: impl FnOnce(&S::Held) -> T) -> Option<T> {
@@ -114,6 +204,7 @@ pub fn follow<S: Subject>(
     let subject = Memo::new(move |_| subject());
     let held = RwSignal::new_local(None);
     let refused = RwSignal::new_local(None);
+    let retry = Trigger::new();
     let answers = RwSignal::new_local(None);
     let asks = StoredValue::new_local(None);
     let tasks = crate::page::Tasks::here();
@@ -126,6 +217,7 @@ pub fn follow<S: Subject>(
         }
     };
     Effect::new(move |_| {
+        retry.track();
         let sessions = link.0.get();
         let subject = subject.get();
         stop();
@@ -139,9 +231,12 @@ pub fn follow<S: Subject>(
         let Some(sessions) = sessions else {
             return;
         };
-        let again = last.with_value(|last| last.as_ref() == Some(&subject));
-        let settle =
-            last.with_value(|last| last.as_ref().map_or(0, |last| subject.settle_ms(last)));
+        let (again, settle) = last.with_value(|last| {
+            (
+                last.as_ref() == Some(&subject),
+                subject.settle_ms(last.as_ref()),
+            )
+        });
         last.set_value(Some(subject.clone()));
         let named = subject.clone();
         let subject = match again {
@@ -203,6 +298,7 @@ pub fn follow<S: Subject>(
     Followed {
         held,
         refused,
+        retry,
         asks,
         subject,
         answers,
@@ -217,8 +313,8 @@ impl Subject for ListQuery {
 
     const EXTEND: Option<fn(&mut ListSubscription, PageRows)> = Some(ListSubscription::extend);
 
-    fn settle_ms(&self, before: &Self) -> i32 {
-        if self.search == before.search { 0 } else { 250 }
+    fn settle_ms(&self, before: Option<&Self>) -> i32 {
+        crate::listing::search_delay_ms(before, self)
     }
 
     fn resumed(&self, held: &SessionList) -> Self {
@@ -268,6 +364,14 @@ impl Subject for Newest {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Configuring(pub Named, pub TheirSkills);
 
+/// The account's personal directories, independent of host visibility and sessions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SavedDirectories;
+
+/// Recent model choices across all products and places.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Recent;
+
 /// Every host the page's account lists.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AllHosts;
@@ -306,46 +410,98 @@ subject!(
     Configuring(document, theirs) => subscribe_configuration,
     Configuration, ConfigurationSubscription, ConfigurationPush, Configuration::apply
 );
+subject!(
+    SavedDirectories => subscribe_saved_workspaces,
+    Vec<SavedWorkspace>, SavedWorkspacesSubscription, WorkspacePush, SavedWorkspace::apply
+);
+subject!(Recent => subscribe_recent, Vec<ModelChoice>, RecentSubscription, RecentPush, RecentPush::apply);
 subject!(AllHosts => subscribe_hosts, Hosts, HostsSubscription, HostsPush, Hosts::apply);
 subject!(
     Accounts => subscribe_accounts,
     Vec<AccountRecord>, AccountsSubscription, AccountsPush, accounts::apply
 );
 
-/// What a draft is offered, as it is each time that changes, or why it cannot be opened.
-impl Subject for Draft {
-    type Held = Result<DraftCatalog, Refusal>;
-    type Stream = DraftSubscription;
-    type Push = Result<DraftCatalog, Refusal>;
+/// The draft and its defaults answer the same product and exact workspace. A change
+/// of either, or of the connection, retires both reads together.
+#[derive(Clone, PartialEq)]
+pub struct Drafting {
+    pub request: PreferencesFor,
+    pub defaults: StoredValue<crate::draft::Defaults>,
+    pub follow_defaults: Signal<bool>,
+}
 
-    /// A draft's workspace is typed a character at a time.
-    fn settle_ms(&self, before: &Self) -> i32 {
-        let typed = match (&self.place, &before.place) {
-            (
-                DraftPlace::Machine { machine, workspace },
-                DraftPlace::Machine {
-                    machine: was,
-                    workspace: had,
-                },
-            ) => machine == was && workspace != had,
-            _ => false,
-        };
-        let rest = (&self.product, self.attendance, &self.blocked);
-        let typed = typed && rest == (&before.product, before.attendance, &before.blocked);
-        if typed { 250 } else { 0 }
+pub struct DraftStream {
+    draft: DraftSubscription,
+    selections: Option<SelectionSubscription>,
+    subject: Drafting,
+}
+
+impl Drafting {
+    fn show(&self, catalog: &mut DraftCatalog) {
+        let follow = self.follow_defaults.get_untracked();
+        self.defaults
+            .write_value()
+            .apply(&self.request, catalog, follow);
     }
+}
 
-    async fn open(self, sessions: Sessions) -> Result<(Self::Held, DraftSubscription), Refusal> {
-        let (catalog, stream) = sessions.subscribe_draft(self).await?;
+impl Subject for Drafting {
+    type Held = Result<DraftCatalog, Refusal>;
+    type Stream = DraftStream;
+    type Push = Option<Result<DraftCatalog, Refusal>>;
+
+    async fn open(self, sessions: Sessions) -> Result<(Self::Held, Self::Stream), Refusal> {
+        let draft = Draft {
+            product: self.request.product.clone(),
+            place: DraftPlace::from(&self.request.place),
+            attendance: Attendance::Attended,
+            blocked: ModeCapabilities::empty(),
+        };
+        let (opened, selected) = future::join(
+            sessions.subscribe_draft(draft),
+            sessions.subscribe_selection(self.request.clone()),
+        )
+        .await;
+        let (mut catalog, draft) = opened?;
+        let (last, selections) = selected
+            .map(|(last, stream)| (last, Some(stream)))
+            .unwrap_or_default();
+        self.defaults.write_value().last = last;
+        self.show(&mut catalog);
+        let stream = DraftStream {
+            draft,
+            selections,
+            subject: self,
+        };
         Ok((Ok(catalog), stream))
     }
 
-    async fn next(stream: &mut DraftSubscription) -> Result<Self::Push, Missed> {
-        stream.recv().await
+    async fn next(stream: &mut Self::Stream) -> Result<Self::Push, Missed> {
+        while let Some(selections) = &mut stream.selections {
+            let catalog = pin!(stream.draft.recv());
+            let selection = pin!(selections.recv());
+            match future::select(catalog, selection).await {
+                Either::Left((catalog, _)) => return catalog.map(Some),
+                Either::Right((last, _)) => {
+                    stream.subject.defaults.write_value().last = last?;
+                    if stream.subject.follow_defaults.get_untracked() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        stream.draft.recv().await.map(Some)
     }
 
-    fn apply(_: &mut Self::Stream, held: &mut Self::Held, push: Self::Push) {
-        *held = push;
+    fn apply(stream: &mut Self::Stream, held: &mut Self::Held, push: Self::Push) {
+        if let Some(fresh) = push {
+            *held = fresh;
+            if let Ok(catalog) = held {
+                stream.subject.show(catalog);
+            }
+        } else if let Ok(catalog) = held {
+            stream.subject.defaults.write_value().refresh(catalog);
+        }
     }
 }
 

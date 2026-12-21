@@ -164,7 +164,7 @@ impl Key<'_> {
     /// The integer the key spells in JSON's grammar, parsed straight to a type wider than a
     /// [`serde_json::Number`] holds.
     fn wide<T: std::str::FromStr>(self, visitor: &dyn Expected) -> Result<T, Reason> {
-        let digits = self.0.strip_prefix('-').unwrap_or(self.0);
+        let digits = self.0.trim_prefix('-');
         let json = digits == "0"
             || digits.starts_with(|digit| matches!(digit, '1'..='9'))
                 && digits.bytes().all(|digit| digit.is_ascii_digit());

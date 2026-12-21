@@ -228,18 +228,27 @@ pub(crate) fn is_live(path: &Path) -> bool {
     crate::fs::live::lock().holds(&crate::fs::live::Probe::path(path))
 }
 
+/// The entry itself, unless a live database holds it. A final link is not its target.
+pub(super) fn movable(
+    registry: &super::live::Registry,
+    path: &Path,
+) -> Result<fs::FileType, FsError> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if !kind.is_symlink() && registry.holds(&super::live::Probe::path(path)) {
+        return Err(LiveDatabase.into());
+    }
+    Ok(kind)
+}
+
 /// Remove the file or symbolic link `path` unless it is a live database's file. The
 /// decision and the removal happen under the registry's lock, so no database opens there
 /// meanwhile; a link is checked as itself, never as its target.
 pub fn remove_file_unless_live(path: &Path) -> Result<(), FsError> {
     let registry = crate::fs::live::lock();
-    let kind = fs::symlink_metadata(path)?.file_type();
-    if !kind.is_symlink() && registry.holds(&crate::fs::live::Probe::path(path)) {
-        return Err(LiveDatabase.into());
-    }
+    let _kind = movable(&registry, path)?;
     // Windows removes a link to a directory, symbolic or a junction, as a directory.
     #[cfg(windows)]
-    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&_kind) {
         return Ok(fs::remove_dir(path)?);
     }
     Ok(fs::remove_file(path)?)
@@ -340,6 +349,12 @@ mod tests {
         fs::write(tree.join("session/session.db"), b"").unwrap();
         let nested = connect(&tree.join("session/session.db"));
         assert_matches!(remove_tree_unless_live(&tree), Err(FsError::Live(_)));
+        let text = |path: &Path| skyhook_base::path::TargetPath::new(path.to_str().unwrap());
+        let moved = text(&root.path().join("moved"));
+        for source in [&path, &tree] {
+            let refused = crate::fs::rename(&text(source), &moved).unwrap_err();
+            assert_eq!(refused.fault, skyhook_base::failure::Fault::Live);
+        }
         assert!(tree.join("notes").exists() && tree.join("session/session.db").exists());
         drop((db, opened, nested));
         remove_tree_unless_live(&tree).unwrap();

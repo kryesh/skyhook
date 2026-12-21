@@ -10,7 +10,7 @@ use skyhook_display::provider::protocol::ItemKind;
 use skyhook_display::provider::{ProviderError, ProviderErrorKind};
 use skyhook_display::session::Failure;
 use skyhook_display::session::{
-    FailureRun, ModelPurpose, ProfileSnapshot, RequestFailure, RequestPhase, RequestRecord,
+    FailedAttempts, ModelPurpose, ProfileSnapshot, RequestFailure, RequestPhase, RequestRecord,
     RequestSeq,
 };
 use std::borrow::Cow;
@@ -24,7 +24,6 @@ pub(super) fn refusal_hint() -> String {
 
 /// A failure as its card shows it: the provider class in the title, and the
 /// message in the body, then what resolves it.
-#[derive(Clone)]
 struct Report {
     kind: Option<ProviderErrorKind>,
     message: String,
@@ -69,23 +68,6 @@ impl From<&ProviderError> for Report {
     }
 }
 
-/// Attempts `first` through `last` of a request, which failed as `report` says.
-struct Run {
-    first: u64,
-    last: u64,
-    report: Report,
-}
-
-impl From<&FailureRun> for Run {
-    fn from(run: &FailureRun) -> Self {
-        Self {
-            first: run.first,
-            last: run.last,
-            report: (&run.failure).into(),
-        }
-    }
-}
-
 impl Report {
     /// `headline` · attempt · provider class.
     fn title(&self, headline: &str, attempt: Option<u64>) -> String {
@@ -101,10 +83,13 @@ impl Report {
 
     /// `sent`, then the message, or each of `runs` once more than one attempt failed,
     /// then `between` and the hint, each when present.
-    fn body(&self, sent: &[String], runs: &[Run], between: &[&str]) -> String {
+    fn body(&self, sent: &[String], runs: &[FailedAttempts<'_>], between: &[&str]) -> String {
         let failures = match runs {
             [] => Cow::Borrowed(self.message.as_str()),
-            [run] if run.first == run.last => Cow::Borrowed(self.message.as_str()),
+            [FailedAttempts::Final(..)] => Cow::Borrowed(self.message.as_str()),
+            [FailedAttempts::Retried(run)] if run.first == run.last => {
+                Cow::Borrowed(self.message.as_str())
+            }
             runs => Cow::Owned(listing(runs)),
         };
         let lines = sent
@@ -120,19 +105,16 @@ impl Report {
 
 /// Each run, oldest first: its attempts, then its class and its message, whose lines
 /// align past the widest label.
-fn listing(runs: &[Run]) -> String {
-    let label = |run: &Run| skyhook_display::words::attempts(run.first, run.last);
-    let labels: Vec<_> = runs.iter().map(label).collect();
+fn listing(runs: &[FailedAttempts<'_>]) -> String {
+    let labels: Vec<_> = runs.iter().map(|run| run.label()).collect();
     let width = labels.iter().map(|label| label.chars().count()).max();
     let width = width.unwrap_or_default() + 2;
     let mut listed = Vec::new();
     for (label, run) in labels.iter().zip(runs) {
-        let mut lines = run.report.message.lines();
+        let message = run.error();
+        let mut lines = message.lines();
         let first = lines.next().unwrap_or_default();
-        listed.push(match run.report.kind {
-            Some(kind) => format!("{label:width$}{kind}: {first}"),
-            None => format!("{label:width$}{first}"),
-        });
+        listed.push(format!("{label:width$}{first}"));
         listed.extend(lines.map(|line| format!("{:width$}{line}", "")));
     }
     listed.join("\n")
@@ -143,7 +125,8 @@ fn listing(runs: &[Run]) -> String {
 /// session's catalog, where it is and its host discloses them.
 fn sent(record: &RequestRecord, catalog: &Catalog) -> [String; 2] {
     let ProfileSnapshot { name, profile } = &record.profile;
-    let compaction = (record.purpose == ModelPurpose::Compaction).then(|| "compaction".to_owned());
+    let compaction =
+        (record.purpose == ModelPurpose::Compaction).then(|| record.purpose.word().to_owned());
     let reasoning = profile
         .reasoning
         .map(|effort| format!("reasoning {effort}"));
@@ -172,8 +155,7 @@ pub(super) fn retry_entry(
     let key = EntryKey::Retry(request);
     let view = inputs.presentation.view;
     let mut timing = Timing::Untimed;
-    // `settled` is the attempt that failed for good, after those retried.
-    let (title, report, settled, open, surface) = match &record.phase {
+    let (title, report, open, surface) = match &record.phase {
         RequestPhase::Requested
         | RequestPhase::Open { .. }
         | RequestPhase::Completed { .. }
@@ -188,13 +170,7 @@ pub(super) fn retry_entry(
                 return Some(Entry::new(key, title, Surface::Status));
             };
             let open = view.is_expanded(&key, inputs.presentation.all_details);
-            (
-                title,
-                Report::from(&run.failure),
-                None,
-                open,
-                Surface::Status,
-            )
+            (title, Report::from(&run.failure), open, Surface::Status)
         }
         RequestPhase::Failed {
             attempt, failure, ..
@@ -208,23 +184,22 @@ pub(super) fn retry_entry(
                         ..Report::from(failure)
                     },
                 ),
-                failure => ("Request failed", Report::from(failure)),
+                failure => (
+                    skyhook_display::words::REQUEST_FAILED,
+                    Report::from(failure),
+                ),
             };
             let title = report.title(headline, *attempt);
             let open = view.is_expanded(&key, true);
-            (title, report, *attempt, open, Surface::Error)
+            (title, report, open, Surface::Error)
         }
-        RequestPhase::Retrying {
-            attempt,
-            failure,
-            due,
-        } => {
+        RequestPhase::Retrying { failure, due, .. } => {
             // A scheduled retry counts down to its next attempt.
             timing = Timing::Until(*due);
             let report = Report::from(failure);
             let open = view.is_expanded(&key, inputs.presentation.all_details);
-            let title = report.title("Retrying", Some(attempt + 1));
-            (title, report, None, open, Surface::Status)
+            let title = report.title(&record.phase.status().label(), None);
+            (title, report, open, Surface::Status)
         }
     };
     let profile = &record.profile;
@@ -240,12 +215,7 @@ pub(super) fn retry_entry(
             .filter(|block| block.kind == ItemKind::Text && !block.text.trim().is_empty())
             .map(|block| block.text.as_str())
             .collect();
-        let mut runs: Vec<_> = record.retried.iter().map(Run::from).collect();
-        runs.extend(settled.map(|attempt| Run {
-            first: attempt,
-            last: attempt,
-            report: report.clone(),
-        }));
+        let runs: Vec<_> = record.failures().collect();
         // The hint follows any partial response, so it is not buried.
         report.body(&sent(record, inputs.catalog), &runs, &partial)
     };

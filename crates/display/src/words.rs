@@ -5,8 +5,14 @@
 
 use chrono::{DateTime, Datelike as _, NaiveDate, TimeZone};
 
+/// The lifetime of a session's approval mode and temporary grants.
+pub const APPROVAL_LIFETIME: &str = "until the session unloads";
+pub const ALLOW_SCOPE: &str = "Allow proposed scope until the session unloads";
+
 /// What a turn that ended without its answer is called.
 pub const TURN_FAILED: &str = "Turn failed";
+/// A request can fail without ending the turn.
+pub const REQUEST_FAILED: &str = "Request failed";
 
 /// What a turn that stopped as `failure` is called: interrupted or cancelled as the job
 /// that ran it would have ended, else [`TURN_FAILED`].

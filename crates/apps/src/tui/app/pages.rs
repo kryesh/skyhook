@@ -198,23 +198,24 @@ mod tests {
         let viewer = app.viewer().unwrap().clone();
         let root = viewer.facts().root.clone();
         let total = budget.kept + 2 * budget.page;
-        let shown = |event: &skyhook_display::session::SessionEvent| {
-            matches!(event, skyhook_display::session::SessionEvent::Status { .. })
-        };
-        // A batch at a time, so the app keeps up with the updates.
-        for batch in (0..total).collect::<Vec<_>>().chunks(budget.page) {
-            let statuses = batch.iter().map(|status| {
-                let message = format!("status {status}");
-                record_status(&viewer, root.clone(), message)
-            });
+        // Follow a batch at a time, counting what the app actually observed rather
+        // than reading the journal again after every batch.
+        let mut journal = Vec::new();
+        for first in (0..total).step_by(budget.page) {
+            let end = (first + budget.page).min(total);
+            let statuses = (first..end)
+                .map(|status| record_status(&viewer, root.clone(), format!("status {status}")));
             bounded(futures_util::future::try_join_all(statuses))
                 .await
                 .unwrap();
-            let sent = batch.last().unwrap() + 1;
-            observe_seen_until(&mut app, |_, seen| count(seen, shown) == sent).await;
+            let mut remaining = end - first;
+            while remaining > 0 {
+                let before = journal.len();
+                observe_seen_next(&mut app, &mut journal).await;
+                remaining -= count(&journal[before..], status);
+            }
             app.rebuild_content();
         }
-        app.rebuild_content();
         let statuses = app
             .entries()
             .iter()
@@ -224,7 +225,6 @@ mod tests {
             (budget.kept / 2..=budget.kept / 2 + budget.page).contains(&loaded),
             "{loaded}"
         );
-        let journal = seen(&app).await;
         let last = journal.last().unwrap();
         let newest = format!(
             "Status · {}",
@@ -241,24 +241,16 @@ mod tests {
     /// A list shows its latest page, and `Home` reads the page before each time until
     /// its start shows, keeping no more than is kept however long the list is; shown
     /// again, it reads there.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn home_reads_a_long_list_back_to_its_start() {
-        use futures_util::StreamExt;
-        // Four list pages kept, as the terminal keeps.
-        let budget = Budget {
-            list_page: 32,
-            kept: 4 * 32,
-            ..Budget::SMALL
-        };
-        let (_root, app) = fixture_within(budget).await;
-        let viewer = app.viewer().unwrap().clone();
+        // Four list pages kept, as the terminal keeps. Scale down the screen
+        // with the pages so the list still stretches well past the view.
+        let budget = Budget::FOUR_PAGES;
         let total = budget.kept + budget.list_page + 2;
-        // Run together: nothing below depends on the order the scripts ran in.
-        let scripts = futures_util::stream::repeat_with(|| execute(&viewer, "return 1;"));
-        let scripts = scripts.take(total).buffer_unordered(64);
-        let ran = bounded(scripts.collect::<Vec<_>>()).await;
-        assert!(ran.into_iter().all(|ran| ran.is_ok()));
-        let mut app = viewing(&app, Tab::Jobs).await;
+        let (_root, mut app) = jobs_fixture(budget, total).await;
+        let mut screen = Screen::new(60, 10);
+        let mut work = capture_work(&mut app);
+        screen.settle(&mut app, &mut work).await;
         let jobs = |app: &App| {
             app.entries()
                 .iter()
@@ -272,7 +264,7 @@ mod tests {
         app.focus = super::super::Pane::Content;
         for _ in 0..total.div_ceil(budget.list_page) {
             key(&mut app, KeyCode::Home, M::NONE);
-            settled(&mut app).await;
+            screen.settle(&mut app, &mut work).await;
             assert!(jobs(&app) <= budget.kept);
         }
         let roots = Load {
@@ -281,11 +273,15 @@ mod tests {
             page: 1,
             list: 1,
         };
-        let first = bounded(viewer.call(roots)).await.unwrap().jobs[0].id;
+        let first = bounded(app.viewer().unwrap().call(roots))
+            .await
+            .unwrap()
+            .jobs[0]
+            .id;
         assert_eq!(app.entries()[0].job_id(), Some(first));
         // Let go of and shown again, the list reads where its view was.
         app.release();
-        settled(&mut app).await;
+        screen.settle(&mut app, &mut work).await;
         assert_eq!(app.focus_of_view(), Edge::At(model::Focus::Job(first)));
     }
 

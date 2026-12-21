@@ -637,17 +637,12 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         let snapshot = run("read", json!({"path": "numbers"})).await;
         std::fs::remove_file(&path).unwrap();
         let further = run("exec", json!({"command": "seq 1 2000", "target": "build"})).await;
-        // Forty lines fill less than the session holds, so the long line after them starts
-        // in it; eighty fill more, so it starts past it.
-        let mut long = Vec::new();
-        for lines in [40, 80] {
-            let short = |word| (0..lines).map(move |line| format!("{word} {line:>90}\n"));
-            let text: String = (short("short").chain(["\u{20ac}".repeat(40_000) + "\n"]))
-                .chain(short("after"))
-                .collect();
-            std::fs::write(runtime.root.path().join("long"), &text).unwrap();
-            long.push((run("exec", json!({"command": "cat long"})).await, text));
-        }
+        // The first long line starts in the held prefix and the next starts
+        // in the file. Both continue across pages.
+        let long = "€".repeat(14_000);
+        let text = format!("before\n{long}\nbetween\n{long}\nafter\nlast\n");
+        std::fs::write(runtime.root.path().join("long"), &text).unwrap();
+        let job = run("exec", json!({"command": "cat long"})).await;
         let read = async |(job, field, start): (_, &str, _), reach: Option<&dyn Reach>| {
             let mut args = OutputArgs::new(job);
             (args.field, args.start, args.unit) = (
@@ -703,7 +698,7 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
             unheld(stdout, TargetRef::Named("build".parse().unwrap()))
         );
 
-        let walk = async |job, by_byte: bool| {
+        let walk = async |by_byte: bool| {
             let (mut at, mut lines) = ((1, None, None), Vec::<String>::new());
             loop {
                 let mut args = OutputArgs::new(job);
@@ -713,7 +708,7 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
                     Some(PageUnit::Lines),
                     at.1,
                 );
-                (args.byte, args.limit) = (at.2.filter(|_| by_byte), Some(PageLimit::new::<7>()));
+                (args.byte, args.limit) = (at.2.filter(|_| by_byte), Some(PageLimit::new::<2>()));
                 let (viewer, capabilities) = (router.viewer_reach(), Default::default());
                 let read = (runtime.jobs).inspect_output_with_captures(
                     args,
@@ -739,8 +734,8 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
                 }
             }
         };
-        for ((job, text), by_byte) in long.iter().flat_map(|long| [(long, true), (long, false)]) {
-            assert!(walk(*job, by_byte).await == text.lines().collect::<Vec<_>>());
+        for by_byte in [true, false] {
+            assert!(walk(by_byte).await == text.lines().collect::<Vec<_>>());
         }
 
         let offline = crate::remote::tests::ServingConnector::serving(runtime.root.path());
@@ -774,7 +769,7 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         let lines = |word: &str, count| -> String {
             (1..=count).map(|line| format!("{word} {line}\n")).collect()
         };
-        let original = lines("line", 12_000);
+        let original = lines("line", 2000);
         std::fs::write(&path, &original).unwrap();
         let read = executor.run_model(agent, "read", json!({"path": "big.log"}));
         let read = read.await.unwrap();
@@ -784,7 +779,7 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         let cut = &view["presentation"]["truncated"][0];
         assert_eq!(
             (&cut["next_start"], &cut["total_lines"]),
-            (&json!(201), &json!(12_000))
+            (&json!(201), &json!(2000))
         );
         let kept = file(&runtime, read.job).await;
         assert!(
@@ -797,11 +792,11 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         let head = output.test_bytes("/result/content").unwrap();
         assert!(head.len() < original.len() / 2 && original.as_bytes().starts_with(&head));
 
-        let field = (read.job, "/result/content", 11_000);
+        let field = (read.job, "/result/content", 1500);
         let later = page(&executor, agent, field).await.unwrap();
-        assert_eq!(later["lines"], json!(["line 11000", "line 11001"]));
-        assert_eq!(later["total_lines"], 12_000);
-        std::fs::write(&path, lines("changed", 12_000)).unwrap();
+        assert_eq!(later["lines"], json!(["line 1500", "line 1501"]));
+        assert_eq!(later["total_lines"], 2000);
+        std::fs::write(&path, lines("changed", 2000)).unwrap();
         assert_eq!(page(&executor, agent, field).await.unwrap(), later);
         std::fs::write(&path, lines("short", 10)).unwrap();
         assert_eq!(page(&executor, agent, field).await.unwrap(), later);
@@ -840,7 +835,7 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         // A file outside the workspace is asked for by itself.
         let outside = tempfile::tempdir().unwrap();
         let path = outside.path().join("big.log");
-        let text: String = (1..=12_000).map(|line| format!("line {line}\n")).collect();
+        let text: String = (1..=2000).map(|line| format!("line {line}\n")).collect();
         std::fs::write(&path, &text).unwrap();
         let arguments = json!({"path": path});
         let read = executor.run_model(agent, "read", arguments.clone());
@@ -851,9 +846,9 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         let resumed = spilling(&runtime, policy.clone());
         let stream = page(&resumed, agent, (ran.job, "/result/stdout", 1500));
         assert_eq!(stream.await.unwrap()["lines"], json!(["1500", "1501"]));
-        let field = (read.job, "/result/content", 11_000);
+        let field = (read.job, "/result/content", 1500);
         let later = page(&resumed, agent, field).await.unwrap();
-        assert_eq!(later["lines"], json!(["line 11000", "line 11001"]));
+        assert_eq!(later["lines"], json!(["line 1500", "line 1501"]));
         let whole = held(&runtime, &resumed, read.job).await.unwrap();
         assert_eq!(whole["result"]["content"], text);
         assert!(policy.requests.lock().unwrap().is_empty());

@@ -407,11 +407,11 @@ fn edge(app: &App, row: usize, up: bool) -> model::Edge {
 pub(super) mod tests {
     use super::super::super::app::{
         Work,
-        tests::{answered, ask, call, count, exchange, observe_record, played_fixture},
         tests::{
-            capture_work, draw, draw_sized, fixture, fixture_within, record_status, recv,
-            settle_at, viewing,
+            Screen, attach, capture_work, draft_fixture, draw, draw_sized, fixture_within,
+            record_status, recv, settle_at, settled,
         },
+        tests::{answered, ask, call, count, exchange, observe_record, played_fixture},
     };
     use super::*;
     use crate::tests::bounded;
@@ -424,8 +424,8 @@ pub(super) mod tests {
 
     /// A session whose root journaled `count` statuses, one line each.
     pub(crate) async fn statuses(count: usize) -> (tempfile::TempDir, App) {
-        let (root, app) = fixture().await;
-        let viewer = app.viewer().unwrap().clone();
+        let (root, mut app) = draft_fixture().await;
+        let viewer = app.create().await;
         let agent = viewer.facts().root.clone();
         for status in 0..count {
             let message = format!("status {status}");
@@ -433,7 +433,9 @@ pub(super) mod tests {
                 .await
                 .unwrap();
         }
-        (root, viewing(&app, Tab::Conversation).await)
+        attach(&mut app, viewer).await;
+        settled(&mut app).await;
+        (root, app)
     }
 
     /// A session whose root journaled statuses of mixed heights, more than a window of
@@ -481,7 +483,6 @@ pub(super) mod tests {
     /// child calls) keeps the requested ordinal with one or both ends still loading.
     #[tokio::test]
     async fn a_jump_into_a_page_with_no_visible_records_keeps_its_place() {
-        use crate::tui::app::tests::draft_fixture;
         use skyhook_base::job::JobId;
         use skyhook_display::session::{EventRecord, Page, RecordSeq, TranscriptPage};
         use skyhook_display::{Loaded, Read};
@@ -542,6 +543,7 @@ pub(super) mod tests {
         const STATUSES: usize = 5 * PAGE / 2;
         let (_root, mut app) = statuses(STATUSES).await;
         let mut work = capture_work(&mut app);
+        let mut screen = Screen::new(60, 24);
         let anchored = |app: &App| match app.focus_of_view() {
             model::Edge::At(model::Focus::Ordinal(ordinal)) => ordinal,
             focus => panic!("{focus:?}"),
@@ -554,7 +556,7 @@ pub(super) mod tests {
                 loop {
                     let before = app.scroll_offset();
                     app.scroll_to(Some(before.saturating_sub(3)));
-                    draw(&mut app);
+                    screen.draw(&mut app);
                     if app.scroll_offset() >= before {
                         break;
                     }
@@ -566,7 +568,7 @@ pub(super) mod tests {
                 let landed = recv(&mut work).await;
                 assert!(matches!(landed, Work::Page { .. }));
                 app.work(landed);
-                draw(&mut app);
+                screen.draw(&mut app);
                 assert_eq!(anchored(&app), ordinal);
                 pages += 1;
             }
@@ -601,7 +603,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_scrolled_view_keeps_its_entry_across_layouts() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let (_root, mut app) = statuses(400).await;
+        let (_root, mut app) = statuses(3 * model::Budget::DEFAULT.page).await;
         let mut work = capture_work(&mut app);
         let anchored = |app: &App| {
             let (entry, offset) = app.render.rows.locate(app.render.scroll()?)?;

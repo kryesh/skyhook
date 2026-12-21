@@ -1,43 +1,32 @@
 /* Settings: the screen's heading over the strip of its sections, and the kinds of configuration. */
-.settings-nav { display: grid; grid-template-columns: minmax(0, 1fr); }
-.settings-nav-head { display: grid; padding: 12px 16px 8px; }
-.settings-kinds { display: grid; padding: 8px 0; border-bottom: 1px solid var(--sk-hairline); }
+.settings-nav, .settings-kinds { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+.settings-nav-head { display: grid; padding: var(--sk-pad-form) 16px var(--sk-pad-row); }
+.settings-kinds { padding: var(--sk-pad-row) 0; border-bottom: 1px solid var(--sk-hairline); }
 
-/* Defaults: the form of what new sessions start with, two fields to a line where they fit. */
-.settings-defaults { display: flex; flex-direction: column; gap: 8px; padding: 4px 16px 16px; }
-.settings-defaults-head { display: flex; align-items: center; gap: 8px; }
-.settings-defaults-save { display: flex; gap: 6px; margin-left: auto; }
-.settings-defaults-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-@container sk-screen (max-width: 600px) { .settings-defaults-form { grid-template-columns: minmax(0, 1fr); } }
-
-/* Machines: a host's pane, its general settings and its tables; how a new machine connects. */
-/* The machines' list and pane stand below the sections, with no strip between. */
-.settings-machines { display: contents; }
-.settings-machines .list-beside-list, .settings-machines .list-beside-pane { padding-top: 8px; }
-.settings-machines-host { box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; }
-.settings-machines-general, .settings-machines-file, .settings-machines-connect {
-  min-width: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px 10px 16px;
+/* Defaults: two fields to a line where they fit. */
+.settings-kinds + .settings-defaults, .settings-account {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; padding: clamp(var(--sk-pad-form), 2.2cqw, 24px);
 }
-.settings-machines-file-table { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
-.settings-machines-file-entry { display: grid; margin: 0 -10px; border-top: 1px solid var(--sk-hairline); }
-.settings-machines-file-entry > .setting-rows { padding: 0 10px; }
-.settings-machines-unconnected { display: flex; align-items: center; min-height: var(--sk-h-table); color: var(--sk-ink-muted); }
-.settings-machines-connect { gap: 14px; }
-.settings-machines-connect-part { max-width: 640px; display: flex; flex-direction: column; gap: 5px; }
-.settings-machines-connect-daemon { max-width: 760px; }
+.settings-defaults { container: defaults / inline-size; gap: var(--sk-pad-form); }
+.settings-defaults-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sk-pad-row); }
+.settings-defaults-save { display: flex; gap: 6px; margin-left: auto; }
+.settings-defaults-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sk-pad-form) 16px; }
+@container defaults (max-width: 640px) { .settings-defaults-form { grid-template-columns: minmax(0, 1fr); } }
 
 /* The account section: the signed-in account's parts side by side where they fit, every account under them. */
-.settings-account { display: flex; flex-direction: column; gap: 19px; padding: 13px 16px 16px; }
+.settings-account { container: account / inline-size; gap: 22px; }
 .settings-account-yours { display: flex; flex-direction: column; gap: 8px; }
-.settings-account-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 12px 24px; }
-.settings-account-column { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; }
+.settings-account-parts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sk-pad-form) clamp(20px, 4cqw, 52px); }
+@container account (max-width: 640px) { .settings-account-parts { grid-template-columns: minmax(0, 1fr); } }
+.settings-account-column { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; }
 .settings-account-part {
   box-sizing: border-box; min-width: 0; display: flex; flex-direction: column; padding: 8px 0 0;
   border-top: 1px solid var(--sk-hairline); font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink);
 }
 .settings-account-heading { margin: 0 0 2px; font-size: var(--sk-text-small); font-weight: 600; }
-.settings-profile { gap: 7px; }
-.settings-profile-words { display: flex; flex-direction: column; gap: 2px; }
+.settings-profile { flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--sk-pad-row); }
+.settings-profile .field-note { flex-basis: 100%; }
+.settings-profile-words { flex: 1 1 140px; overflow-wrap: anywhere; display: flex; flex-direction: column; gap: 2px; }
 .settings-profile-name { font-size: var(--sk-text-lead); font-weight: 600; }
 .settings-profile-detail { color: var(--sk-ink-muted); }
 .settings-profile-out { display: flex; }
@@ -45,7 +34,14 @@
 .settings-notifications-moments { display: flex; flex-direction: column; padding-left: 12px; }
 .settings-sign-ins { gap: 4px; }
 .settings-themes { gap: 4px; }
-.settings-themes-rows { display: flex; flex-direction: column; }
+.settings-themes-rows { display: flex; flex-wrap: wrap; gap: 6px; }
+.settings-themes-rows .list-row-choice {
+  flex: 1 1 auto; width: auto; padding-inline: var(--sk-pad-row); border: 1px solid var(--sk-edge); border-radius: var(--sk-radius-control);
+}
+.settings-themes-rows .list-row-choice[aria-checked=true] {
+  color: var(--sk-accent); border-color: var(--sk-accent); background: color-mix(in srgb, var(--sk-accent) 12%, var(--sk-base));
+}
+.settings-sign-ins .list-row { padding-block: var(--sk-pad-row); }
 
 /* All accounts: the table under its heading; a row's role and its actions. */
 .all-accounts { box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -55,21 +51,64 @@
 
 /* Instructions: the text every mode gives, edited or read. */
 .settings-instructions { box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; }
-.settings-instructions-text { display: grid; padding: 10px 10px 16px; }
+.settings-instructions-text { display: grid; grid-template-columns: minmax(0, 1fr); padding: 10px 10px 16px; }
 
-/* Skills: the tree beside the file open, or the reason a directory was skipped and its fix. */
-.settings-skills-tree { min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 6px 5px 10px; }
-.settings-skills-find { display: grid; }
-.settings-skills-groups { display: flex; flex-direction: column; }
-.settings-skills-plus { display: flex; padding-bottom: 4px; }
-.settings-skills-pane { box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; }
-.settings-skills-body { min-width: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px 10px 16px; }
-.settings-skills-fixes { display: flex; flex-wrap: wrap; gap: 6px; }
+/* Skills: an explorer and the open files share the remaining screen, scrolling independently. */
+.settings-skills {
+  container: skills / inline-size; flex: 1 0 0; min-height: 300px; min-width: 0; display: flex; flex-direction: column;
+  font-size: var(--sk-text-small); color: var(--sk-ink);
+}
+.settings-skills-head {
+  display: flex; align-items: center; gap: var(--sk-pad-toolbar); padding: 6px 16px; border-bottom: 1px solid var(--sk-hairline);
+  color: var(--sk-ink-muted);
+}
+.settings-skills-head label { min-width: 0; max-width: 50%; display: flex; align-items: center; gap: var(--sk-pad-row); }
+.settings-skills-head .select { font-weight: var(--sk-weight-selected); }
+.settings-skills-description { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.settings-skills-editor { container: skill-editor / inline-size; background: var(--sk-code); }
+.settings-skills-editor, .settings-skills-tree, .settings-skills-file, .settings-skills-pane {
+  flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;
+}
+.settings-skills-tree { container: file-explorer / inline-size; }
+.settings-skills-find { display: flex; align-items: center; padding: var(--sk-pad-row); border-bottom: 1px solid var(--sk-hairline); }
+.settings-skills-find input { background: var(--sk-code); }
+.settings-skills-groups { flex: 1; min-height: 0; overflow: auto; padding: 5px 4px; }
+.settings-skills-groups .tree-row { min-height: var(--sk-h-toolbar); }
+.settings-skills-groups .tree-row-marked { background: color-mix(in srgb, var(--sk-accent) 14%, var(--sk-base)); }
+.settings-skills-groups .tree-row-marked .tree-row-open { color: var(--sk-accent); }
+.settings-skills-summary {
+  display: flex; align-items: center; min-height: var(--sk-h-table); padding: 0 var(--sk-pad-toolbar);
+  border-top: 1px solid var(--sk-hairline); color: var(--sk-ink-muted); font-size: var(--sk-text-caption);
+}
+.settings-skills-tabs {
+  display: flex; align-items: center; background: var(--sk-panel); border-bottom: 1px solid var(--sk-hairline);
+  min-height: var(--sk-h-tab); flex: none;
+}
+.settings-skills-tabs .tabs { flex: 1; border: 0; }
+.settings-skills-tabs .tabs-strip, .settings-skills-tabs .tabs-closable { gap: 0; }
+.settings-skills-tabs .tabs-tab { max-width: min(220px, 55cqw); }
+.settings-skills-tabs .tabs-close { height: var(--sk-h-tab); border-right: 1px solid var(--sk-hairline); }
+.settings-skills-tabs .tabs-on, .settings-skills-tabs .tabs-on + .tabs-close {
+  color: var(--sk-ink-strong); box-shadow: inset 0 2px var(--sk-accent); background: var(--sk-code);
+}
+.settings-skills-pane > .code-editor { flex: 1; min-height: 200px; border: 0; border-radius: 0; }
+.settings-skills-pane .code-editor-text { max-height: none; }
+.settings-skills-pane .code-editor-path { min-height: var(--sk-h-row); border-color: var(--sk-hairline); }
+.settings-skills-pane .code-editor-status { min-height: var(--sk-h-toolbar); }
+.settings-skills-body, .settings-skills-empty, .settings-skills-unread, .settings-skills-binary { padding: var(--sk-pad-form); }
 .settings-skills-binary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; min-height: var(--sk-h-form); }
-.settings-skills-binary-path { font-family: var(--sk-font-mono); font-size: var(--sk-text-code); color: var(--sk-ink-strong); }
-.settings-skills-binary-size { color: var(--sk-ink-muted); }
+.settings-skills-binary-path { overflow-wrap: anywhere; font-family: var(--sk-font-mono); font-size: var(--sk-text-code); color: var(--sk-ink-strong); }
+.settings-skills-empty, .settings-skills-binary-size { color: var(--sk-ink-muted); }
 .settings-skills-unread { color: var(--sk-bad); }
-
+.settings-skills-toggle { display: var(--list-beside-toggle); }
+@container skill-editor (max-width: 420px) {
+  .settings-skills-pane .code-editor-status { gap: 3px 6px; }
+}
+@container skills (max-width: 620px) {
+  .settings-skills-description { display: none; }
+  .settings-skills-head { padding: 4px var(--sk-pad-row); gap: 4px; flex-wrap: wrap; }
+  .settings-skills-head label { flex: 1; max-width: none; }
+}
 /* A provider's sign-in: its login in a line. */
 .settings-sign-in { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; min-height: var(--sk-h-toolbar); }
 

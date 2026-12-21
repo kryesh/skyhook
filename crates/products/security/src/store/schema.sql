@@ -116,9 +116,11 @@ CREATE TABLE event_node(
     PRIMARY KEY(node,event),
     FOREIGN KEY(event,kind) REFERENCES event(id,kind)
 ) STRICT, WITHOUT ROWID;
--- A node's effects but its test records', which bear on their candidate through `test`: a walk
--- down a node's effects never visits its tests. It holds the kind so that it alone answers one.
-CREATE INDEX event_node_effect ON event_node(node,effect,event,kind) WHERE kind!='tested';
+-- A bearing reads only these effects on related nodes, and reads tests through `test`.
+-- Keep the kind for a covering lookup. SQLite matches the single-effect predicates to
+-- the terms of an OR, but not to an IN list.
+CREATE INDEX event_node_effect ON event_node(node,effect,event,kind)
+    WHERE kind!='tested' AND (effect='standing' OR effect='changed');
 CREATE INDEX event_node_event ON event_node(event,node);
 -- Each node a merge retargets: the one it retires and each one merged into that before, which it
 -- repoints, with the node each is merged into from then.
@@ -131,14 +133,18 @@ CREATE TABLE node_merge(
     FOREIGN KEY(node,kind) REFERENCES node(id,kind),
     FOREIGN KEY(survivor,kind) REFERENCES node(id,kind)
 ) STRICT, WITHOUT ROWID;
+-- The nodes merged into each, in order: the work on a survivor includes the tasks on each.
+CREATE INDEX node_merge_survivor ON node_merge(survivor,event);
 
 -- States, paths and components recorded in error are retracted, and stand in nothing derived.
--- A component that receives external input owes inventory looks.
+-- The components in scope are the run's scope: work is owed on the paths entering one of them.
+-- One in scope that receives external input owes inventory looks.
 CREATE TABLE component(
     node INTEGER PRIMARY KEY,
     kind TEXT NOT NULL DEFAULT 'component' CHECK(kind='component'),
     status TEXT NOT NULL DEFAULT 'recorded' REFERENCES record_status(name),
     input INTEGER NOT NULL CHECK(input IN (0,1)),
+    in_scope INTEGER NOT NULL CHECK(in_scope IN (0,1)),
     FOREIGN KEY(node,kind) REFERENCES node(id,kind)
 ) STRICT;
 -- The files a component owns, each with the event that gave it the file.
@@ -217,12 +223,12 @@ CREATE TABLE path(
     status TEXT NOT NULL DEFAULT 'unswept' REFERENCES path_status(name),
     FOREIGN KEY(node,kind) REFERENCES node(id,kind)
 ) STRICT;
-CREATE INDEX path_unswept_first ON path(status!='unswept');
 CREATE INDEX path_status_node ON path(status);
--- Positions run 0..n-1; the writes that move steps keep them so.
+-- A path's entry is at position 0, the steps after it run on from 1 and the steps the target
+-- takes ahead of it run back from -1; the writes that move steps keep them so.
 CREATE TABLE path_step(
     path INTEGER NOT NULL REFERENCES path(node),
-    position INTEGER NOT NULL CHECK(position>=0),
+    position INTEGER NOT NULL,
     component INTEGER NOT NULL REFERENCES component(node),
     location INTEGER REFERENCES location(id),
     note TEXT NOT NULL,
@@ -240,6 +246,9 @@ CREATE TABLE path_state(
     PRIMARY KEY(path,state,access,location)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX path_state_state ON path_state(state,path);
+-- A state's reads by the event that recorded each: those recorded since an event are read
+-- without the older ones.
+CREATE INDEX path_state_read ON path_state(state,event) WHERE access='read';
 CREATE INDEX path_state_location ON path_state(location,path);
 -- The logic a path's flow relies on.
 CREATE TABLE path_premise(
@@ -447,32 +456,14 @@ CREATE TABLE event_task(
     task INTEGER NOT NULL REFERENCES task(id),
     PRIMARY KEY(event,task)
 ) STRICT, WITHOUT ROWID;
--- The work each event was recorded within, fixed as it is recorded: each subject of the tasks it
--- is part of, in their phase, with the latest basis they began on. A task on a node merged away
--- by then is on the node it lived on at the event too: the one the latest merge retargeting it
--- before then pointed it at. A merge is within none: it retires one node into another, which
--- work on the survivor rests on whoever made it.
-CREATE TABLE event_work(
-    event INTEGER NOT NULL REFERENCES event(id),
-    phase TEXT NOT NULL,
-    node INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    basis INTEGER NOT NULL REFERENCES event(id),
-    PRIMARY KEY(event,phase,node),
-    FOREIGN KEY(node,kind) REFERENCES node(id,kind),
-    FOREIGN KEY(phase,kind) REFERENCES task_phase(name,subject)
-) STRICT, WITHOUT ROWID;
--- The events of each phase's bearing on a subject that its own effects decide, fixed as each is
--- recorded, but those recorded within that phase's work on it: see `bearing`.
-CREATE TABLE event_bearing(
-    node INTEGER NOT NULL,
-    phase TEXT NOT NULL,
-    event INTEGER NOT NULL REFERENCES event(id),
-    kind TEXT NOT NULL,
+-- How an event of each kind bears on each phase's work on a node it names with each effect, by
+-- the event's own effects alone: no row where it does not. See `bearing`.
+CREATE TABLE bearing_rule(
+    phase TEXT NOT NULL REFERENCES task_phase(name),
+    kind TEXT NOT NULL REFERENCES event_kind(name),
+    effect TEXT NOT NULL REFERENCES event_effect(name),
     role TEXT NOT NULL REFERENCES bearing_role(name),
-    PRIMARY KEY(node,phase,event),
-    FOREIGN KEY(node,kind) REFERENCES node(id,kind),
-    FOREIGN KEY(phase,kind) REFERENCES task_phase(name,subject)
+    PRIMARY KEY(phase,kind,effect)
 ) STRICT, WITHOUT ROWID;
 
 CREATE VIEW candidate_root AS
