@@ -1,0 +1,1 @@
+export function selection(target) { return target.shadowRoot?.getSelection?.() ?? window.getSelection(); }

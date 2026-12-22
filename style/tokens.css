@@ -1,67 +1,70 @@
 /* Skyhook role tokens. Every colour, font, radius and control size a component uses is one of these.
-   Dark is the default; a root with data-theme="light" switches everything under it. */
+   Dark is the default; a root with data-theme="light" switches everything under it.
+   A security report's pages are drawn with this file, fonts.css and base.css as well, their light theme
+   the block below that the attribute selects (crates/products/security/src/reporting/export.rs). */
 
 :root,
 [data-theme="dark"] {
   /* Surfaces, back to front */
-  --sk-base: #000000;
-  --sk-code: #101010;
-  --sk-panel: #1c1c1c;
-  --sk-agent: #222222;
-  --sk-input: #282828;
-  --sk-user: #2c2c2c;
-  --sk-current: #303030;
-  --sk-selected: #404040;
-  --sk-chip: #2c2c2c;
-  --sk-hover: rgba(255, 255, 255, 0.06);
-  /* Laid over the page behind a modal card */
+  --sk-base: #0e1012;
+  --sk-code: #121417;
+  --sk-panel: #15171a;
+  --sk-input: #1c1f23;
+  --sk-user: #21252a;
+  --sk-agent: #1d1d1d;
+  --sk-current: #15313f;
+  --sk-selected: #292e34;
+  --sk-chip: #282c31;
+  --sk-hover: #ffffff0b;
   --sk-scrim: rgba(0, 0, 0, 0.6);
 
   /* Lines */
-  --sk-hairline: #2c2c2c;
-  --sk-edge: #404040;
+  --sk-hairline: #292c31;
+  --sk-edge: #34383e;
+  --sk-scrollbar: #3a3e44;
 
   /* Ink */
   --sk-ink-strong: #ffffff;
-  --sk-ink: #dee1e6;
-  --sk-ink-2: #c4c8cf;
-  --sk-ink-muted: #9299a3;
-  --sk-on-accent: #000000;
-  --sk-knob: #dee1e6;
+  --sk-ink: #eceef2;
+  --sk-ink-reader: #d8dce2;
+  --sk-ink-2: #c4c9d0;
+  --sk-ink-muted: #969da7;
+  --sk-on-accent: #061821;
+  --sk-knob: var(--sk-ink);
 
   /* Tones: text colour, then the dim step drawn behind it */
-  --sk-accent: #00b9fa;
-  --sk-accent-dim: #0c2c3a;
-  --sk-info: #619dff;
+  --sk-accent: #45ceff;
+  --sk-accent-dim: #103041;
+  --sk-focus: #00b9fa;
+  --sk-info: #85c8ff;
   --sk-info-dim: #16202b;
-  --sk-link: #00cee9;
-  --sk-link-dim: #131c26;
-  --sk-good: #00d093;
-  --sk-good-dim: #0f2a20;
-  --sk-warn: #f6b901;
-  --sk-warn-mark: #f6b901;
-  --sk-warn-dim: #3a2c05;
-  --sk-warn-edge: #5c4a0a;
-  --sk-caution: #ff8c28;
+  --sk-link: var(--sk-accent);
+  --sk-good: #51d9ac;
+  --sk-good-dim: #102924;
+  --sk-warn: #f7bb64;
+  --sk-warn-mark: var(--sk-warn);
+  --sk-warn-dim: #241e17;
+  --sk-warn-edge: #54422c;
+  --sk-caution: #ffa966;
   --sk-caution-dim: #2a2410;
-  --sk-bad: #ff8080;
-  --sk-bad-mark: #ff5555;
-  --sk-bad-dim: #3a1515;
-  --sk-bad-edge: #5e2424;
-  --sk-added-bg: #0f2a20;
-  --sk-removed-bg: #301a1a;
+  --sk-bad: #fb8d94;
+  --sk-bad-mark: #ff727e;
+  --sk-bad-dim: #301c22;
+  --sk-bad-edge: #60313b;
+  --sk-added-bg: var(--sk-good-dim);
+  --sk-removed-bg: var(--sk-bad-dim);
 
   /* Meter fill and track */
-  --sk-meter: #00b9fa;
-  --sk-meter-track: #0c2c3a;
+  --sk-meter: var(--sk-focus);
+  --sk-meter-track: var(--sk-accent-dim);
 
   /* Product badges: a product picks one tone */
-  --sk-badge-pink: #ff82a0;
-  --sk-badge-pink-bg: #3a1622;
-  --sk-badge-neutral: #dee1e6;
-  --sk-badge-neutral-bg: #404040;
+  --sk-badge-pink: #ffabd0;
+  --sk-badge-pink-bg: #362232;
+  --sk-badge-neutral: var(--sk-ink);
+  --sk-badge-neutral-bg: var(--sk-chip);
 
-  --sk-weight-selected: 500;
+  --sk-weight-selected: 550;
 }
 
 /* The light theme's base, which a light system's page stands on before the client names its theme. */
@@ -71,10 +74,10 @@
   --sk-base: var(--sk-base-light);
   --sk-code: #f6f6f6;
   --sk-panel: #f3f3f3;
-  --sk-agent: #f0f0f0;
   --sk-input: #ffffff;
   --sk-user: #ededed;
-  --sk-current: #eaeaea;
+  --sk-agent: #f3f3f3;
+  --sk-current: #dff1fa;
   --sk-selected: #dcdcdc;
   --sk-chip: #dedede;
   --sk-hover: rgba(0, 0, 0, 0.04);
@@ -82,20 +85,22 @@
 
   --sk-hairline: #dedede;
   --sk-edge: #8d939b;
+  --sk-scrollbar: #b0b6bf;
 
   --sk-ink-strong: #000000;
   --sk-ink: #1c1e21;
+  --sk-ink-reader: #2f343b;
   --sk-ink-2: #3d4147;
   --sk-ink-muted: #5f6670;
   --sk-on-accent: #ffffff;
   --sk-knob: #ffffff;
 
   --sk-accent: #006f9e;
-  --sk-accent-dim: #dff1fa;
+  --sk-accent-dim: var(--sk-current);
+  --sk-focus: var(--sk-accent);
   --sk-info: #2b5fd9;
   --sk-info-dim: #e8f1fb;
   --sk-link: #00717f;
-  --sk-link-dim: #e3edf7;
   --sk-good: #00754e;
   --sk-good-dim: #dcf5ea;
   --sk-warn: #8a6200;
@@ -127,8 +132,10 @@
   --sk-font-body: 'Inter', system-ui, sans-serif;
   --sk-font-display: 'Space Grotesk', 'Inter', sans-serif;
   --sk-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --sk-text-document: 24px;
   --sk-text-display: 22px;
   --sk-text-title: 18px;
+  --sk-text-section: 17px;
   --sk-text-heading: 16px;
   --sk-text-lead: 14px;
   --sk-text-body: 13px;
@@ -145,14 +152,15 @@
 
   /* Corners. The conversation's frames (messages, tool groups, its cards and the composer) keep a softer
      corner than the panes and controls around them. */
-  --sk-radius-tag: 2px;
-  --sk-radius-control: 3px;
-  --sk-radius-card: 4px;
-  --sk-radius-frame: 6px;
+  --sk-radius-tag: 4px;
+  --sk-radius-control: 6px;
+  --sk-radius-card: 8px;
+  --sk-radius-frame: 9px;
+  --sk-radius-dialog: 13px;
   --sk-radius-pill: 999px;
 
   /* Control heights */
-  --sk-h-row: 24px;
+  --sk-h-row: 26px;
   --sk-h-toolbar: 28px;
   --sk-h-tab: 30px;
   --sk-h-form: 30px;
@@ -172,8 +180,8 @@
   --sk-pad-form: 12px;
   --sk-pad-touch: 16px;
   --sk-icon-row: 12px;
-  --sk-icon-toolbar: 13px;
-  --sk-icon-form: 14px;
+  --sk-icon-toolbar: 15px;
+  --sk-icon-form: 16px;
   --sk-icon-touch: 16px;
 
   /* A framed block's heading and the mono note beside it (a card's title, "1 of 2") */
@@ -190,41 +198,26 @@
   --sk-meta-shrink: 1;
   /* A message box keeps its drawn rows, or grows with what is typed in it */
   --sk-field-sizing: fixed;
-  /* A list row's title and detail share a line, or stack; its padding inside the hairlines */
-  --sk-stack: row;
   --sk-list-pad: 0px;
-
-  /* Fixed widths: the navigation rail, and the resize handle between two panes */
-  --sk-w-rail: 232px;
-  --sk-w-split: 4px;
 }
 
-/* An artboard rendered alone has no root surface of its own, so the page carries one. */
-body { background: var(--sk-base); color: var(--sk-ink); font-family: var(--sk-font-body); }
-
-/* Focus is a state inline style cannot select. */
-:focus-visible { outline: 2px solid var(--sk-accent); outline-offset: 2px; }
-
-/* Hover is a state inline style cannot select; it must win over the inline transparent background. */
+/* A component opts in to the shared hover ground, including over a row's inline ground. */
 [data-sk-hover="true"]:hover { background-color: var(--sk-hover) !important; }
 
-/* A heading's link to itself shows while the heading is hovered or the link has focus, which inline style cannot select. */
+/* A heading's link to itself shows while the heading is hovered or the link has focus. */
 [data-sk-anchor] { opacity: 0; }
 [data-sk-anchored]:hover [data-sk-anchor], [data-sk-anchor]:focus-visible { opacity: 1; }
 
-/* Placeholder text is a pseudo-element inline style cannot reach. */
 [data-sk-field]::placeholder { color: var(--sk-ink-muted); opacity: 1; }
 /* A placeholder too long for its field ends in an ellipsis rather than being cut; a typed value is never shortened. */
 [data-sk-field]:placeholder-shown { text-overflow: ellipsis; }
 
-/* A device screen's root (data-sk-screen) is a size container: a view inside it can fill its height (100cqh),
-   and under a phone's width everything inside it takes the narrow set: every control step is the touch step,
-   a few type steps grow, and the width switches flip. */
-/* A sheet floating over a screen is a narrow surface of its own: it names the same container at inline-size,
-   so what it holds takes the narrow set wherever it is drawn. */
+/* A screen or a centred switcher establishes its own touch sizes. */
 [data-sk-screen] { container: sk-screen / size; }
+[data-sk-probe] { position: absolute; visibility: hidden; width: 0; height: 0; }
 
 @container sk-screen (max-width: 600px) {
+  [data-sk-probe] { width: 1px; }
   [data-sk-screen] > * {
     --sk-h-row: var(--sk-h-touch);
     --sk-h-toolbar: var(--sk-h-touch);
@@ -249,7 +242,6 @@ body { background: var(--sk-base); color: var(--sk-ink); font-family: var(--sk-f
     --sk-scroll: auto;
     --sk-meta-shrink: 0;
     --sk-field-sizing: content;
-    --sk-stack: column;
     --sk-list-pad: 8px 8px 8px 12px;
   }
 }
