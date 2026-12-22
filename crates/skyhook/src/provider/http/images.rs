@@ -1,10 +1,10 @@
 //! The images one provider context sends, fitted to its model's limits.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::{BTreeMap, btree_map::Entry};
 
-use crate::provider::codec::common::{PreparedImages, blob_error};
+use crate::provider::codec::common::{EncodedImage, Prepared, PreparedImages, blob_error};
 use skyhook_display::provider::{ProviderError, ProviderErrorKind, protocol::ModelRequest};
-use skyhook_media::{BlobDigest, ImageLimits, Prepared};
+use skyhook_media::{BlobDigest, ImageLimits};
 
 /// Prepared copies by stored original. A context sends to one model, so each
 /// original is fitted once while the context still references it, and one that
@@ -20,26 +20,34 @@ impl FittedImages {
         request: &ModelRequest,
         limits: ImageLimits,
     ) -> Result<(), ProviderError> {
-        let referenced: BTreeMap<_, _> = request
-            .images()
-            .map(|image| (image.blob.sha256, image))
-            .collect();
-        self.0.retain(|digest, _| referenced.contains_key(digest));
-        for (digest, image) in referenced {
-            if self.0.contains_key(&digest) {
-                continue;
-            }
-            let original = request.blobs.image(image).map_err(blob_error)?;
-            let fitted =
-                tokio::task::spawn_blocking(move || original.fit(limits).map(Cow::into_owned));
-            let prepared = match fitted.await.map_err(|error| {
-                ProviderErrorKind::Internal.error(format!("image fitting stopped: {error}"))
-            })? {
-                Ok(image) => Prepared::Fitted(image),
-                Err(error) => Prepared::Omitted(error),
-            };
-            self.0.insert(digest, prepared);
+        for prepared in self.0.values_mut() {
+            prepared.referenced = false;
         }
+        // On repeated references the last format wins, as in blob loading.
+        for image in request.images().rev() {
+            let slot = match self.0.entry(image.blob.sha256) {
+                Entry::Occupied(mut slot) => {
+                    slot.get_mut().referenced = true;
+                    continue;
+                }
+                Entry::Vacant(slot) => slot,
+            };
+            let original = request.blobs.image(image).map_err(blob_error)?;
+            let fitted = tokio::task::spawn_blocking(move || {
+                original.fit(limits).map(|image| EncodedImage {
+                    format: image.format(),
+                    data: image.base64(),
+                })
+            });
+            let image = fitted.await.map_err(|error| {
+                ProviderErrorKind::Internal.error(format!("image fitting stopped: {error}"))
+            })?;
+            slot.insert(Prepared {
+                image,
+                referenced: true,
+            });
+        }
+        self.0.retain(|_, prepared| prepared.referenced);
         Ok(())
     }
 
@@ -82,8 +90,8 @@ mod tests {
         // Whether the image is omitted as undecodable, once prepared.
         let omitted = |images: &FittedImages| {
             images.prepared().get(&png).map(|prepared| match prepared {
-                Prepared::Fitted(_) => false,
-                Prepared::Omitted(reason) => matches!(reason, FitError::Invalid(_)),
+                Ok(_) => false,
+                Err(reason) => matches!(reason, FitError::Invalid(_)),
             })
         };
         images.refresh(&request, LIMITS).await.unwrap();

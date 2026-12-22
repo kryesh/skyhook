@@ -7,7 +7,7 @@ use skyhook_base::bounded::Bounded;
 use super::{Documented, Tool};
 use crate::capabilities::SecurityCapability;
 use crate::store::{
-    Cursor, ListQuery, NodeId, NodeKind, Page, Search, SearchError, SpentWork, TaskId,
+    Cursor, ListQuery, Listed, NodeId, NodeKind, Page, Search, SearchError, SpentWork, TaskId,
 };
 
 /// The events a task read shows of its child's, `more` flagging the rest.
@@ -88,7 +88,7 @@ struct SynthesisArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NodeArgs {
-    id: NodeId,
+    ids: Listed<NodeId>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -153,10 +153,10 @@ pub(super) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
     .reads(builder, |store, a: SynthesisArgs| store.synthesis(&a.spent))?;
     read(
         "research_node",
-        "Read a node, merged or not: the node of its kind with its neighbours, evidence, latest task ids and, for a premise or flaw, any status proposed outside its phase, for a state, its accesses by path, the flaws leaving it wrong, their decided premises and its latest check with the premises it rests on, for a candidate, its actions, chain, assessment, verdict and any proposed outside their phase, status, confidence, tests and the environments recorded for it; research_list lists those for any candidate",
+        "Read nodes in one call, merged or not, as an array in the order of `ids`: each the node of its kind with its neighbours, evidence, latest task ids and, for a premise or flaw, any status proposed outside its phase, for a state, its accesses by path, the flaws leaving it wrong, their decided premises and its latest check with the premises it rests on, for a candidate, its actions, chain, assessment, verdict and any proposed outside their phase, status, confidence, tests and the environments recorded for it; research_list lists those for any candidate",
         Documented::Described,
     )
-    .reads(builder, |store, a: NodeArgs| store.node(a.id))?;
+    .reads(builder, |store, a: NodeArgs| store.nodes(&a.ids))?;
     read(
         "research_task",
         "Read a task with its child's brief, reply and first events",

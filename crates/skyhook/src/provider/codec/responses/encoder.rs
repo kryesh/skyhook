@@ -60,17 +60,25 @@ pub(crate) fn encode(
         settings.insert("instructions".into(), Value::String(system));
     }
     if !request.tools.is_empty() {
-        let mut tools = Vec::new();
+        let mut tools = Vec::with_capacity(request.tools.len());
         for tool in &request.tools {
-            tools.push(json!({"type":"function", "name":tool.name,
-                "description":tool.description, "parameters":tool.input_schema, "strict":false}));
+            tools.push(Value::from_iter([
+                ("type", "function".into()),
+                ("name", tool.name.clone().into()),
+                ("description", tool.description.clone().into()),
+                ("parameters", tool.input_schema.clone()),
+                ("strict", false.into()),
+            ]));
         }
         settings.insert("tools".into(), Value::Array(tools));
     }
     if let Some(schema) = &request.response_schema {
         let mut format = Map::from_iter([("type".into(), json!("json_schema"))]);
         format.extend(dialect.schema.format(schema));
-        settings.insert("text".into(), json!({"format": format}));
+        settings.insert(
+            "text".into(),
+            Value::from_iter([("format", Value::Object(format))]),
+        );
     }
     if let Some(reasoning) = &request.reasoning {
         set_each(dialect.effort.iter(), &mut settings, json!(reasoning))?;

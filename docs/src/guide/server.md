@@ -101,7 +101,7 @@ it is waiting for. A second stop signal ends the server at once.
 ## The image
 
 `just image` builds the server as a container image, `skyhook-server`, tagged with its version,
-such as `skyhook-server:0.8.3`, and `latest`, for the platform of the machine that builds it;
+such as `skyhook-server:0.8.4`, and `latest`, for the platform of the machine that builds it;
 see [release builds](../development/setup.md#release-builds). The image holds the server,
 which is one statically linked program with its [web client](#the-web-client) inside, the
 [daemons](#downloading-the-daemon) and
@@ -158,7 +158,7 @@ following; `lock` and `system.db` are made as it first starts, the rest as each 
 | `lock` | Nothing: a running server holds a lock on it. |
 | `skills/` | The system layer's [skills](#skills-and-instruction-text), a directory each. |
 | `.skyhook+staging/` | Private uploads in progress, in the layer's `skills/` or its nearest existing parent. |
-| `users/<id>/` | One account's files, in a directory named by the account's number, which no other account is ever given: its layer's skills in `skills/`, its [sessions](#where-sessions-are-kept) in `sessions/`, and output of their tools too large for their journals in `spill/`. It is removed once the account's deletion is done; a server that stopped between the two removes it as it next starts. |
+| `users/<id>/` | One account's files, in a directory named by the account's number, which no other account is ever given: its layer's skills in `skills/`, its [sessions](#where-sessions-are-kept) in `sessions/`, and [spill files](../reference/job-output.md#spill-files) held on the server in `spill/`. It is removed once the account's deletion is done; a server that stopped between the two removes it as it next starts. |
 
 One server at a time uses a data directory. A second server started on a directory another
 holds does not start, and names the directory. The lock ends with the process that holds it,
@@ -444,7 +444,7 @@ its account's role from [the role claim](#admins-by-role), over any role an admi
 {
   "sign_in": {"oidc": true, "password": false},
   "build": "5c1f0e9a2b7d4386",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "public_url": "https://skyhook.example",
   "daemons": [{"os": "linux", "arch": "x86_64"}, {"os": "windows", "arch": "x86_64"}],
   "roles_follow_oidc": true
@@ -527,7 +527,7 @@ A peer's key pair proves who it is; it encrypts nothing. Only an
 checked. Over an `http` URL all of it crosses the network in the clear, and the server warns
 of that as it starts, unless the URL is to its own machine.
 
-Never sent over the link:
+In setting up connections, Skyhook never sends over the link:
 
 - a peer's private key;
 - SSH private keys: a target's `key` is a path on the machine that starts its connections, and
@@ -551,11 +551,25 @@ Sent as the values themselves:
 - the enrolment token, to the server as the peer enrols; it enrols peers until it is
   replaced.
 
-Besides credentials, everything a session reads, writes and runs on a machine crosses, and so
-does everything a tethered command line shows of its sessions. So write a credential as `env`,
-`file` or `command` where its value should not leave its machine, and give the server an
-`https` URL. The [trust model](../development/trust-model.md#credentials-a-configuration-holds)
-says where each credential is read and who uses it.
+Use `env`, `file` or `command` to keep a value on the machine making the connection. See
+[where credentials are read](../development/trust-model.md#credentials-a-configuration-holds).
+This does not protect secrets in session data. Commands, file contents, tool results and
+everything a tethered command line shows of its sessions can cross the link.
+
+### Scripts on a machine or terminal
+
+**Trust the session's root to act for the agent.** The daemon or tethered terminal runs the
+JavaScript, including scripts written by the model. It sees the source, input and full tool
+results, even data from another target or from the session itself. While a script runs the
+root can request calls as that agent. The server checks permissions and asks for approvals
+as usual, but cannot check that the script really requested a call. A machine used only as a
+target does not get this access.
+
+This applies to system machines too. Everyone granted the machine runs as the same user,
+can read the [machine's key](daemon.md#the-machines-key) and can access other sessions'
+[saved script output](../reference/job-output.md#script-calls-on-a-connected-root) there.
+That output can stay on the root without crossing the link until someone inspects it. The
+server still receives call records, console output and the script's result.
 
 ### Enrolment tokens
 
@@ -1474,8 +1488,9 @@ name begun with `.`. The machine lists them as a new session in that directory w
 daemon's user, without a session, and only for whom such a session may be opened; it lists
 none while it is offline or where the directory cannot be read. Its tools run on
 the machine, as the daemon's user, as they would on a computer of the account's own: it runs
-commands, reaches the targets its configuration names, which connect from the machine or from
-their [origin](#machines-as-targets), and starts its MCP servers there but the
+[scripts](#scripts-on-a-machine-or-terminal) and commands, reaches the targets its configuration
+names, which connect from the machine or from their [origin](#machines-as-targets), and starts
+its MCP servers there but the
 [central](#central-mcp-servers) ones, which the server calls, each as its mode allows and as its [approval mode](#approval-modes) says. It is offered the configuration's own
 modes, `general` included, as a terminal is, with those of its workspace's
 `.skyhook/config.yaml` laid over them ([a workspace file on a
@@ -1540,9 +1555,12 @@ on the daemon's control connection and which then stands apart from it:
   runs on over it, and what runs there goes on. A session that needs a new stream finds the
   machine offline: one rooted there waits for the daemon, as above, and a call on the machine
   as a [target](#machines-as-targets) fails at once.
-- **A session's stream is lost**, as when the daemon is killed or the network drops: the calls
-  running on it fail, as an SSH connection that drops fails a terminal session's, and the
-  session's next call opens a new stream.
+- **A session's stream is lost**: ordinary calls running on it fail. A script running on
+  the daemon reconnects on a new stream and can receive those failures, even for commands
+  it started itself. This keeps the same JavaScript state and repeats no call. Neither a
+  daemon restart nor a server restart can restore a running script. If you cancel while
+  offline, [the daemon](daemon.md) may keep working until it reconnects, even if the
+  session has closed.
 
 Like a session in the scratch place, a session on a machine has no owner. After the last viewer
 leaves, it closes once nothing is running and no queued input remains. A question or approval it
@@ -1637,7 +1655,8 @@ that needs one fails saying none is available.
 A [tethered command line](tethering.md) opens its product's sessions in the own place: the
 session's root is the directory its terminal serves, on the user's machine, reached over that
 terminal's control connection. The account's configuration is handed to it whole: its
-commands, targets and MCP servers, process-backed ones included, run on that machine, but for
+[scripts](#scripts-on-a-machine-or-terminal), commands, targets and MCP servers, process-backed
+ones included, run on that machine, but for
 its [central](#central-mcp-servers) MCP servers, which
 the server calls, and its calls are approved as its
 [approval mode](#approval-modes) says, as in a terminal. Its providers and their logins are the server's, as in the scratch place. Its skills and
@@ -1678,7 +1697,9 @@ have no switchable mode and reject an opening that names one.
 
 A session is kept in its account's directory, `users/<id>/sessions/<session>/`: its journal,
 `session.db`, and for a session in the scratch place its scratch directory, `scratch/`. A session on a machine
-keeps its files in its workspace there. Deleting an account
+keeps its files in its workspace there. A backup of the server does not include
+[spill files](../reference/job-output.md#spill-files) on other machines, including the
+snapshots a daemon or tethered terminal keeps for script calls. Deleting an account
 stops its open sessions and removes its sessions with its directory.
 
 The server lists sessions from its own records, without opening every journal. At startup it
@@ -1708,9 +1729,11 @@ removes:
   directory;
 - the output the server saved for it in `users/<id>/spill/<session>/`.
 
-Nothing on the machine or command line it was rooted on is touched: a product's reports and
-other files in its workspace stay, and so do the output saved there for it and its copies of
-skills, under the Skyhook cache directory of the user its daemon or terminal runs as.
+For a session rooted on a machine, the server also asks its daemon, if reachable and still
+available to that account, to remove the session's [script snapshots](../reference/job-output.md#script-calls-on-a-connected-root).
+Deletion neither waits for this nor retries it. A `204` does not mean the snapshots are gone.
+Other cached output, copies of skills, a tethered terminal's cache and all workspace files,
+including a product's reports, stay in place.
 
 ### Provider logins
 
@@ -2066,6 +2089,11 @@ including changes made outside the session. Select a file to jump to its diff, s
 **Unified** and **Side by side**, or choose **Open** to view the file in **Files**. Outside
 a Git repository, the tab says “Not in a repository.”
 
+The file count, tree marks and open editors stay up to date while **Changes** is hidden.
+The full diff refreshes when you bring the tab into view. If the root disconnects, you
+can still see the last diff the tab displayed. It may be older than the count, and if
+you haven't opened the tab yet, the diff waits for reconnection.
+
 **Files** directory listings and **Changes** diffs use the repository's Git index. Split
 indexes (`core.splitIndex`) are **unsupported**. If you see “a split index, whose shared index
 is not read”, Skyhook cannot show those views for that repository. This does not mean the
@@ -2094,7 +2122,7 @@ A request is **Pending** before its first attempt and **Receiving** during an at
 **Retrying** names the next attempt. Open a request to see retries and failures, including a
 failure before any attempt started.
 
-**Jobs** keeps a script's calls visible below it in the order it made them. Indented
+**Jobs** keeps a script's calls visible below it in the order the session records them. Indented
 tool names show which script made each call. In Jobs and the conversation, scroll to
 see more of a script's calls. If loading fails, you can retry there. Sorting, paging and
 the counts on **All** and **Running** go by top-level jobs, keeping each family together.
@@ -2124,8 +2152,11 @@ where you open it. A command's exit code or signal appears in its output, separa
 the job's state. To stop a job, choose **Cancel job** and confirm.
 
 A script's calls stay visible, indented beneath its row. Open the script to inspect its
-source and output without closing any of its calls. If the return value is the only field
-in a script's result, you see the value directly. JSON copies keep the original result.
+source and output without closing any of its calls. Select a call to see its output. For
+[snapshots kept on the root](../reference/job-output.md#script-calls-on-a-connected-root),
+the preview can show only what the server kept if the root is unreachable. If the return
+value is the only field in a script's result, you see the value directly. JSON copies keep
+the original result.
 
 Structured data appears as an outline, including objects and arrays read from `.json`
 files. Hover over a row to trace its path. Open a branch to see more than its preview,

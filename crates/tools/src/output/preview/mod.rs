@@ -10,28 +10,32 @@
 mod fit;
 mod pool;
 mod present;
+mod shape;
 mod text;
 
-use std::{collections::BTreeSet, io::Read};
-
-use serde_json::Value;
-use skyhook_tools::output::Presented;
-
+use super::{FieldPointer, OutputTruncation, Presented};
+use crate::error::AdmissionError;
 use pool::Node;
-pub(super) use pool::pool;
+pub use pool::pool;
 use present::Fit;
-pub(super) use text::trailing_lines;
+use serde_json::Value;
+pub use shape::Shape;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Write},
+};
+pub use text::trailing_lines;
+use tokio_util::sync::CancellationToken;
 
-use super::{CONTENT_BYTES, FieldPointer, ToolError, shape::Shape, stream::Clipped};
-use skyhook_display::job::output::OutputTruncation;
-
+/// Content budget shared by text and JSON pages.
+pub const CONTENT_BYTES: usize = 32 * 1024;
 /// Budget for a preview's sampled content, its shape and its truncation records.
 const PREVIEW_BUDGET: usize = 16 * 1024;
 /// Budget for everything one page shows.
 const PAGE_BUDGET: usize = CONTENT_BYTES;
 /// A text field keeps at most this many bytes and lines.
-pub(super) const TEXT_BYTES: usize = 16 * 1024;
-pub(super) const TEXT_LINES: usize = 200;
+pub const TEXT_BYTES: usize = 16 * 1024;
+pub const TEXT_LINES: usize = 200;
 /// The fraction of those limits a text field keeping both ends gives its first
 /// lines; its last lines take what that leaves.
 const HEAD_SHARE: (usize, usize) = (3, 10);
@@ -39,24 +43,70 @@ const HEAD_SHARE: (usize, usize) = (3, 10);
 /// strings are shortened within it.
 const TEXT_ALLOWANCE: usize = 64 * 1024;
 /// No fit shows more of one string than a page holds.
-pub(super) const STRING_BYTES: usize = PAGE_BUDGET;
+pub const STRING_BYTES: usize = PAGE_BUDGET;
 /// A string inside a sample keeps at most this many bytes, then less if needed.
-pub(super) const SAMPLE_TEXT_BYTES: [usize; 3] = [256, 64, 16];
+pub const SAMPLE_TEXT_BYTES: [usize; 3] = [256, 64, 16];
 /// The most samples shown of one array or collection; the shape describes the rest.
 const SAMPLES: usize = 10;
 /// Sample cuts listed individually before the rest are summarized.
 const LISTED_CUTS: usize = 32;
 
-pub(super) struct Preview {
-    pub(super) value: Value,
+/// Stored strings a sampled reading spliced as a prefix.
+pub type Clipped = BTreeMap<FieldPointer, ClippedText>;
+
+/// What a sampled reading knows of a stored string beyond its prefix.
+pub struct ClippedText {
+    pub extent: skyhook_worker::op::Extent,
+    /// The string's last bytes, up to `TEXT_BYTES`, when its field keeps both ends.
+    pub end: Vec<u8>,
+}
+
+/// Count JSON bytes without retaining them, stopping on the first write over `limit`.
+pub fn serialized_bytes(
+    value: &(impl serde::Serialize + ?Sized),
+    limit: usize,
+) -> serde_json::Result<usize> {
+    struct Budget(usize);
+    impl Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("over budget"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, value)?;
+    Ok(limit - budget.0)
+}
+
+pub fn saved_json(error: impl std::fmt::Display) -> AdmissionError {
+    AdmissionError::failed(format!("saved output is not valid JSON: {error}"))
+}
+
+pub fn check_cancelled(cancellation: &CancellationToken) -> Result<(), AdmissionError> {
+    if cancellation.is_cancelled() {
+        Err(AdmissionError::cancelled())
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Preview {
+    pub value: Value,
     /// Present when any array or collection was cut.
-    pub(super) shape: Option<Value>,
-    pub(super) truncated: Vec<OutputTruncation>,
+    pub shape: Option<Value>,
+    pub truncated: Vec<OutputTruncation>,
 }
 
 /// Who a fit is for, which sets what is pooled and what its budget counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Accounting {
+pub enum Accounting {
     /// An automatic preview: text fields keep their own limits and, with complete
     /// values, sit outside the budget.
     Preview,
@@ -66,7 +116,7 @@ pub(super) enum Accounting {
 
 impl Accounting {
     /// The bytes a fit may show, outside what it exempts.
-    pub(super) fn budget(self) -> usize {
+    pub fn budget(self) -> usize {
         match self {
             Self::Preview => PREVIEW_BUDGET,
             Self::Page => PAGE_BUDGET,
@@ -75,21 +125,21 @@ impl Accounting {
 
     /// The most bytes a shape takes, which leaves the rest of the budget to at
     /// least the outermost level of the value.
-    pub(super) fn shape_bytes(self) -> usize {
+    pub fn shape_bytes(self) -> usize {
         self.budget() / 2
     }
 }
 
 /// Preview the JSON text `input` of the value at `field`. A value within the
 /// budget is only subject to the text-field limits.
-pub(super) fn preview(
+pub fn preview(
     input: impl Read,
     field: &FieldPointer,
     presented: &Presented,
     clipped: &Clipped,
-    cancellation: &crate::job::CancellationToken,
-) -> Result<Preview, ToolError> {
-    let mut reader = skyhook_tools::output::json::reader(input);
+    cancellation: &CancellationToken,
+) -> Result<Preview, AdmissionError> {
+    let mut reader = crate::output::json::reader(input);
     let pooled = pool(
         &mut reader,
         field,
@@ -102,9 +152,8 @@ pub(super) fn preview(
 }
 
 /// A value's exhaustive shape and pooled samples, ready to fit a budget.
-pub(super) struct Pooled {
+pub struct Pooled {
     shape: Shape,
-    rendered: std::cell::OnceCell<Value>,
     node: Node,
     /// Whether every element and member of the value was pooled.
     covered: bool,
@@ -115,64 +164,76 @@ impl Pooled {
     fn new(shape: Shape, node: Node, covered: bool, accounting: Accounting) -> Self {
         Self {
             shape,
-            rendered: std::cell::OnceCell::new(),
             node,
             covered,
             accounting,
         }
     }
 
-    /// The whole value for a page; none when it was not all pooled. Strings
-    /// read as a prefix are still cut.
-    pub(super) fn whole(&self, field: &FieldPointer) -> Option<Preview> {
-        (self.covered).then(|| self.attempt(field, &BTreeSet::new(), Fit::WHOLE).0)
+    /// What an explicit page can admit and how much of its remaining space
+    /// that uses. Only the first value may be sampled, filling the page.
+    pub fn page(&self, field: &FieldPointer, room: usize, first: bool) -> Option<(Preview, usize)> {
+        let complete = BTreeSet::new();
+        if self.covered {
+            let shown = present::present(&self.node, field, Fit::WHOLE, &complete);
+            // A whole value costs only its JSON bytes, not an empty list of cuts.
+            if shown.truncated.is_empty() {
+                if let Ok(bytes) = serialized_bytes(&shown.value, room) {
+                    return Some((shown.preview(None), bytes));
+                }
+            } else if first && shown.fits(room, 0) {
+                // Even a fully pooled container can hold a clipped string.
+                return Some((shown.preview(None), room));
+            }
+        }
+        first.then(|| (self.sampled(field, &complete, room), room))
     }
 
-    /// The pooled value fitted to `budget`: whole, else every element with
-    /// shortened strings, else the largest shared sample count, then shorter
-    /// strings and shallower samples when a single sample does not fit. Leaving
-    /// the value's outermost level empty always fits, apart from complete fields
-    /// and their positions.
-    pub(super) fn fitted(
+    /// Show the value whole within `budget`, or fit smaller samples. Complete
+    /// fields and their positions survive even the shallowest fallback.
+    pub fn fitted(
         &self,
         field: &FieldPointer,
         complete: &BTreeSet<FieldPointer>,
         budget: usize,
     ) -> Preview {
-        let limits = fit::Limits::of(&self.node);
-        limits
-            .distinct(limits.candidates(self.covered))
-            .map(|fit| self.attempt(field, complete, fit))
-            .find(|(_, bytes)| *bytes <= budget)
-            .map_or_else(
-                || self.attempt(field, complete, fit::shallower(0)).0,
-                |(preview, _)| preview,
-            )
+        if self.covered {
+            let shown = present::present(&self.node, field, Fit::WHOLE, complete);
+            if shown.fits(budget, 0) {
+                return shown.preview(None);
+            }
+        }
+        self.sampled(field, complete, budget)
     }
 
-    fn attempt(
+    /// After a whole fit fails, try every element with shortened strings, then
+    /// smaller samples. Only the winning fit needs to own the rendered shape.
+    fn sampled(
         &self,
         field: &FieldPointer,
         complete: &BTreeSet<FieldPointer>,
-        fit: Fit,
-    ) -> (Preview, usize) {
-        let shown = present::present(&self.node, field, fit, complete);
-        let shape = shown.cut.then(|| {
-            let bytes = self.accounting.shape_bytes();
-            self.rendered
-                .get_or_init(|| self.shape.render(bytes))
-                .clone()
-        });
-        let bytes = (json_bytes(&shown.value)
-            + json_bytes(&shown.truncated)
-            + shape.as_ref().map_or(0, json_bytes))
-        .saturating_sub(shown.exempt);
-        let preview = Preview {
-            value: shown.value,
-            shape,
-            truncated: shown.truncated,
+        budget: usize,
+    ) -> Preview {
+        let mut shape = None;
+        let mut attempt = |fit| {
+            let shown = present::present(&self.node, field, fit, complete);
+            let bytes = if shown.cut {
+                shape
+                    .get_or_insert_with(|| self.shape.sized(self.accounting.shape_bytes()))
+                    .1
+            } else {
+                0
+            };
+            (shown, bytes)
         };
-        (preview, bytes)
+        let limits = fit::Limits::of(&self.node);
+        let (shown, _) = limits
+            .distinct(limits.candidates(self.covered))
+            .filter(|fit| *fit != Fit::WHOLE)
+            .map(&mut attempt)
+            .find(|(shown, bytes)| shown.fits(budget, *bytes))
+            .unwrap_or_else(|| attempt(fit::shallower(0)));
+        shown.preview(shape.map(|(value, _)| value))
     }
 }
 
@@ -183,16 +244,16 @@ fn protects(complete: &BTreeSet<FieldPointer>, field: &FieldPointer) -> bool {
         .any(|complete| complete == field || field.contains(complete))
 }
 
-pub(super) fn json_bytes(value: &impl serde::Serialize) -> usize {
-    super::saved::serialized_bytes(value, usize::MAX).unwrap_or(0)
+pub fn json_bytes(value: &impl serde::Serialize) -> usize {
+    serialized_bytes(value, usize::MAX).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::output::shape::COLLECTION_MEMBERS;
+    use crate::output::FieldPresentation;
+    use crate::output::preview::shape::COLLECTION_MEMBERS;
     use serde_json::json;
-    use skyhook_tools::output::FieldPresentation;
     use std::assert_matches;
 
     fn run(value: &Value, complete: &[&str]) -> Preview {
@@ -212,7 +273,7 @@ mod tests {
         ];
         let presented = presented.into_iter().flatten().collect();
         let bytes = serde_json::to_vec(value).unwrap();
-        let cancellation = crate::job::CancellationToken::new();
+        let cancellation = CancellationToken::new();
         let clipped = Clipped::new();
         preview(
             bytes.as_slice(),
@@ -276,6 +337,7 @@ mod tests {
             // Within the preview budget, and beyond it.
             (short.clone(), 60, 140),
             (numbered.clone(), 60, 140),
+            (format!("{}🦀", "é🦀\r\n".repeat(8193)), 60, 140),
             // One line over the limit leaves out one line.
             ("x\n".repeat(TEXT_LINES + 1), 60, 140),
             // The head keeps its share of the bytes, the tail what that leaves.
@@ -434,6 +496,19 @@ mod tests {
         assert_eq!(shown[0], json!(near));
         assert_eq!(shown[1].as_str().unwrap().len(), SAMPLE_TEXT_BYTES[0]);
         assert!(budgeted(&preview) <= PREVIEW_BUDGET);
+
+        // Charge the escaped suffix, including a tie where the cut saves nothing.
+        let prefix = "\\".repeat(SAMPLE_TEXT_BYTES[0]);
+        let bytes = json_bytes(&OutputTruncation::Text {
+            field: "/result/0".parse().unwrap(),
+            total_lines: 1,
+            next_start: 1,
+            next_offset: Some(prefix.len()),
+        });
+        let tie = format!("{prefix}\\{}", "x".repeat(bytes - 2));
+        let preview = run(&json!([tie, format!("{tie}x"), far.repeat(20)]), &[]);
+        assert_eq!(preview.value[0], tie);
+        assert_eq!(preview.value[1], prefix);
     }
 
     #[test]

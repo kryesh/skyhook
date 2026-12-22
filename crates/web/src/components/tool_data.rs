@@ -41,13 +41,13 @@ pub fn ToolArguments(row: Memo<Option<ToolRow>>) -> impl IntoView {
     let json = Signal::derive(move || {
         row.with(|row| {
             row.as_ref()
-                .map(|row| format!("{:#}", row.arguments))
+                .map(|row| format!("{:#}", row.arguments()))
                 .unwrap_or_default()
         })
     });
     let (tool, args) = row.with_untracked(|row| {
         let row = row.as_ref()?;
-        Some((row.tool.clone(), row.arguments.clone()))
+        Some((row.tool().to_owned(), row.arguments().clone()))
     })?;
     let fields = if args.as_object().is_some_and(serde_json::Map::is_empty) {
         view! { <span class="tool-data-muted">{NO_ARGUMENTS}</span> }.into_any()
@@ -157,7 +157,7 @@ impl Outline {
         if let Some(row) = self.arguments
             && let Some((language, emphasis)) = row.with_untracked(|row| {
                 let row = row.as_ref()?;
-                Hints::new(&row.tool, &row.arguments).source(&key)
+                Hints::new(row.tool(), row.arguments()).source(&key)
             })
             && let Value::String(text) = value
         {

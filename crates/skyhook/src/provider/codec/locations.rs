@@ -87,9 +87,14 @@ pub(crate) fn set_each<'a>(
     root: &mut Map<String, Value>,
     value: Value,
 ) -> Result<(), ProviderError> {
-    paths
-        .into_iter()
-        .try_for_each(|path| path.set(root, value.clone()))
+    let mut paths = paths.into_iter().peekable();
+    while let Some(path) = paths.next() {
+        if paths.peek().is_none() {
+            return path.set(root, value);
+        }
+        path.set(root, value.clone())?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

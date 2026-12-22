@@ -78,10 +78,10 @@ pub(crate) mod tests {
 
     /// An entry's rows at `width`, as the transcript lays them out.
     pub(super) fn layout(entry: &model::Entry, width: u16) -> Vec<Row> {
-        let mut rows = Vec::new();
+        let mut laid = super::rows::Laid::default();
         let highlights = super::super::tool_view::HighlightCache::default();
         let columns = RequestColumns::default();
-        update_entry_rows(&mut rows, entry, width, &highlights, columns);
-        rows
+        update_entry_rows(&mut laid, entry, width, &highlights, columns);
+        laid.rows
     }
 }

@@ -3,33 +3,20 @@
 //! elements. Query evaluation itself is bounded only by that input: it cannot be
 //! interrupted, and duplicate matches, which RFC 9535 keeps, can multiply.
 use grep_matcher::Matcher as _;
-use grep_regex::RegexMatcher;
 use serde_json::Value;
-use serde_json_path::JsonPath;
 use struson::{
     reader::JsonReader,
     writer::{JsonStreamWriter, JsonWriter},
 };
 
 use super::{
-    FieldPointer, Presented, ToolError, check_cancelled,
+    AdmissionError, FieldPointer, Filter, JsonField, Presented, check_cancelled,
     elements::Budget,
-    json::saved_json,
+    preview::Shape,
+    preview::saved_json,
     preview::{self, Accounting, json_bytes},
-    shape::Shape,
-    stream::JsonField,
 };
-use skyhook_display::job::output::{Match, MatchPage, OutputPreview};
-
-/// What selects a match page's values from a JSON field.
-#[derive(Clone, Copy)]
-pub(super) enum Filter<'a> {
-    /// A JSONPath query's matches, paged by match.
-    Path(&'a JsonPath),
-    /// The field's elements or members whose compact JSON text matches, paged by
-    /// source position. A member's text is its name, a colon and its value.
-    Pattern(&'a RegexMatcher),
-}
+use crate::output::products::{Match, MatchPage, OutputPreview};
 
 /// Up to `limit` values `filter` selects in the JSON value `json` is positioned
 /// at, the value at `field`, from position `first`. Without matches, the page
@@ -37,15 +24,15 @@ pub(super) enum Filter<'a> {
 pub(super) fn page(
     json: &mut JsonField,
     field: &FieldPointer,
-    filter: Filter<'_>,
+    filter: &Filter,
     first: usize,
     limit: usize,
-    cancellation: &crate::job::CancellationToken,
-) -> Result<OutputPreview, ToolError> {
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<OutputPreview, AdmissionError> {
     let value = read(json, skyhook_base::limits::WHOLE_VALUE_BYTES)?;
     check_cancelled(cancellation)?;
     type Nodes<'v> =
-        Box<dyn Iterator<Item = Result<(usize, FieldPointer, &'v Value), ToolError>> + 'v>;
+        Box<dyn Iterator<Item = Result<(usize, FieldPointer, &'v Value), AdmissionError>> + 'v>;
     let (total, nodes): (usize, Nodes<'_>) = match filter {
         Filter::Path(path) => {
             let located = path.query_located(&value);
@@ -54,7 +41,7 @@ pub(super) fn page(
             let nodes = nodes.map(|(position, node)| {
                 let pointer = format!("{}{}", field.as_str(), node.location().to_json_pointer());
                 let at = (pointer.parse())
-                    .map_err(|_| ToolError::failed("a query match has no JSON Pointer"))?;
+                    .map_err(|_| AdmissionError::failed("a query match has no JSON Pointer"))?;
                 Ok((position, at, node.node()))
             });
             (total, Box::new(nodes))
@@ -64,7 +51,7 @@ pub(super) fn page(
             let elements = value.as_array().into_iter().flatten();
             let children = (members.map(|(name, value)| (Some(name), value)))
                 .chain(elements.map(|value| (None, value)));
-            let (mut matched, mut text) = (Vec::new(), Vec::new());
+            let (mut total, mut matched, mut text) = (0, Vec::new(), Vec::new());
             for (position, (name, child)) in children.enumerate() {
                 check_cancelled(cancellation)?;
                 text.clear();
@@ -73,14 +60,16 @@ pub(super) fn page(
                     text.push(b':');
                 }
                 serde_json::to_writer(&mut text, child)?;
-                if matcher.is_match(&text).map_err(ToolError::failed)? {
-                    matched.push((position, name, child));
+                if matcher.is_match(&text).map_err(AdmissionError::failed)? {
+                    total += 1;
+                    // One extra position suffices for continuation. Later
+                    // matches contribute only to the total.
+                    if position >= first && matched.len() <= limit {
+                        matched.push((position, name, child));
+                    }
                 }
             }
-            let total = matched.len();
-            let nodes = matched
-                .into_iter()
-                .filter(move |(position, ..)| *position >= first);
+            let nodes = matched.into_iter();
             let nodes = nodes.map(|(position, name, child)| {
                 let at = name.map_or_else(|| field.index(position), |name| field.property(name));
                 Ok((position, at, child))
@@ -97,7 +86,7 @@ pub(super) fn page(
         }
         let bytes = serde_json::to_vec(node)?;
         let pooled = preview::pool(
-            &mut skyhook_tools::output::json::reader(bytes.as_slice()),
+            &mut crate::output::json::reader(bytes.as_slice()),
             &at,
             &Presented::default(),
             &json.clipped,
@@ -132,7 +121,7 @@ pub(super) fn page(
 /// The next value, read whole unless its JSON text exceeds `cap` bytes. The
 /// meter refuses input past the cap, before an oversized name or string is
 /// buffered; bytes the reader held before it was armed are counted by position.
-fn read(json: &mut JsonField, cap: usize) -> Result<Value, ToolError> {
+fn read(json: &mut JsonField, cap: usize) -> Result<Value, AdmissionError> {
     let start = position(json);
     json.meter.arm(cap as u64);
     let mut bytes = Vec::new();
@@ -154,8 +143,8 @@ fn read(json: &mut JsonField, cap: usize) -> Result<Value, ToolError> {
 }
 
 /// How a filter fails whose input is over `cap` bytes of JSON.
-pub(super) fn too_large(cap: usize) -> ToolError {
-    ToolError::failed(format!(
+pub fn too_large(cap: usize) -> AdmissionError {
+    AdmissionError::failed(format!(
         "pattern or query input exceeds {} MiB of JSON; select a field within it",
         cap >> 20
     ))
@@ -170,8 +159,9 @@ fn position(json: &JsonField) -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
+    use serde_json_path::JsonPath;
 
-    fn filter(value: &Value, filter: Filter, first: usize, limit: usize) -> MatchPage {
+    fn filter(value: &Value, filter: &Filter, first: usize, limit: usize) -> MatchPage {
         let bytes = serde_json::to_vec(value).unwrap();
         let field = FieldPointer::result().property("items");
         let mut json = JsonField::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
@@ -183,7 +173,7 @@ mod tests {
 
     fn run(value: &Value, query: &str, first: usize, limit: usize) -> MatchPage {
         let path = JsonPath::parse(query).unwrap();
-        filter(value, Filter::Path(&path), first, limit)
+        filter(value, &Filter::Path(path), first, limit)
     }
 
     fn at(page: &MatchPage) -> Vec<&str> {
@@ -211,17 +201,22 @@ mod tests {
         assert_eq!(at(&page), ["/result/items/0"]);
         assert_eq!((page.total_matches, page.next_start), (3, Some(3)));
         // A pattern keeps the elements whose JSON text matches, continuing by source position.
-        let failed = super::super::args::pattern_matcher("\"Failed\"").unwrap();
-        let page = filter(&items, Filter::Pattern(&failed), 0, 1);
+        let pattern =
+            |source: &str| Filter::Pattern(super::super::pattern_matcher(source).unwrap().into());
+        let failed = pattern("\"Failed\"");
+        let page = filter(&items, &failed, 0, 1);
         assert_eq!(at(&page), ["/result/items/0"]);
         assert_eq!((page.total_matches, page.next_start), (2, Some(3)));
-        let page = filter(&items, Filter::Pattern(&failed), 2, 1);
+        let dense = filter(&json!(vec!["Failed"; 8]), &failed, 2, 1);
+        assert_eq!(at(&dense), ["/result/items/2"]);
+        assert_eq!((dense.total_matches, dense.next_start), (8, Some(4)));
+        let page = filter(&items, &failed, 2, 1);
         assert_eq!(at(&page), ["/result/items/2"]);
         assert_eq!(page.next_start, None);
         // A member's text includes its name.
-        let named = super::super::args::pattern_matcher("^\"db").unwrap();
+        let named = pattern("^\"db");
         let members = json!({"api": {"phase": "Failed"}, "db": {"phase": "Running"}});
-        let page = filter(&members, Filter::Pattern(&named), 0, 100);
+        let page = filter(&members, &named, 0, 100);
         assert_eq!(at(&page), ["/result/items/db"]);
     }
 

@@ -11,6 +11,7 @@ use crate::provider::{
     codec::{
         common::{
             Finish, Settle, Settlement, StopReason, delta, is_signed, position, replay, tagged,
+            take_string,
         },
         errors::{self, ErrorSignals},
         usage::{Counters, InputAccounting, Observed, Spelling},
@@ -86,23 +87,26 @@ enum Block {
 /// Signed thinking is bound to the exact conversation before it, so compaction
 /// and mode switches drop it. Unsigned thinking (compatible servers) replays
 /// freely, without the empty signature, until the context holds a signed block.
-fn thinking_replay(model: &str, scope: &Scope, native: &Value) -> Replay {
+fn thinking_replay(model: &str, scope: &Scope, mut native: Value) -> Replay {
     let field = |name| native.get(name).and_then(Value::as_str);
     if is_signed(field("signature"), field("data")) {
         return replay(
             ReplayFormat::Messages,
             model,
             scope,
-            native.clone(),
+            native,
             Binding::Conversation,
         );
     }
-    let text = native.get("thinking").cloned().unwrap_or_default();
+    let text = native
+        .get_mut("thinking")
+        .map(Value::take)
+        .unwrap_or_default();
     replay(
         ReplayFormat::Messages,
         model,
         scope,
-        serde_json::json!({"type": "thinking", "thinking": text}),
+        Value::from_iter([("type", "thinking".into()), ("thinking", text)]),
         Binding::Free,
     )
 }
@@ -132,28 +136,25 @@ impl Content {
                 events.push(delta(id, kind, text));
             }
         };
-        let field = |native: &Value, name| {
-            native
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
         Ok(match tagged(&native) {
             Some(BlockType::Text) => {
-                let text = field(&native, "text");
+                let text = take_string(&mut native, "text").unwrap_or_default();
                 stream(ItemKind::Text, &text);
                 Self::Text(text)
             }
             Some(BlockType::Thinking) => {
                 // Later deltas append to both fields.
                 for name in ["thinking", "signature"] {
-                    native[name] = Value::String(field(&native, name));
+                    if !native[name].is_string() {
+                        native[name] = Value::String(String::new());
+                    }
                 }
-                stream(ItemKind::Reasoning, &field(&native, "thinking"));
+                stream(ItemKind::Reasoning, NATIVE.string(&native, "thinking")?);
                 Self::Thinking(native)
             }
-            Some(BlockType::RedactedThinking) if !field(&native, "data").is_empty() => {
+            Some(BlockType::RedactedThinking)
+                if native["data"].as_str().is_some_and(|data| !data.is_empty()) =>
+            {
                 Self::RedactedThinking(native)
             }
             Some(BlockType::ToolUse) => {
@@ -176,33 +177,33 @@ impl Content {
     fn delta(
         &mut self,
         id: usize,
-        value: &Value,
+        value: &mut Value,
         events: &mut Vec<ResponseEvent>,
     ) -> Result<(), ProviderError> {
-        let mut stream = |kind, text: &str| {
+        let mut stream = |kind, text: String| {
             if !text.is_empty() {
                 events.push(delta(id, kind, text));
             }
         };
         match (self, tagged(value)) {
             (Self::Text(text), Some(DeltaType::Text)) => {
-                let fragment = NATIVE.string(value, "text")?;
-                text.push_str(fragment);
+                let fragment = NATIVE.take_string(value, "text")?;
+                text.push_str(&fragment);
                 stream(ItemKind::Text, fragment);
             }
             (Self::Thinking(native), Some(DeltaType::Thinking)) => {
-                let fragment = NATIVE.string(value, "thinking")?;
-                append(native, "thinking", fragment);
+                let fragment = NATIVE.take_string(value, "thinking")?;
+                append(native, "thinking", &fragment);
                 stream(ItemKind::Reasoning, fragment);
             }
             (Self::Thinking(native), Some(DeltaType::Signature)) => {
                 append(native, "signature", NATIVE.string(value, "signature")?);
             }
             (Self::Tool { partial_json, .. }, Some(DeltaType::InputJson)) => {
-                let fragment = NATIVE.string(value, "partial_json")?;
+                let fragment = NATIVE.take_string(value, "partial_json")?;
                 partial_json
                     .get_or_insert_with(String::new)
-                    .push_str(fragment);
+                    .push_str(&fragment);
                 stream(ItemKind::ToolCall, fragment);
             }
             (Self::Tool { unreadable, .. }, _) => *unreadable = true,
@@ -241,13 +242,13 @@ impl Decoder {
         if self.settlement == Settlement::Ended {
             return Err(NATIVE.error("event after message_stop"));
         }
-        let value: Value =
-            serde_json::from_str(&event.data).map_err(|_| NATIVE.error("invalid SSE JSON"))?;
+        let mut value: Value =
+            serde_json::from_str(event.data()).map_err(|_| NATIVE.error("invalid SSE JSON"))?;
         // The payload type wins over a missing or mislabeled SSE event name.
         let name = value
             .get("type")
             .and_then(Value::as_str)
-            .or(event.event.as_deref())
+            .or_else(|| event.name())
             .ok_or_else(|| NATIVE.error("missing event type"))?;
         let kind = Event::parse(name);
         if matches!(
@@ -275,9 +276,9 @@ impl Decoder {
                     return Err(NATIVE.error(format_args!("duplicate content block index {id}")));
                 }
                 let native = value
-                    .get("content_block")
+                    .get_mut("content_block")
                     .ok_or_else(|| NATIVE.error("missing content_block"))?
-                    .clone();
+                    .take();
                 let block = Content::start(native, id, &mut events)?;
                 self.blocks.insert(id, Block::Open(block));
             }
@@ -289,7 +290,7 @@ impl Decoder {
                     );
                 };
                 let value = value
-                    .get("delta")
+                    .get_mut("delta")
                     .ok_or_else(|| NATIVE.error("missing content delta"))?;
                 block.delta(id, value, &mut events)?;
             }
@@ -386,11 +387,11 @@ impl Settle for Decoder {
             items.push(match content {
                 Content::Text(text) => AssistantItem::text(id, position, text),
                 Content::Thinking(native) => {
-                    let text = NATIVE.string(&native, "thinking")?;
-                    AssistantItem::reasoning(id, position, text, replay(&native))
+                    let text = NATIVE.string(&native, "thinking")?.to_owned();
+                    AssistantItem::reasoning(id, position, text, replay(native))
                 }
                 Content::RedactedThinking(native) => {
-                    AssistantItem::reasoning(id, position, "", replay(&native))
+                    AssistantItem::reasoning(id, position, "", replay(native))
                 }
                 // Admission surfaced unreadable tool input for a normal finish.
                 Content::Tool {
@@ -546,7 +547,7 @@ mod tests {
     #[test]
     fn signed_thinking_replays_whole_and_unsigned_thinking_replays_free() {
         let native = json!({"type":"thinking", "thinking":"reason", "signature":"signed", "x-vendor":{"nested":[1,null,"opaque"]}});
-        let replay = thinking_replay("vendor-model", &scope(), &native);
+        let replay = thinking_replay("vendor-model", &scope(), native.clone());
         assert_eq!(
             (&replay.payload, replay.binding),
             (&native, Binding::Conversation)
@@ -555,7 +556,7 @@ mod tests {
             json!({"type":"thinking", "thinking":"reason", "signature":""}),
             json!({"type":"thinking", "thinking":"reason"}),
         ] {
-            let replay = thinking_replay("vendor-model", &scope(), &unsigned);
+            let replay = thinking_replay("vendor-model", &scope(), unsigned);
             assert_eq!(
                 (&replay.payload, replay.binding),
                 (

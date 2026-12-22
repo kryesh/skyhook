@@ -28,14 +28,22 @@ const APPLICATION: i64 = 0x5348_5359;
 /// store gets the destination schema directly. Keep system.sql frozen at format 1.
 const BASELINE: i64 = 1;
 type Step = fn(&Db) -> DbResult<()>;
-const STEPS: &[Step] = &[workspaces];
+const STEPS: &[Step] = &[workspaces, prompts];
+
+/// A session's changing list row need not rewrite its entire first prompt.
+fn prompts(db: &Db) -> DbResult<()> {
+    db.batch(
+        "CREATE TABLE session_prompt (
+             session TEXT PRIMARY KEY REFERENCES session (id) ON DELETE CASCADE,
+             text TEXT NOT NULL
+         ) STRICT, WITHOUT ROWID;
+         INSERT INTO session_prompt SELECT id, first_prompt FROM session WHERE first_prompt IS NOT NULL;
+         ALTER TABLE session DROP COLUMN first_prompt;",
+    )
+}
 
 fn workspaces(db: &Db) -> DbResult<()> {
     db.batch(include_str!("workspaces.sql"))?;
-    install_preferences(db)
-}
-
-fn install_preferences(db: &Db) -> DbResult<()> {
     skyhook::db::preferences::install(
         db,
         "REFERENCES account (id) ON DELETE CASCADE",
@@ -147,6 +155,7 @@ fn writer(path: &Path, steps: &[Step]) -> Result<(Db, Option<FirstStart>), Unfit
             }
             db.batch(include_str!("system.sql"))?;
             workspaces(&db)?;
+            prompts(&db)?;
             dictionaries(&db, Seeding::Fill)?;
             link::issue(&db, link::Owner::System)?;
             db.batch(&format!(
@@ -423,24 +432,30 @@ pub(crate) fn time(millis: i64) -> DbResult<DateTime<Utc>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn a_peer_owns_only_its_selections_but_an_account_owns_all_its_preferences() {
-        use skyhook::db::preferences::{recent, selection, shown, sidebar, submit};
+    fn an_upgrade_preserves_workspaces_and_preference_ownership() {
+        use skyhook::db::preferences::{recent, selection, shown, submit};
         use skyhook_display::{Preferences, Selection, config::delegation::ModelChoice};
-        let root = tempfile::tempdir().unwrap();
-        let db = Db::connect(&root.path().join("system.db"), OpenMode::Create).unwrap();
-        db.configure_writer().unwrap();
-        db.batch(
-            "CREATE TABLE account (id INTEGER PRIMARY KEY);
-             CREATE TABLE peer (id INTEGER PRIMARY KEY);
-             INSERT INTO account VALUES (1), (2);
-             INSERT INTO peer VALUES (7), (8);",
-        )
-        .unwrap();
-        install_preferences(&db).unwrap();
+        let root = format_two();
+        let path = root.path().join("system.db");
+        let mut steps = STEPS.to_vec();
+        steps.push(|db| db.batch("INSERT INTO role VALUES ('obsolete')"));
+        assert!(matches!(
+            writer(&path, &steps),
+            Err(Unfit::Db(DbError::Dictionary("role")))
+        ));
+        let db = Db::connect(&path, OpenMode::Open).unwrap();
+        assert_eq!(db.version().unwrap(), 2);
+        drop(db);
+        drop(writer(&path, STEPS).unwrap());
+        let (db, _) = writer(&path, STEPS).unwrap();
+        check_prompts(&db);
+        let sql = "SELECT title FROM workspace WHERE account = 6 AND peer = 4 AND path = '/work'";
+        let title = db.query_row(sql, Vec::new(), |row| Ok(row.get::<String>(0)?));
+        assert_eq!(title.unwrap().as_deref(), Some("Home"));
         let product = "skyhook".parse().unwrap();
         let read = |user, peer| Preferences {
             last: selection(&db, user, Some(peer), "/work", &product).unwrap(),
@@ -451,23 +466,21 @@ mod tests {
             choice: ModelChoice::Delegation("review".parse().unwrap()),
             mode: "plan".parse().unwrap(),
         };
-        sidebar(&db, 1, false).unwrap();
-        db.atomic(|| submit(&db, 1, Some(7), "/work", &product, &selection))
-            .unwrap();
-        assert_eq!(read(2, 7), Preferences::default());
+        assert_eq!(read(6, 4).last.as_ref(), Some(&selection));
+        assert_eq!(read(7, 4), Preferences::default());
         let shared = Preferences {
             last: None,
             recent: vec![selection.choice.clone()],
             sidebar: false,
         };
-        assert_eq!(read(1, 8), shared);
-        db.atomic(|| submit(&db, 2, Some(8), "/work", &product, &selection))
+        assert_eq!(read(6, 3), shared);
+        db.atomic(|| submit(&db, 7, Some(3), "/work", &product, &selection))
             .unwrap();
-        db.batch("DELETE FROM peer WHERE id = 7").unwrap();
-        assert_eq!(read(1, 7), shared);
-        db.batch("DELETE FROM account WHERE id = 1").unwrap();
-        assert_eq!(read(1, 7), Preferences::default());
-        assert_eq!(read(2, 8).last, Some(selection));
+        db.batch("DELETE FROM peer WHERE id = 4").unwrap();
+        assert_eq!(read(6, 4), shared);
+        db.batch("DELETE FROM account WHERE id = 6").unwrap();
+        assert_eq!(read(6, 4), Preferences::default());
+        assert_eq!(read(7, 3).last, Some(selection));
     }
 
     /// A store opens again as the build that created it left it, and is refused, with
@@ -569,13 +582,9 @@ mod tests {
         upgrade(|_| Ok(())).unwrap();
     }
 
-    /// Upgrade a populated format 1 store, then exercise a synthetic rebuild.
-    /// Rebuilding account must not cascade to its sessions or reuse a deleted id.
-    #[test]
-    fn an_upgrade_preserves_inventory_or_rolls_back_for_retry() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("system.db");
-        let db = Db::connect(&path, OpenMode::Create).unwrap();
+    fn format_one(path: &Path) -> Db {
+        let db = Db::connect(path, OpenMode::Create).unwrap();
+        db.batch("BEGIN").unwrap();
         db.batch(include_str!("system.sql")).unwrap();
         dictionaries(&db, Seeding::Fill).unwrap();
         link::issue(&db, link::Owner::System).unwrap();
@@ -594,17 +603,57 @@ mod tests {
              INSERT INTO peer (id, kind, owner, account, public_key, name, os, arch, status, enrolled)
              VALUES (3, 'client', 'account', 7, randomblob(32), 'laptop', (SELECT name FROM os LIMIT 1),
                      (SELECT name FROM arch LIMIT 1), 'enrolled', 0);
-             INSERT INTO session (id, account, product, place, created, last_activity, entries,
-                                  turn, approvals, questions, state, open)
-             VALUES ('0123456789abcdef0123456789abcdef', 7, 'unknown' || char(0) || 'first',
-                     'own', 0, 0, 0, 'idle', 0, 0, (SELECT rank FROM state_group WHERE name = 'idle'), 0),
-                    ('fedcba9876543210fedcba9876543210', 7, 'unknown', 'scratch', 0, 0, 0,
-                     'idle', 0, 0, (SELECT rank FROM state_group WHERE name = 'idle'), 0);
+             WITH sessions(id, product, place, prompt) AS (
+                 VALUES ('0123456789abcdef0123456789abcdef', 'unknown' || char(0) || 'first', 'own', NULL),
+                        ('abcdef0123456789abcdef0123456789', 'skyhook', 'scratch', ''),
+                        ('fedcba9876543210fedcba9876543210', 'unknown', 'scratch', 'First text')
+             )
+             INSERT INTO session (id, account, product, place, first_prompt, created, last_activity,
+                                  entries, turn, approvals, questions, state, open)
+             SELECT id, 7, product, place, prompt, 0, 0, 0, 'idle', 0, 0, rank, 0
+             FROM sessions JOIN state_group ON name = 'idle';
              INSERT INTO session_client (session, client, workspace)
              SELECT id, 3, '/home/alice' FROM session WHERE place = 'own';
              INSERT INTO session_deleting SELECT session FROM session_client;",
         ).unwrap();
-        drop(db);
+        db.commit().unwrap();
+        db
+    }
+
+    pub(crate) fn format_two() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let db = format_one(&root.path().join("system.db"));
+        workspaces(&db).unwrap();
+        db.batch(
+            "PRAGMA user_version = 2;
+             UPDATE session SET product = 'skyhook' WHERE place = 'scratch';
+             INSERT INTO peer (id, kind, owner, account, public_key, name, os, arch, status, enrolled)
+             SELECT 4, kind, owner, 6, randomblob(32), 'desk', os, arch, status, 0 FROM peer WHERE id = 3;
+             INSERT INTO workspace VALUES (6, 4, '/work', 'Home');
+             INSERT INTO preference_choice VALUES (1, 6, NULL, 'review', 1);
+             INSERT INTO preference_selection VALUES (6, 4, '/work', 'skyhook', 1, 'plan');",
+        ).unwrap();
+        skyhook::db::preferences::sidebar(&db, 6, false).unwrap();
+        root
+    }
+
+    fn check_prompts(db: &Db) {
+        let sql = "SELECT p.text FROM session s LEFT JOIN session_prompt p ON p.session = s.id
+                   ORDER BY s.id";
+        let prompts = db.query(sql, Vec::new(), |row| Ok(row.get::<Option<String>>(0)?));
+        assert_eq!(
+            prompts.unwrap(),
+            [None, Some("".into()), Some("First text".into())]
+        );
+    }
+
+    /// Upgrade a populated format 1 store, then exercise a synthetic rebuild.
+    /// Rebuilding account must not cascade to its sessions or reuse a deleted id.
+    #[test]
+    fn an_upgrade_preserves_inventory_or_rolls_back_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("system.db");
+        drop(format_one(&path));
 
         let upgrade = |finish: Step| {
             let mut steps = STEPS.to_vec();
@@ -645,6 +694,7 @@ mod tests {
         let (db, _) = writer(&path, STEPS).unwrap();
         let version = db.version().unwrap();
         assert_eq!(version, BASELINE + STEPS.len() as i64);
+        check_prompts(&db);
         let product = "skyhook".parse().unwrap();
         let prefs = skyhook::db::preferences::selection(&db, 7, Some(3), "/home/alice", &product);
         assert_eq!(prefs.unwrap(), None);

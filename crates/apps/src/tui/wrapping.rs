@@ -16,6 +16,7 @@ fn narrow_ascii(text: &str) -> bool {
 /// ordinary text.
 pub(crate) fn cells(text: &str) -> impl Iterator<Item = (usize, &str, usize)> {
     let bytes = text.as_bytes();
+    let mut cursor = GraphemeCursor::new(0, text.len(), true);
     let mut at = 0;
     std::iter::from_fn(move || {
         let start = at;
@@ -25,12 +26,10 @@ pub(crate) fn cells(text: &str) -> impl Iterator<Item = (usize, &str, usize)> {
             at += 1;
             return Some((start, &text[start..at], 1));
         }
-        let mut cursor = GraphemeCursor::new(start, text.len(), true);
-        at = cursor
-            .next_boundary(text, 0)
-            .ok()
-            .flatten()
-            .unwrap_or(text.len());
+        // Seek only across skipped ASCII. Consecutive flags rely on the cursor
+        // retaining the regional-indicator count instead of rescanning the run.
+        cursor.set_cursor(start);
+        at = cursor.next_boundary(text, 0).expect("complete text")?;
         let grapheme = &text[start..at];
         Some((start, grapheme, grapheme.width()))
     })
@@ -93,10 +92,77 @@ pub(crate) fn wrap_line(
     result.push(Line { spans, ..template });
     result
 }
+
+/// A boundary in a styled line. A token and a row may both cross spans.
+#[derive(Clone, Copy, Default)]
+struct Position {
+    span: usize,
+    byte: usize,
+}
+
+impl Position {
+    /// Measure one run of whitespace or non-whitespace without cutting spans.
+    fn advance(&mut self, spans: &[Span<'_>], whitespace: bool) -> usize {
+        let mut width = 0;
+        while let Some(span) = spans.get(self.span) {
+            let rest = &span.content[self.byte..];
+            if let Some(end) = rest.find(|ch: char| ch.is_whitespace() != whitespace) {
+                self.byte += end;
+                return width + rest[..end].width();
+            }
+            width += rest.width();
+            self.span += 1;
+            self.byte = 0;
+        }
+        width
+    }
+
+    /// Separators were measured separately. A combining mark following a space
+    /// (or a prepend character before one) must not attach to it during painting.
+    fn joins_grapheme(self, spans: &[Span<'_>]) -> bool {
+        if self.byte == 0 {
+            return false;
+        }
+        let text = &spans[self.span].content;
+        let bytes = text.as_bytes();
+        if bytes[self.byte - 1].is_ascii() && bytes[self.byte].is_ascii() {
+            return false;
+        }
+        GraphemeCursor::new(self.byte, text.len(), true).is_boundary(text, 0) == Ok(false)
+    }
+
+    /// Move whole spans to the row, copying only where a break cuts a span.
+    fn append_to(&mut self, end: Self, spans: &mut [Span<'static>], row: &mut Line<'static>) {
+        if row.spans.is_empty() {
+            row.spans
+                .reserve_exact(end.span - self.span + usize::from(end.byte > 0));
+        }
+        for span in &mut spans[self.span..end.span] {
+            if self.byte > 0 {
+                row.push_span(Span::styled(
+                    span.content[self.byte..].to_owned(),
+                    span.style,
+                ));
+                self.byte = 0;
+            } else if !span.content.is_empty() {
+                row.push_span(std::mem::take(span));
+            }
+        }
+        if self.byte < end.byte {
+            let span = &spans[end.span];
+            row.push_span(Span::styled(
+                span.content[self.byte..end.byte].to_owned(),
+                span.style,
+            ));
+        }
+        *self = end;
+    }
+}
+
 /// Wrap prose at whitespace without losing source bytes or inline styles.
 /// Only an unbroken token wider than the viewport may be split. Keeping the
 /// separating whitespace also preserves copy/selection and streaming offsets.
-pub(crate) fn wrap_words(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn wrap_words(mut line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     if line.width() <= width {
         return vec![line];
@@ -109,82 +175,70 @@ pub(crate) fn wrap_words(line: Line<'static>, width: usize) -> Vec<Line<'static>
     let mut result = Vec::new();
     let mut row = template.clone();
     let mut used = 0;
-    let mut emit = |whitespace: bool, spans: &mut Vec<Span<'static>>| {
-        let token_width = spans.iter().map(Span::width).sum::<usize>();
+    let mut start = Position::default();
+    let mut at = start;
+    loop {
         // Keep separators on the preceding row even beyond its visible edge.
         // Clipping preserves selection without a blank-only continuation row.
-        if !whitespace
-            && token_width > 0
+        used += at.advance(&line.spans, true);
+        if at.span == line.spans.len() {
+            start.append_to(at, &mut line.spans, &mut row);
+            result.push(row);
+            return result;
+        }
+        let word = at;
+        let word_width = at.advance(&line.spans, false);
+        if word_width > 0
             && used > 0
-            && (used >= width || token_width <= width && used + token_width > width)
+            && (used >= width || word_width <= width && used + word_width > width)
         {
+            start.append_to(word, &mut line.spans, &mut row);
             result.push(std::mem::replace(&mut row, template.clone()));
             used = 0;
+        } else if word.joins_grapheme(&line.spans) {
+            start.append_to(word, &mut line.spans, &mut row);
         }
-        row.spans.append(spans);
-        used += token_width;
-        if !whitespace && used > width {
+        used += word_width;
+        if used > width {
             // An overlong word cannot fit even on a row of its own.
-            let mut wrapped = wrap_line(std::mem::take(&mut row), width, width);
+            start.append_to(at, &mut line.spans, &mut row);
+            let mut wrapped = wrap_line(row, width, width);
             row = wrapped.pop().unwrap_or_default();
             used = row.width();
             result.extend(wrapped);
-        }
-    };
-    // A word may cross style boundaries. Keep only the current token's spans,
-    // reusing their buffer once the row has taken them.
-    let mut token = Vec::new();
-    let mut whitespace = None;
-    for span in line.spans {
-        let mut start = 0;
-        for (offset, ch) in span.content.char_indices() {
-            let next = ch.is_whitespace();
-            if let Some(previous) = whitespace
-                && previous != next
-            {
-                if start < offset {
-                    token.push(Span::styled(
-                        span.content[start..offset].to_owned(),
-                        span.style,
-                    ));
-                }
-                emit(previous, &mut token);
-                start = offset;
-            }
-            whitespace = Some(next);
-        }
-        if start < span.content.len() {
-            token.push(Span::styled(span.content[start..].to_owned(), span.style));
+        } else if at.joins_grapheme(&line.spans) {
+            start.append_to(at, &mut line.spans, &mut row);
         }
     }
-    if let Some(whitespace) = whitespace {
-        emit(whitespace, &mut token);
+}
+
+/// The longest prefix of whole graphemes that fits, and the cells it uses.
+pub(super) fn fitting_prefix(text: &str, width: usize) -> (&str, usize) {
+    let mut used = 0;
+    for (byte, _, size) in cells(text) {
+        if used + size > width {
+            return (&text[..byte], used);
+        }
+        used += size;
     }
-    result.push(row);
-    result
+    (text, used)
 }
 
 /// The leading graphemes of styled text that fit in `width` cells.
-pub(crate) fn truncated(mut line: Line<'static>, width: usize) -> Line<'static> {
-    let mut budget = width;
-    let mut kept = Vec::new();
-    for span in line.spans {
-        let mut used = 0;
-        let cut = cells(&span.content).find(|&(_, _, cell)| {
-            used += cell;
-            used > budget
-        });
-        let Some((end, _, _)) = cut else {
-            budget -= used;
-            kept.push(span);
-            continue;
-        };
-        if end > 0 {
-            kept.push(Span::styled(span.content[..end].to_owned(), span.style));
+pub(crate) fn truncated(mut line: Line<'static>, mut width: usize) -> Line<'static> {
+    for (i, span) in line.spans.iter_mut().enumerate() {
+        let (prefix, used) = fitting_prefix(&span.content, width);
+        if prefix.len() < span.content.len() {
+            if prefix.is_empty() {
+                line.spans.truncate(i);
+            } else {
+                span.content = prefix.to_owned().into();
+                line.spans.truncate(i + 1);
+            }
+            break;
         }
-        break;
+        width -= used;
     }
-    line.spans = kept;
     line
 }
 
@@ -219,6 +273,7 @@ mod tests {
             "pré e\u{301}lan",
             "👩‍💻 世界 ﻻ",
             "a·b 1\u{fe0f}\u{20e3} \u{600}1 🇦🇺🇳🇿a",
+            "🇦🇺🇳🇿🇦 then 🇺🇸🇨🇦🇬🇧🇫",
         ] {
             let expected: Vec<_> = text
                 .grapheme_indices(true)
@@ -231,9 +286,23 @@ mod tests {
     }
 
     #[test]
+    fn prose_separators_do_not_join_adjacent_graphemes() {
+        let rows = wrap_words(Line::from("a \u{301}b c"), 3);
+        let symbols: Vec<_> = rows[0]
+            .spans
+            .iter()
+            .flat_map(|span| span.content.graphemes(true))
+            .collect();
+        assert_eq!(symbols, ["a", " ", "\u{301}", "b", " "]);
+        let rows = wrap_words(Line::from(" aa\u{600} \u{301}"), 3);
+        let rows: Vec<_> = rows.iter().map(Line::to_string).collect();
+        assert_eq!(rows, [" ", "aa\u{600}", " \u{301}"]);
+    }
+
+    #[test]
     fn prose_word_wrap_preserves_graphemes_styles_and_cross_span_words() {
         let line = Line::from(vec![
-            Span::styled("pré", Style::default().fg(Color::Red)),
+            Span::styled("a pré", Style::default().fg(Color::Red)),
             Span::styled(
                 "fix e\u{301}lan 👩‍💻 世界  fin  ",
                 Style::default().fg(Color::Blue),
@@ -254,18 +323,10 @@ mod tests {
             assert_eq!(graphemes(&parts), graphemes(std::slice::from_ref(&line)));
         }
         let parts = wrap_words(line, 7);
-        let parts = parts.iter().map(|part| {
-            part.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        });
-        let words: Vec<_> = parts
-            .collect::<Vec<_>>()
-            .join(" ")
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(words, ["préfix", "e\u{301}lan", "👩‍💻", "世界", "fin"]);
+        let rows: Vec<_> = parts.iter().map(Line::to_string).collect();
+        assert_eq!(
+            rows,
+            ["a ", "préfix ", "e\u{301}lan 👩‍💻 ", "世界  ", "fin  "]
+        );
     }
 }

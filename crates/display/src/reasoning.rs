@@ -1,6 +1,6 @@
 //! What a front end shows of a reasoning block: one part for each section of its text, each
 //! a line of its own where it is one line, else folded under its title.
-use crate::markdown::{Section, Source, sections};
+use skyhook_markdown::{Section, Source, sections};
 
 /// How a reasoning block stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,10 +54,10 @@ impl<'a> Part<'a> {
     /// Its source lines decide, never how wide it is drawn, so wrapping never changes how
     /// it is used.
     pub fn shown(&self) -> Shown<'a, '_> {
-        let Section { title, body } = &self.section;
+        let Section { title, body, .. } = &self.section;
         match title {
             Some(title) if body.text.is_empty() => Shown::Inline(title),
-            None if body.text.lines().count() <= 1 => Shown::Inline(body),
+            None if body.text.lines().nth(1).is_none() => Shown::Inline(body),
             title => Shown::Folded {
                 title: title.as_ref(),
                 body,

@@ -61,16 +61,14 @@ impl Ranges {
         } else {
             BTreeMap::new()
         };
-        for (key, items) in changes.ranges {
+        for (key, patch) in changes.ranges {
             if let Some(row) = self.rows.get(&key).or_else(|| old.get(&key)) {
-                if row.with_untracked(|held| *held != items) {
-                    row.set(items);
-                }
+                row.maybe_update(|held| patch.apply(held));
                 if changes.replace {
                     self.rows.insert(key, row.clone());
                 }
             } else {
-                self.rows.insert(key, ArcRwSignal::new(items));
+                self.rows.insert(key, ArcRwSignal::new(patch.into_items()));
             }
         }
         changed || count != self.rows.len()
@@ -124,7 +122,11 @@ pub fn AgentPane() -> impl IntoView {
         }
         live.responses.track();
         live.snapshot.with(|snapshot| match snapshot {
-            Some(snapshot) => items.tail(snapshot, shown.chat.get()),
+            Some(snapshot) => items.tail(
+                snapshot,
+                shown.chat.get(),
+                &mut live.windows.write_untracked(),
+            ),
             None => Vec::new(),
         })
     };

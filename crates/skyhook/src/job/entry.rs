@@ -181,6 +181,7 @@ pub(super) enum RoleState {
         /// What a `wait` hosted by this script last reported, so it is not
         /// told twice.
         wait_floor: Option<WaitFloor>,
+        reading: bool,
     },
 }
 
@@ -191,7 +192,10 @@ impl RoleState {
             JobRole::Wait => Self::Wait { parked: false },
             JobRole::Question => Self::Question(AskPhase::Issued),
             JobRole::Agent => Self::Agent(Child::default()),
-            JobRole::Script => Self::Script { wait_floor: None },
+            JobRole::Script => Self::Script {
+                wait_floor: None,
+                reading: false,
+            },
         }
     }
 }

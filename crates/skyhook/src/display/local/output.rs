@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(held, last);
 
         let diff = Diff {
-            base: Base::Head,
+            base: Base::Head(Default::default()),
             extra: Default::default(),
         };
         let (_, mut files) = bounded(session.subscribe_files(diff)).await.unwrap();

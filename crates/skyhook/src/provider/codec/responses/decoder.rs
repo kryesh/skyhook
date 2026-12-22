@@ -5,7 +5,7 @@ use super::events::Event;
 use super::native::{Function, ItemStatus, PartType};
 use super::*;
 use crate::provider::codec::{
-    common::{parse_tool_arguments, tagged},
+    common::{parse_tool_arguments, tagged, take_string},
     errors,
 };
 use crate::provider::http::transport::SseEvent;
@@ -65,7 +65,8 @@ impl Decoder {
     }
 
     pub(crate) fn decode(&mut self, event: &SseEvent) -> Result<Vec<ResponseEvent>, ProviderError> {
-        if event.data.trim() == "[DONE]" {
+        let data = event.data();
+        if data.trim() == "[DONE]" {
             return if self.completed {
                 Ok(vec![])
             } else {
@@ -73,15 +74,15 @@ impl Decoder {
             };
         }
         let value: Value =
-            serde_json::from_str(&event.data).map_err(|_| NATIVE.error("invalid SSE JSON"))?;
+            serde_json::from_str(data).map_err(|_| NATIVE.error("invalid SSE JSON"))?;
         let kind = value.get("type").and_then(Value::as_str);
         if kind.is_some_and(|kind| self.metadata_events.contains(&kind)) {
             return Ok(vec![]);
         }
-        if let Some(name) = &event.event
+        if let Some(name) = event.name()
             && !name.is_empty()
             && name != "message"
-            && Some(name.as_str()) != kind
+            && Some(name) != kind
         {
             return Err(NATIVE.error("SSE event name disagrees with payload type"));
         }
@@ -120,12 +121,12 @@ impl Decoder {
             | Event::SummaryDelta
             | Event::ArgumentsDelta => {
                 let (item, part) = self.part(event, kind, wire)?;
-                let text = NATIVE.string(event, "delta")?;
+                let text = NATIVE.take_string(event, "delta")?;
                 match kind {
-                    Event::ArgumentsDelta => item.function.delta(text),
-                    _ => item.parts.entry(part).or_default().push_str(text),
+                    Event::ArgumentsDelta => item.function.delta(&text),
+                    _ => item.parts.entry(part).or_default().push_str(&text),
                 }
-                events.push(item.delta(part, text));
+                return Ok(vec![item.delta(event, part, text)]);
             }
             Event::ArgumentsDone => {
                 let (item, _) = self.part(event, kind, wire)?;
@@ -168,7 +169,8 @@ impl Decoder {
                     item.parts.insert(part, text.into());
                 } else if !text.is_empty() {
                     item.parts.entry(part).or_default().push_str(text);
-                    events.push(item.delta(part, text));
+                    let text = text.to_owned();
+                    return Ok(vec![item.delta(event, part, text)]);
                 }
             }
             Event::Completed | Event::Incomplete => self.terminal(event, kind, &mut events)?,
@@ -346,14 +348,19 @@ impl Item {
         }
     }
 
-    fn delta(&self, part: usize, text: &str) -> ResponseEvent {
+    fn delta(&self, event: &mut Value, part: usize, text: String) -> ResponseEvent {
+        // An old ID may still address a call after its server reissued it.
+        let item = match take_string(event, "item_id") {
+            Some(id) if id == self.id.as_str() => ItemId::try_from(id).expect("validated item ID"),
+            _ => self.id.clone(),
+        };
         ResponseEvent::Delta {
             block: BlockRef {
-                item: self.id.clone(),
+                item,
                 block: native::part_id(self.kind, part),
             },
             kind: self.kind,
-            text: text.into(),
+            text,
         }
     }
 }
@@ -919,6 +926,24 @@ mod tests {
         );
         assert_eq!(items[1].text_content().as_deref(), Some("checking"));
         assert_eq!(items[2].call().unwrap().id(), "call-stable");
+    }
+
+    #[test]
+    fn a_delta_naming_an_earlier_id_streams_under_the_current_call_item() {
+        let mut decoder = decoder();
+        for id in ["earlier", "current"] {
+            decoder
+                .feed(added(0, function(id, "same-call", "")))
+                .unwrap();
+        }
+        let events = decoder
+            .feed(json!({"type":"response.function_call_arguments.delta",
+            "item_id":"earlier", "delta":"{}"}))
+            .unwrap();
+        let [ResponseEvent::Delta { block, .. }] = events.as_slice() else {
+            panic!()
+        };
+        assert_eq!(block.item.as_str(), "current");
     }
 
     #[test]

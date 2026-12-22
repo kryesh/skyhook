@@ -1,43 +1,22 @@
 //! What only a session's root serves: the operations a root performs beside the
 //! worker's, the set of both that its connection carries, and the machine that
 //! performs them, in the session's own process or wherever a host reaches its root.
-//! What a root answers of its workspace builds for a browser too; everything that
-//! performs builds natively alone.
 
-#[cfg(not(target_family = "wasm"))]
 mod agent;
-mod answer;
-#[cfg(not(target_family = "wasm"))]
 mod changes;
-#[cfg(not(target_family = "wasm"))]
 mod diff;
-#[cfg(not(target_family = "wasm"))]
 mod digest;
-#[cfg(not(target_family = "wasm"))]
 mod exchange;
-#[cfg(not(target_family = "wasm"))]
 mod file;
-#[cfg(not(target_family = "wasm"))]
 mod find;
-#[cfg(not(target_family = "wasm"))]
 mod git;
-#[cfg(not(target_family = "wasm"))]
 mod publish;
-#[cfg(not(target_family = "wasm"))]
+pub mod script;
 mod service;
-#[cfg(not(target_family = "wasm"))]
 mod spilled;
-#[cfg(not(target_family = "wasm"))]
 mod tree;
-#[cfg(not(target_family = "wasm"))]
 mod workspace;
 
-pub use answer::{
-    ANSWER_BYTES, Diffed, Difference, FILES, FOUND, FileDiff, Found, Hunk, LINE_BYTES, LINES, Line,
-    LineEnd, Listing, MAX_LINES, Mark, NODES, Node, Part, Refusal, Sign, Span, Unread, Unreadable,
-};
-
-#[cfg(not(target_family = "wasm"))]
 pub use crate::{
     agent::Agent,
     diff::{Base, Diff},
@@ -49,11 +28,12 @@ pub use crate::{
     find::Find,
     git::LIMIT,
     publish::{Publish, Stage},
+    script::{Attach, Script},
     service::{Service, Stdio},
-    spilled::Spilled,
+    spilled::{ForgetSnapshots, Sample, Selection, SpillAddress, SpillLines, Spilled},
     tree::Tree,
 };
-#[cfg(not(target_family = "wasm"))]
+use skyhook_base::workspace::Unreadable;
 use skyhook_worker::{
     local::Local,
     op::{Operation, Running},
@@ -61,7 +41,6 @@ use skyhook_worker::{
     protocol::Carried,
     target::Settings,
 };
-#[cfg(not(target_family = "wasm"))]
 use std::sync::Arc;
 
 /// The version of the wire a root serves, [`Operations`]. It is bumped, by hand,
@@ -69,37 +48,31 @@ use std::sync::Arc;
 /// the handshake, to an operation of the worker's or anything one carries, each of
 /// which bumps the worker's own version too, and to an operation only a root serves
 /// or anything one carries. Adding an operation to the set is such a change.
-#[cfg(not(target_family = "wasm"))]
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The operations a root's connection carries: the worker's, and those only a root
 /// serves.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 pub enum Operations {}
 
-#[cfg(not(target_family = "wasm"))]
 skyhook_worker::extend_operations! {
     Operations on Root, version VERSION;
-    Service, Exchange, Agent, Digest, RootFile, Tree, Diff, Find, Spilled, Stage, Publish
+    Service, Exchange, Agent, Digest, RootFile, Tree, Diff, Find, Spilled, Stage, Publish, Script, Sample, Attach, SpillLines, ForgetSnapshots
 }
 
 /// An operation only a root performs, with its wire form on a root's connection.
-#[cfg(not(target_family = "wasm"))]
 pub trait Wire: Carried<Operations> + Operation<On = Root> {}
 
-#[cfg(not(target_family = "wasm"))]
 impl<O: Carried<Operations> + Operation<On = Root>> Wire for O {}
 
 /// This machine as a session's root: what any target is, what it keeps of the
 /// configuration files it reads, and what a root keeps for its one connection.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Clone)]
 pub struct Root(Arc<Kept>);
 
-#[cfg(not(target_family = "wasm"))]
 struct Kept {
     local: Local,
+    scripts: Option<script::Scripts>,
     file: skyhook_config::file::RootFile,
     headers: exchange::HeaderValues,
     repositories: Repositories,
@@ -107,7 +80,6 @@ struct Kept {
 
 /// Whether a root reads the repositories its workspace is in or holds, which [`Tree`] and
 /// [`Diff`] compare the workspace with.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Repositories {
     /// As Git finds them, following what a `.git` file or `commondir` names.
@@ -117,14 +89,12 @@ enum Repositories {
 }
 
 /// A root given no configuration file.
-#[cfg(not(target_family = "wasm"))]
 impl From<Local> for Root {
     fn from(local: Local) -> Self {
         Self::configured(local, Default::default())
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Root {
     /// A root that answers what its host read of its own configuration file.
     pub fn configured(local: Local, file: skyhook_config::file::RootFile) -> Self {
@@ -146,6 +116,7 @@ impl Root {
         let headers = exchange::HeaderValues::default();
         Self(Arc::new(Kept {
             local,
+            scripts: None,
             file,
             headers,
             repositories,
@@ -171,14 +142,12 @@ impl Root {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl AsRef<Local> for Root {
     fn as_ref(&self) -> &Local {
         &self.0.local
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Root {
     /// Start `operation` here, in this process. Dropping what this returns stops it.
     pub fn run<O: Wire>(&self, operation: O) -> Running<O, !> {
@@ -189,7 +158,6 @@ impl Root {
 /// Serve one root's connection over `stream`, in this process, with `root` as its
 /// authorization root, on the root `machine` makes of this machine there, until the
 /// stream or its host ends it. How it ended is the host's to see.
-#[cfg(not(target_family = "wasm"))]
 pub async fn serve(
     stream: Transport,
     root: String,

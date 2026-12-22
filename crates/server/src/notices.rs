@@ -63,6 +63,7 @@ struct Followed {
     /// that changed.
     reconfigured: broadcast::Sender<Named>,
     rows: broadcast::Sender<RowChanges>,
+    searches: Option<broadcast::Sender<RowChanges>>,
     /// Each change of the account's own record, for the subscriptions that hold it alone.
     account: broadcast::Sender<AccountChange>,
     hosts: broadcast::Sender<HostsTold>,
@@ -74,6 +75,36 @@ struct Followed {
     /// Each change of every other account's own skills, for the subscriptions of the
     /// account's admin's sign-ins that show them.
     their_skills: broadcast::Sender<ConfigurationTold>,
+}
+
+/// Only an active search needs the first prompt alongside row changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listing {
+    Rows,
+    Search,
+}
+
+impl Followed {
+    fn push(&self, changes: RowChanges) {
+        if let Some(searches) = &self.searches {
+            drop(searches.send(changes.clone()));
+        }
+        drop(self.rows.send(changes));
+    }
+
+    fn listing(&self) -> Option<Listing> {
+        if self
+            .searches
+            .as_ref()
+            .is_some_and(|stream| stream.receiver_count() > 0)
+        {
+            Some(Listing::Search)
+        } else if self.rows.receiver_count() > 0 {
+            Some(Listing::Rows)
+        } else {
+            None
+        }
+    }
 }
 
 /// The key stays on the server. A recent picker sees only the choice, and a
@@ -135,6 +166,7 @@ impl Notices {
         follow(held.entry(account).or_insert_with(|| Followed {
             reconfigured: broadcast::channel(HELD).0,
             rows: broadcast::channel(ROWS_HELD).0,
+            searches: None,
             account: broadcast::channel(ACCOUNTS_HELD).0,
             hosts: broadcast::channel(ROWS_HELD).0,
             workspaces: broadcast::channel(ROWS_HELD).0,
@@ -297,37 +329,53 @@ impl Notices {
     /// of the turns that push them, where a read's snapshot is pinned
     /// (`Database::read_pinned`), so that a list read in it holds every change pushed
     /// before and none pushed after.
-    pub(crate) fn rows(&self, account: AccountId) -> broadcast::Receiver<RowChanges> {
-        self.following(account, |followed| followed.rows.subscribe())
+    pub(crate) fn rows(&self, account: AccountId, search: bool) -> broadcast::Receiver<RowChanges> {
+        self.following(account, |followed| {
+            if search {
+                followed
+                    .searches
+                    .get_or_insert_with(|| broadcast::channel(ROWS_HELD).0)
+                    .subscribe()
+            } else {
+                followed.rows.subscribe()
+            }
+        })
     }
 
-    /// Whether any subscription follows `account`'s sessions' rows: asked by a turn that
-    /// changes them, which reads them for it only then.
-    pub(crate) fn listing(&self, account: AccountId) -> bool {
-        let held = self.held();
-        held.get(&account)
-            .is_some_and(|followed| followed.rows.receiver_count() > 0)
+    pub(crate) fn listing(&self, account: AccountId) -> Option<Listing> {
+        self.held().get(&account).and_then(Followed::listing)
     }
 
     /// Each account whose sessions' rows a subscription follows.
-    pub(crate) fn listened(&self) -> Vec<AccountId> {
-        let held = self.held();
-        let listened = (held.iter()).filter(|(_, followed)| followed.rows.receiver_count() > 0);
-        listened.map(|(account, _)| *account).collect()
+    pub(crate) fn listened(&self) -> Vec<(AccountId, Listing)> {
+        self.held()
+            .iter()
+            .filter_map(|(account, followed)| Some((*account, followed.listing()?)))
+            .collect()
     }
 
     /// Push each of `changes`, in order, to the subscriptions of the account whose session
     /// it is of, each account's together: told once the turn that made them has committed,
     /// before the next begins.
-    pub(crate) fn push(&self, changes: Vec<(AccountId, RowChange)>) {
-        let mut by_account = HashMap::<_, Vec<_>>::new();
+    pub(crate) fn push(&self, changes: impl IntoIterator<Item = (AccountId, RowChange)>) {
+        let mut changes = changes.into_iter().peekable();
+        let Some((account, first)) = changes.next() else {
+            return;
+        };
+        if changes.peek().is_none() {
+            if let Some(followed) = self.held().get(&account) {
+                followed.push(Arc::new([first]));
+            }
+            return;
+        }
+        let mut by_account = HashMap::from([(account, vec![first])]);
         for (account, change) in changes {
             by_account.entry(account).or_default().push(change);
         }
         let held = self.held();
         for (account, changes) in by_account {
             if let Some(followed) = held.get(&account) {
-                drop(followed.rows.send(changes.into()));
+                followed.push(changes.into());
             }
         }
     }
@@ -586,7 +634,7 @@ pub(crate) mod tests {
         bounded(viewer.call(Rename { title })).await.unwrap();
         let titled = |row: Option<&SessionRow>| {
             let title = row?.summary.title.as_ref()?;
-            (title.text == "named").then_some(())
+            (title.text.as_ref() == "named").then_some(())
         };
         theirs.until(session, titled).await;
         // Nothing of a session in the scratch place came before the terminal's own.

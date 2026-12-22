@@ -13,7 +13,6 @@ chrono.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 indexmap.workspace = true
 jsonschema.workspace = true
-pulldown-cmark.workspace = true
 rmp-serde.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -22,8 +21,8 @@ serde_json.workspace = true
 serde_with.workspace = true
 skyhook-base.workspace = true
 skyhook-config.workspace = true
+skyhook-markdown.workspace = true
 skyhook-media.workspace = true
-skyhook-root.workspace = true
 skyhook-tools.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

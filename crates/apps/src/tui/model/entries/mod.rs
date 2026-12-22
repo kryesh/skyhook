@@ -19,7 +19,9 @@ use skyhook_display::Catalog;
 use skyhook_display::job::JobRole;
 use skyhook_display::job::{JobEnvelope, Nested};
 use skyhook_display::session::ObservationSnapshot;
-use skyhook_display::session::{MessageSeq, RecordSeq, RequestRecord, RequestSeq, SessionEvent};
+use skyhook_display::session::{
+    ConversationRecord, MessageSeq, RecordSeq, RequestRecord, RequestSeq,
+};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -184,7 +186,7 @@ impl<'a> Inputs<'a> {
                 for (ordinal, record) in transcript.records() {
                     let place = Place::under(None, Source::Transcript(ordinal));
                     places.push(place.clone());
-                    if let SessionEvent::JobCreated { job, .. } = &record.event {
+                    if let ConversationRecord::Job(_, job) = record {
                         self.children(&place, *job, &mut places);
                     }
                 }
@@ -276,6 +278,10 @@ impl History {
         let all = 0..entries.len();
         history.compact(inputs, &mut entries, all, &mut Changes::default());
         (history, entries)
+    }
+
+    pub(super) fn same_places(&self, inputs: Inputs<'_>) -> bool {
+        self.shape == Some(inputs.shape())
     }
 
     /// Bring the places up to the window's and rebuild what `changed` names, reporting
@@ -585,6 +591,7 @@ mod tests {
     use skyhook_display::Continue;
     use skyhook_display::provider::ProviderErrorKind;
     use skyhook_display::provider::protocol::{AssistantItem, Completion, CutReason, ItemKind};
+    use skyhook_display::session::SessionEvent;
     use skyhook_display::session::{AgentActivity, AttemptFailure};
 
     #[tokio::test]

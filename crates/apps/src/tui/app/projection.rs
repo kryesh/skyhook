@@ -5,7 +5,7 @@ use crate::tui::model;
 use crate::tui::model::{Entry, View};
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::RuntimeEvent;
-use skyhook_display::{Streamed, Update};
+use skyhook_display::{Refresh, Streamed, Update};
 use std::time::Instant;
 
 impl App {
@@ -44,11 +44,7 @@ impl App {
             // The response replaces the live one, or a settled one at its journal
             // position.
             Update::Response(streamed) => {
-                let shown = streamed.agent == self.selected;
                 self.streamed(streamed);
-                self.prune(false);
-                self.dirty |= shown;
-                self.content_dirty |= shown;
                 return false;
             }
         };
@@ -66,7 +62,7 @@ impl App {
             // The record that follows redraws the job's entries.
             RuntimeEvent::Job(job) => self.projection.observe_job(job.id),
             RuntimeEvent::ResponseSettled { agent, request, .. } => {
-                self.content_cache.streamed(agent, *request);
+                self.content_cache.streamed(agent, *request, Refresh::Whole);
                 self.dirty |= agent == &self.selected;
                 self.content_dirty |= agent == &self.selected;
             }
@@ -144,9 +140,16 @@ impl App {
             request,
             change,
         } = streamed;
-        self.content_cache.streamed(&agent, request);
-        if let Err(missed) = self.snapshot.streamed(agent, request, change) {
-            self.missed(missed);
+        let selected = agent == self.selected;
+        match self.snapshot.streamed(agent, request, change) {
+            Ok(refresh) if selected && refresh.visible() => {
+                self.content_cache
+                    .streamed(&self.selected, request, refresh);
+                self.content_dirty = true;
+                self.dirty = true;
+            }
+            Ok(_) => {}
+            Err(missed) => self.missed(missed),
         }
     }
     /// Fold a record the live slice applied, its agent's entry `ordinal`, which the

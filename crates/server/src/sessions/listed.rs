@@ -12,13 +12,17 @@ use skyhook::{
     session::SessionStore,
 };
 use skyhook_display::{
-    Held,
+    Held, RowChange,
     identity::SessionId,
     session::{FirstPrompt, SessionSummary},
 };
 
-use super::index::{self, Watching, Which};
-use crate::{Server, account::AccountId, notices::Saved};
+use super::index;
+use crate::{
+    Server,
+    account::AccountId,
+    notices::{Listing as Audience, Saved},
+};
 
 /// What the sessions told that is not yet written, and whether a task is writing it.
 #[derive(Default)]
@@ -33,18 +37,62 @@ pub(crate) struct Listing {
 #[derive(Clone, Default)]
 struct Told {
     row: Option<(SessionSummary, Option<Held>)>,
-    prompt: Option<FirstPrompt>,
+    prompt: Option<Arc<FirstPrompt>>,
 }
 
 impl Told {
-    fn write(&self, db: &Db, (account, session): (AccountId, SessionId)) -> Result<(), DbError> {
+    /// The report changes neither ownership, visibility nor site. The saved row and
+    /// the report therefore give both sides without a second joined lookup.
+    fn write(
+        &self,
+        db: &Db,
+        key: (AccountId, SessionId),
+        audience: Option<Audience>,
+    ) -> DbResult<Option<RowChange>> {
+        // A new prompt alone also tells ordinary lists, unless already indexed.
+        let read = match audience {
+            Some(_) if self.prompt.is_some() => Some(Audience::Search),
+            _ => audience,
+        };
+        let was = index::watched(db, key, read)?;
         if let Some((row, held)) = &self.row {
-            index::write(db, (account, session), row, *held)?;
+            let before = was.as_ref().map(|old| &old.row.summary.turn);
+            index::write(db, key, row, *held, before)?;
         }
         if let Some(prompt) = &self.prompt {
-            index::prompted(db, account, session, prompt)?;
+            index::prompted(db, key.0, key.1, prompt)?;
         }
-        Ok(())
+        let Some(mut was) = was else {
+            return Ok(None);
+        };
+        let row = match &self.row {
+            Some((summary, held)) if index::reads_back(summary) => {
+                // A prompt title can fill a whole message. Keep one copy across
+                // queued changes, not another database copy for every old row.
+                if was.row.summary.title == summary.title {
+                    was.row.summary.title.clone_from(&summary.title);
+                }
+                skyhook_display::SessionRow {
+                    summary: summary.clone(),
+                    held: held.unwrap_or(Held::Free),
+                    id: was.row.id,
+                    product: was.row.product.clone(),
+                    site: was.row.site.clone(),
+                }
+            }
+            Some(_) => {
+                return Ok(RowChange::between(
+                    Some(was),
+                    index::watched(db, key, read)?,
+                ));
+            }
+            None => was.row.clone(),
+        };
+        let prompt = self.prompt.as_ref().or(was.prompt.as_ref()).cloned();
+        Ok(RowChange::between(
+            Some(was),
+            Some(skyhook_display::Told { row, prompt }),
+        ))
     }
 }
 
@@ -84,7 +132,7 @@ impl Server {
         prompt: FirstPrompt,
     ) {
         self.tell(|listing| {
-            listing.told.entry((account, session)).or_default().prompt = Some(prompt)
+            listing.told.entry((account, session)).or_default().prompt = Some(Arc::new(prompt))
         });
     }
 
@@ -117,13 +165,10 @@ impl Server {
                 let (mut changes, mut failed) = (Vec::new(), HashMap::new());
                 for (&session, told) in &*taken {
                     let written = isolated(db, || {
-                        let which = Which::Session(session.0, session.1);
-                        let watching = Watching::before(db, &server.links.notices, which)?;
-                        told.write(db, session)?;
-                        watching.after(db)
+                        told.write(db, session, server.links.notices.listing(session.0))
                     })?;
                     match written {
-                        Some(changed) => changes.extend(changed),
+                        Some(changed) => changes.extend(changed.map(|change| (session.0, change))),
                         None => {
                             failed.insert(session, told.clone());
                         }
@@ -199,11 +244,17 @@ impl Server {
                 (None, None) => continue,
             };
             let row = Some((summary, held));
-            settled.push(((account, session), Told { row, prompt }));
+            settled.push((
+                (account, session),
+                Told {
+                    row,
+                    prompt: prompt.map(Arc::new),
+                },
+            ));
         }
         let write = move |db: &Db| {
             for (session, told) in settled {
-                told.write(db, session)?;
+                told.write(db, session, None)?;
             }
             Ok(())
         };
@@ -215,7 +266,7 @@ impl Server {
 pub(super) mod tests {
 
     use skyhook_display::session::{Asking, RootTurn, SessionTitle, TitleSource};
-    use skyhook_display::{Chats, List, ListPage, ListQuery, Place, Rename, RowChange, Shutdown};
+    use skyhook_display::{Chats, List, ListPage, ListQuery, Place, Rename, Shutdown};
     use tokio::sync::broadcast::error::TryRecvError;
 
     use super::*;
@@ -274,7 +325,7 @@ pub(super) mod tests {
     fn titled(text: &str) -> SessionSummary {
         SessionSummary {
             title: Some(SessionTitle {
-                text: text.to_owned(),
+                text: text.into(),
                 source: TitleSource::User,
             }),
             last_millis: 1,
@@ -298,7 +349,7 @@ pub(super) mod tests {
         let viewer = open(&web, Place::Scratch, None).await.unwrap();
         let session = viewer.facts().id;
         settled(&hosted).await;
-        let mut pushed = hosted.app.links.notices.rows(alice);
+        let mut pushed = hosted.app.links.notices.rows(alice, false);
         let release = hold(&hosted).await;
         let title = Some("named".to_owned());
         bounded(viewer.call(Rename { title })).await.unwrap();
@@ -306,19 +357,33 @@ pub(super) mod tests {
             let listing = hosted.app.listing.lock().unwrap();
             let (row, _) = listing.told.get(&(alice, session))?.row.as_ref()?;
             let title = row.title.as_ref()?;
-            (title.text == "named").then_some(())
+            (title.text.as_ref() == "named").then_some(())
         })
         .await;
         assert_eq!(pushed.try_recv().err(), Some(TryRecvError::Empty));
         drop(release);
-        let pushed = bounded(pushed.recv()).await.unwrap();
-        let [RowChange::Changed { was, now }] = &pushed[..] else {
-            panic!("one row changed: {pushed:?}");
+        let first = bounded(pushed.recv()).await.unwrap();
+        let [RowChange::Changed { was, now }] = &first[..] else {
+            panic!("one row changed: {first:?}");
         };
         let rows = page(&hosted, alice, List::newest().query).await.rows;
         let row = rows.into_iter().find(|row| row.id == session).unwrap();
         assert_eq!((was.row.summary.title.as_ref(), &now.row), (None, &row));
-        assert_eq!(row.summary.title.unwrap().text, "named");
+        assert_eq!(row.summary.title.unwrap().text.as_ref(), "named");
+
+        // Compare a projection that must pass through the database conversion
+        // to the committed row, not to the original report.
+        let mut reported = titled("a\0title");
+        reported.mode = Some("plan\0more".parse().unwrap());
+        hosted.app.listed((alice, session), reported, Held::Here);
+        let changed = bounded(pushed.recv()).await.unwrap();
+        let [RowChange::Changed { now, .. }] = &changed[..] else {
+            panic!("one row changed: {changed:?}");
+        };
+        assert_eq!(
+            page(&hosted, alice, List::newest().query).await.rows,
+            std::slice::from_ref(&now.row)
+        );
     }
 
     /// A subscription's first page, read as a session's rows are written beside it, holds
@@ -345,15 +410,20 @@ pub(super) mod tests {
         let (landing, mut landed) = tokio::sync::watch::channel(0);
         let subscribing = tokio::spawn(async move {
             let mut subscribed = Vec::new();
-            let query = List::newest().query;
+            let mut query = List::newest().query;
             while !landing.is_closed() {
+                query.search = subscribed
+                    .len()
+                    .is_multiple_of(2)
+                    .then(|| "walrus".parse().unwrap());
                 let (page, subscription) = sessions.subscribe_list(query.clone()).await?;
                 subscribed.push((SessionList::of(&query, page), subscription));
                 landing.send_replace(subscribed.len());
             }
             Ok::<_, skyhook_display::Refusal>(subscribed)
         });
-        // One write each, fewer than a subscription is kept, so none lags.
+        // Both lists and searches cross the first prompt's arrival. Fewer writes
+        // than a subscription is kept, so none lags.
         for last in 0..40 {
             // Two subscribes landed since the last write settled: the second began after
             // it, so a page is read between each two writes.
@@ -370,6 +440,11 @@ pub(super) mod tests {
                 turn,
                 ..titled("told")
             };
+            if last == 10 {
+                hosted
+                    .app
+                    .prompted(account, session, FirstPrompt::of("find the Walrus"));
+            }
             hosted.app.listed((account, session), row, Held::Here);
             settled(&hosted).await;
         }
@@ -420,7 +495,7 @@ pub(super) mod tests {
             rows.into_iter().find(|row| row.id == session)
         })
         .await;
-        assert_eq!(matched.summary.title.unwrap().text, "named");
+        assert_eq!(matched.summary.title.unwrap().text.as_ref(), "named");
         bounded(viewer.call(Shutdown)).await.unwrap();
         drop((viewer, web));
         hosted.stop().await;
@@ -456,7 +531,7 @@ pub(super) mod tests {
                 let key = (alice, session);
                 index::insert(db, key, &product, &Rooted::Scratch)?;
                 if reported {
-                    index::write(db, key, &left, Some(Held::Here))?;
+                    index::write(db, key, &left, Some(Held::Here), None)?;
                 }
                 Ok::<_, DbError>(())
             };

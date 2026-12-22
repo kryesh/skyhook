@@ -1,8 +1,9 @@
 //! Canonical output query and presentation products.
-use super::{FieldPointer, PageUnit, Value};
+use super::{FieldPointer, OutputTruncation};
+use crate::schema::Absence;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skyhook_tools::schema::Absence;
+use serde_json::Value;
 
 /// A page of a saved field: text lines, or a JSON container's elements or
 /// members. A model page omits `field` when it is the field that was requested
@@ -20,6 +21,12 @@ pub enum OutputPreview {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct LinePage {
     pub field: Option<FieldPointer>,
+    /// Source line of a clipped live suffix
+    #[schemars(range(min = 1))]
+    pub start: Option<usize>,
+    /// UTF-8 bytes skipped at the start of a clipped live line
+    #[schemars(range(min = 1))]
+    pub offset: Option<usize>,
     pub lines: PageLines,
     /// The field's lines so far; none when its output is unavailable
     pub total_lines: Option<usize>,
@@ -189,58 +196,23 @@ impl LinePage {
     }
 }
 
-/// What an automatic preview left out of one field, in that field's own unit
-#[serde_with::skip_serializing_none]
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum OutputTruncation {
-    /// A string showing its first and last lines around a marker line: the lines
-    /// from `next_start` up to, but not including, `tail_start` are left out
-    TextGap {
-        field: FieldPointer,
-        total_lines: usize,
-        #[schemars(range(min = 1))]
-        next_start: usize,
-        #[schemars(range(min = 2))]
-        tail_start: usize,
-    },
-    /// A string, continued by line position
-    Text {
-        field: FieldPointer,
-        total_lines: usize,
-        #[schemars(range(min = 1))]
-        next_start: usize,
-        /// Bytes into the `next_start` line, when a long line was cut
-        #[schemars(range(min = 1), transform = Absence::Zero)]
-        next_offset: Option<usize>,
-    },
-    /// An array's leading elements, plus any `kept` ranges holding complete fields
-    Elements {
-        field: FieldPointer,
-        shown: usize,
-        total_elements: usize,
-        kept: Option<Vec<[usize; 2]>>,
-    },
-    /// An object's shown members: a collection's leading ones in source order, or
-    /// none of a record emptied to fit
-    Members {
-        field: FieldPointer,
-        shown: usize,
-        total_members: usize,
-        kept: Option<Vec<[usize; 2]>>,
-    },
-    /// Further cuts within `field`, too many to list
-    Summary { field: FieldPointer, cuts: usize },
+/// What `start` counts; copy it from the page that returned next_start
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PageUnit {
+    Lines,
+    Elements,
+    Members,
+    Matches,
 }
 
-impl OutputTruncation {
-    pub fn field(&self) -> &FieldPointer {
-        match self {
-            Self::TextGap { field, .. }
-            | Self::Text { field, .. }
-            | Self::Elements { field, .. }
-            | Self::Members { field, .. }
-            | Self::Summary { field, .. } => field,
-        }
+impl std::fmt::Display for PageUnit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Lines => "lines",
+            Self::Elements => "elements",
+            Self::Members => "members",
+            Self::Matches => "matches",
+        })
     }
 }

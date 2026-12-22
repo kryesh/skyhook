@@ -149,9 +149,9 @@ impl AuthorizationCoordinator {
     pub(crate) async fn authorize(
         &self,
         subject: &AuthorizationSubject,
-        tool: String,
+        tool: &str,
         permissions: Vec<PermissionUse>,
-        arguments: serde_json::Value,
+        arguments: &AuthorizationArguments,
         admitted: &[Revisions],
         asking: Asking,
     ) -> Result<(), AuthorizationError> {
@@ -159,7 +159,7 @@ impl AuthorizationCoordinator {
             .iter()
             .any(|use_| !subject.capabilities.contains(&use_.capability))
         {
-            return Err(AuthorizationError::Unavailable(tool));
+            return Err(AuthorizationError::Unavailable(tool.to_owned()));
         }
         let mut unique = Vec::with_capacity(permissions.len());
         for permission in permissions {
@@ -169,7 +169,7 @@ impl AuthorizationCoordinator {
         }
         let approval = async {
             loop {
-                match self.pending(subject, &tool, &unique, &arguments, admitted, asking)? {
+                match self.pending(subject, tool, &unique, arguments, admitted, asking)? {
                     None => return Ok(()),
                     Some(Pending::Asked(future)) => return future.await,
                     Some(Pending::Joined(future)) => {
@@ -195,7 +195,7 @@ impl AuthorizationCoordinator {
         subject: &AuthorizationSubject,
         tool: &str,
         permissions: &[PermissionUse],
-        arguments: &serde_json::Value,
+        arguments: &AuthorizationArguments,
         admitted: &[Revisions],
         asking: Asking,
     ) -> Result<Option<Pending>, AuthorizationError> {
@@ -247,7 +247,7 @@ impl AuthorizationCoordinator {
             subject,
             tool.to_owned(),
             needed,
-            arguments.clone(),
+            arguments.document(),
             proposals.clone(),
             asking,
         );
@@ -444,13 +444,13 @@ mod tests {
         resource: &ResourceId,
     ) -> Result<(), AuthorizationError> {
         let permission = PermissionUse::exact(Capability::Write, resource.clone());
-        let arguments = serde_json::Value::Null;
+        let arguments = AuthorizationArguments::default();
         coordinator
             .authorize(
                 subject,
-                "tool".to_owned(),
+                "tool",
                 vec![permission],
-                arguments,
+                &arguments,
                 &[],
                 Asking::Allowed,
             )
@@ -491,7 +491,7 @@ mod tests {
                 components: vec!["/".into(), "upload".into()],
             },
         );
-        let network = |url| {
+        let network = |url: &str| {
             PermissionUse::new(
                 Capability::Network,
                 ResourceId::network(&TargetRef::Root, url),
@@ -514,16 +514,21 @@ mod tests {
                 job: JobId::new(2).unwrap(),
                 ..subject(CancellationToken::new())
             };
-            let fetch = |subject, url| {
+            let fetch = async |subject: &AuthorizationSubject, url: &str| {
+                let mut arguments = AuthorizationArguments::default();
+                arguments.tool.insert("url".into(), url.into());
                 let body = serde_json::json!({"kind":"file","path":"/upload"});
-                coordinator.authorize(
-                    subject,
-                    "fetch".into(),
-                    vec![upload.clone(), network(url)],
-                    serde_json::json!({"tool": {"url":url,"body":body}}),
-                    &[],
-                    Asking::Allowed,
-                )
+                arguments.tool.insert("body".into(), body);
+                coordinator
+                    .authorize(
+                        subject,
+                        "fetch",
+                        vec![upload.clone(), network(url)],
+                        &arguments,
+                        &[],
+                        Asking::Allowed,
+                    )
+                    .await
             };
             let mut first = Box::pin(fetch(&first, one));
             let mut second = Box::pin(fetch(&second, two));
@@ -753,11 +758,12 @@ mod tests {
         let mut first = Box::pin(authorize(&coordinator, &subject, &resource));
         assert!(futures_util::poll!(&mut first).is_pending());
         let (_, reply) = asked.try_recv().unwrap();
+        let arguments = AuthorizationArguments::default();
         let unasked = coordinator.authorize(
             &subject,
-            "tool".into(),
+            "tool",
             vec![PermissionUse::exact(Capability::Write, resource.clone())],
-            serde_json::Value::Null,
+            &arguments,
             &[],
             Asking::Never,
         );

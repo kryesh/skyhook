@@ -8,11 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-serde.workspace = true
-skyhook-base.workspace = true
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+bytes = { workspace = true, features = ["serde"] }
 filetime.workspace = true
+futures-util.workspace = true
 gix-config.workspace = true
 gix-hash.workspace = true
 gix-index.workspace = true
@@ -26,8 +24,14 @@ http.workspace = true
 ignore.workspace = true
 imara-diff.workspace = true
 reqwest.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
 serde_bytes.workspace = true
+serde_json.workspace = true
+skyhook-base.workspace = true
 skyhook-config.workspace = true
+skyhook-script.workspace = true
+skyhook-tools.workspace = true
 skyhook-worker.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

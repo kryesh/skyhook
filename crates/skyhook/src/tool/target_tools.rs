@@ -5,14 +5,14 @@ use crate::tool::catalog::{
     Admitted, Invocation, RegistryError, TARGET, TargetInput, ToolOptions, ToolPlacement, Work,
 };
 use crate::tool::{ToolContext, ToolError, ToolOutput, ToolRegistryBuilder};
-use futures_util::future::BoxFuture;
+use futures_util::{StreamExt as _, future::BoxFuture};
 use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
 use skyhook_tools::{
     builtins::{Fetch, Glob, Read, RemoveEntry, ReplaceText, RunCommand, Search, WriteFile},
     error::AdmissionError,
     output::{OutputContext, OutputEvent, OutputSink},
     path::PathArgument,
-    spec::{Call, TargetTool},
+    spec::{Call, LocalRead, TargetTool},
     target::{ExecutionLocation, TargetedPath},
 };
 use skyhook_worker::{
@@ -62,6 +62,8 @@ impl Target for ExecutionTarget {
     }
 }
 
+pub(crate) type FileChunks = futures_util::stream::BoxStream<'static, std::io::Result<Vec<u8>>>;
+
 /// The length of a file on `target`, at `location`, once it opened there, with where
 /// in it `read` starts and the bytes it streams from there; the stream ends as the
 /// read did.
@@ -69,7 +71,7 @@ pub(crate) async fn read_file(
     target: &ExecutionTarget,
     read: op::Read,
     location: &ExecutionLocation,
-) -> Result<(u64, u64, impl tokio::io::AsyncRead + Send + Unpin + 'static), ToolError> {
+) -> Result<(u64, u64, FileChunks), ToolError> {
     streamed(target.run(read).await?, location).await
 }
 
@@ -77,7 +79,7 @@ pub(crate) async fn read_file(
 pub(crate) async fn streamed<O>(
     mut running: Running<O, RemoteError>,
     location: &ExecutionLocation,
-) -> Result<(u64, u64, impl tokio::io::AsyncRead + Send + Unpin + 'static), ToolError>
+) -> Result<(u64, u64, FileChunks), ToolError>
 where
     O: op::Operation<Event = op::ReadEvent, Error = skyhook_base::failure::Failure>,
 {
@@ -95,7 +97,7 @@ where
         loop {
             match running.event().await {
                 Some(op::ReadEvent::Bytes(bytes)) => {
-                    return Some((Ok(bytes::Bytes::from(bytes)), Some(running)));
+                    return Some((Ok(bytes), Some(running)));
                 }
                 Some(_) => {}
                 None => {
@@ -114,8 +116,7 @@ where
             }
         }
     });
-    let bytes = tokio_util::io::StreamReader::new(Box::pin(chunks));
-    Ok((length, offset, bytes))
+    Ok((length, offset, chunks.fuse().boxed()))
 }
 
 /// Register every target tool.
@@ -127,9 +128,11 @@ pub(crate) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
 }
 
 /// A tool that reads where its `target` selects.
-fn reads() -> ToolOptions {
-    ToolOptions::new(vec![Capability::Read])
-        .placement(ToolPlacement::Workspace(TargetInput::Execution))
+fn register_read<S: LocalRead>(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
+    let options = ToolOptions::new(vec![Capability::Read])
+        .root_read(S::TOOL)
+        .placement(ToolPlacement::Workspace(TargetInput::Execution));
+    register_target::<S>(builder, options, None, None)
 }
 
 /// A tool that writes where its `target` selects.
@@ -139,7 +142,7 @@ fn writes() -> ToolOptions {
 }
 
 pub(crate) fn filesystem(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
-    register_target::<Read>(builder, reads(), None, None)?;
+    register_read::<Read>(builder)?;
     // The source's `target` follows the tool-level target rules.
     let source = writes()
         .conditional_nested_input(
@@ -156,8 +159,8 @@ pub(crate) fn filesystem(builder: &mut ToolRegistryBuilder) -> Result<(), Regist
 }
 
 pub(crate) fn search(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
-    register_target::<Search>(builder, reads(), None, None)?;
-    register_target::<Glob>(builder, reads(), None, None)
+    register_read::<Search>(builder)?;
+    register_read::<Glob>(builder)
 }
 
 pub(crate) fn exec(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
@@ -195,9 +198,9 @@ fn register_target<S: TargetTool>(
     permissions: Option<Derived<S::Admitted>>,
     source: Option<Named<S::Admitted>>,
 ) -> Result<(), RegistryError> {
-    let (options, completes) = match S::result_schema() {
-        Some(schema) => (options.output_schema(schema), true),
-        None => (options, false),
+    let options = match S::RESULT {
+        Some(schema) => options.output_schema(schema()),
+        None => options,
     };
     let admit = move |input, location: &ExecutionLocation| {
         let admitted = S::admit(input)?;
@@ -209,7 +212,6 @@ fn register_target<S: TargetTool>(
             work: Work::Target(Box::new(Typed::<S> {
                 admitted,
                 flown: None,
-                completes,
             })),
         })
     };
@@ -241,7 +243,6 @@ pub(crate) trait TargetCall: Send {
 struct Typed<S: TargetTool> {
     admitted: S::Admitted,
     flown: Option<Flown<S::Op>>,
-    completes: bool,
 }
 
 impl<S: TargetTool> TargetCall for Typed<S> {
@@ -275,15 +276,11 @@ impl<S: TargetTool> TargetCall for Typed<S> {
     }
 
     fn invoke(self: Box<Self>) -> Invocation {
-        let Self {
-            admitted,
-            flown,
-            completes,
-        } = *self;
+        let Self { admitted, flown } = *self;
         let run = move |context| run::<S>(context, admitted, flown);
-        match completes {
-            true => Invocation::new(run),
-            false => Invocation::unit(async move |context| run(context).await.map(drop)),
+        match S::RESULT {
+            Some(_) => Invocation::new(run),
+            None => Invocation::unit(async move |context| run(context).await.map(drop)),
         }
     }
 }

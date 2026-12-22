@@ -12,6 +12,11 @@ The standard interactive policy has two approval modes. Neither bypasses capabil
 - **Allow** runs calls without asking. **Switching to Allow also approves all outstanding
   approval prompts immediately.** It does not answer agents' questions or grant reusable scopes.
 
+The connection to the session's own root needs no target approval. A daemon or tethered
+terminal serving that root [runs the session's scripts](server.md#scripts-on-a-machine-or-terminal).
+It can request calls as the agent running the script. The same approvals apply, but the root
+sees the results even of calls on other targets.
+
 A new session starts in the mode chosen for that draft, or `default_approvals` (`ask` if
 absent). Any viewer can switch the mode for **this live session, for all viewers**. In the
 terminal use `Ctrl+X V` (`/approvals`). A switch changes no default, draft or other session.

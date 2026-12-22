@@ -264,6 +264,11 @@ impl DraftSubscription {
     ) -> Result<(Result<DraftCatalog, Refusal>, &[u8]), Missed> {
         loop {
             if self.due {
+                // Read once for everything already queued. Follow from that point before
+                // starting the read, so changes while it runs still get their own read.
+                if let Some(told) = &mut self.told {
+                    *told = told.resubscribe();
+                }
                 let answer = self.draft.clone().perform(&self.sessions).await;
                 self.due = false;
                 let encoded = codec::encode(&answer).map_err(|_| Missed::Disconnected)?;
@@ -316,8 +321,23 @@ mod tests {
         host.reconfigured.send(Named::Config).unwrap();
         let next = subscription.recv().now_or_never();
         assert!(next.is_none(), "the read waits");
+        let mut next = Box::pin(subscription.recv());
+        assert!(next.as_mut().now_or_never().is_none());
+        for _ in 0..15 {
+            host.reconfigured.send(Named::Config).unwrap();
+        }
         host.drafts.add_permits(1);
-        let answer = bounded(subscription.recv()).await.unwrap();
+        let answer = bounded(next).await.unwrap();
         assert_eq!(answer.err(), Some(Refusal::Said("reconfigured".to_owned())));
+        // Even a burst that outruns the subscription during the previous read needs
+        // one more read, and only one. A different product doesn't need one at all.
+        host.refusing.store(false, Ordering::SeqCst);
+        host.drafts.add_permits(2);
+        bounded(subscription.recv()).await.unwrap().unwrap();
+        host.reconfigured
+            .send(Named::Product("other".parse().unwrap()))
+            .unwrap();
+        assert!(subscription.recv().now_or_never().is_none());
+        assert_eq!(host.drafts.available_permits(), 1);
     }
 }

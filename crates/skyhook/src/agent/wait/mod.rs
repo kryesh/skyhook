@@ -330,7 +330,10 @@ pub(super) mod tests {
     }
 
     /// The view call `id` returned in `request`, and whether the call failed.
-    pub(in crate::agent) fn call_view(request: &ModelRequest, id: &str) -> (bool, Value) {
+    pub(in crate::agent) fn call_view(
+        request: &ModelRequest,
+        id: &str,
+    ) -> (bool, skyhook_display::provider::protocol::ToolJson) {
         let results = request.messages().flat_map(|message| match message {
             Sent::Tool(results) => results.as_slice(),
             _ => &[],
@@ -739,6 +742,51 @@ pub(super) mod tests {
         }
         bounded(turn).await.unwrap().unwrap();
         session.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_delegated_read_defers_input_but_not_a_script_wait_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let source = r#"
+                const wait = async () => (await tool.wait({timeout:5})).unwrap().reason;
+                await wait();
+                const read = Promise.resolve(tool.read({path:'.'}));
+                await Promise.race([read, sleep(0)]);
+                const reasons = [await wait(), await wait()];
+                (await read).unwrap();
+                return reasons;
+            "#;
+            let script = call("run", "script", json!({"source":source}));
+            let served = served_root([response(vec![script]), response(vec![answer()])]).await;
+            let session = open_session(&served.harness).await;
+            let root = &session.root;
+            let turn = spawn_prompt(&session, "start");
+            parked_wait(&session, root, 1).await;
+            // Hold the sole filesystem thread before letting the script issue its read.
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.blocking_recv());
+            let limit = std::time::Duration::from_secs(5);
+            crate::tests::elapse(limit).await;
+            let waiting = parked_wait(&session, root, 2).await;
+            bounded(enqueue_prompts(&session, vec![queued("queued-marker")]))
+                .await
+                .unwrap();
+            crate::tests::elapse(limit).await;
+            let output = terminal(&session, waiting).await.output.unwrap();
+            assert_eq!(output["reason"], "timeout");
+            parked_wait(&session, root, 3).await;
+            release.send(()).unwrap();
+            bounded(blocker).await.unwrap().unwrap();
+            bounded(turn).await.unwrap().unwrap();
+            let (_, view) = call_view(&served.requests.lock().unwrap()[1], "run");
+            assert_eq!(view["result"]["value"], json!(["timeout", "event"]));
+            shutdown_session(session).await;
+        });
     }
 
     /// A script's wait times out rather than being woken by the script's own job.

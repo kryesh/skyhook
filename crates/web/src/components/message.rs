@@ -1,14 +1,14 @@
 //! Input sits in a bubble on the right under its sender, the agent's reply in one on
 //! the left. Every text is Markdown no one vouches for.
 
+use std::sync::Arc;
+
 use leptos::prelude::*;
 use skyhook_display::session::Sender;
 
-use super::Markdown;
-
 #[component]
 pub fn Message(
-    #[prop(into)] text: Signal<String>,
+    #[prop(into)] text: Signal<Arc<str>>,
     /// For input to the agent: who sent it and when and on what its turn ran.
     #[prop(optional)]
     input: Option<(Sender, Signal<String>)>,
@@ -24,7 +24,7 @@ pub fn Message(
     view! {
         <div class=class>
             {input.map(|(sender, _)| view! { <div class="message-sender">{sender.as_str()}</div> })}
-            <div class="message-bubble"><Markdown text=text reader=chat/></div>
+            <div class="message-bubble">{super::markdown::message(text, chat)}</div>
             {input.filter(|_| !chat).map(|(_, meta)| view! { <div class="message-meta">{meta}</div> })}
         </div>
     }

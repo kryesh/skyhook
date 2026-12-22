@@ -88,6 +88,8 @@ pub(crate) enum Error {
         expected: NodeKind,
         found: NodeKind,
     },
+    #[error("`/records/{at}`: {error}; no record of the call was written")]
+    Record { at: usize, error: Box<Error> },
     #[error("the list names at least one {0}")]
     Empty(NodeKind),
     #[error("a node is not merged into itself")]
@@ -486,6 +488,16 @@ pub(crate) mod tests {
             directory,
         };
         (session, store, actor)
+    }
+
+    impl Store {
+        pub(crate) fn upsert(&self, actor: &AgentId, record: &Upsert) -> Result<UpsertResult> {
+            match self.upserts(actor, std::slice::from_ref(record)) {
+                Ok(mut written) => Ok(written.remove(0)),
+                Err(Error::Record { error, .. }) => Err(*error),
+                Err(error) => Err(error),
+            }
+        }
     }
 
     pub(in crate::store) fn upserted<I: KindId>(result: UpsertResult) -> I {

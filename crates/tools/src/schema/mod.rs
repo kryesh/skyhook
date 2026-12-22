@@ -7,8 +7,12 @@ use schemars::{
     generate::SchemaSettings,
     transform::{RecursiveTransform, Transform},
 };
-use serde_json::Value;
-use std::sync::Arc;
+use serde_json::{Map, Value};
+use std::{
+    any::TypeId,
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
+};
 
 /// The schema keyword declaring the value a result's absent member stands for, which a script
 /// reads in its place; serialized, the member stays absent.
@@ -44,11 +48,8 @@ pub fn input_schema_for<I: JsonSchema + 'static>() -> Value {
 
 /// The unmodified input schema shared by registrations of the same type.
 pub fn shared_input_schema<I: JsonSchema + 'static>() -> Arc<Value> {
-    generated::<I>(Contract::Input, || {
-        input_settings()
-            .into_generator()
-            .into_root_schema_for::<I>()
-    })
+    static INPUTS: Schemas<Arc<Value>> = LazyLock::new(Mutex::default);
+    generated::<I, _>(&INPUTS, input_settings)
 }
 
 /// How tool input schemas are generated: by the deserialization contract, each
@@ -63,17 +64,64 @@ pub fn input_settings() -> SchemaSettings {
         }))
 }
 
-/// Results are described by their serialization contract.
-pub fn result_schema<O: JsonSchema + 'static>() -> Value {
-    let schema = generated::<O>(Contract::Result, || {
-        SchemaSettings::default()
-            .for_serialize()
-            .with_transform(RecursiveTransform(omit_null))
-            .with_transform(RecursiveTransform(reflow_description))
-            .into_generator()
-            .into_root_schema_for::<O>()
-    });
-    (*schema).clone()
+/// A registration checks conditional fields against the declaration and shares
+/// its normalized schema across all callers, including a connected root.
+#[derive(Clone)]
+pub struct ResultSchema {
+    declared: Arc<Value>,
+    normalized: Arc<OnceLock<Arc<Value>>>,
+}
+
+impl From<Value> for ResultSchema {
+    fn from(schema: Value) -> Self {
+        Self {
+            declared: Arc::new(schema),
+            normalized: Arc::default(),
+        }
+    }
+}
+
+impl ResultSchema {
+    pub fn of<O: JsonSchema + 'static>() -> Self {
+        static RESULTS: Schemas<ResultSchema> = LazyLock::new(Mutex::default);
+        generated::<O, _>(&RESULTS, || {
+            SchemaSettings::default()
+                .for_serialize()
+                .with_transform(RecursiveTransform(omit_null))
+                .with_transform(RecursiveTransform(reflow_description))
+        })
+    }
+
+    pub fn declared(&self) -> &Value {
+        &self.declared
+    }
+
+    pub fn normalized(&self) -> &Arc<Value> {
+        self.normalized
+            .get_or_init(|| normalized(self.declared.clone()))
+    }
+
+    /// After checking conditional fields, an unshared declaration can normalize in place.
+    pub fn into_normalized(self) -> Arc<Value> {
+        self.normalized
+            .get_or_init(|| normalized(self.declared))
+            .clone()
+    }
+}
+
+fn normalized(mut schema: Arc<Value>) -> Arc<Value> {
+    normalize_result_schema(Arc::make_mut(&mut schema));
+    schema
+}
+
+/// Results never reach providers, and a title names its type in tool descriptions.
+pub fn normalize_result_schema(value: &mut Value) {
+    strip_annotations(value, &["$schema", "format"]);
+}
+
+/// The unmodified result schema shared by calls returning the same type.
+pub fn shared_result_schema<O: JsonSchema + 'static>() -> Arc<Value> {
+    ResultSchema::of::<O>().declared
 }
 
 /// A doc comment's wrapped lines joined into the description a model reads.
@@ -83,31 +131,22 @@ pub fn reflow_description(schema: &mut schemars::Schema) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Contract {
-    Input,
-    Result,
-}
+type Schemas<S> = LazyLock<Mutex<HashMap<TypeId, S>>>;
 
-/// `T`'s schema under `contract`, generated once per process: every registry
-/// declaring the type shares it.
-fn generated<T: 'static>(
-    contract: Contract,
-    generate: impl FnOnce() -> schemars::Schema,
-) -> Arc<Value> {
-    use std::{
-        any::TypeId,
-        collections::HashMap,
-        sync::{LazyLock, Mutex, PoisonError},
-    };
-    type Schemas = HashMap<(TypeId, Contract), Arc<Value>>;
-    static GENERATED: LazyLock<Mutex<Schemas>> = LazyLock::new(Mutex::default);
-    let generated = || GENERATED.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = (TypeId::of::<T>(), contract);
+/// Every registry declaring the type shares its schema for that contract.
+fn generated<T: JsonSchema + 'static, S: Clone + From<Value>>(
+    schemas: &Schemas<S>,
+    settings: fn() -> SchemaSettings,
+) -> S {
+    let generated = || schemas.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = TypeId::of::<T>();
     if let Some(schema) = generated().get(&key) {
         return schema.clone();
     }
-    let schema = Arc::new(schema_value(generate()));
+    let schema = settings().into_generator().into_root_schema_for::<T>();
+    // Serialization puts keywords in schemars' canonical order, the order tools are offered in.
+    let schema = serde_json::to_value(schema).expect("generated schemas serialize");
+    let schema = S::from(schema);
     generated().entry(key).or_insert(schema).clone()
 }
 
@@ -147,8 +186,66 @@ fn omit_null(schema: &mut schemars::Schema) {
     }
 }
 
-/// Serialized rather than unwrapped: serialization puts keywords in schemars'
-/// canonical order, the order tools are offered in.
-fn schema_value(schema: schemars::Schema) -> Value {
-    serde_json::to_value(schema).expect("generated schemas serialize")
+/// Remove `annotations` from every subschema. `true` becomes `{}` because some provider-side
+/// converters (including llama.cpp) only accept the object form; `false` stays, since internal
+/// validation relies on closed-object flags.
+pub fn strip_annotations(value: &mut Value, annotations: &[&str]) {
+    for_each_subschema(value, &mut |schema| {
+        if schema.as_bool() == Some(true) {
+            *schema = Value::Object(Map::new());
+        } else if let Some(object) = schema.as_object_mut() {
+            for annotation in annotations {
+                object.remove(*annotation);
+            }
+        }
+    });
+}
+
+/// Visit `schema` and every nested schema node, never literal
+/// default/enum/example payloads or property names.
+pub fn for_each_subschema(schema: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    visit(schema);
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    for (key, child) in object {
+        match (key.as_str(), child) {
+            (
+                "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+                | "dependencies",
+                Value::Object(children),
+            ) => {
+                for child in children.values_mut() {
+                    for_each_subschema(child, visit);
+                }
+            }
+            (
+                "items"
+                | "additionalItems"
+                | "additionalProperties"
+                | "unevaluatedItems"
+                | "unevaluatedProperties"
+                | "contains"
+                | "propertyNames"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "contentSchema"
+                | "allOf"
+                | "anyOf"
+                | "oneOf"
+                | "prefixItems",
+                child,
+            ) => match child {
+                Value::Array(children) => {
+                    for child in children {
+                        for_each_subschema(child, visit);
+                    }
+                }
+                child => for_each_subschema(child, visit),
+            },
+            _ => {}
+        }
+    }
 }

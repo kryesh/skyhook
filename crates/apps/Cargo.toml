@@ -28,6 +28,7 @@ skyhook-base.workspace = true
 skyhook-config.workspace = true
 skyhook-display.workspace = true
 skyhook-link.workspace = true
+skyhook-markdown.workspace = true
 skyhook-media.workspace = true
 skyhook-root.workspace = true
 skyhook-security.workspace = true
@@ -42,7 +43,7 @@ futures-util.workspace = true
 ignore.workspace = true
 indexmap.workspace = true
 libc.workspace = true
-pulldown-cmark = { workspace = true, default-features = true }
+pulldown-cmark.workspace = true
 ratatui = { version = "0.30", default-features = false, features = [
     "crossterm_0_29",
     "layout-cache",

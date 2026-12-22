@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     agent::CompactionError,
+    job::{CancellationToken, output},
     session::{Command, CoreState, Plan},
 };
 use skyhook_base::job::JobId;
@@ -17,10 +18,10 @@ use skyhook_display::{
     provider::protocol::{HistoryLifetime, ModelRequest},
     session::{
         CheckpointError, CompactionCheckpoint, CompactionTrigger, Message, ModelCallOrigin,
-        ModelContext, ModelPurpose, SessionEvent,
+        ModelContext, ModelPurpose, RecordSeq, RuntimeState, SessionEvent,
     },
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 impl Compaction {
     /// Several jobs can belong to the same exchange. Keep its origin just once,
@@ -34,6 +35,74 @@ impl Compaction {
             }
         }
     }
+}
+
+/// Rebuild a transient retry from the same projection and state. The temporary
+/// history (with pending calls removed and bound reasoning dropped) need not
+/// stay alive while the provider streams.
+fn summary_request(
+    context: &AgentContext,
+    state: RuntimeState,
+    trigger: CompactionTrigger,
+    fit: SummaryFit,
+    ceiling: Option<NonZeroU64>,
+) -> Result<
+    (
+        ModelContext,
+        ModelRequest,
+        impl FnOnce(RecordSeq) -> SessionEvent + use<>,
+    ),
+    HarnessError,
+> {
+    let mut history = context.projected.clone();
+    let mut tail = Vec::new();
+    // Only the summary sees the pending response as evidence instead of native
+    // calls. Retention always keeps the last exchange from the original history.
+    if let Some(items) = history.take_pending() {
+        tail.push(summary::pending_response(items));
+    }
+    let checkpoint = history.checkpoint;
+    let through = history.through();
+    let from = match fit {
+        SummaryFit::HalfHistory => history.trim(),
+        SummaryFit::Full | SummaryFit::HalfReserve => None,
+    };
+    // A reported occupancy no longer describes a request with history dropped.
+    let occupied = match trigger {
+        CompactionTrigger::Occupancy(tokens) if from.is_none() => tokens,
+        CompactionTrigger::Occupancy(_) | CompactionTrigger::Overflow => 0,
+    };
+    let mut profile = context.profile.clone();
+    profile.profile.max_output = fit.output(&profile.profile, occupied, ceiling)?;
+    let schema = summary::response_schema();
+    tail.extend([
+        summary::directive(&schema, from.is_some()),
+        Message::State(state),
+    ]);
+    // Dropping callable tools invalidates bound reasoning and its sent states.
+    history.unbind();
+    let model = ModelContext {
+        purpose: ModelPurpose::Compaction,
+        profile,
+        system: context.surface().system.clone(),
+        tools: Vec::new(),
+        response_schema: Some(schema),
+    };
+    let history_lifetime = HistoryLifetime::Detached;
+    let request = ModelRequest {
+        context: history.context(&tail),
+        history_lifetime,
+        ..model.template()
+    };
+    let requested = move |context| SessionEvent::ModelRequested {
+        context,
+        checkpoint,
+        through,
+        from,
+        tail,
+        history_lifetime,
+    };
+    Ok((model, request, requested))
 }
 
 impl SessionRuntime {
@@ -51,59 +120,11 @@ impl SessionRuntime {
         context.refresh(&self.store, agent).await?;
         let frontier = context.through();
         let (state, todos) = self.runtime_state(turn).await?;
-        let mut history = context.projected.clone();
-        let mut tail = Vec::new();
-        // Only the summary sees the pending response as evidence instead of native
-        // calls. Retention always keeps the last exchange from the original history.
-        if let Some(last) = history.messages.last_mut()
-            && let Message::Assistant(items) = &mut last.message
-            && items.iter().any(|item| item.call().is_some())
-        {
-            tail.push(summary::pending_response(std::mem::take(items)));
-            history.messages.pop();
-        }
-        let checkpoint = history.checkpoint;
-        let through = history.through();
-        let from = match round.fit {
-            SummaryFit::HalfHistory => history.trim(),
-            SummaryFit::Full | SummaryFit::HalfReserve => None,
-        };
-        // A reported occupancy no longer describes a request with history dropped.
-        let occupied = match trigger {
-            CompactionTrigger::Occupancy(tokens) if from.is_none() => tokens,
-            CompactionTrigger::Occupancy(_) | CompactionTrigger::Overflow => 0,
-        };
-        let mut profile = context.profile.clone();
-        profile.profile.max_output = round.output(&profile.profile, occupied)?;
-        let schema = summary::response_schema();
-        tail.extend([
-            summary::directive(&schema, from.is_some()),
-            Message::State(state),
-        ]);
-        // Dropping callable tools invalidates bound reasoning and its sent states.
-        history.unbind();
-        let model = ModelContext {
-            purpose: ModelPurpose::Compaction,
-            profile,
-            system: context.surface().system.clone(),
-            tools: Vec::new(),
-            response_schema: Some(schema),
-        };
-        let history_lifetime = HistoryLifetime::Detached;
-        let mut request = ModelRequest {
-            context: history.context(&tail),
-            history_lifetime,
-            ..model.template()
-        };
-        drop(history);
-        let requested = move |context| SessionEvent::ModelRequested {
-            context,
-            checkpoint,
-            through,
-            from,
-            tail,
-            history_lifetime,
-        };
+        let checkpoint = context.projected.checkpoint;
+        let (fit, ceiling) = (round.fit, round.ceiling);
+        let (model, mut request, requested) =
+            summary_request(context, state.clone(), trigger, fit, ceiling)?;
+        round.ceiling = Some(request.max_output_tokens);
         self.store
             .load_blobs(&mut request, &mut context.blobs)
             .await?;
@@ -113,7 +134,12 @@ impl SessionRuntime {
         let Some(current) = journaled.await? else {
             return Ok(Compacted::Steered);
         };
-        let summarized = self.summarize(turn, provider, request, current);
+        let stream = provider.invoke(request);
+        let retry = || {
+            let (_, request, _) = summary_request(context, state.clone(), trigger, fit, ceiling)?;
+            context.retry(request)
+        };
+        let summarized = self.summarize(turn, stream, retry, current);
         let Some((attempt, continuation)) = summarized.await? else {
             return Ok(Compacted::Steered);
         };
@@ -157,10 +183,14 @@ impl SessionRuntime {
             let view = self
                 .jobs
                 .present_output_with(
-                    crate::job::output::OutputArgs::new(job),
-                    crate::job::CancellationToken::new(),
+                    output::OutputArgs::new(job),
+                    CancellationToken::new(),
                     turn.diagnostic_viewer(),
-                    crate::job::output::OutputOptions::Host(None),
+                    output::OutputOptions::Model {
+                        reader: None,
+                        fit: output::Fit::Preview,
+                        reach: None,
+                    },
                 )
                 .await
                 .map_err(|source| CompactionError::HandoverOutput { job, source })?
@@ -256,7 +286,6 @@ mod tests {
     #[tokio::test]
     async fn summary_sees_pending_response_as_evidence_and_checkpoint_retains_original_calls() {
         use crate::provider::codec::common::tests::envelope;
-        use crate::session::tests::render_history;
         use skyhook_display::provider::protocol::{Binding, ReplayFormat};
 
         let fixture = Fixture::new([
@@ -268,7 +297,7 @@ mod tests {
         let agent = &fixture.session.root;
         fixture.compact().await.unwrap();
         fixture.add_input().await;
-        let prefix = fixture.history().await;
+        let mut prefix = fixture.history().await;
         let replay = envelope(
             ReplayFormat::Messages,
             "test",
@@ -307,11 +336,7 @@ mod tests {
         assert_eq!(*through, prefix.through());
         assert!(tail.contains(&snapshot));
         let summary = fixture.script.request(2).await;
-        assert!(
-            summary
-                .context
-                .starts_with(&render_history(prefix.history()))
-        );
+        assert!(summary.context.starts_with(&prefix.context(None)));
         let evidence = crate::agent::tests::sent(&snapshot);
         assert!(summary.messages().any(|message| message == &evidence));
         // The summary's own state ends it.
@@ -329,7 +354,7 @@ mod tests {
         assert_eq!(replayed, summary);
         let projected = fixture.history().await;
         assert_eq!(
-            projected.messages.last().unwrap().message,
+            projected.messages().last().unwrap().message,
             assistant.without_bound_reasoning()
         );
         assert!(!projected.history().any(|(message, _)| message == &snapshot));
@@ -340,7 +365,7 @@ mod tests {
                     Message::Tool(ToolResult {
                         call_id: id.into(),
                         name: name.into(),
-                        result: json!({"finished": id}),
+                        result: json!({"finished": id}).into(),
                         images: vec![],
                         is_error: false,
                     }),
@@ -348,8 +373,8 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let projected = fixture.history().await;
-        let history = render_history(projected.history());
+        let mut projected = fixture.history().await;
+        let history = projected.context(None);
         let Some(Entry::Message(Sent::Tool(results))) = history.last() else {
             panic!("real results follow the retained assistant")
         };
@@ -364,18 +389,23 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_loads_both_user_and_tool_image_blobs() {
-        let fixture = Fixture::new((0..2).map(|_| Step::new(summary(summary_json())))).await;
+        let fixture = Fixture::new([
+            Step::fail(recoverable()),
+            Step::new(summary(summary_json())),
+            Step::new(summary(summary_json())),
+        ])
+        .await;
         let runtime = &fixture.session.runtime;
         let agent = &fixture.session.root;
         let user_png = crate::tests::png(b"user-image").await;
         let tool_png = crate::tests::png(b"tool-image").await;
         let store = &runtime.store;
         let user_image = store
-            .store_image(Some("user.png".into()), &user_png)
+            .store_image(Some("user.png".into()), user_png.clone())
             .await
             .unwrap();
         let tool_image = store
-            .store_image(Some("tool.png".into()), &tool_png)
+            .store_image(Some("tool.png".into()), tool_png.clone())
             .await
             .unwrap();
         let attachment = skyhook_media::AttachmentRef::Image(user_image.clone());
@@ -383,7 +413,7 @@ mod tests {
         let result = ToolResult {
             call_id: "image-call".into(),
             name: "read".into(),
-            result: json!({}),
+            result: json!({}).into(),
             images: vec![tool_image.clone()],
             is_error: false,
         };
@@ -394,9 +424,10 @@ mod tests {
         ] {
             runtime.commit(agent, message).await.unwrap();
         }
-        fixture.compact().await.unwrap();
+        retrying(&fixture.session, fixture.compact()).await.unwrap();
         {
             let request = fixture.script.request(1).await;
+            assert_eq!(request, fixture.script.request(2).await);
             assert!(request.response_schema.is_some());
             assert!(request.images().eq([&user_image, &tool_image]));
             let found = request.blobs.get(&user_image.blob).unwrap();
@@ -590,7 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn selected_jobs_preserve_arguments_without_claiming_saved_output() {
-        // The summary names a job created below.
+        // The summary names jobs created below.
         let fixture = Fixture::new([Step::new(Vec::new())]).await;
         let runtime = &fixture.session.runtime;
         let agent = &fixture.session.root;
@@ -616,8 +647,9 @@ mod tests {
             .into_test_id();
         let outcome = JobOutcome::Completed(ToolOutput::new(json!({"content":output})).into());
         runtime.jobs.finish(lease, outcome).await.unwrap();
+        let [glob, search] = runtime.jobs.test_recorded_listings(&agent.child(99)).await;
         let mut selected = summary_json();
-        selected["jobs"] = json!([lease, lease]);
+        selected["jobs"] = json!([lease, lease, glob, search]);
         fixture.script.respond(1, summary(selected));
         fixture.compact().await.unwrap();
         let records = fixture.records();
@@ -634,8 +666,26 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(snapshot["jobs"].as_array().unwrap().len(), 1);
-        let view = &snapshot["jobs"][0];
+        let [view, glob, search] = snapshot["jobs"].as_array().unwrap().as_slice() else {
+            panic!("{snapshot}")
+        };
+        assert_eq!(glob["result"], json!({"paths": []}), "{glob}");
+        assert_eq!(
+            search["result"],
+            json!({
+                "matches": {},
+                "skipped": [{"path": "binary", "reason": "binary"}],
+            })
+        );
+        for (job, field) in [(glob, "/result/paths"), (search, "/result/matches")] {
+            assert_eq!(
+                job["presentation"],
+                json!({
+                    "captures": [{"field": field, "complete": false}],
+                    "notice": skyhook_display::job::Notice::OutputIncomplete.as_str(),
+                })
+            );
+        }
         assert_eq!(view["arguments"], arguments);
         assert!(view["result"]["content"].as_str().unwrap().len() < output.len());
         let saved = runtime

@@ -769,7 +769,7 @@ async fn read_file(opens: RwSignal<Opens, LocalStorage>, node: Node, reading: Re
     let read = match api::skill_file(&node.owner, &node.skill, &node.path).await {
         Ok((bytes, revision)) => match String::from_utf8(bytes) {
             Ok(text) => Read::Text(text, Some(revision)),
-            Err(bytes) => Read::Bytes(bytes.into_bytes().len() as u64),
+            Err(bytes) => Read::Bytes(bytes.as_bytes().len() as u64, Some(revision)),
         },
         Err(failure) => Read::Failed(failure.said()),
     };

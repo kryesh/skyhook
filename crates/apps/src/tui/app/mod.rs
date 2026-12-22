@@ -753,7 +753,7 @@ pub(super) mod tests {
     }
     /// [`prepared`], its windows reading and keeping `budget`.
     async fn prepared_within(viewer: Viewer, budget: model::Budget) -> PreparedObservation {
-        crate::tests::bounded(PreparedObservation::load(viewer, budget))
+        crate::tests::bounded(PreparedObservation::load(viewer, budget, None))
             .await
             .unwrap()
     }
@@ -1831,7 +1831,7 @@ pub(super) mod tests {
     /// The job started for the call `id`, once there is one.
     pub(crate) fn job_of_call(records: &[Arc<EventRecord>], id: &str) -> Option<JobId> {
         records.iter().find_map(|record| match &record.event {
-            SessionEvent::JobCreated { job, spec }
+            SessionEvent::JobCreated { job, spec, .. }
                 if spec
                     .origin
                     .as_ref()

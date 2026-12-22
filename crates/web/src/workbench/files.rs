@@ -6,8 +6,8 @@ use skyhook_base::failure::{Failure, Fault};
 use skyhook_base::files::EntryKind;
 use skyhook_base::host::Os;
 use skyhook_base::path::TargetPath;
+use skyhook_base::workspace::{Listing, Mark, Node, Refusal};
 use skyhook_display::session::FileChange;
-use skyhook_root::{Listing, Mark, Node};
 
 /// `path` as its workspace, `root`, names it: under it, without it.
 pub fn relative(root: &str, path: &str) -> String {
@@ -45,10 +45,10 @@ pub fn hidden(name: &str) -> bool {
 }
 
 /// Why the root refused a listing, a search or a diff, in a person's words.
-pub fn refused(refusal: &skyhook_root::Refusal) -> String {
+pub fn refused(refusal: &Refusal) -> String {
     match refusal {
-        skyhook_root::Refusal::Path(failure) => failed(failure),
-        skyhook_root::Refusal::Repository(unreadable) => unreadable.reason.clone(),
+        Refusal::Path(failure) => failed(failure),
+        Refusal::Repository(unreadable) => unreadable.reason.clone(),
     }
 }
 

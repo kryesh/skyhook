@@ -33,11 +33,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use skyhook_base::hex::Digest;
 use skyhook_base::path::TargetPath;
+use skyhook_base::workspace;
 use std::fmt;
 
 /// The display protocol's version. It changes with anything that crosses, session
 /// records included, that an end of another version would read differently.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// A terminal sends its display version and product first. A server of another
 /// version answers with its own for that product and ends the connection.
@@ -219,6 +220,19 @@ pub enum ClientMessage<'a> {
         viewer: ViewerId,
         stream: StreamId,
     },
+    /// Begin, observe on `stream`, then outline and load together. `request` encodes
+    /// `(Begin, Load)`. Each stage has its own replies as above; a refusal skips all
+    /// later stages. As for other calls, the reads can be cancelled independently.
+    Visit {
+        viewer: ViewerId,
+        stream: StreamId,
+        begin: CallId,
+        observe: CallId,
+        outline: CallId,
+        load: CallId,
+        #[serde(borrow, with = "serde_bytes")]
+        request: &'a [u8],
+    },
     /// Present `agent`'s responses on `stream`.
     Watch {
         stream: StreamId,
@@ -326,8 +340,8 @@ pub enum ViewerSubscription {
     /// ([`Supplied`](super::Supplied)), then the page again each time it is another. What
     /// is open changes by subscribing again.
     Page { view: usize, open: Disclosed },
-    /// How the workspace differs from `HEAD` as the [`Diff`](super::Diff) asks: its answer,
-    /// then [`FilesPush`](super::FilesPush)es that keep it as it is, read again each time
+    /// [`FilesPush`](super::FilesPush)es for the [`Diff`](super::Diff): first a whole
+    /// answer or why it went unanswered, then updates as the workspace is read each time
     /// the session journals a change of files, an `exec` job ends or a turn completes.
     Files(super::Diff),
     /// A job's output as [`Output`](super::Output) selects it: that read first, then
@@ -378,7 +392,7 @@ operations!(
     Sidebar => bool,
     SetSidebar => (),
     Stats => crate::session::stats::SessionStats,
-    StatsList => Vec<crate::session::stats::SessionStats>,
+    StatsList => Vec<crate::session::stats::StatsRow>,
     Survey => crate::product::page::Page,
     Inspect => crate::product::page::Page,
     Account => super::Accounted,
@@ -413,10 +427,10 @@ operations!(
     Answer => (),
     Shutdown => (),
     SetApprovals => (),
-    Tree => Result<skyhook_root::Listing, skyhook_root::Refusal>,
+    Tree => Result<workspace::Listing, workspace::Refusal>,
     ReadFile => Result<super::FileRead, skyhook_base::failure::Failure>,
-    Find => Result<skyhook_root::Found, skyhook_root::Refusal>,
-    Diff => Result<skyhook_root::Diffed, skyhook_root::Refusal>,
+    Find => Result<workspace::Found, workspace::Refusal>,
+    Diff => Result<workspace::Diffed, workspace::Refusal>,
     Edits => Vec<super::Edit>,
     WorkspaceEdit => Result<(), skyhook_base::failure::Failure>,
     Save => Result<super::Saved, skyhook_base::failure::Failure>,

@@ -75,7 +75,7 @@ impl Updates {
                 self.link.set(Link::Incompatible);
                 self.wake.notify_one();
             }
-            State::Waiting(_) => {}
+            State::Waiting(_) | State::Scripts(_) => {}
         }
     }
 

@@ -5,13 +5,13 @@
 
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use futures_util::future::BoxFuture;
 use skyhook::{
     db::{Db, DbError},
-    remote::{Caller, ConnectorError, Lent, Reason, RootConnector},
+    remote::{Caller, ConnectorError, Initial, Lent, Reason, RootConnector, ScriptLease},
 };
 use skyhook_base::path::TargetPath;
 use skyhook_config::target::TargetName;
@@ -268,6 +268,8 @@ impl Reason for Unreachable {
     }
 }
 
+pub(crate) type InitialRoot = (Weak<Control>, Initial);
+
 impl Links {
     /// A stream to the peer `sought` names, for a session of `account` or a listing of its
     /// without one, carrying `caller`'s calls. It fails at once if
@@ -284,6 +286,29 @@ impl Links {
         sought: &Sought,
         caller: Caller,
     ) -> Result<Lent, Unreachable> {
+        self.open_stream(account, sought, caller)
+            .await
+            .map(|(lent, _)| lent)
+    }
+
+    /// The same stream as `reach`, with the control connection it came from so a
+    /// launch can tell whether the stream still belongs to the peer it would reach.
+    pub(crate) async fn for_launch(
+        &self,
+        account: AccountId,
+        sought: &Sought,
+    ) -> Result<(Lent, Weak<Control>), skyhook_display::Refusal> {
+        self.open_stream(account, sought, Caller::Viewer)
+            .await
+            .map_err(|error| skyhook_display::Refusal::Said(error.to_string()))
+    }
+
+    async fn open_stream(
+        &self,
+        account: AccountId,
+        sought: &Sought,
+        caller: Caller,
+    ) -> Result<(Lent, Weak<Control>), Unreachable> {
         loop {
             // Watched before the store is read, so nothing that changes after it is
             // missed.
@@ -320,10 +345,10 @@ impl Links {
                 // peer's next, unless that replaced it, when it is sought again on that.
                 // One the peer did not serve is sought again once something changes.
                 opened = control.open(sought.directory().into(), carried.cut()) => match opened {
-                    Ok(transport) => {
+                    Ok((transport, daemon)) => {
                         let owner = Box::new((transport.owner, carried));
                         let transport = Transport { owner, ..transport };
-                        return Ok(Lent { transport, closing });
+                        return Ok((Lent { transport, closing, daemon }, Arc::downgrade(&control)));
                     }
                     Err(_) => {
                         let now = sought.control(peer, &self.online);
@@ -348,7 +373,17 @@ impl Links {
         account: AccountId,
         sought: Sought,
     ) -> Arc<dyn RootConnector> {
+        self.launch_root(account, sought, None)
+    }
+
+    pub(crate) fn launch_root(
+        self: &Arc<Self>,
+        account: AccountId,
+        sought: Sought,
+        initial: Option<InitialRoot>,
+    ) -> Arc<dyn RootConnector> {
         Arc::new(Reached {
+            initial: Mutex::new(initial),
             links: self.clone(),
             account,
             sought,
@@ -358,6 +393,7 @@ impl Links {
 }
 
 struct Reached {
+    initial: Mutex<Option<InitialRoot>>,
     links: Arc<Links>,
     account: AccountId,
     /// As the opening spelled it, until a connection has resolved it.
@@ -371,6 +407,43 @@ impl RootConnector for Reached {
     fn connect(&self, caller: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
         let sought = self.resolved.get().unwrap_or(&self.sought);
         Box::pin(async move { Ok(self.links.reach(self.account, sought, caller).await?) })
+    }
+
+    fn script(&self, session: &str) -> Option<ScriptLease> {
+        let Sought::Root { machine, .. } = self.sought else {
+            return None;
+        };
+        Some(self.links.online.script(machine, session))
+    }
+
+    fn offline_scripts(&self) -> Option<skyhook_base::job::ScriptLeases> {
+        self.links.online.offline_scripts(self.sought.peer())
+    }
+
+    fn initial(&self) -> BoxFuture<'_, Result<Option<Initial>, ConnectorError>> {
+        Box::pin(async move {
+            let Some((previous, initial)) = self.initial.lock().unwrap().take() else {
+                return Ok(None);
+            };
+            // As for a new stream, in a writer turn. This one is already registered
+            // with Online; if its peer reconnected it may still be serving, but it
+            // isn't the stream the new control connection would give us.
+            let (sought, account) = (self.sought.clone(), self.account);
+            let online = self.links.online.clone();
+            let current = move |db: &Db| -> Result<_, Unreachable> {
+                if online.stopping() {
+                    return Err(Unreachable::Stopping);
+                }
+                let control = sought.settle(db, account, &online)?;
+                Ok(control.is_some_and(|(_, now)| previous.ptr_eq(&Arc::downgrade(&now))))
+            };
+            if !self.links.db.write(current).await? {
+                return Ok(None);
+            }
+            Ok(initial
+                .serving(TargetPath::new(self.sought.directory()))
+                .await)
+        })
     }
 
     fn resolved(&self, root: &TargetPath) {

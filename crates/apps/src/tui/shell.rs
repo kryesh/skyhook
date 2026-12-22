@@ -28,6 +28,20 @@ impl Slot {
     }
 }
 
+async fn next_slot(slots: &mut [Slot], turn: usize) -> (usize, SlotEvent) {
+    if let [slot] = slots {
+        return (0, slot.next().await);
+    }
+    let mut pending: Vec<_> = slots
+        .iter_mut()
+        .enumerate()
+        .map(|(index, slot)| Box::pin(async move { (index, slot.next().await) }))
+        .collect();
+    let first = turn % pending.len();
+    pending.rotate_left(first);
+    futures_util::future::select_all(pending).await.0
+}
+
 /// A saved session opened in the background.
 pub struct Opened {
     id: SessionId,
@@ -196,17 +210,8 @@ impl Host {
             ..
         } = self;
         *turn = turn.wrapping_add(1);
-        let mut pending: Vec<_> = slots
-            .iter_mut()
-            .enumerate()
-            .map(|(index, slot)| Box::pin(async move { (index, slot.next().await) }))
-            .collect();
-        let first = *turn % pending.len();
-        pending.rotate_left(first);
         tokio::select! {
-            ((index, event), ..) = futures_util::future::select_all(pending) => {
-                HostEvent::Slot(index, event)
-            }
+            (index, event) = next_slot(slots, *turn) => HostEvent::Slot(index, event),
             Some(opened) = opened.recv() => HostEvent::Opened(Box::new(opened)),
             Ok(()) = preferences.changed() => HostEvent::Preferences,
             drafted = redrafted(drafting) => HostEvent::Drafted(Box::new(drafted)),
@@ -437,6 +442,32 @@ mod tests {
         let app = draft.sibling(None, draft.sessions.clone(), tx);
         (root, Host::new(app, work))
     }
+    #[tokio::test]
+    async fn ready_slots_take_turns() {
+        let (_root, mut host) = host().await;
+        let ready = |app: &App| app.tx.send(Work::Done { result: Ok(()) }).unwrap();
+        ready(host.app());
+        let next = async |host: &mut Host| {
+            let HostEvent::Slot(index, SlotEvent::Work(Work::Done { .. })) =
+                crate::tests::bounded(host.next()).await
+            else {
+                panic!("expected work")
+            };
+            index
+        };
+        assert_eq!(next(&mut host).await, 0);
+        host.app().editor.insert("keep this draft");
+        host.draft();
+        for slot in &host.slots {
+            for _ in 0..4 {
+                ready(&slot.app);
+            }
+        }
+        for _ in 0..2 {
+            assert_ne!(next(&mut host).await, next(&mut host).await);
+        }
+    }
+
     async fn saved(host: &mut Host) -> SessionId {
         let viewer = host.app().create().await;
         shutdown(&viewer).await;

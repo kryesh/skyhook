@@ -1,6 +1,6 @@
 use super::composer::ComposerLayout;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
-use unicode_segmentation::GraphemeCursor;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use std::{collections::VecDeque, ops::Range};
 use zeroize::Zeroizing;
@@ -13,18 +13,6 @@ pub(super) fn push_history<T>(history: &mut VecDeque<T>, entry: T) {
         history.pop_front();
     }
     history.push_back(entry);
-}
-
-/// The grapheme of `text` holding `offset`; empty at the end of the text.
-pub(super) fn grapheme(text: &str, offset: usize) -> Range<usize> {
-    // The text is one whole chunk, so the cursor never asks for context.
-    let mut cursor = GraphemeCursor::new(offset, text.len(), true);
-    if cursor.is_boundary(text, 0) == Ok(false) {
-        let _ = cursor.prev_boundary(text, 0);
-    }
-    let from = cursor.cur_cursor();
-    let to = cursor.next_boundary(text, 0).ok().flatten();
-    from..to.unwrap_or(text.len())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -133,11 +121,23 @@ pub trait TextField {
     fn text(&self) -> &str;
     fn cursor(&self) -> usize;
     fn anchor(&self) -> Option<usize>;
-    /// The atomic unit holding `offset`; empty at the end of the text.
-    fn unit(&self, offset: usize) -> Range<usize>;
-    /// An indivisible object, which is a word by itself.
-    fn is_object(&self, _unit: &Range<usize>) -> bool {
-        false
+    /// The run containing `offset`. Each inline object forms a run of its own,
+    /// so neither graphemes nor words can straddle it.
+    fn run(&self, _offset: usize) -> Range<usize> {
+        0..self.text().len()
+    }
+    /// The grapheme holding `offset`; empty at the end of the text.
+    fn unit(&self, offset: usize) -> Range<usize> {
+        let run = self.run(offset);
+        let start = run.start;
+        let text = &self.text()[run];
+        let mut cursor = GraphemeCursor::new(offset - start, text.len(), true);
+        if !cursor.is_boundary(text, 0).expect("complete text") {
+            cursor.prev_boundary(text, 0).expect("complete text");
+        }
+        let from = cursor.cur_cursor();
+        cursor.next_boundary(text, 0).expect("complete text");
+        start + from..start + cursor.cur_cursor()
     }
     /// Where Up or Down lands, keeping a column across shorter visual rows.
     /// A field drawn on a single row stays put.
@@ -154,9 +154,10 @@ pub trait TextField {
     /// Undo (or redo) one edit, moving the current state onto the opposite stack.
     fn step_history(&mut self, redo: bool) -> bool;
 
-    fn selection(&self) -> Option<Range<usize>> {
+    fn selection(&self) -> Range<usize> {
         let cursor = self.cursor();
-        self.anchor().map(|a| a.min(cursor)..a.max(cursor))
+        let anchor = self.anchor().unwrap_or(cursor);
+        anchor.min(cursor)..anchor.max(cursor)
     }
 
     fn handle(&mut self, key: KeyEvent) -> EditOutcome {
@@ -176,11 +177,11 @@ pub trait TextField {
                 return EditOutcome::Handled;
             }
             Edit::Delete(motion) => {
-                let range = self.selection().filter(|range| !range.is_empty());
-                let range = range.unwrap_or_else(|| {
+                let mut range = self.selection();
+                if range.is_empty() {
                     let target = self.target(motion);
-                    target.min(cursor)..target.max(cursor)
-                });
+                    range = target.min(cursor)..target.max(cursor);
+                }
                 self.erase(range)
             }
             Edit::DeleteLine { forward: false } => {
@@ -233,22 +234,28 @@ pub trait TextField {
     }
 
     fn word(&self, forward: bool) -> usize {
+        // Keep one iterator through the word: restarting at each flag would
+        // recount all preceding regional indicators.
+        fn remaining<'a>(graphemes: impl Iterator<Item = &'a str>) -> usize {
+            graphemes
+                .take_while(|g| !g.chars().all(char::is_whitespace))
+                .map(str::len)
+                .sum()
+        }
+
+        let text = self.text();
         let mut end = self.cursor();
-        let mut seen_word = false;
         while let Some(unit) = self.step(end, forward) {
-            let edge = if forward { unit.end } else { unit.start };
-            if self.is_object(&unit) {
-                if !seen_word {
-                    end = edge;
-                }
-                break;
+            end = if forward { unit.end } else { unit.start };
+            if text[unit.clone()].chars().all(char::is_whitespace) {
+                continue;
             }
-            let whitespace = self.text()[unit].chars().all(char::is_whitespace);
-            if seen_word && whitespace {
-                break;
-            }
-            seen_word |= !whitespace;
-            end = edge;
+            let run = self.run(unit.start);
+            return if forward {
+                end + remaining(text[end..run.end].graphemes(true))
+            } else {
+                end - remaining(text[run.start..end].graphemes(true).rev())
+            };
         }
         end
     }
@@ -328,9 +335,6 @@ impl TextField for Editor {
     fn anchor(&self) -> Option<usize> {
         self.anchor
     }
-    fn unit(&self, offset: usize) -> Range<usize> {
-        grapheme(&self.text, offset)
-    }
     fn place(&mut self, cursor: usize, anchor: Option<usize>) {
         (self.cursor, self.anchor) = (cursor, anchor);
     }
@@ -346,10 +350,10 @@ impl TextField for Editor {
     }
     fn insert(&mut self, text: &str) -> EditOutcome {
         self.save();
-        let anchor = self.anchor.take().unwrap_or(self.cursor);
-        let (a, b) = (anchor.min(self.cursor), anchor.max(self.cursor));
-        let text_changed = self.text.replace_range(a..b, text);
-        self.cursor = a + text.len();
+        let range = self.selection();
+        let cursor = range.start + text.len();
+        let text_changed = self.text.replace_range(range, text);
+        self.place(cursor, None);
         EditOutcome::handled(text_changed)
     }
     fn step_history(&mut self, redo: bool) -> bool {
@@ -373,7 +377,7 @@ impl TextField for Editor {
 mod tests {
     use super::*;
 
-    fn press(editor: &mut Editor, code: KeyCode, modifiers: M) -> EditOutcome {
+    fn press(editor: &mut dyn TextField, code: KeyCode, modifiers: M) -> EditOutcome {
         editor.handle(KeyEvent::new(code, modifiers))
     }
 
@@ -402,28 +406,30 @@ mod tests {
 
     #[test]
     fn editor_effects_distinguish_changes_navigation_and_boundary_noops() {
+        fn check(editor: &mut dyn TextField) {
+            assert_eq!(
+                press(editor, KeyCode::Backspace, M::NONE),
+                EditOutcome::Handled
+            );
+            assert_eq!(press(editor, KeyCode::Esc, M::NONE), EditOutcome::Ignored);
+            assert!(!editor.insert("").text_changed());
+            assert!(editor.insert("aé👩‍💻").text_changed());
+            assert_eq!(press(editor, KeyCode::Left, M::SHIFT), EditOutcome::Handled);
+            // Replacing the selected grapheme with itself is not a change.
+            assert_eq!(editor.insert("👩‍💻"), EditOutcome::Handled);
+            assert!(press(editor, KeyCode::Backspace, M::NONE).text_changed());
+            assert_eq!(editor.text(), "aé");
+            press(editor, KeyCode::Left, M::SHIFT);
+            assert!(editor.insert("界").text_changed());
+            assert_eq!(editor.text(), "a界");
+        }
+        check(&mut Editor::default());
+        check(&mut crate::tui::composer::Composer::default());
+    }
+
+    #[test]
+    fn undo_keeps_whole_graphemes_across_replacement_and_deletion() {
         let mut editor = Editor::default();
-        assert_eq!(
-            press(&mut editor, KeyCode::Backspace, M::NONE),
-            EditOutcome::Handled
-        );
-        assert_eq!(
-            press(&mut editor, KeyCode::Esc, M::NONE),
-            EditOutcome::Ignored
-        );
-        assert!(editor.insert("aé👩‍💻").text_changed());
-        press(&mut editor, KeyCode::Left, M::SHIFT);
-        let same = editor.insert("👩‍💻");
-        assert_eq!(
-            same,
-            EditOutcome::Handled,
-            "identical selection replacement is not a text change"
-        );
-        assert!(press(&mut editor, KeyCode::Backspace, M::NONE).text_changed());
-        assert_eq!(editor.text(), "aé");
-        press(&mut editor, KeyCode::Left, M::SHIFT);
-        assert!(editor.insert("界").text_changed());
-        assert_eq!(editor.text(), "a界");
         // A longer replacement preserves both sides and can be undone.
         editor.set("aé界".into());
         press(&mut editor, KeyCode::Left, M::NONE);

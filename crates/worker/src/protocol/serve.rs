@@ -145,8 +145,11 @@ impl<S: Set> Connection<S> {
     /// the blocking work its operation started has stopped or finished, the processes
     /// its operations started are killed and the shells they opened deleted.
     async fn stop(&mut self) {
-        self.calls.clear();
+        // A task still in its last poll could send an input error as the call's
+        // answer over a half-open stream. Stop it before closing its input, but
+        // close the input before waiting for blocking readers to finish.
         self.tasks.shutdown().await;
+        self.calls.clear();
         self.machine.as_ref().work().finished().await;
     }
 
@@ -311,13 +314,13 @@ impl<S: Set> Call<S> {
         let forward = async {
             let mut next = None;
             while let Some(first) = match next.take() {
-                None => events.recv().await,
+                None => events.recv().await.map(measured),
                 event => event,
             } {
                 credits.take().await;
                 // Events queued while the credit was awaited share its frame.
-                let events = O::into_events(gather(first, &mut events, &mut next));
-                outbox.send_data(WorkerFrame::Events { id, events }).await;
+                let batch = gather(first, &mut events, &mut next);
+                outbox.send_events::<O>(id, batch).await;
             }
         };
         let (answer, ()) = tokio::join!(perform, forward);
@@ -326,24 +329,28 @@ impl<S: Set> Call<S> {
     }
 }
 
-/// `first` and the events already queued behind it, up to a chunk's bytes; the one
-/// that would pass that bound is kept in `next`, to start the frame after.
+fn measured<E: serde::Serialize>(event: E) -> (E, usize) {
+    let bytes = encoded_bytes(&event);
+    (event, bytes)
+}
+
+/// `first` and the events already queued behind it, up to a chunk's bytes. Keep the
+/// next frame's first event with its size so no event is measured twice.
 fn gather<E: serde::Serialize>(
-    first: E,
+    (first, mut bytes): (E, usize),
     events: &mut mpsc::Receiver<E>,
-    next: &mut Option<E>,
-) -> Vec<E> {
-    let mut bytes = encoded_bytes(&first);
+    next: &mut Option<(E, usize)>,
+) -> (Vec<E>, usize) {
     let mut batch = vec![first];
-    while let Ok(event) = events.try_recv() {
-        bytes += encoded_bytes(&event);
-        if bytes > CHUNK_BYTES {
-            *next = Some(event);
+    while let Ok((event, length)) = events.try_recv().map(measured) {
+        if bytes + length > CHUNK_BYTES {
+            *next = Some((event, length));
             break;
         }
         batch.push(event);
+        bytes += length;
     }
-    batch
+    (batch, bytes)
 }
 
 /// The call's input as it arrives, each chunk acknowledged as it is taken so the
@@ -784,8 +791,10 @@ pub(crate) mod tests {
         drop(sender);
         let mut frames = Vec::new();
         let mut next = None;
-        while let Some(first) = next.take().or_else(|| queued.try_recv().ok()) {
-            frames.push(gather(first, &mut queued, &mut next));
+        while let Some(first) = next.take().or_else(|| queued.try_recv().ok().map(measured)) {
+            let (batch, bytes) = gather(first, &mut queued, &mut next);
+            assert_eq!(bytes, batch.iter().map(encoded_bytes).sum::<usize>());
+            frames.push(batch);
         }
         assert_eq!(frames, [vec!["a", "b"], vec![&large[..]], vec!["c"]]);
     }

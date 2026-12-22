@@ -1,6 +1,6 @@
 //! What follows a session's live part as a viewer observes it, and why it stops.
 use crate::identity::AgentId;
-use crate::provider::protocol::LiveBlock;
+use crate::provider::protocol::{ItemKind, LiveBlock};
 use crate::session::{ObservedEvent, ObservedResponse, RequestSeq};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -10,7 +10,8 @@ use tokio::sync::broadcast::error::RecvError;
 pub enum Update {
     /// Fold it with [`ObservationSnapshot::apply`](crate::session::ObservationSnapshot::apply).
     Event(ObservedEvent),
-    /// Fold it with [`ObservationSnapshot::streamed`](crate::session::ObservationSnapshot::streamed).
+    /// Fold it with [`ObservationSnapshot::streamed`](crate::session::ObservationSnapshot::streamed)
+    /// to tell whether to refresh the transcript.
     Response(Streamed),
 }
 
@@ -56,12 +57,40 @@ pub enum Piece {
     Began { block: usize, live: LiveBlock },
 }
 
+/// Which parts of the provisional presentation a successful stream read invalidated.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refresh {
+    /// A replacement, which can reorder, discard or rewrite any block.
+    Whole,
+    /// Indices in arrival order whose visible text or timing changed. The rest
+    /// keep their indices. Empty for growth of hidden tool arguments alone.
+    Blocks(Vec<usize>),
+}
+
+impl Refresh {
+    pub fn visible(&self) -> bool {
+        !matches!(self, Self::Blocks(indices) if indices.is_empty())
+    }
+
+    /// Several reads can arrive between frames.
+    pub fn include(&mut self, next: Self) {
+        match (self, next) {
+            (Self::Blocks(held), Self::Blocks(more)) => {
+                held.extend(more);
+                held.sort_unstable();
+                held.dedup();
+            }
+            (held, _) => *held = Self::Whole,
+        }
+    }
+}
+
 impl Growth {
-    /// Fold into `blocks`, the copy the pieces were cut from: the index of the block
-    /// the latest delta extended. None, leaving the copy as it was, where the copy is
+    /// Fold into `blocks`, reporting blocks whose content or timing changed.
+    /// None, leaving the copy as it was, where the copy is
     /// of another length than the growth was cut from or a piece does not start where
     /// the copy ends, as a copy out of step with the session's does.
-    pub(crate) fn extend(self, blocks: &mut Vec<LiveBlock>) -> Option<usize> {
+    pub(crate) fn extend(self, blocks: &mut Vec<LiveBlock>) -> Option<Vec<usize>> {
         let held: usize = blocks.iter().map(|block| block.text.len()).sum();
         let mut count = blocks.len();
         let fits = |piece: &Piece| match piece {
@@ -77,13 +106,32 @@ impl Growth {
         if !fits || self.current >= count {
             return None;
         }
+        let mut changed = Vec::new();
         for piece in self.pieces {
             match piece {
-                Piece::Appended { block, text, .. } => blocks[block].text.push_str(&text),
-                Piece::Began { live, .. } => blocks.push(live),
+                Piece::Appended { block, text, .. } => {
+                    let live = &mut blocks[block];
+                    if live.kind != ItemKind::ToolCall && !text.is_empty() {
+                        changed.push(block);
+                    }
+                    live.text.push_str(&text);
+                }
+                Piece::Began { block, live } => {
+                    // Even an unseen call gives the preceding reasoning its end time.
+                    if blocks
+                        .last()
+                        .is_some_and(|last| last.kind == ItemKind::Reasoning)
+                    {
+                        changed.push(block - 1);
+                    }
+                    if live.kind != ItemKind::ToolCall {
+                        changed.push(block);
+                    }
+                    blocks.push(live);
+                }
             }
         }
-        Some(self.current)
+        Some(changed)
     }
 }
 

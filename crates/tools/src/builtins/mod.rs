@@ -6,26 +6,11 @@ mod filesystem;
 mod process;
 pub mod search;
 
+pub use crate::reads::ImageSummary;
 pub use fetch::Fetch;
 pub use filesystem::{Read, RemoveEntry, ReplaceText, WriteFile};
 pub use process::RunCommand;
 pub use search::{Glob, Search};
-
-/// An attached image as a tool result describes it; the image itself is attached
-#[derive(serde::Serialize, schemars::JsonSchema)]
-pub struct ImageSummary {
-    format: skyhook_media::ImageFormat,
-    bytes: u64,
-}
-
-impl From<&skyhook_media::ImageRef> for ImageSummary {
-    fn from(image: &skyhook_media::ImageRef) -> Self {
-        Self {
-            format: image.format,
-            bytes: image.blob.bytes,
-        }
-    }
-}
 
 /// One value or a list of them, as a model may send a lone value where a list is
 /// expected. `T` must not itself be an array, or the alternatives would overlap.

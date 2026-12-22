@@ -55,7 +55,12 @@ pub fn SessionHeader(deleting: RwSignal<bool>) -> impl IntoView {
     let back = expect_context::<Navigation>().history_link(collection);
     let short_id = move || detail.id.to_string().chars().take(8).collect::<String>();
     let title = Memo::new(move |_| {
-        let listed = held.shown(|row| row.summary.title.as_ref().map(|title| title.text.clone()));
+        let listed = held.shown(|row| {
+            row.summary
+                .title
+                .as_ref()
+                .map(|title| title.text.to_string())
+        });
         listed.flatten().unwrap_or_else(|| collection.untitled())
     });
     crate::page::protect(move || {

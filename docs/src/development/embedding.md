@@ -155,9 +155,10 @@ by host name, refusing a name given twice; a product registers only if its `Laun
 every product hosted. A hosted product tells its `profile` and `schema`,
 the sections of its settings that layer by name (`named`), the least trusted layer that
 writes them (`writer`), and whether a merged document decodes as its settings
-(`admit`), and is `configure`d for a launch from `product::Launching`: the host's
-`Config`, the merged settings document, the sessions directory and the request. It decodes the settings, consulting nothing beyond what they write, takes
-the product's default launch choices, and configures it as `launch::configure` does.
+(`admit`), consulting nothing beyond what they write. On success `admit` returns a
+`product::Admitted` with the checked settings. Call it once with `product::Launching`:
+the host's `Config`, the sessions directory and the request. It takes the product's
+default launch choices and configures it as `launch::configure` does.
 
 A front end opens a product's sessions through `skyhook::launch`:
 
@@ -197,7 +198,7 @@ A front end opens a product's sessions through `skyhook::launch`:
   directories holding an instruction file, `written` takes the system's and the user's text
   the host keeps), which every agent is given before the workspace's, the shim `catalog`
   remote targets bootstrap with, the
-  `spill` directory, if any, where job output too large for a journal is kept, and the
+  `spill` directory, if any, for output spilled on the session host, and the
   `machines` (`remote::MachineHost`), if the host links machines a session may use as
   targets: `machines` answers them as definitions of `Endpoint::Daemon` as the session reads its
   targets, the lowest layer beneath the configured ones. Include the root among them where
@@ -223,11 +224,11 @@ refused and a call needing approval is allowed under `Approvals::Mode`. A host t
 several products in several places implements `display::local::Host`, which starts each
 session as it opens, the sessions preparing its launch, for an opening that says whether
 anyone attends it, from the `Startup` the host gives
-(`launch` for a new one of a product in a place, with its hosting; `startup` for a draft's
-catalog of one in a place, which reads what `launch` reads of a machine, its workspace's
-configuration file among it, before there is a session, and reaches nothing that would host
-it; `resume`, asked before every
-resume whether the session is open or not, answering with the product, the kind of place, and
+(`launch` for a new one, with its hosting, given the product and place as `local::ForLaunch`;
+`startup` for a draft's catalog in a place, which reads what `launch` reads of a machine,
+its workspace's configuration file among it, before there is a session, and reaches
+nothing that would host it; `resume`, asked before every resume whether the session is
+open or not, answering with the product, the kind of place, and
 the startup and hosting it is opened afresh on if it is closed, `Resumed::Reopened`, or
 letting it be joined only while open, `Resumed::Joined` with the reason it is not reopened,
 and refusing one it keeps none of as one it never heard of), keeps a new one (`created`), lists those
@@ -376,6 +377,11 @@ and the extension's terminal hooks through `SessionStore::extension()`. A write 
 failed reports `Unconfirmed`, since it may have committed. `ExtensionDb::inspect` reads them
 without opening the session. `HookFuture` is a boxed `Send` future returning
 `Result<T, skyhook::product::Error>`.
+
+Inside `ExtensionDb::read`, `session::agent_job_briefs(db, jobs, project)` reads launch
+briefs in the same snapshot as the product's rows. It returns the projection of each brief
+in job order, with `None` for a job that did not launch a child. `ExtensionDb::agent_job_texts`
+reads one child's full brief and latest reply.
 
 Files of the product's own are files of the session's [root](#the-sessions-root), and
 `tool::RootFiles` is the product's one way to them: a tool takes it from `ToolContext::root()`,
@@ -586,12 +592,16 @@ file as its name.
   extension asked before it. `SessionList::apply` keeps that range. For only the first page,
   use `remote::ListSubscription::apply_newest` instead and never extend: when a row leaves
   and another may replace it, the next `recv` subscribes afresh and yields `Lagged`.
+  Both methods return a `ListEdit` for maintaining indexes over the rows: unchanged
+  positions, one replacement with its old and new positions and the previous row, or a
+  reset requiring a fresh index. Counts can change independently.
   The subscription holds no row, only where the rows its subscriber holds end and its
   counts (`Window`), so each change costs it a few
   comparisons; a host that tells nothing of its rows (`Host::subscribe_list` answering none)
   pushes only what is extended.
-- `call(Stats { session })` and `call(StatsList)`, the `SessionStats` of one saved session,
-  or of every one whose journal can be read, as `stats` reports them.
+- `call(Stats { session })` returns the full `SessionStats` of one saved session.
+  `call(StatsList)` returns a `StatsRow` for each saved session whose journal can be read:
+  its ID, host, prompt preview, times and the totals `stats --list` shows.
 - `call(Survey { product, open })` and `call(Inspect { session, view, open })`, a product's
   pages of the saved sessions, which its product's `survey` (of that product's sessions among
   those listed) and `inspect` (of the product that created the session) read, with what
@@ -949,8 +959,10 @@ the connection (`ServeError::Mismatch`). The client stops with `ConnectError::Mi
 both errors name both versions. Otherwise the server welcomes the client with what it
 offers and what the client is told (`Greeting::Welcome { offered, told }`), whose fields
 cross beside `offered`. `wire::VERSION` changes when an end would read what crosses
-differently, including serialized session records. The first messages and mismatch replies
-must remain readable across versions; a test pins their bytes.
+differently, including serialized session records and the delegated reads' result schemas.
+The binary encoding of `JobSpec` can refer to those schemas by their place in that version;
+its JSON always carries the full schema. The first messages and mismatch replies must remain
+readable across versions; a test pins their bytes.
 
 A viewer's updates are sent as the connection takes them. A stream whose connection is slower
 than its session stops taking the session's updates meanwhile, and lags as an in-process
@@ -1112,6 +1124,25 @@ holds. `connect` is told whether it may wait for an offline root (`remote::Calle
 which calls the stream will carry. A pooled connection first asks without waiting (`Viewer`)
 so either caller can join it. Only a session asks again with `Session` if refused a stream;
 viewers never wait for an offline root (see [crate layout](architecture.md#crate-layout)).
+
+For a new session only, `local::ForLaunch::workspace` can read its workspace file on a
+fresh stream the host supplies and return that connection (`remote::Initial`) with the
+host's evidence of its origin. The connector for this launch alone may offer it once
+(`RootConnector::initial`) instead of a new stream. Apply the same admission as `connect`
+and verify the directory with `Initial::serving`; return `None` to connect afresh. A draft,
+configuration query or resume uses `local::Aside`, which keeps no connection.
+
+A `Root::Remote` must be [trusted to run scripts](trust-model.md#a-connected-root) for the
+session. It receives their source, input and tool results and can request calls as the agent
+running the script. `Policy::delegates_script_reads` defaults to false: a custom policy
+sees the calls as usual. Returning true lets the root perform the agent's built-in reads
+inside the authorization root without consulting `authorize` per call. This choice controls
+[local reads](architecture.md#script-execution), not where JavaScript runs.
+By default the stream owns the script. The server's daemon connector instead supplies a
+`RootConnector::script` lease and identifies the serving process in `Lent::daemon`. This
+requires [reconciling live scripts](remote-transport-and-shims.md#scripts-on-a-connected-root)
+with the daemon independently of session streams.
+
 The machine serving the root hands over the targets of its own configuration file: a
 `skyhook_root::Root` made `From<Local>` has none, and `Root::configured(local, file)` has the
 `skyhook_config::file::RootFile` it decoded from its file as it started, its targets and MCP
@@ -1269,6 +1300,11 @@ delegation subset, and tool gates.
 
 ## Host observation API
 
+For a first interactive view, `Viewer::visit(begin, load)` returns the scope from `Begin`,
+the observation and the answers to `Outline` and `Load`. On a remote viewer the requests
+travel together, but each is admitted separately. The observation starts before either
+history read. If updates lag, observe and read again without repeating `Begin`.
+
 A viewer's `observe()` returns an `Observation`: the session's live part, an
 `ObservationSnapshot`, and `Updates`, the stream of what follows it, sharing an atomic revision
 boundary. It copies only what the session holds live, so it costs the same however long the
@@ -1324,7 +1360,10 @@ request's failure); and `unheld`, the jobs the session let go of, as they left t
 Live response text arrives in the stream, for the one agent whose conversation the front end
 presents: `Updates::watch(agent)` names it, or none. Where a response of the watched agent
 streams, the stream yields an `Update::Response`, a `Streamed`, which
-`ObservationSnapshot::streamed` folds into `views.responses`. Its `change` is the response whole
+`ObservationSnapshot::streamed` folds into `views.responses`. On success it returns
+`Refresh::Whole` for a replacement or `Refresh::Blocks` with the indices of blocks whose
+visible text or timing changed. An empty list still updates the copy: for example, provisional
+tool arguments can grow without changing any visible block. The `change` is the response whole
 as it streamed so far (`Change::Whole`) where the viewer holds no copy of it that it can extend:
 the first time, once it has ended, behind a record of its agent, which can replace it, and
 once a new attempt or a failed journal replaced it. Otherwise it is what grew since the
@@ -1361,7 +1400,8 @@ History is read in pages after observing, through the handle's `store()` (a `Ses
 its viewer: `Outline` is `agents()` with the jobs that own those agents; `JobViews(ids)`
 returns the jobs those IDs name in ID order, without their children. `Replies(job)`
 returns what a child told its owner in delivery order, each with when it was committed.
-`Load { agent, want, page, list }` reads an agent's history (`Want::Transcript`, `TranscriptAt` a record,
+`Load { agent, want, page, list }` reads an agent's history (`Want::Conversation`
+for display, `Transcript` for full records, `TranscriptAt` a record,
 such as a completed request's reply, `Requests`, `Roots`, or the `Children` of the parents it
 names) with what showing it reads, which is the jobs a transcript page's records show and a
 bounded number of child pages, nearest first, under each script among the jobs read.
@@ -1380,6 +1420,10 @@ viewed, failed or closed, pages and their bounds read work left open as interrup
 the last activity, just like the observation. A `Page` by key converts to a `SortedPage` by
 number ascending:
 
+- `Want::Conversation(page)` returns a `ConversationPage` that preserves every ordinal,
+  including positions with nothing to show. It omits provider replay and leaves admitted
+  calls to their job cards. Use `PageFacts::observe_conversation` for incoming records
+  and `merge_conversation` for overlapping pages. An admission can settle an earlier call.
 - `transcript(agent, page, limit)` returns consecutive entries of one agent's transcript by
   ordinal, and `transcript_at(agent, record, limit)` those from a record's entry on, with the
   page they are, with their `facts`: what presenting them reads beyond them (the requests
@@ -1416,11 +1460,12 @@ A viewer's `Output` inspects a job's output for the host: the whole of it
 `field`, `start`, `unit`, `offset`, `limit` and `pattern`). It does not claim jobs or consume
 agent notifications. Its `files` name each file a field of the job is kept in and the machine
 holding it (`job::FilePlace`): the session host, or the job's target. A page of a field kept on
-a target reads what the session holds of it from the session, and tells how many lines the
-field has. For a snapshot or command stream kept on the session's root, a viewer
-reads the rest on the root, on the session's connection to it, as any viewer's call there
-reaches it: where the root cannot be reached now, the read is answered at once with the
-host's reason. Its reply's `next_byte` says where in the
+a target can use the part the session holds. For delegated script calls even the preview
+in `Output::whole` may need a read from
+[the root's snapshots](../reference/job-output.md#script-calls-on-a-connected-root). A viewer
+reaches the root's files over the session's connection, without waiting for an offline root.
+When a snapshot is unavailable the preview can still show retained text, but not JSON held
+only on the root. A text page tells how many lines the field has. Its `next_byte` says where in the
 field's bytes the page that follows begins, which that page passes as `Output::byte`, so it
 reads only its own. Past the held part of what a target beyond the root keeps, a page is
 refused `Refusal::Unheld`, which names where the rest is kept and how large it is. A finished
@@ -1595,10 +1640,12 @@ would continue, as `Stopped`, or else `Idle`. `turn` reads only the root's journ
 session that closed idle with job deliveries pending is `Idle`, yet resumes interrupted.
 `SessionStore::stats(root, id, host, schema).await` reads, the same way, the statistics `skyhook stats` reports:
 aggregates over the whole journal, with memory for the agents, models and tools it reports, not
-for the requests it counts.
+for the requests it counts. `SessionStore::stats_row(root, id, host, schema).await` reads
+just that session's `stats --list` row, without the breakdowns, even for a session in a
+supported older format.
 
-`read_records`, `summary`, `found` (the summary with the first prompt), `stats` and
-`ExtensionDb::inspect` require the current format and never upgrade a database. Use the
+None of these reads upgrades a database. `read_records`, `summary`, `found` (the summary with
+the first prompt), `stats` and `ExtensionDb::inspect` require the current format. Use the
 display's `List` to find sessions awaiting upgrade.
 
 Before its first connection the library turns off SQLite's allocation statistics for the

@@ -1,72 +1,98 @@
-// CodeMirror stores every line break as one position. Use the file's first ending for
-// new breaks, tracking only the exceptions in mixed files as the document changes.
+// CodeMirror stores each break in one position. Keep a parallel Text with one
+// character per break. Only CRLF is a newline here, so its line count gives
+// the extra UTF-16 units in any prefix without walking all the mixed endings.
 import { invertedEffects } from "@codemirror/commands";
-import { Annotation, MapMode, RangeSet, RangeValue, StateEffect, StateField } from "@codemirror/state";
+import { Annotation, ChangeSet, EditorState, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
 
-class Ending extends RangeValue {
-  constructor(text) {
-    super();
-    this.text = text;
-    // Stick to the break just after this position, disappearing with it.
-    this.startSide = this.endSide = 1;
-    this.mapMode = MapMode.TrackAfter;
-  }
-}
+const code = { "\n": "L", "\r": "R", "\r\n": "\n" };
+const ending = Object.fromEntries(Object.entries(code).map(([end, key]) => [key, end]));
 
-function read(text, offset = 0, previous) {
-  let usual = previous?.usual;
-  const add = [];
-  for (const match of text.matchAll(/\r\n?|\n/g)) {
-    const end = match[0];
-    usual ??= end;
-    if (end !== usual) add.push(new Ending(end).range(match.index + offset));
-    offset -= end.length - 1;
-  }
-  const held = previous?.others ?? RangeSet.empty;
-  return { usual, others: held.update({ add }) };
+function read(text, previous = Text.empty) {
+  const added = (text.match(/\r\n?|\n/g) ?? []).map(end => code[end]).join("");
+  const breaks = previous.append(Text.of(added.split("\n")));
+  return { breaks, usual: breaks.sliceString(0, 1) || "L", restart: true };
 }
 
 export const loaded = Annotation.define();
-const restore = StateEffect.define({
-  map(range, changes) {
-    const at = changes.mapPos(range.from, 1, MapMode.TrackAfter);
-    return at == null ? undefined : range.value.range(at);
-  },
-});
+const restore = StateEffect.define();
 const endings = StateField.define({
   create: () => read(""),
   update(held, tr) {
     const load = tr.annotation(loaded);
-    if (load) return read(load.insert, load.from, load.from ? held : undefined);
+    if (load) return read(load.insert, load.from ? held.breaks : undefined);
     if (!tr.docChanged) return held;
-    const add = tr.effects.filter((effect) => effect.is(restore)).map((effect) => effect.value);
-    const others = held.others.map(tr.changes).update({ add, sort: true });
-    return { usual: held.usual, others };
-  },
-  // Undo restores the breaks themselves. Keep their exceptions with the undo event.
-  provide: (field) => invertedEffects.of((tr) => {
-    const { others } = tr.startState.field(field);
-    const effects = [];
-    tr.changes.iterChangedRanges((from, to) => {
-      if (from === to) return;
-      others.between(from, to - 1, (at, _, end) => effects.push(restore.of(end.range(at))));
+
+    // Grouped deletions undo in reverse order. A peer update can move the
+    // insertions, but never changes the sequence of breaks being restored.
+    let undo;
+    for (const effect of tr.effects) if (effect.is(restore)) {
+      undo = undo ? undo.compose(effect.value) : effect.value;
+    }
+    let restored = "";
+    undo?.iterChanges((a, b, c, d, insert) => { restored += insert.toString(); });
+    const changes = [];
+    const doc = tr.startState.doc;
+    const { usual, breaks } = held;
+    tr.changes.iterChanges((from, to, a, b, insert) => {
+      const count = insert.lines - 1;
+      if (!count && from === to) return;
+      from = doc.lineAt(from).number - 1;
+      to = doc.lineAt(to).number - 1;
+      if (!count && from === to) return;
+      changes.push({ from, to, insert: undo ? restored.slice(0, count) : usual.repeat(count) });
+      restored = restored.slice(count);
     });
-    return effects;
+    const restart = tr.isUserEvent("undo") || tr.isUserEvent("redo");
+    if (!changes.length) return { usual, breaks, restart };
+    const change = ChangeSet.of(changes, breaks.length);
+    return { usual, restart, breaks: change.apply(breaks), inverse: change.invert(breaks) };
+  },
+  provide: field => invertedEffects.of(tr => {
+    const inverse = tr.docChanged && tr.state.field(field).inverse;
+    return inverse ? [restore.of(inverse)] : [];
   }),
 });
 
 export function lineEndings(text) {
-  return endings.init(() => read(text));
+  // Composition continuations join the last undo event even across isolateHistory.
+  // Start afresh after a load or history navigation: the previous undo event
+  // can refer to another version of the file.
+  const restart = EditorState.transactionFilter.of(tr =>
+    tr.annotation(Transaction.userEvent) === "input.type.compose" && tr.startState.field(endings).restart
+      ? [{ userEvent: "input.type.compose.start" }, tr] : tr);
+  return [endings.init(() => read(text)), restart];
 }
 
-export function contents(state) {
-  const { usual = "\n", others } = state.field(endings);
-  if (!others.size) return state.doc.sliceString(0, state.doc.length, usual);
-  const cursor = others.iter();
-  return state.doc.toString().replace(/\n/g, (_, at) => {
-    if (!cursor.value || cursor.from !== at) return usual;
-    const end = cursor.value.text;
-    cursor.next();
-    return end;
+function contents(state, from, to) {
+  const text = state.doc.sliceString(from, to);
+  if (!text.includes("\n")) return text;
+  const { breaks } = state.field(endings);
+  const codes = breaks.sliceString(state.doc.lineAt(from).number - 1, state.doc.lineAt(to).number - 1);
+  let index = 0;
+  return text.replace(/\n/g, () => ending[codes[index++]]);
+}
+
+function units(state, at) {
+  const { breaks } = state.field(endings);
+  return at + breaks.lineAt(state.doc.lineAt(at).number - 1).number - 1;
+}
+
+// Send one replacement even for a multi-selection or undo. Never split a surrogate
+// pair across the replacement boundary: the bridge encodes each string separately.
+export function edited({ startState, state, changes }, change) {
+  if (changes.empty) return change(0, 0, "");
+  let from, to, end;
+  changes.iterChangedRanges((a, b, _, d) => {
+    from ??= a;
+    to = b;
+    end = d;
   });
+  const { doc } = startState;
+  if (/[\ud800-\udbff]/.test(doc.sliceString(from - 1, from))) from--;
+  if (/[\udc00-\udfff]/.test(doc.sliceString(to, to + 1))) {
+    to++;
+    end++;
+  }
+  const start = units(startState, from);
+  change(start, from === to ? 0 : units(startState, to) - start, contents(state, from, end));
 }

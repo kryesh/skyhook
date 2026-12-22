@@ -284,7 +284,7 @@ mod tests {
             ..crate::tests::job_spec("read")
         };
         let spec = std::sync::Arc::new(spec);
-        fixture.one(root.clone(), SessionEvent::JobCreated { job, spec });
+        fixture.one(root.clone(), SessionEvent::job_created(job, spec));
         fixture.one(
             root,
             SessionEvent::JobFinished {

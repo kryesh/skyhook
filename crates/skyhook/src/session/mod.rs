@@ -19,11 +19,11 @@ pub(crate) use contract::{
     Applied, AppliedDelegation, AppliedMode, Contract, Contracts, Journaled,
 };
 pub(crate) use core::{Command, CoreState, Dirty, Key, Plan, Prepared, Wait, refusal};
-pub use db::agent_row;
 pub(crate) use db::{
     CaptureBytes, CaptureExtent, CaptureRow, JobRow, OutputRows, Product, Reads, SavedRows,
-    SharedDb, StagedBytes, StagedCapture, Stored, TargetFile,
+    SharedDb, StagedBytes, StagedCapture, Stored, TargetFile, WrittenCapture,
 };
+pub use db::{agent_job_briefs, agent_row};
 pub(crate) use error::JOURNAL_FAILED;
 pub use error::{Foreign, SessionError};
 pub use extension::{AgentJobTexts, ExtensionDb, Unconfirmed};
@@ -63,8 +63,6 @@ pub(crate) mod tests {
     use skyhook_tools::target::ExecutionLocation;
     use std::assert_matches;
     use std::{path::Path, sync::Arc};
-
-    pub(crate) use super::history::render_history;
 
     impl SessionStore {
         /// Fail every later sync of the journal, as a failed write-back does.
@@ -481,7 +479,7 @@ pub(crate) mod tests {
             ..crate::tests::job_spec(role.as_str())
         };
         let spec = Arc::new(spec);
-        SessionEvent::JobCreated { job, spec }
+        SessionEvent::job_created(job, spec)
     }
 
     pub(crate) fn agent_started(workspace: &Path) -> SessionEvent {
@@ -1056,7 +1054,7 @@ pub(crate) mod tests {
         let result = ToolResult {
             call_id: "call".into(),
             name: "exec".into(),
-            result: serde_json::json!({}),
+            result: serde_json::json!({}).into(),
             images: vec![],
             is_error: false,
         };
@@ -1194,6 +1192,9 @@ pub(crate) mod tests {
             SessionStore::stats(&sessions, id, &host(), TABLES)
                 .await
                 .map(drop),
+            SessionStore::stats_row(&sessions, id, &host(), TABLES)
+                .await
+                .map(drop),
             ExtensionDb::inspect(&sessions, id, &host(), TABLES)
                 .await
                 .map(drop),
@@ -1208,6 +1209,9 @@ pub(crate) mod tests {
                 .unwrap();
             for result in [
                 SessionStore::discover(&sessions, id, &host(), Schema::JOURNAL, true)
+                    .await
+                    .map(drop),
+                SessionStore::stats_row(&sessions, id, &host(), Schema::JOURNAL)
                     .await
                     .map(drop),
                 SessionStore::open(&sessions, id, &host(), Schema::JOURNAL)
@@ -1276,9 +1280,100 @@ pub(crate) mod tests {
         let running = JobId::new(2).unwrap();
         append(job_created(running, JobRole::Tool)).await;
         store.close().await.unwrap();
-        let reopened = reopen(&root.path().join("sessions"), id).await;
+        let records = store.records();
+        drop(store);
+
+        // The same history in a format 2 journal, with a claimed finish and a
+        // resident creation. Only the session and agent starts use the current encoder.
+        use crate::db::{Db, DbError, OpenMode, Seeding};
+        let sessions = root.path().join("old");
+        let directory = sessions.join(id.to_string());
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(DATABASE_FILE);
+        let db = Db::connect(&path, OpenMode::Create).unwrap();
+        db.batch("BEGIN").unwrap();
+        db.batch(schema::FORMAT_2).unwrap();
+        db::initialize(&db, Seeding::Fill).unwrap();
+        db::Encoder::default()
+            .records(&db, &records[..2], &[], None, &Schema::JOURNAL)
+            .unwrap();
+        for record in &records[2..] {
+            db.execute(
+                "INSERT INTO entry VALUES (?1, 1, ?2 - 1, ?3, ?2)",
+                crate::db::params![
+                    record.timestamp_millis,
+                    record.sequence.get(),
+                    record.event.kind()
+                ],
+            )
+            .unwrap();
+        }
+        db.batch(
+            "INSERT INTO agent_state (agent, profiled, granted, awaiting, input_tokens,
+                 cached_input_tokens, cache_write_input_tokens, output_tokens, roots, tools)
+             VALUES (1, 2, 2, 0, 0, 0, 0, 0, 2, 2);
+             INSERT INTO job VALUES
+                 (1, 3, 1, NULL, NULL, 'tool', NULL, 'tool', 'null', NULL, 0, 0, 1, '.'),
+                 (2, 11, 1, NULL, NULL, 'tool', NULL, 'tool', 'null', NULL, 0, 0, 1, '.');
+             INSERT INTO job_transition VALUES (4, 1, 'pending'), (5, 1, 'running'), (8, 1, 'running');
+             INSERT INTO job_finish VALUES (6, 1, 'completed'), (9, 1, 'completed');
+             INSERT INTO job_delivery VALUES (7, 1, NULL, NULL), (10, 1, NULL, NULL);
+             INSERT INTO job_status (job, agent, root, state, terminal, invocation, background,
+                 cancel_recorded, pending, first_run_millis, ended_millis, resident)
+             SELECT 1, 1, 1, 'completed', 1, 1, 0, 0, NULL, a.created_millis, b.created_millis, 0
+             FROM entry a, entry b WHERE a.seq = 8 AND b.seq = 9;
+             INSERT INTO job_status (job, agent, root, state, terminal, invocation, background,
+                 cancel_recorded, pending, resident) VALUES (2, 1, 1, 'queued', 0, 0, 0, 0, 11, 1);
+             INSERT INTO todo_status VALUES ('obsolete');",
+        ).unwrap();
+        db.commit().unwrap();
+        drop(db);
+        let schema = Schema::JOURNAL;
+        let listings = async |dir: &Path| {
+            let row = SessionStore::discover(dir, id, &host(), schema, true)
+                .await
+                .unwrap();
+            let stats = SessionStore::stats_row(dir, id, &host(), schema)
+                .await
+                .unwrap();
+            (row, stats)
+        };
+        assert_eq!(
+            listings(&sessions).await,
+            listings(&root.path().join("sessions")).await
+        );
+        assert!(matches!(
+            SessionStore::stats_row(&sessions, id, &"other".parse().unwrap(), schema).await,
+            Err(SessionError::Unsupported(Foreign::Product(made))) if made == host()
+        ));
+        assert_matches!(
+            SessionStore::stats_row(&sessions, id, &host(), TABLES).await,
+            Err(SessionError::Unsupported(Foreign::Extension))
+        );
+        assert_matches!(
+            SessionStore::stats(&sessions, id, &host(), schema).await,
+            Err(SessionError::Unsupported(Foreign::Version(2)))
+        );
+        // A failed destination check rolls back both ALTERs; retry must be able to add both columns.
+        assert_matches!(
+            SessionStore::reopening(&sessions, id, &host(), schema, true).await,
+            Err(SessionError::Database(DbError::Dictionary("todo_status")))
+        );
+        let db = Db::connect(&path, OpenMode::Open).unwrap();
+        assert_eq!(db.version().unwrap(), 2);
+        db.batch("DELETE FROM todo_status WHERE name = 'obsolete'")
+            .unwrap();
+        drop(db);
+        let reopened = reopen(&sessions, id).await;
+        assert_eq!(reopened.records(), records);
         assert_eq!(resident(&reopened), [2]);
         assert!(!held(&reopened, job) && held(&reopened, running));
+        let next = JobId::new(3).unwrap();
+        reopened
+            .append(agent, job_created(next, JobRole::Tool))
+            .await
+            .unwrap();
+        assert_eq!(resident(&reopened), [2, 3]);
     }
 
     /// Each agent's entries count from 0 without gaps, across a reopen.
@@ -1330,7 +1425,7 @@ pub(crate) mod tests {
         .unwrap();
         let png = crate::tests::png(b"pixels").await;
         let image = store
-            .store_image(Some("shot.png".into()), &png)
+            .store_image(Some("shot.png".into()), png.clone())
             .await
             .unwrap();
         let text = TextRef {
@@ -1347,7 +1442,7 @@ pub(crate) mod tests {
                 Message::Tool(vec![ToolResult {
                     call_id: "call".into(),
                     name: "read".into(),
-                    result: serde_json::json!({}),
+                    result: serde_json::json!({}).into(),
                     images: vec![image.clone()],
                     is_error: false,
                 }]),
@@ -1359,6 +1454,31 @@ pub(crate) mod tests {
         store.load_blobs(&mut request, &mut cache).await.unwrap();
         assert_eq!(request.blobs.text(&text).unwrap(), "notes");
         assert_eq!(request.blobs.get(&image.blob).unwrap(), png.bytes());
+        // A retained provider request owns the old index. A text reference
+        // exempts a blob from image sniffing even if the image comes last.
+        let previous = request.clone();
+        let mislabeled = skyhook_media::ImageRef {
+            blob: text.blob,
+            ..image.clone()
+        };
+        let mut shared = request.clone();
+        shared.context.push(
+            Message::User(vec![UserContent::Attachment {
+                attachment: AttachmentRef::Image(mislabeled),
+            }])
+            .into(),
+        );
+        store.load_blobs(&mut shared, &mut cache).await.unwrap();
+        shared.context.reverse();
+        store.load_blobs(&mut shared, &mut cache).await.unwrap();
+        shared.context.pop();
+        assert_matches!(
+            store.load_blobs(&mut shared, &mut cache).await,
+            Err(SessionError::Blob {
+                reason: BlobError::UnsupportedImage,
+                ..
+            })
+        );
         // A store read verifies the bytes; cached blobs were verified when read.
         for (bytes, reason) in [
             (Some(b"changed".to_vec()), BlobError::HashMismatch),
@@ -1377,6 +1497,7 @@ pub(crate) mod tests {
         // A reused request and its cache keep only what its history still references.
         request.context.pop();
         store.load_blobs(&mut request, &mut cache).await.unwrap();
+        assert_eq!(previous.blobs.get(&image.blob).unwrap(), png.bytes());
         for blobs in [&request.blobs, &cache] {
             assert_matches!(blobs.get(&image.blob), Err(LoadError::NotLoaded));
         }

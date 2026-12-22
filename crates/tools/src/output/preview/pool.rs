@@ -8,7 +8,7 @@
 //! crowds out a later container's first ones. Candidates beyond the samples are
 //! pooled only while a fit showing everything could still be within the budget.
 //! Records keep every member: past the pool, a container member is emptied.
-use std::io::Read;
+use std::{collections::VecDeque, io::Read};
 
 use serde_json::Value;
 use struson::{
@@ -17,30 +17,25 @@ use struson::{
 };
 
 use super::{
-    Accounting, Pooled, SAMPLE_TEXT_BYTES, SAMPLES, TEXT_ALLOWANCE, TEXT_BYTES, json_bytes,
-    protects,
-};
-use crate::job::output::{
-    CONTENT_BYTES, ToolError, check_cancelled,
-    json::saved_json,
+    Accounting, AdmissionError, CONTENT_BYTES, CancellationToken, Clipped, Pooled,
+    SAMPLE_TEXT_BYTES, SAMPLES, TEXT_ALLOWANCE, TEXT_BYTES, check_cancelled, json_bytes, protects,
+    saved_json,
     shape::{COLLECTION_MEMBERS, ObjectBuilder, Scalar, Shape},
-    stream::Clipped,
 };
-use skyhook_tools::output::FieldPointer;
-use skyhook_tools::output::Presented;
+use crate::output::{FieldPointer, Presented};
 
 /// Bytes pooled that a candidate competes with before it is skipped.
 const POOL_BYTES: usize = 4 * CONTENT_BYTES;
 
 /// Pool the reader's next value, the value at `field`.
-pub(in crate::job::output) fn pool<R: Read>(
+pub fn pool<R: Read>(
     reader: &mut JsonStreamReader<R>,
     field: &FieldPointer,
     presented: &Presented,
     clipped: &Clipped,
-    cancellation: &crate::job::CancellationToken,
+    cancellation: &CancellationToken,
     accounting: Accounting,
-) -> Result<Pooled, ToolError> {
+) -> Result<Pooled, AdmissionError> {
     let mut walker = Walker {
         reader,
         presented,
@@ -234,7 +229,7 @@ struct Walker<'a, R: Read> {
     clipped: &'a Clipped,
     accounting: Accounting,
     presented: &'a Presented,
-    cancellation: &'a crate::job::CancellationToken,
+    cancellation: &'a CancellationToken,
     /// Compact JSON bytes of the pooled budgeted values with strings clipped to
     /// a sample, by where fits show them: no fit showing them is smaller.
     tally: Tally,
@@ -254,7 +249,7 @@ impl<R: Read> Walker<'_, R> {
         field: &FieldPointer,
         record: bool,
         place: Place,
-    ) -> Result<(Shape, Node), ToolError> {
+    ) -> Result<(Shape, Node), AdmissionError> {
         check_cancelled(self.cancellation)?;
         if self.presented.complete().contains(field) {
             let mut bytes = Vec::new();
@@ -299,11 +294,15 @@ impl<R: Read> Walker<'_, R> {
                     && self.text_bytes < TEXT_ALLOWANCE;
                 let keep = keep(self.presented, field);
                 let limit = if text_field { TEXT_BYTES } else { sample };
-                let mut text = self.text(limit, text_field && keep == Keep::Ends)?;
-                if let Some(clipped) = self.clipped.get(field) {
+                let clipped = self.clipped.get(field);
+                let ends = text_field && keep == Keep::Ends;
+                let mut text = self.text(limit, ends && clipped.is_none())?;
+                if let Some(clipped) = clipped {
                     text.bytes = usize::try_from(clipped.extent.bytes).unwrap_or(usize::MAX);
                     text.lines = clipped.extent.lines();
-                    text.end.clone_from(&clipped.end);
+                    if ends {
+                        text.end.clone_from(&clipped.end);
+                    }
                 }
                 text.role = role(&mut self.text_bytes, self.accounting, record, keep, &text);
                 if text.role == TextRole::Sample {
@@ -343,7 +342,7 @@ impl<R: Read> Walker<'_, R> {
         field: &FieldPointer,
         record: bool,
         place: Place,
-    ) -> Result<(Shape, Node), ToolError> {
+    ) -> Result<(Shape, Node), AdmissionError> {
         self.reader.begin_object().map_err(saved_json)?;
         self.count(2, place);
         let mut shape = ObjectBuilder::default();
@@ -405,7 +404,7 @@ impl<R: Read> Walker<'_, R> {
         field: &FieldPointer,
         record: bool,
         place: Place,
-    ) -> Result<(Shape, Node), ToolError> {
+    ) -> Result<(Shape, Node), AdmissionError> {
         let object = match self.reader.peek().map_err(saved_json)? {
             ValueType::Object => true,
             ValueType::Array => false,
@@ -451,12 +450,12 @@ impl<R: Read> Walker<'_, R> {
     }
 
     /// The shape of the next value, which is not pooled, so needs no pointers.
-    fn shape(&mut self) -> Result<Shape, ToolError> {
+    fn shape(&mut self) -> Result<Shape, AdmissionError> {
         Ok(self.scan()?.0)
     }
 
     /// The shape of the next value, and how many members or elements it has.
-    fn scan(&mut self) -> Result<(Shape, usize), ToolError> {
+    fn scan(&mut self) -> Result<(Shape, usize), AdmissionError> {
         check_cancelled(self.cancellation)?;
         let mut total = 0;
         let shape = match self.reader.peek().map_err(saved_json)? {
@@ -538,7 +537,7 @@ impl<R: Read> Walker<'_, R> {
     }
 
     /// The next string's prefix and extent, with its last bytes when `end`.
-    fn text(&mut self, limit: usize, end: bool) -> Result<Text, ToolError> {
+    fn text(&mut self, limit: usize, end: bool) -> Result<Text, AdmissionError> {
         let mut input = self.reader.next_string_reader().map_err(saved_json)?;
         let mut text = Text {
             role: TextRole::Sample,
@@ -548,22 +547,25 @@ impl<R: Read> Walker<'_, R> {
             bytes: 0,
             lines: 0,
         };
-        let mut extent = crate::session::CaptureExtent::default();
-        let mut buffer = [0; 8 * 1024];
+        let mut extent = skyhook_worker::op::Extent::default();
+        let mut tail = VecDeque::new();
+        // A read replaces at most one window's worth of the suffix.
+        let mut buffer = [0; TEXT_BYTES / 2];
         loop {
             check_cancelled(self.cancellation)?;
             let count = input.read(&mut buffer)?;
             if count == 0 {
                 text.lines = extent.lines();
+                text.end = tail.into();
                 return Ok(text);
             }
             let chunk = &buffer[..count];
             let room = (limit + 1).saturating_sub(text.prefix.len()).min(count);
             text.prefix.extend_from_slice(&chunk[..room]);
             if end {
-                text.end.extend_from_slice(chunk);
-                let excess = text.end.len().saturating_sub(TEXT_BYTES);
-                text.end.drain(..excess);
+                let excess = (tail.len() + count).saturating_sub(TEXT_BYTES);
+                tail.drain(..excess);
+                tail.extend(chunk);
             }
             text.bytes += count;
             extent = extent.after(chunk);

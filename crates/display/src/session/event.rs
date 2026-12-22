@@ -293,6 +293,14 @@ pub struct ModelCallOrigin {
     pub call_id: String,
 }
 
+/// A script call the root completed successfully and already delivered to JavaScript.
+/// Both times are milliseconds on the root's clock, not the session's journal clock.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordedRun {
+    pub started: i64,
+    pub ended: i64,
+}
+
 /// Shared settings of every request in one model context. History and tail are
 /// journaled per request; provider, model, reasoning and output budget come from
 /// the profile.
@@ -485,6 +493,8 @@ pub enum SessionEvent {
         job: JobId,
         #[serde(flatten)]
         spec: Arc<JobSpec>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recorded: Option<RecordedRun>,
     },
     JobStateChanged {
         job: JobId,
@@ -562,6 +572,15 @@ impl EntryKind {
 }
 
 impl SessionEvent {
+    /// Create a job whose invocation the session will run.
+    pub fn job_created(job: JobId, spec: Arc<JobSpec>) -> Self {
+        Self::JobCreated {
+            job,
+            spec,
+            recorded: None,
+        }
+    }
+
     /// A usage report for `request`; none when the provider reported nothing, so a
     /// missing report never reads as a measured zero.
     #[must_use]

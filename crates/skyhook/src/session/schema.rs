@@ -8,15 +8,7 @@ use crate::db::{Db, DbError, DbResult, OpenMode, Seeding};
 use skyhook_display::identity::{HostName, SessionId};
 use skyhook_display::product::Presentation;
 
-// The in-memory database serializes in rollback mode. Set SQLite's write and read
-// versions to WAL in the image, so enabling WAL need not journal and sync a change
-// to page one of every new database. Db::create still checks the mode on disk.
-const IMAGE: &[u8] = &{
-    let mut image = *::schema::image!();
-    image[18] = 2;
-    image[19] = 2;
-    image
-};
+::schema::journal!();
 
 /// SQLite stores both header fields as big-endian words.
 const fn field(i: usize) -> i64 {
@@ -32,7 +24,8 @@ type Migration = fn(&Db) -> DbResult<()>;
 /// One slot for every step after the baseline. `None` for a product-only change.
 /// Each owner converts its rows, dictionaries, projections, triggers and persistent
 /// views as part of the step that changes them.
-const JOURNAL: [Option<Migration>; (VERSION - BASELINE) as usize] = [];
+const JOURNAL: [Option<Migration>; (VERSION - BASELINE) as usize] =
+    [Some(|db| db.batch(RECORDINGS))];
 
 /// One product's tables and how its sessions are presented in lists.
 #[derive(Clone, Copy, Debug)]
@@ -99,7 +92,7 @@ impl ProductImage {
     }
 }
 
-/// A snapshot of a supported session. Before upgrade only list/search may read it.
+/// A supported session snapshot. Before upgrade only discovery and statistics listings may read it.
 #[derive(Clone, Copy)]
 pub(super) enum Format {
     Current,

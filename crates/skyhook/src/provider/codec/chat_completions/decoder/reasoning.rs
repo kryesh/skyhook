@@ -5,7 +5,6 @@ use super::{Block, Decoder, NativeShape, Source};
 use crate::provider::codec::common::{self, replay};
 use serde_json::{Map, Value, json};
 use skyhook_display::provider::protocol::{Binding, ItemKind, Replay, ReplayFormat, ResponseEvent};
-use std::borrow::Cow;
 
 /// Plain text streams until the first readable native object. Native fragments
 /// may then repeat that stream before adding to it, regardless of where the
@@ -26,9 +25,9 @@ pub(super) enum Reasoning {
 }
 
 impl Reasoning {
-    pub(super) fn plain(self, delta: &wire::Delta) -> Option<Cow<'_, str>> {
+    pub(super) fn plain(self, delta: &mut wire::Delta) -> Option<String> {
         match self {
-            Self::Plain => delta.reasoning_text(),
+            Self::Plain => delta.take_reasoning_text(),
             _ => None,
         }
     }

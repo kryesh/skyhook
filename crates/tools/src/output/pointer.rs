@@ -1,6 +1,6 @@
 //! JSON Pointers into a job's saved output, and the text fields tools capture.
 
-use std::io;
+use std::{borrow::Cow, fmt::Write, io};
 
 use skyhook_base::failure::escape_pointer_segment;
 use skyhook_base::string_newtype;
@@ -41,18 +41,18 @@ impl FieldPointer {
     }
     /// The product's result, where every tool payload lives.
     pub fn result() -> Self {
-        Self::root().property("result")
+        Self("/result".to_owned())
     }
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
     }
     /// The pointer of object member `key` under this one.
     pub fn property(&self, key: &str) -> Self {
-        Self(format!("{}/{}", self.0, escape_pointer_segment(key)))
+        FieldPath::Property(&FieldPath::Base(self), key).pointer()
     }
     /// The pointer of array element `index` under this one.
     pub fn index(&self, index: usize) -> Self {
-        Self(format!("{}/{index}", self.0))
+        FieldPath::Index(&FieldPath::Base(self), index).pointer()
     }
     /// The array index a reference token names: digits without a sign or a
     /// leading zero, as JSON Pointer requires.
@@ -84,6 +84,47 @@ impl FieldPointer {
     pub(crate) fn relative_to(&self, base: &Self) -> Option<Self> {
         let rest = self.0.strip_prefix(base.0.as_str())?;
         (rest.is_empty() || rest.starts_with('/')).then(|| Self(rest.to_owned()))
+    }
+}
+
+/// A borrowed path through a result. Only fields retained by a projection need
+/// a pointer; allocate once for the whole path when one is needed.
+pub(super) enum FieldPath<'a> {
+    Base(&'a FieldPointer),
+    Property(&'a Self, &'a str),
+    Index(&'a Self, usize),
+}
+
+impl FieldPath<'_> {
+    pub(super) fn pointer(&self) -> FieldPointer {
+        FieldPointer(self.render(0))
+    }
+
+    fn render(&self, suffix: usize) -> String {
+        match self {
+            Self::Base(base) => {
+                let mut path = String::with_capacity(base.0.len() + suffix);
+                path.push_str(&base.0);
+                path
+            }
+            Self::Property(parent, key) => {
+                let key = if key.contains(['~', '/']) {
+                    Cow::Owned(escape_pointer_segment(key))
+                } else {
+                    Cow::Borrowed(*key)
+                };
+                let mut path = parent.render(suffix + 1 + key.len());
+                path.push('/');
+                path.push_str(&key);
+                path
+            }
+            Self::Index(parent, index) => {
+                let digits = index.checked_ilog10().unwrap_or(0) as usize + 1;
+                let mut path = parent.render(suffix + 1 + digits);
+                write!(path, "/{index}").unwrap();
+                path
+            }
+        }
     }
 }
 

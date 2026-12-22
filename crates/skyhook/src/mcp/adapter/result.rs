@@ -136,7 +136,7 @@ async fn import_image(
         return Err(exceeded().context(import_context));
     }
     store
-        .store_image(None, &image)
+        .store_image(None, image)
         .await
         .map_err(|error| ToolError::from(error).context(context(Operation::StoreImage)))
 }

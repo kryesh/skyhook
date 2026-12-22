@@ -458,12 +458,13 @@ pub(crate) mod tests {
         let fixture = Fixture::built(researcher, registry, crate::store::tests::harness).await;
         let history = || fixture.success("research_history", json!({}));
         let before = history().await["items"].clone();
-        let component = json!({"record":{"kind":"component","title":"parser","body":"parses","input":false,"in_scope":true}});
+        let component = json!({"records":[{"kind":"component","title":"parser","body":"parses","input":false,"in_scope":true}]});
         let mut unknown = component.clone();
         unknown["priority"] = json!("high");
         for (tool, call) in [
             ("research_upsert", unknown),
             ("research_node", json!({})),
+            ("research_node", json!({"ids":[99]})),
             ("research_synthesis", json!({"page":{}})),
             (
                 "research_set_status",
@@ -482,15 +483,26 @@ pub(crate) mod tests {
             before,
             "refused calls must not write audit records"
         );
+        let absent = json!({"kind":"component","id":99,"title":"absent"});
+        let half = json!({"records":[component["records"][0], absent]});
+        let refused = fixture.call("research_upsert", half).await;
+        let error = refused["error"].as_str().unwrap();
+        assert!(
+            error.contains("`/records/1`: no component with id 99"),
+            "{error}"
+        );
+        assert_eq!(history().await["items"], before, "all records or none");
         // An edit names its node's kind: what the kind takes is admitted, and nothing else.
-        let id = fixture.success("research_upsert", component).await;
-        let edit = json!({"record":{"kind":"component","id":id,"title":"request parser"}});
-        fixture.success("research_upsert", edit).await;
-        let foreign = json!({"record":{"kind":"component","id":id,"scope":"code"}});
+        let id = fixture.success("research_upsert", component).await[0].clone();
+        let edit = json!({"kind":"component","id":id,"title":"request parser"});
+        fixture
+            .success("research_upsert", json!({"records":[edit]}))
+            .await;
+        let foreign = json!({"records":[edit, {"kind":"component","id":id,"scope":"code"}]});
         let refused = fixture.call("research_upsert", foreign).await;
         let error = refused["error"].as_str().unwrap();
         assert!(
-            error.contains("`/record` failed: property `scope`"),
+            error.contains("`/records/1` failed: property `scope`"),
             "{error}"
         );
         // A check names at least one premise it rests on, missing and empty alike: the schema

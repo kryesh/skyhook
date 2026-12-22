@@ -4,7 +4,7 @@
 mod pushed;
 
 pub use pushed::{
-    ListDelta, ListPush, RowChange, RowDelta, SessionActivity, SessionList, Told, Window,
+    ListDelta, ListEdit, ListPush, RowChange, RowDelta, SessionActivity, SessionList, Told, Window,
 };
 
 use std::borrow::Borrow;
@@ -411,8 +411,12 @@ impl ListQuery {
                 presentation,
                 prompt,
             } = found;
-            self.finds(&row, presentation, prompt.as_ref())
-                .then_some(row)
+            (self.includes(&row, presentation)
+                && self
+                    .search
+                    .as_ref()
+                    .is_none_or(|search| search.finds(&row, prompt.as_ref())))
+            .then_some(row)
         });
         let mut shown: Vec<_> = found
             .inspect(|row| {
@@ -440,19 +444,18 @@ impl ListQuery {
 }
 
 impl ListQuery {
-    /// Whether the search, chat policy and workspace scope find `row` for both counts
-    /// and rows, before applying row-only filters.
-    fn finds(
-        &self,
-        row: &SessionRow,
-        presentation: Presentation,
-        prompt: Option<&FirstPrompt>,
-    ) -> bool {
-        let finds = |search: &Search| search.finds(row, prompt);
-        let held = (self.filter.chats).admits(presentation, StateGroup::of(&row.summary));
-        let scoped = |scope: &WorkspaceScope| scope.admits(&row.site);
-        held && self.filter.workspace.as_ref().is_none_or(scoped)
-            && self.search.as_ref().is_none_or(finds)
+    /// Chat policy and workspace scope apply to both rows and counts, before
+    /// searching the title and prompt or applying row-only filters.
+    fn includes(&self, row: &SessionRow, presentation: Presentation) -> bool {
+        let held = self
+            .filter
+            .chats
+            .admits(presentation, StateGroup::of(&row.summary));
+        held && self
+            .filter
+            .workspace
+            .as_ref()
+            .is_none_or(|scope| scope.admits(&row.site))
     }
 }
 
@@ -499,8 +502,9 @@ impl Search {
     fn finds(&self, row: &SessionRow, prompt: Option<&FirstPrompt>) -> bool {
         let sought = self.as_str().to_ascii_lowercase();
         let holds = |text: &str| text.to_ascii_lowercase().contains(&sought);
-        let title = row.summary.title.as_ref().map(|title| title.text.as_str());
-        title.is_some_and(holds) || prompt.is_some_and(|prompt| holds(prompt.as_str()))
+        let title = row.summary.title.as_ref().map(|title| title.text.as_ref());
+        let prompt = prompt.map(FirstPrompt::as_str);
+        title.is_some_and(holds) || (prompt != title && prompt.is_some_and(holds))
     }
 }
 
@@ -708,7 +712,7 @@ mod tests {
                 site,
                 summary: SessionSummary {
                     title: title.map(|text| SessionTitle {
-                        text: text.to_owned(),
+                        text: text.into(),
                         source: TitleSource::User,
                     }),
                     last_millis: last,

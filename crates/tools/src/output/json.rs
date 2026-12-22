@@ -207,6 +207,13 @@ pub(crate) fn exact(token: &str) -> bool {
     if token.len() > NUMBER_TOKEN_BYTES {
         return false;
     }
+    // Through ±2^53 every integer is exactly representable and its own
+    // shortest decimal. The printers agree on zero regardless of sign.
+    if let Ok(integer) = token.parse::<i64>()
+        && integer.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS
+    {
+        return true;
+    }
     let Ok(double) = token.parse::<f64>() else {
         return false;
     };
@@ -256,16 +263,25 @@ mod tests {
             "1e30",
             "1E+30",
             "1e100",
+            "-0",
+            "9007199254740991",
             "9007199254740992",
+            "-9007199254740992",
+            "9007199254740994",
+            "-9007199254740994",
             "-0.0",
             "5e-324",
             "0e99999999999999999999",
         ] {
             assert!(exact(token), "{token}");
         }
-        let long = format!("1.{}", "0".repeat(NUMBER_TOKEN_BYTES));
+        let mut long = format!("1.{}", "0".repeat(NUMBER_TOKEN_BYTES - 2));
+        assert!(exact(&long));
+        long.push('0');
         for token in [
             "9007199254740993",
+            "-9007199254740993",
+            "-9223372036854775808",
             "12345678901234567890",
             "0.10000000000000000001",
             "9007199254740993.0",

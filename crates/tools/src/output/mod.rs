@@ -4,8 +4,17 @@
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod capture;
 pub mod json;
+#[cfg(not(target_family = "wasm"))]
+pub mod page;
 mod pointer;
 mod presentation;
+#[cfg(not(target_family = "wasm"))]
+pub mod preview;
+pub mod products;
+mod projection;
+#[cfg(not(target_family = "wasm"))]
+pub mod text;
+mod truncation;
 
 use serde::Serialize;
 use skyhook_base::enums::NamedEnum;
@@ -19,6 +28,8 @@ pub use capture::{
 pub(crate) use capture::{AsyncOutput, PendingOutput};
 pub use pointer::{FieldPointer, InvalidFieldPointer, TextCaptureField};
 pub use presentation::{FieldPresentation, JsonText, PREVIEW, Presented, complete, ends};
+pub use projection::{SettledView, annotate, project_view};
+pub use truncation::OutputTruncation;
 
 #[derive(Clone, Copy, Debug, Serialize, schemars::JsonSchema, PartialEq, Eq, NamedEnum)]
 #[serde(rename_all = "snake_case")]

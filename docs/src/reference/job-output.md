@@ -1,10 +1,11 @@
 # Saved job output
 
-Tools execute once and save their complete results. A text file read captures a snapshot:
+Inspecting a saved result does not repeat the operation. A text file read captures a snapshot:
 editing or deleting the source does not change later pages. Search and glob capture their
-complete result sets. No output is cut or evicted to fit a size: a result field over 4 MiB is
-kept in a [spill file](#spill-files) instead of in the session. Storage failures are reported
-as failures, with retained partial output marked incomplete.
+complete result sets. No output is cut or evicted to fit a size. Captures over 4 MiB and
+[intermediate snapshots on a connected root](#script-calls-on-a-connected-root) are kept in
+[spill files](#spill-files). If a result cannot be saved, the call fails and any retained
+partial output is marked incomplete.
 
 Saved results are not byte-for-byte copies of every input:
 
@@ -101,6 +102,12 @@ value as written: `0.1`, `1.0` and `1e30` do; integers above 2^53 such as `90071
 over-precise decimals, and out-of-range numbers such as `1e400` do not.
 
 ## Automatic previews
+
+For a running job, `jobs({job})` shows recent output under `presentation.captures`. Each
+nonempty stream can show up to 20 trailing lines in `output.presentation.preview`. The streams
+share 32 KiB of line content. If the last line alone does not fit, the preview shows its end,
+with `start` naming the line and `offset` counting the UTF-8 bytes skipped within it. There
+is no final `result` yet.
 
 JavaScript receives complete result data. The model's automatic view of a finished result is a
 preview:
@@ -202,10 +209,13 @@ jobs({job:42, field:"/result/stdout/items", pattern:"\"api-[0-9]+\""})
 jobs({job:42, field:"/result/stdout", query:"$.items[?@.status.phase == 'Failed'].metadata.name"})
 ```
 
-`field` is a JSON Pointer: `/result/content` selects a file's content, `/result/stdout` and
+Pass the `field` from a capture or truncation record straight back to `jobs`. It is a JSON Pointer:
+`/result/content` selects a file's content, `/result/stdout` and
 `/result/stderr` select process streams. For scripts, `/result/console` selects `console.log`
 text, `/result/stderr` selects `console.error` text and `/result/value` selects the JavaScript
-return. Append pointer segments for nested data, for example `/result/value/items`. The empty
+return. Append pointer segments for nested data, for example `/result/value/items/0` for the
+first array element. Escape `~` as `~0` and `/` as `~1` within a key. For example, the search
+matches for `src/main.rs` are at `/result/matches/src~1main.rs`. The empty
 pointer `""` selects the whole saved output, the members of `{"result": ...}`. `limit` is 1–1000
 lines, values, or matches (default 100). Output inspection returns immediately; it does not wait
 for new output.
@@ -269,9 +279,49 @@ rejected, so query a field within it. This limits a query's input, not its evalu
 starts, a query runs to completion, and queries that repeat selectors can produce many duplicate
 matches.
 
+## Script calls on a connected root
+
+When an agent works on the session's root, the
+[daemon or tethered terminal running its script](../scripting/introduction.md#where-scripts-run)
+can perform built-in `read`, `glob` and `search` calls there without a round trip per call.
+This applies when all calls issued in a JavaScript turn are eligible reads without a
+`target`. A turn that also issues a command, a `wait`, a `receive()` or another server request
+goes to the server as a group. For example, both calls in
+`Promise.all([tool.exec({command: 'pwd'}), tool.read({path: '.'})])` go through the server.
+A later turn can still run reads locally while a server request is pending.
+
+For local reads, JavaScript receives the complete results. The server records successes in
+batches as jobs under the script, with their arguments, status and output locations. You can
+select a recorded call in the terminal or web client even while the script is running.
+On interruption the root tries to send pending records before the script stops. A daemon
+resumes delivery when the server reattaches. Undelivered records can be lost if the server
+or daemon exits, the tether drops or the server forces cancellation after 250 ms.
+
+The server saves directory listings, skipped files and fields up to **512 bytes** in the
+result itself. You can read them in full even when the root is offline. The limit applies to
+file text, the JSON `paths` array or the JSON `matches` object. For larger fields the root
+saves a snapshot in a [spill file](#spill-files). The server keeps up to 512 bytes of text,
+ending at a UTF-8 character boundary, but no prefix of a JSON snapshot.
+
+Calls specifying `target` (even `root`), paths outside the authorization root, images and
+failures go through the server. The server saves the script's own console and return value
+as usual.
+
+The stored prefix is **not** the preview limit. Selecting the call loads its normal preview
+from the root as needed. For example, an 800-byte, ten-line text file fits in the preview:
+you see the whole file while connected, without opening another page. For large glob or
+search results the root can send just the preview or requested page, including any shape,
+counts and continuation, rather than transfer every path or match. This includes pages
+selected by `pattern` or `query`.
+
+If the root is unreachable, the viewer still shows the saved text prefix and any skipped files.
+It marks paths or matches kept only on the root as unavailable, not empty. If the root answers
+but cannot read the snapshot, the viewer reports it as missing or unreadable. The call record
+and the script's own saved output remain available. Inspection never reruns the call.
+
 ## Spill files
 
-The database holds at most 4 MiB per result field. Larger fields spill to files but still
+The database holds at most 4 MiB per captured field. Larger fields spill to files but still
 support previews, paging, searches, queries and whole reads in scripts. A large `fetch` body
 is the exception: the result gives you its path instead.
 
@@ -279,7 +329,8 @@ is the exception: the result gives you its path instead.
 | --- | --- |
 | `fetch` body over 4 MiB not saved to `save_to` | A new file on the target that fetched it; the result names it as `body: {kind: "file", path, bytes}` ([HTTP](http.md)) |
 | `exec` `stdout` or `stderr` over 4 MiB | A new file on the target that ran the command, holding the whole stream as text |
-| `search` matches, `glob` paths, script `console`, `stderr` and returned values, MCP text, over 4 MiB | A new file on the session host |
+| [Local script calls on a connected root](#script-calls-on-a-connected-root): `read` text, `glob` paths or `search` matches over 512 bytes | A snapshot on the root |
+| Other `search` matches and `glob` paths, script `console`, `stderr` and returned values, MCP text, over 4 MiB | A new file on the session host |
 | `read` of more than 4 MiB of text, even if the file was smaller when opened | A new file on the target that read it, holding the original text |
 
 On a standalone host or execution target, spills go under `~/.cache/skyhook/spill/<session id>/`
@@ -291,20 +342,24 @@ be Unicode on either platform.
 Closing a session leaves its spills in place. You can remove cached spills when you no
 longer need them; the session still opens, resumes and replays. A Skyhook server keeps its
 own spills in `users/<id>/spill/<session id>/` and removes them when you
-[delete the session](../guide/server.md#deleting-a-session), without touching target caches.
+[delete the session](../guide/server.md#deleting-a-session). It also tries to remove that
+session's script snapshots on a reachable root daemon. Those files can remain. Other
+spills on the root, a tethered terminal's cache and other targets' caches stay in place.
+Deleting an account leaves all those caches in place.
 
 The TUI's job card shows each field kept in a file, as `<field> · file on <machine> · <bytes>
 bytes` with the file's path under it, to open there. The machine is `the session host`, or the
 name of the target holding the file.
 
-When the directory cannot be created or written, the call that needed the file fails, and the
-session goes on: a `fetch` or `read` fails; a command's call fails with the
+If the connected root cannot save a local script snapshot, the server handles the read
+instead. For ordinary spills, if the directory cannot be created or written, the call fails
+and the session goes on: a `fetch` or `read` fails; a command's call fails with the
 output it had sent; a stream to the session host fails its call with the 4 MiB it had, marked
 incomplete; and a job whose result holds a part that cannot be kept fails with no result saved.
 The failure says why, such as `storage full`, and on which machine: the file it could not keep
-belongs in that machine's spill directory. A snapshot, fetch body or command stream appears
-only when it is whole. Cancelling part way leaves no partial file, while a command stopped
-by its `timeout` leaves the file of what it had written, which reads like any other.
+belongs in that machine's spill directory. A result references a snapshot, fetch body or
+command stream only when the file is complete. A command stopped by its `timeout` leaves
+the file of what it had written, which reads like any other.
 
 What a read of such a field does depends on who holds the file:
 
@@ -315,8 +370,11 @@ What a read of such a field does depends on who holds the file:
   a `pattern` search, a `query` or `pattern` over the result that contains it, or a script's
   whole view, is read from the file across the connection to the target, as far as the target
   counted when it wrote it.
+- **Glob paths and search matches on the root** are read as JSON. A preview scans the
+  whole saved array or object. A page within it can stop after reading the selected field.
 - **A text file snapshot** is checked for UTF-8 and NUL bytes and counted as the target
-  writes it. The target sends the counts and up to the first 64 KiB for the preview. Later
+  writes it. The target sends the counts and up to the first 64 KiB for the preview
+  (up to 512 bytes for [local script calls](#script-calls-on-a-connected-root)). Later
   pages, searches and whole reads use the snapshot, never the source. If the source changes
   during the read, the snapshot holds the bytes the target actually read.
 
@@ -324,15 +382,16 @@ While a command whose stream passed 4 MiB still runs, its target reports the str
 16 KiB and its line count so far, at most four times a second and once more when the stream
 ends before the command does: a page of the running field
 reads its first lines and its latest ones, with the running `total_lines`, and an empty page for
-the lines between, which are readable when the command ends. The latest lines are those that
-begin within the reported 16 KiB; a longer last line reads from its beginning, as far as the
-first 4 MiB hold it.
+the lines between, which are readable when the command ends. The automatic preview shows
+the end of the last line even if its beginning falls outside the reported 16 KiB. To continue
+from that preview, use its `next_start` and `next_offset` while the position is still held.
 
 A read across the connection can be cancelled like any call, and a target that is slow to answer
-delays no other read of saved output. A page reads from its first line; a `pattern` is matched on the session host, so a rare pattern in a large
-remote file reads much of it across the connection. A `query`, or a `pattern` over a result,
-reads the field into memory within their 64 MiB limit, and a script's whole view is bounded by
-the script's memory.
+delays no other read of saved output. The session's root can search a text snapshot or command
+stream it holds and send only the selected page. A named target never receives the `pattern`:
+the session searches its bytes, which can transfer the whole field. A `query`, or a `pattern`
+over a result, reads the field into memory within the 64 MiB limit. The script's memory
+bounds its whole view.
 
 The session can read its own spills without a new file approval, even after reopening. This
 includes using a returned `fetch` path with `read` or as a `write` source. A remote connection
@@ -349,16 +408,18 @@ a path like any other.
 Saved bytes that cannot be read, because a file is gone, cannot be opened or read, is no longer
 a regular file, holds less than was saved, or its target cannot be reached, fail the read with
 `saved output for <field> is no longer available`. The rest of the job stays readable: a preview
-shows a command's stream or a snapshot from what the session holds, and a session-host
-field as empty, listed in `presentation.captures` as incomplete. The job card shows why a
+shows a command's stream or text snapshot from what the session holds. The model sees
+unavailable JSON snapshots and session-host fields as empty, marked incomplete in
+`presentation.captures`. For a JSON snapshot the viewer instead shows the field name
+and a read error. The job card shows why a
 session-host file cannot be read (`not found`, `permission denied`, `not a regular file`,
 `shorter than was saved`). A session-host file that fails while a read is under way fails that
 read, preview included, the same way; the next read shows the field as empty.
 
 ## Persistence and live output
 
-Reads are repeatable and survive session resume, except where a [spill file](#spill-files) was
-changed or removed since. Finished jobs with retained partial output have
+Reads are repeatable and survive session resume while the [spill files](#spill-files) they
+need are reachable and unchanged. Finished jobs with retained partial output have
 an `Output incomplete; captured fields remain readable with jobs({job, field}).` notice, including when viewing the final captured page.
 
 The view's `presentation.captures` lists captures that are not a finished part of the result,

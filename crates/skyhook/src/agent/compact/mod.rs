@@ -53,13 +53,16 @@ impl Compaction {
             _ => SummaryFit::HalfHistory,
         };
     }
+}
 
+impl SummaryFit {
     /// Fit the configured output within the space the reported occupancy leaves.
     /// Dropping history on retry must not raise the limit again.
     fn output(
-        &mut self,
+        self,
         profile: &ModelProfile,
         occupied: u64,
+        ceiling: Option<NonZeroU64>,
     ) -> Result<NonZeroU64, HarnessError> {
         let available = profile.max_context.get().saturating_sub(occupied);
         let limit = NonZeroU64::new(profile.max_output.get().min(available)).ok_or_else(|| {
@@ -67,15 +70,13 @@ impl Compaction {
                 "compaction summary leaves no room for output within the model context window",
             )
         })?;
-        let limit = match self.fit {
+        let limit = match self {
             SummaryFit::Full => limit,
             SummaryFit::HalfReserve | SummaryFit::HalfHistory => {
                 NonZeroU64::new(limit.get() / 2).unwrap_or(limit)
             }
         };
-        let limit = self.ceiling.map_or(limit, |ceiling| limit.min(ceiling));
-        self.ceiling = Some(limit);
-        Ok(limit)
+        Ok(ceiling.map_or(limit, |ceiling| limit.min(ceiling)))
     }
 }
 
@@ -144,7 +145,7 @@ mod tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
-    use super::{Compaction, TurnError};
+    use super::{SummaryFit, TurnError};
     use crate::agent::tests::Served;
     pub(super) use crate::agent::tests::{
         Requests, Script, Sent, Step, answer, bounded, count, cut, events, interrupt_on, model_ref,
@@ -172,7 +173,7 @@ mod tests {
         for reserve in [1, 400, 999] {
             profile.max_output = crate::tests::limit(reserve);
             for used in (0..=1_001).chain([u64::MAX]) {
-                match Compaction::default().output(&profile, used) {
+                match SummaryFit::Full.output(&profile, used, None) {
                     Ok(limit) => {
                         let limit = limit.get();
                         assert!(limit <= reserve && used + limit <= 1_000);

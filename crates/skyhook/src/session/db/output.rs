@@ -13,6 +13,7 @@ use skyhook_config::target::Revisions;
 use skyhook_media::BlobDigest;
 use skyhook_tools::output::CaptureKind;
 use skyhook_tools::output::{FieldPointer, Presented, json::Detection};
+use skyhook_tools::reads::Snapshot;
 use skyhook_worker::fs::spill::SpillFile;
 use skyhook_worker::op::SpilledStream;
 
@@ -98,9 +99,17 @@ pub(crate) struct OutputRows {
     pub fields: Vec<(i64, Option<Detection>)>,
     /// Parts of the result stored ahead of the finish as captures of their own.
     pub staged: Vec<StagedCapture>,
-    /// Registered captures that hold the first bytes of a file on the job's target.
-    pub files: Vec<(i64, SpilledStream)>,
+    pub files: Vec<WrittenCapture>,
     pub presented: Presented,
+}
+
+/// A capture the target kept whole in its spill directory.
+pub(crate) enum WrittenCapture {
+    /// Registered as the job ran, with its first bytes already written.
+    Registered(i64, SpilledStream),
+    /// The run is journaled after it finished, so its capture and any preview
+    /// bytes arrive with it, not ahead of it.
+    Snapshot(Snapshot),
 }
 
 /// A finished capture of bytes offloaded from a result, written ahead of the finish
@@ -160,13 +169,20 @@ impl OutputRows {
             }
             referenced.push(capture);
         }
-        for capture in referenced {
-            db.execute(
-                "INSERT INTO job_output_field (job, generation, capture) VALUES (?1, ?2, ?3)",
-                params![job, generation, capture],
-            )?;
-        }
-        for (capture, stream) in files {
+        for file in files {
+            let (capture, stream) = match file {
+                WrittenCapture::Registered(id, file) => (id, file),
+                WrittenCapture::Snapshot(snapshot) => {
+                    let id = db.insert(
+                        "INSERT INTO job_capture (job, generation, pointer, capture_kind) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![job, generation, &snapshot.field, snapshot.kind],
+                    )?;
+                    write_chunks(db, id, CaptureExtent::default(), &snapshot.head)?;
+                    referenced.push(id);
+                    (id, snapshot.file)
+                }
+            };
             db.execute(
                 "INSERT INTO job_capture_written \
                    (capture, path, bytes, newlines, ends_line, tail) \
@@ -179,6 +195,12 @@ impl OutputRows {
                     stream.extent.ends_line,
                     stream.tail
                 ],
+            )?;
+        }
+        for capture in referenced {
+            db.execute(
+                "INSERT INTO job_output_field (job, generation, capture) VALUES (?1, ?2, ?3)",
+                params![job, generation, capture],
             )?;
         }
         for (pointer, presentation) in presented.fields() {
@@ -399,6 +421,8 @@ impl SharedDb {
 pub(crate) struct SavedRows {
     /// The run's product, once it finished.
     pub product: Option<Product>,
+    /// Length of the compact result as saved, before decoding it.
+    pub result_bytes: usize,
     /// Its captures, ordered by pointer, without those staged for a finish that has
     /// not committed.
     pub captures: Vec<CaptureRow>,
@@ -548,20 +572,22 @@ fn insert_spill(db: &Db, capture: i64, path: &TargetPath, extent: CaptureExtent)
     )
 }
 
-fn product(db: &Db, (job, generation): (u64, i64)) -> DbResult<Option<Product>> {
+fn product(db: &Db, (job, generation): (u64, i64)) -> DbResult<Option<(Product, usize)>> {
     db.query_row(
         "SELECT result, captures_complete, inspection FROM job_output WHERE job = ?1 AND generation = ?2",
         params![job, generation],
         |row| {
             let result = row.get::<Option<String>>(0)?;
-            Ok(Product {
+            let bytes = result.as_ref().map_or(0, String::len);
+            let product = Product {
                 result: result
                     .as_deref()
                     .map(super::decode::parse_json)
                     .transpose()?,
                 captures_complete: row.get(1)?,
                 inspection: row.get(2)?,
-            })
+            };
+            Ok((product, bytes))
         },
     )
 }
@@ -594,16 +620,43 @@ fn chunks(db: &Db, capture: i64, offset: u64, length: u64) -> DbResult<Vec<Chunk
 }
 
 impl Reads {
+    /// The run's reserved pointers at finish, before a product references any
+    /// of them. A previous attempt's staged captures are not reservations.
+    pub(crate) fn registered(
+        &self,
+        run: crate::job::Run,
+    ) -> DbResult<std::collections::BTreeMap<FieldPointer, i64>> {
+        let (job, generation) = run.key();
+        let rows = self.read(|db| {
+            db.query(
+                "SELECT c.pointer, c.id FROM job_capture c \
+                 WHERE c.job = ?1 AND c.generation = ?2 \
+                   AND NOT EXISTS (SELECT 1 FROM job_capture_staged s WHERE s.capture = c.id)",
+                params![job, generation],
+                |row| Ok((pointer(row, 0)?, row.get(1)?)),
+            )
+        })?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// The rows run `run` saved: its product, captures and presented fields.
     pub(crate) fn saved(&self, run: crate::job::Run) -> Result<SavedRows, DbError> {
         let key = run.key();
         self.read(|db| {
+            let (product, bytes) = product(db, key)?.unzip();
             Ok(SavedRows {
-                product: product(db, key)?,
+                product,
+                result_bytes: bytes.unwrap_or_default(),
                 captures: captures(db, key)?,
                 presented: presented(db, key)?,
             })
         })
+    }
+
+    /// For a finished capture kept on the target, only its first bytes are
+    /// here, always in rows. Its file already records the full extent.
+    pub(crate) fn retained_chunks(&self, capture: i64, limit: u64) -> DbResult<Vec<Chunk>> {
+        self.read(|db| chunks(db, capture, 0, limit))
     }
 
     /// How much of `capture` the session holds, in its spill file or its rows.

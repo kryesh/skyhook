@@ -50,9 +50,7 @@ pub(crate) type Identity = (u64, u64);
 /// which could release a live database's locks.
 #[cfg(unix)]
 fn identify(path: &Path) -> io::Result<Identity> {
-    use std::os::unix::fs::MetadataExt as _;
-    let metadata = std::fs::metadata(path)?;
-    Ok((metadata.dev(), metadata.ino()))
+    Ok(identity(&std::fs::metadata(path)?))
 }
 
 /// The identity of the file `path` names and how many links it has, or none when it is
@@ -61,25 +59,55 @@ fn identify(path: &Path) -> io::Result<Identity> {
 fn own(path: &Path) -> io::Result<Option<(Identity, u64)>> {
     use std::os::unix::fs::MetadataExt as _;
     let metadata = std::fs::symlink_metadata(path)?;
-    let identity = (metadata.dev(), metadata.ino());
-    Ok((!metadata.is_symlink()).then_some((identity, metadata.nlink())))
+    Ok((!metadata.is_symlink()).then(|| (identity(&metadata), metadata.nlink())))
 }
 
 /// The identity of the regular file `path` names itself, or none when it names anything
 /// else, a link included: one lookup, which opens nothing.
 #[cfg(unix)]
 pub(crate) fn regular(path: &Path) -> io::Result<Option<Identity>> {
-    use std::os::unix::fs::MetadataExt as _;
     let metadata = std::fs::symlink_metadata(path)?;
-    Ok(metadata.is_file().then(|| (metadata.dev(), metadata.ino())))
+    Ok(metadata.is_file().then(|| identity(&metadata)))
 }
 
-/// The identity of the open `file`.
 #[cfg(unix)]
-pub(crate) fn identity(file: &File) -> io::Result<Identity> {
+pub(super) fn identity(metadata: &std::fs::Metadata) -> Identity {
     use std::os::unix::fs::MetadataExt as _;
-    let metadata = file.metadata()?;
-    Ok((metadata.dev(), metadata.ino()))
+    (metadata.dev(), metadata.ino())
+}
+
+/// The descriptor observation for registry admission. On Unix it already includes
+/// the metadata. On Windows a separate call, after admission, supplies that.
+pub(super) struct Descriptor {
+    pub(super) identity: Identity,
+    #[cfg(unix)]
+    metadata: std::fs::Metadata,
+}
+
+impl Descriptor {
+    pub(super) fn inspect(file: &File) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let metadata = file.metadata()?;
+            Ok(Self {
+                identity: identity(&metadata),
+                metadata,
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                identity: key(&information(file)?),
+            })
+        }
+    }
+
+    pub(super) fn metadata(self, _file: &File) -> io::Result<std::fs::Metadata> {
+        #[cfg(unix)]
+        return Ok(self.metadata);
+        #[cfg(windows)]
+        _file.metadata()
+    }
 }
 
 /// Windows tells a file's identity only through a handle. One opened without access,
@@ -117,11 +145,6 @@ fn without_access(path: &Path, flags: u32) -> io::Result<File> {
         .access_mode(0)
         .custom_flags(flags)
         .open(path)
-}
-
-#[cfg(windows)]
-pub(crate) fn identity(file: &File) -> io::Result<Identity> {
-    information(file).map(|information| key(&information))
 }
 
 #[cfg(windows)]

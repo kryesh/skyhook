@@ -54,13 +54,14 @@ impl Delivery {
 }
 
 impl Jobs {
-    /// Hold for job `reader` the delivery it captured to present, in the change
-    /// that captures it: a result it presents that a restart supersedes is held
-    /// from its owner until the reader ends. A reader that ended, or is gone,
-    /// holds nothing, as its finish already released what it held.
-    fn reserve(&mut self, reader: JobId, captured: Delivery) {
-        if self.get(reader).is_none_or(|entry| entry.end().is_some()) {
-            return;
+    /// Only a live job of the owner can hold and later acknowledge a delivery.
+    /// Hold it as the read captures it, so a restart that supersedes the result
+    /// leaves the reply with the reader until it ends.
+    fn reserve(&mut self, reader: JobId, captured: Option<Delivery>) -> Option<Delivery> {
+        let captured = captured?;
+        let reading = self.get(reader)?;
+        if reading.end().is_some() || reading.agent != self.get(captured.job)?.agent {
+            return None;
         }
         self.modify(reader, |entry, _| entry.live.holds.push(captured));
         self.modify(captured.job, |entry, _| {
@@ -68,6 +69,7 @@ impl Jobs {
                 .child_mut()
                 .map(|child| child.held.push(captured.stamp))
         });
+        Some(captured)
     }
 
     /// End job `reader`'s reads and holds, once its finish acknowledged what they
@@ -284,11 +286,11 @@ impl JobManager {
         };
         let hold =
             move |state: &mut CoreState,
-                  decided: Result<(JobEnvelope, Option<Delivery>), JobError>| {
-                if let (Some(reader), Ok((envelope, Some(presented)))) = (reader, &decided)
+                  mut decided: Result<(JobEnvelope, Option<Delivery>), JobError>| {
+                if let (Some(reader), Ok((envelope, presented))) = (reader, &mut decided)
                     && envelope.state.is_terminal()
                 {
-                    state.jobs.reserve(reader, *presented);
+                    *presented = state.jobs.reserve(reader, *presented);
                 }
                 decided
             };
@@ -296,32 +298,29 @@ impl JobManager {
         self.inner.store.until(wait).await?
     }
 
-    /// What `read` reads of job `id`, with the delivery it presents, held for
-    /// `reader` in the change that reads it.
+    /// What `read` reads of job `id`, with the delivery `reader` can acknowledge,
+    /// held in the change that reads it.
     pub(super) async fn presenting<T: Send + 'static>(
         &self,
         id: JobId,
         reader: Option<JobId>,
         read: impl FnOnce(&JobFacts) -> T + Send + 'static,
     ) -> Result<(T, Option<Delivery>), JobError> {
-        let presents = move |entry: &JobFacts| (read(entry), entry.delivery(id));
         let Some(reader) = reader else {
-            return self.entry(id, presents).await;
+            return self
+                .entry(id, |entry| (read(entry), entry.delivery(id)))
+                .await;
         };
         let hold = move |state: &mut CoreState| {
             let Some(entry) = state.jobs.get(id) else {
-                return Err(presents);
+                return Err(read);
             };
-            let presented = presents(entry);
-            if let Some(delivery) = presented.1 {
-                state.jobs.reserve(reader, delivery);
-            }
-            Ok(presented)
+            Ok((read(entry), state.jobs.reserve(reader, entry.delivery(id))))
         };
         match self.inner.store.live(hold).await {
             Ok(presented) => Ok(presented),
             // A pending delivery keeps its job resident, so there is none to hold.
-            Err(presents) => self.entry(id, presents).await,
+            Err(read) => Ok((self.entry(id, read).await?, None)),
         }
     }
 
@@ -598,6 +597,45 @@ mod tests {
         }
     }
 
+    /// An inspection shows the same question or result to another agent, but
+    /// only the owner's inspection takes it out of the owner's notifications.
+    #[tokio::test]
+    async fn only_the_owners_reads_acknowledge_questions_and_results() {
+        use crate::tests::{script, tool_executor};
+        use serde_json::json;
+
+        for scripted in [false, true] {
+            let (root, manager, owner) = crate::job::tests::runtime().await;
+            let (executor, _slot) = tool_executor(manager.clone(), root.path());
+            let (_, other) = running_child(&manager, &owner).await;
+            let (job, _) = running_child(&manager, &owner).await;
+            let inspect = async |agent: &AgentId| {
+                if scripted {
+                    let source = format!("return tool.jobs({{job:{job}}});");
+                    let mut run = script(&executor, agent, source, false).await;
+                    run.output.value["result"]["value"].take()
+                } else {
+                    let run = executor.run_model(agent, "jobs", json!({"job": job})).await;
+                    run.unwrap().output.value
+                }
+            };
+            let ask = crate::job::tests::ask(&manager, job, "choose").await;
+            for (agent, pending) in [(&other, true), (&owner, false)] {
+                let view = inspect(agent).await;
+                let questions = &view["presentation"]["question"]["questions"];
+                assert_eq!(questions[0]["header"], "choose", "{view}");
+                assert_pending(&manager, &owner, pending, "after reading the question");
+            }
+            manager.test_finish(ask, json!("chosen")).await;
+            manager.test_finish(job, json!("done")).await;
+            for (agent, pending) in [(&other, true), (&owner, false)] {
+                let view = inspect(agent).await;
+                assert_eq!(view["result"], "done", "{view}");
+                assert_pending(&manager, &owner, pending, "after reading the result");
+            }
+        }
+    }
+
     /// An ask job's question is its owner's own: only the answer is delivered.
     #[tokio::test]
     async fn an_ask_jobs_question_is_not_delivered_to_its_owner() {
@@ -673,7 +711,8 @@ mod tests {
     /// A reader's capture of a result holds it from its owner before the reader
     /// records its read, so a restart in between leaves the superseded answer to
     /// the reader alone, whether a call's wait or a presentation captured it.
-    /// A reader whose finish landed before its capture holds nothing.
+    /// Neither a reader whose finish landed before its capture nor another
+    /// agent's reader can hold the reply.
     #[tokio::test]
     async fn a_captured_result_is_held_before_its_read_is_recorded() {
         let (_root, manager, owner) = crate::job::tests::runtime().await;
@@ -710,9 +749,22 @@ mod tests {
         let (job, reader) = answered_child(&manager, &owner).await;
         manager.test_finish(reader, serde_json::Value::Null).await;
         manager.presenting(job, Some(reader), |_| ()).await.unwrap();
+        let (_, other) = running_child(&manager, &owner).await;
+        let inspector = manager
+            .test_create(&other, crate::tests::job_spec("jobs"))
+            .await;
+        let (_, read) = manager
+            .presenting(job, Some(inspector), |_| ())
+            .await
+            .unwrap();
         restart(&manager, job).await;
         let pending = manager.pending_delivery(&owner).await;
         assert_eq!(pending.messages().len(), 1);
+        manager.read(inspector, read).await;
+        manager
+            .test_finish(inspector, serde_json::Value::Null)
+            .await;
+        pending.commit(&[]).await.unwrap().unwrap();
     }
 
     /// A notification read before a hold landed on a reply it presents commits
@@ -725,11 +777,11 @@ mod tests {
         restart(&manager, job).await;
         let read = manager.pending_delivery(&owner).await;
         assert_eq!(read.messages().len(), 1);
-        let first = first.unwrap();
         manager
             .store()
             .live(move |state| state.jobs.reserve(reader, first))
-            .await;
+            .await
+            .unwrap();
         let stale = read.commit(&[]).await;
         assert_matches!(stale, Err(JobError::Stale));
     }

@@ -183,7 +183,7 @@ impl PromptLayout {
     }
 
     fn input_rows(&self) -> usize {
-        self.input.as_ref().map_or(0, |input| input.rows.len()) + self.input_label.len()
+        self.input.as_ref().map_or(0, |input| input.rows()) + self.input_label.len()
     }
 
     fn areas(&self, rect: Rect) -> PromptAreas {
@@ -347,33 +347,20 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &mut App, layout: &PromptLayou
         );
     }
     if let Some(input) = &layout.input {
-        let visible = input_height.saturating_sub(label_height) as usize;
-        let (cursor_row, cursor_column) = input.cursor;
-        let input_top = cursor_row.saturating_sub(visible.saturating_sub(1));
-        for (offset, row) in input.rows.iter().skip(input_top).take(visible).enumerate() {
-            text(
-                frame,
-                r(
-                    2,
-                    input_y + label_height + offset as u16,
-                    rect.width.saturating_sub(4),
-                    1,
-                ),
-                row.line(
-                    Style::default(),
-                    Style::default(),
-                    Style::default().bg(theme().ui.selected),
-                ),
-                theme().ui.fg,
-                theme().ui.input,
-            );
-        }
-        if visible > 0 && (!separate_focus || editing) && app.menu.is_none() {
-            frame.set_cursor_position((
-                2 + (cursor_column as u16).min(rect.width.saturating_sub(4)),
-                input_y + label_height + (cursor_row - input_top) as u16,
-            ));
-        }
+        let height = input_height.saturating_sub(label_height);
+        let focused = (!separate_focus || editing) && app.menu.is_none();
+        super::composer::draw_input(
+            frame,
+            r(
+                2,
+                input_y + label_height,
+                rect.width.saturating_sub(4),
+                height,
+            ),
+            input,
+            None,
+            focused,
+        );
     }
     let escape = if app.prompts.front().is_some_and(|prompt| prompt.dismisses()) {
         "dismiss"

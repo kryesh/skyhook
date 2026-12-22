@@ -23,6 +23,7 @@ pub mod process;
 #[cfg(not(target_family = "wasm"))]
 mod runtime;
 pub mod schema;
+pub mod workspace;
 
 /// What Skyhook calls itself in each HTTP request it makes that names no `User-Agent`
 /// of its own.

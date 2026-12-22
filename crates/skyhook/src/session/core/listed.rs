@@ -3,8 +3,7 @@ use skyhook_display::config::mode::ModeName;
 use skyhook_display::product::Presentation;
 use skyhook_display::provider::protocol::visible_text;
 use skyhook_display::session::{
-    Asking, EventRecord, FirstPrompt, Message, ReplyLine, RootTurn, SessionEvent, SessionTitle,
-    UserPart,
+    Asking, EventRecord, Message, ReplyLine, RootTurn, SessionEvent, SessionTitle,
 };
 
 use super::state::Counters;
@@ -18,9 +17,6 @@ pub(crate) struct Listed {
     pub(super) title: Option<SessionTitle>,
     pub(super) asking: Asking,
     pub(super) reply: Reply,
-    /// The first text the root was sent, which its host is told apart
-    /// from the row, as no row shows it.
-    pub(super) prompt: Option<FirstPrompt>,
 }
 
 /// The start of the root's newest answer, as a session presented as a chat keeps it: one
@@ -55,22 +51,6 @@ impl Listed {
             && let Some(line) = ReplyLine::of(&visible_text(items))
         {
             *reply = Some(line);
-        }
-    }
-
-    /// Take the opening of `record`'s first text as the prompt's, where it is the first
-    /// text the root is sent, as the journal reads it.
-    pub(super) fn prompted(&mut self, record: &EventRecord) {
-        if let SessionEvent::MessageCommitted {
-            message: Message::User(parts),
-        } = &record.event
-            && self.prompt.is_none()
-            && record.agent.parent().is_none()
-        {
-            self.prompt = parts.iter().find_map(|part| match part {
-                UserPart::Text { text } => Some(FirstPrompt::of(text)),
-                _ => None,
-            });
         }
     }
 

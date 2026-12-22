@@ -8,7 +8,7 @@ use skyhook_base::{
     newtype::{Blank, nonblank},
     string_newtype,
 };
-use skyhook_media::{AttachmentRef, ImageRef, LoadedBlobs};
+use skyhook_media::{AttachmentRef, BlobRef, ImageRef, LoadedBlobs};
 
 string_newtype! {
     /// The model identifier a provider's API is sent: free-form, never blank.
@@ -52,8 +52,8 @@ impl ModelRequest {
         self.context.iter().filter_map(Entry::message)
     }
 
-    /// The images the context's user content and tool results reference.
-    pub fn images(&self) -> impl Iterator<Item = &ImageRef> {
+    /// Stored blobs in send order, with the image reference for image uses.
+    pub fn attachments(&self) -> impl DoubleEndedIterator<Item = (BlobRef, Option<&ImageRef>)> {
         self.messages().flat_map(|message| {
             let (parts, results): (&[UserContent], &[ToolResult]) = match message {
                 Message::User(parts) => (parts, &[]),
@@ -61,17 +61,20 @@ impl ModelRequest {
                 Message::Assistant(_) => (&[], &[]),
             };
             let attached = parts.iter().filter_map(|part| match part {
-                UserContent::Attachment {
-                    attachment: AttachmentRef::Image(image),
-                } => Some(image),
-                UserContent::Attachment {
-                    attachment: AttachmentRef::Text(_),
-                }
-                | UserContent::Text { .. }
-                | UserContent::Runtime { .. } => None,
+                UserContent::Attachment { attachment } => Some(match attachment {
+                    AttachmentRef::Image(image) => (image.blob, Some(image)),
+                    AttachmentRef::Text(text) => (text.blob, None),
+                }),
+                UserContent::Text { .. } | UserContent::Runtime { .. } => None,
             });
-            attached.chain(results.iter().flat_map(|result| &result.images))
+            let images = results.iter().flat_map(|result| &result.images);
+            attached.chain(images.map(|image| (image.blob, Some(image))))
         })
+    }
+
+    /// The images the context's user content and tool results reference.
+    pub fn images(&self) -> impl DoubleEndedIterator<Item = &ImageRef> {
+        self.attachments().filter_map(|(_, image)| image)
     }
 
     pub fn messages_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Message> {

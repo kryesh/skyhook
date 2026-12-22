@@ -588,7 +588,9 @@ mod tests {
         };
         let form = Scoped(0).form(context).unwrap();
         let viewer = app.create().await;
-        let mut observation = PreparedObservation::load(viewer, app.budget).await.unwrap();
+        let mut observation = PreparedObservation::load(viewer, app.budget, None)
+            .await
+            .unwrap();
         observation.scope = Some(form);
         let mut opened = app.sibling(Some(observation), app.sessions.clone(), app.tx.clone());
         assert!(opened.scope.is_some() && !opened.scope_editable());

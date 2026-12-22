@@ -1,8 +1,8 @@
 //! What a root answers of its files: listings, diffs and searches, and why it refused
 //! one. Both ends of a viewer's read hold these, so they build for a browser too.
 
+use crate::{failure::Failure, files::Entry, path::TargetPath};
 use serde::{Deserialize, Serialize};
-use skyhook_base::{failure::Failure, files::Entry, path::TargetPath};
 
 /// Why a root refused to list, search or compare its files.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -23,6 +23,15 @@ impl From<Unreadable> for Refusal {
 pub struct Unreadable {
     pub part: Part,
     pub reason: String,
+}
+
+impl Unreadable {
+    pub fn at(part: Part) -> impl FnOnce(&dyn std::fmt::Display) -> Self {
+        move |reason| Self {
+            part,
+            reason: reason.to_string(),
+        }
+    }
 }
 
 /// What of a repository a read failed on.
@@ -118,6 +127,14 @@ pub const ANSWER_BYTES: usize = 4 * 1024 * 1024;
 /// The most files one diff lists.
 pub const FILES: usize = 10_000;
 
+/// Open files request a worktree digest as well as their hunks. An inventory
+/// omits hunks for all other paths without changing which files or lines fit.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub struct Details {
+    pub open: std::collections::BTreeSet<TargetPath>,
+    pub inventory: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Diffed {
     /// The workspace is in no repository with a worktree, or its root reads none, so it
@@ -133,6 +150,8 @@ pub struct FileDiff {
     pub path: TargetPath,
     pub mark: Mark,
     pub difference: Difference,
+    /// SHA-256 of an open file read directly from the worktree, not a link name or indexed blob.
+    pub digest: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -158,6 +177,8 @@ pub enum Difference {
     /// either is a repository of its own, whose lines are not shown.
     Submodule,
     Unread(Unread),
+    /// Only the path and mark were requested for this file.
+    Omitted,
 }
 
 /// One run of changes with the unchanged lines a diff shows either side of each, two changes

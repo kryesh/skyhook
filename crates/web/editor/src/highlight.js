@@ -21,7 +21,16 @@ const rows = [
 ];
 export const tones = rows.map(([tone]) => tone);
 export const style = HighlightStyle.define(rows.map(([tone, tag]) => ({ tag, color: `var(--sk-${tone})` })));
-const toned = tagHighlighter(rows.map(([, tag], at) => ({ tag, class: String(at) })));
+// Lezer joins the classes a run inherits with spaces. Give each row one letter so
+// finding the last matching row needs neither splitting nor parsing that list.
+const first = "A".charCodeAt(0);
+const toned = tagHighlighter(rows.map(([, tag], at) => ({ tag, class: String.fromCharCode(first + at) })));
+
+function tone(classes) {
+  let last = classes.charCodeAt(0);
+  for (let i = 2; i < classes.length; i += 2) last = Math.max(last, classes.charCodeAt(i));
+  return last - first;
+}
 
 // What is drawn under code, as the editor's theme writes it: each a ground every token colour
 // above keeps its contrast on. The page's code blocks take the same selection.
@@ -51,26 +60,57 @@ export function described(word, file) {
   return found.get(key);
 }
 
-// A growing fence keeps just the parser state, not an editor view. Preserve the exact text
-// (and thus its UTF-16 offsets), including a CR in a CRLF pair.
-function growing(block, text, language) {
-  if (block.state && text.startsWith(block.text)) {
-    const from = block.text.length;
-    block.state = block.state.update({ changes: { from, insert: text.slice(from) } }).state;
-  } else {
-    block.state = EditorState.create({ doc: text, extensions: [language, EditorState.lineSeparator.of("\n")] });
+// An append can recolour earlier lines. Skip only unchanged syntax in the same
+// context: ancestor types affect inherited tags, and per-node props can mount a
+// different grammar. Lezer shares whole subtrees but may repack even a leading
+// comment into a fresh TreeBuffer.
+function shared(before, after) {
+  if (before === after) return after.length;
+  if (before.buffer || after.buffer) {
+    if (!before.buffer || !after.buffer || before.set !== after.set ||
+        before.length !== after.length || before.buffer.length !== after.buffer.length) return 0;
+    return before.buffer.every((v, i) => v === after.buffer[i]) ? after.length : 0;
   }
-  block.text = text;
-  return ensureSyntaxTree(block.state, text.length, Infinity);
+  if (before.type !== after.type || before.propValues.length || after.propValues.length) return 0;
+  let end = 0;
+  for (let i = 0; i < after.children.length; i++) {
+    const at = after.positions[i];
+    if (before.positions[i] !== at) return end;
+    const a = before.children[i], b = after.children[i];
+    const same = shared(a, b);
+    end = at + same;
+    if (same !== a.length || same !== b.length) return end;
+  }
+  return before.children.length === after.children.length ? Math.min(before.length, after.length) : end;
 }
 
-// The runs of `text` its grammar colours, as triples of where each starts and ends, in
-// UTF-16 units, and its tone's place in `tones`.
-export function runs(text, { language }, block) {
-  const tree = (block && growing(block, text, language)) ?? language.parser.parse(text);
-  const out = [];
+// How many whole lines remain coloured, then triples relative to the rest of the
+// text: a run's start and end in UTF-16 units, and its tone's place in `tones`.
+function colours(tree, start = 0, keep = 0) {
+  const out = [keep];
   highlightTree(tree, toned, (from, to, classes) => {
-    out.push(from, to, Math.max(...classes.split(" ").map(Number)));
-  });
-  return Uint32Array.from(out);
+    out.push(from - start, to - start, tone(classes));
+  }, start);
+  return out;
+}
+
+export function runs(text, { language }, block) {
+  if (!block) return colours(language.parser.parse(text));
+
+  // On failure the page falls back to plain text, invalidating all prior colours.
+  const previous = block.tree;
+  block.tree = null;
+  const append = previous && text.startsWith(block.text);
+  // Preserve the exact text (and thus UTF-16 offsets), including a CR in CRLF.
+  const from = block.text?.length;
+  const state = append
+    ? block.state.update({ changes: { from, insert: text.slice(from) } }).state
+    : EditorState.create({ doc: text, extensions: [language, EditorState.lineSeparator.of("\n")] });
+  const tree = ensureSyntaxTree(state, text.length, Infinity) ?? language.parser.parse(text);
+  const line = state.doc.lineAt(append ? shared(previous, tree) : 0);
+  const out = colours(tree, line.from, line.number - 1);
+  block.text = text;
+  block.state = state;
+  block.tree = tree;
+  return out;
 }

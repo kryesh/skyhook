@@ -19,27 +19,23 @@ impl crate::op::Operation for Replace {
     }
 
     async fn perform(self, _: &super::Local, _: Events<Never>) -> Result<(), Failure> {
-        let path = self.path.native();
+        let mut request = self;
         // Each pass edits the file as it is then, and commits only over what it read, so
         // another write committed between the two is kept and the edit is made over it.
         loop {
-            // The commit judges the file the path itself names, which the read reads unless
-            // a link was put there since the path resolved: that is read through and
-            // replaced whole, as any write replaces a link, never written through.
-            let named = tokio::fs::symlink_metadata(path).await;
-            let named = named.is_ok_and(|named| named.is_file());
-            let bytes = crate::fs::read_regular(path, WHOLE_VALUE_BYTES as u64)
-                .await
-                .map_err(|error| self.unchanged(Operation::Read, error.into()))?;
-            let Some(output) = self.edited(&bytes)? else {
+            let (edit, prepared) = skyhook_base::blocking(move || {
+                let prepared = request.prepare();
+                (request, prepared)
+            })
+            .await;
+            let Some((contents, read)) = prepared? else {
                 return Ok(());
             };
-            let read = named.then(|| Expected::Digest(*Sha256::of(&bytes).as_bytes()));
-            let written = crate::fs::atomic_write(path, Contents::Bytes(output), None, read);
+            let written = crate::fs::atomic_write(edit.path.native(), contents, None, read);
             match written.await {
                 Ok(_) => return Ok(()),
-                Err(WriteError::Changed) => {}
-                Err(error) => return Err(error.failure(&self.path)),
+                Err(WriteError::Changed) => request = edit,
+                Err(error) => return Err(error.failure(&edit.path)),
             }
         }
     }
@@ -50,9 +46,18 @@ impl Replace {
         Failure::unchanged(operation, &self.path, fault)
     }
 
-    /// Validate the text and match count, returning new bytes only for an actual change.
-    fn edited(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
-        let text = std::str::from_utf8(bytes).map_err(|error| {
+    /// Read and prepare one edit off the async runtime. Only the caller may start
+    /// a write, so dropping the operation during preparation cannot commit it.
+    fn prepare(&self) -> Result<Option<(Contents, Option<Expected>)>, Failure> {
+        let path = self.path.native();
+        // The commit judges the file the path itself names, which the read reads unless
+        // a link was put there since the path resolved: that is read through and
+        // replaced whole, as any write replaces a link, never written through.
+        let named = std::fs::symlink_metadata(path).is_ok_and(|named| named.is_file());
+        let input = crate::fs::read_regular_blocking(path, WHOLE_VALUE_BYTES as u64)
+            .map_err(|error| self.unchanged(Operation::Read, error.into()))?;
+        let mut text = String::from_utf8(input).map_err(|error| {
+            let error = error.utf8_error();
             let fault = Fault::NotText {
                 valid_up_to: error.valid_up_to(),
                 error_len: error.error_len().map(|length| length as u8),
@@ -60,44 +65,99 @@ impl Replace {
             self.unchanged(Operation::Deserialize, fault)
         })?;
         let (old, new) = (self.old.as_str(), self.new.as_str());
-        let found = text.matches(old).count();
+        // Keep the diagnostic offsets, so a mismatch never searches again.
+        // A single edit can then reuse the input allocation after hashing it.
+        let mut first = [0; SHOWN_LINES + 1];
+        let mut found = 0;
+        let mut matches = text.match_indices(old);
+        for (slot, (offset, _)) in first.iter_mut().zip(&mut matches) {
+            *slot = offset;
+            found += 1;
+        }
+        let saved = &first[..found];
+        let bytes = replacement_size(text.len(), old.len(), new.len(), self.count);
+        let mut output = String::new();
+        // A byte-for-byte substitution can count and replace whole blocks rather
+        // than appending a pair of slices for every byte of a dense file.
+        let bytes_only = old.len() == 1 && new.len() == 1 && found == first.len();
+        if bytes_only {
+            let rest = &text.as_bytes()[first[SHOWN_LINES] + 1..];
+            found += memchr::memchr_iter(old.as_bytes()[0], rest).count();
+        } else {
+            // Copy a multi-match edit as the offsets arrive, up to the requested
+            // count. A count error takes precedence even over a size error.
+            if found > 1
+                && found == self.count.min(first.len())
+                && old != new
+                && bytes <= WHOLE_VALUE_BYTES
+            {
+                let mut copied = 0;
+                output.reserve_exact(bytes);
+                let mut append = |offset| {
+                    output.push_str(&text[copied..offset]);
+                    output.push_str(new);
+                    copied = offset + old.len();
+                };
+                for &offset in saved {
+                    append(offset);
+                }
+                while found < self.count
+                    && let Some((offset, _)) = matches.next()
+                {
+                    append(offset);
+                    found += 1;
+                }
+                if found == self.count {
+                    output.push_str(&text[copied..]);
+                }
+            }
+            found += matches.count();
+        }
         if found != self.count {
             let fault = Fault::CountMismatch {
                 expected: self.count,
                 found,
-                lines: match_lines(text, old),
+                lines: match_lines(&text, saved),
             };
             return Err(self.unchanged(Operation::Validate, fault));
         }
         if found == 0 || old == new {
             return Ok(None);
         }
-        // Bound the result before allocating it: a short search string and
-        // a large replacement can otherwise expand a small input enormously.
-        let bytes = replacement_size(text.len(), old.len(), new.len(), found);
         if bytes > WHOLE_VALUE_BYTES {
             let limit = WHOLE_VALUE_BYTES;
             return Err(self.unchanged(Operation::Validate, Fault::EditTooLarge { bytes, limit }));
         }
-        Ok(Some(text.replace(old, new).into_bytes()))
+        let read = named.then(|| Expected::Digest(*Sha256::of(text.as_bytes()).as_bytes()));
+        if bytes_only {
+            output = text.replace(old, new);
+        } else if let [offset] = saved {
+            text.replace_range(*offset..*offset + old.len(), new);
+            output = text;
+        }
+        Ok(Some((Contents::Bytes(output.into_bytes()), read)))
     }
 }
 
 /// Starting lines of the first few matches, one beyond those shown when there are more.
-fn match_lines(text: &str, old: &str) -> Vec<usize> {
-    let mut lines = Vec::new();
+fn match_lines(text: &str, offsets: &[usize]) -> Vec<usize> {
+    let mut lines = Vec::with_capacity(offsets.len());
     let (mut line, mut scanned) = (1, 0);
-    for (offset, _) in text.match_indices(old).take(SHOWN_LINES + 1) {
-        line += text[scanned..offset].matches('\n').count();
+    for &offset in offsets {
+        line += memchr::memchr_iter(b'\n', &text.as_bytes()[scanned..offset]).count();
         scanned = offset;
         lines.push(line);
     }
     lines
 }
 
-/// `count` non-overlapping matches of `old` lie within `text`.
+/// The output size if `count` matches fit, or a size beyond the limit if
+/// even the matched input wouldn't fit. `count` is not yet trusted.
 fn replacement_size(text: usize, old: usize, new: usize, count: usize) -> usize {
-    (text - old * count).saturating_add(new.saturating_mul(count))
+    let Some(kept) = text.checked_sub(old.saturating_mul(count)) else {
+        return usize::MAX;
+    };
+    kept.saturating_add(new.saturating_mul(count))
 }
 
 #[cfg(test)]
@@ -107,6 +167,19 @@ mod tests {
 
     #[test]
     fn match_lines_reports_starting_lines_and_one_past_the_shown() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        let match_lines = |text: &str, old: &str| {
+            std::fs::write(&path, text).unwrap();
+            let Err(Failure {
+                fault: Fault::CountMismatch { lines, .. },
+                ..
+            }) = edit(&path, old, old, usize::MAX).prepare()
+            else {
+                panic!("expected a mismatch")
+            };
+            lines
+        };
         assert!(match_lines("a\nb\n", "x").is_empty());
         assert_eq!(match_lines("x x\na\nb\nx\n", "x"), [1, 1, 4]);
         assert_eq!(match_lines("a\nb\nc\nb\nc\n", "b\nc"), [2, 4]);
@@ -247,6 +320,38 @@ mod tests {
             replaced.unwrap();
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), words("b").concat());
+    }
+
+    #[tokio::test]
+    async fn dense_replacements_keep_non_overlapping_match_counts() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("many");
+        let count = SHOWN_LINES + 5;
+        let original = "aaa🍎0\0\n".repeat(count);
+        for (old, new) in [
+            ("aa", ""),
+            ("aa", "0\0"),
+            ("aa", "longer text"),
+            ("0", "\0"),
+        ] {
+            std::fs::write(&path, &original).unwrap();
+            for expected in [1, count - 1, count + 1, usize::MAX] {
+                let failure = replace(edit(&path, old, new, expected)).await.unwrap_err();
+                assert_eq!(
+                    failure.fault,
+                    Fault::CountMismatch {
+                        expected,
+                        found: count,
+                        lines: (1..=SHOWN_LINES + 1).collect(),
+                    }
+                );
+            }
+            replace(edit(&path, old, new, count)).await.unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                original.replace(old, new)
+            );
+        }
     }
 
     #[tokio::test]

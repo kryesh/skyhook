@@ -7,6 +7,7 @@ use skyhook_base::{
     failure::{Failure, Fault, Operation as Step, Subject},
     files::{Entry, EntryKind},
     path::TargetPath,
+    workspace::{Listing, Mark, NODES, Node, Refusal},
 };
 use skyhook_worker::{
     local::Local,
@@ -14,13 +15,7 @@ use skyhook_worker::{
     target::list,
 };
 
-use crate::{
-    Root,
-    answer::{Listing, Mark, NODES, Node, Refusal},
-    changes,
-    git::Repository,
-    workspace,
-};
+use crate::{Root, changes, git::Repository, workspace};
 
 /// List one directory, `dir`, each entry marked with how it differs from the `HEAD` of the
 /// directory's repository, as [`Listing`] names it, and whether Git ignores it. `dir`
@@ -80,7 +75,11 @@ impl Reading {
             return Ok(None);
         };
         let index = repo.index()?;
-        Ok(Some(Self { repo, index, scope }))
+        Ok(Some(Self {
+            repo,
+            index,
+            scope: scope.into_owned(),
+        }))
     }
 
     /// Whether Git ignores `entry` of the directory `dir`: its ignore rules exclude it, and
@@ -124,7 +123,8 @@ impl Reading {
             ControlFlow::Continue(())
         };
         // Every change is taken, so the comparison runs to its end.
-        let compared = changes::compare(repo, index, &head, scopes, stopped, &mut each);
+        let compared = changes::candidates(repo, index, &head, scopes, stopped)
+            .and_then(|found| found.compare(repo, stopped, &mut each));
         let _: ControlFlow<()> = compared.map_err(|changes::Stopped| {
             let subject = Subject::path(dir.to_string_lossy().as_ref());
             let stopped = std::io::Error::from(std::io::ErrorKind::BrokenPipe);

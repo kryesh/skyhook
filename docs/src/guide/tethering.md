@@ -2,7 +2,10 @@
 
 A tethered command line runs as a thin client of a Skyhook [server](server.md). The server
 hosts your sessions. Other front ends on your account can join them while they run and read
-their history afterwards. The session's root is still the terminal's workspace.
+their history afterwards. The terminal serves the session's root, runs its
+[scripts](server.md#scripts-on-a-machine-or-terminal) and keeps
+[snapshots of intermediate output](../reference/job-output.md#script-calls-on-a-connected-root)
+in your Skyhook cache. History alone cannot retrieve those snapshots while the terminal is gone.
 
 ## Selecting the server
 

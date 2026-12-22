@@ -163,10 +163,11 @@ row, then totals per model and per tool.
   per-tool totals and the session totals.
 
 `--list` prints one row per session: id, host, start time, the initial prompt's first 60 characters,
-and the same totals as a report's total row. Statistics require the current session format
-and never upgrade a session. `--list` leaves out other products' sessions and other formats;
-asking for one by id exits nonzero. A session awaiting upgrade can still appear in `/sessions`:
-[reopen it](../guide/sessions-and-context.md#session-lifecycle) before asking for its statistics.
+and the same totals as a report's total row. It includes sessions in supported older formats
+but leaves out other products' sessions and unsupported formats. Statistics never upgrade a
+session. A report by id requires the current format:
+[reopen an older session](../guide/sessions-and-context.md#session-lifecycle) before asking
+for its full report.
 
 Agent paths are built from names like directories: the root agent is `/`, and an agent named
 `bar` spawned by `/foo` is `/foo/bar`; a later sibling with the same name is `/foo/bar#2`.

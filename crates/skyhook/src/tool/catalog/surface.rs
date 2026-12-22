@@ -143,13 +143,20 @@ impl RegisteredTool {
             ArgumentValidator::Deferred(input_schema.clone(), Default::default())
         });
         sanitize_schema_inner(&mut input_schema, options.schema_origin);
+        let mut result_schema = self.output_schema.clone();
+        let outputs = &options.conditional_outputs;
+        if let Some(schema) = &mut result_schema
+            && !outputs.is_empty()
+        {
+            add_conditional(Arc::make_mut(schema), outputs, capabilities, None);
+        }
         Ok(ToolSpec {
             supports_background: options.supports_background,
             name: self.name.clone(),
             description,
             input_schema,
             validator,
-            result_schema: options.output_for(capabilities),
+            result_schema,
             result_docs: options.result_docs,
             script_binding: options.script_binding,
         })

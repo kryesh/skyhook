@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use skyhook::{
     config::layer::Merged,
     db::{Db, DbResult},
-    product::Products,
+    product::{Admitted, Products},
 };
 
 use skyhook::config::workspace::{self, Got, Workspace};
@@ -518,9 +518,9 @@ fn misplaced(layer: Layer, row: Option<&Row>, misplaced: Misplaced) -> Error {
 /// choice of its MCP servers, and the product's settings, the system's rows overlaid by
 /// the account's; and those rows, which say what
 /// the account reads of them by name alone. All of it is of one state of both layers.
-pub(crate) struct Effective {
+pub(crate) struct Effective<'a> {
     pub(crate) shared: Shared,
-    pub(crate) settings: Merged,
+    pub(crate) configure: Admitted<'a>,
     pub(crate) hidden: Hidden,
     /// What the workspace's file gives its sessions besides the modes laid in the shared
     /// configuration, or why it gives nothing.
@@ -543,8 +543,8 @@ impl Configs {
         product: &HostName,
         rooted: Option<MachineId>,
         got: Got,
-    ) -> Result<Effective, skyhook_display::Refusal> {
-        let hosted = self.products.get(product).map_err(Error::from)?.clone();
+    ) -> Result<Effective<'_>, skyhook_display::Refusal> {
+        let hosted = self.products.get(product).map_err(Error::from)?;
         let product = product.clone();
         let read = move |db: &Db| {
             let shared = Rows::launch(db, account, rooted)?;
@@ -553,13 +553,12 @@ impl Configs {
         };
         let ((system, user), (system_settings, user_settings), owned) =
             self.layers.system.read(read).await?;
-        let admitted = |merged: Merged| hosted.admit(&merged).map(|()| merged);
-        let settings = admit(
-            &Layout::settings(&*hosted),
+        let configure = admit(
+            &Layout::settings(hosted.as_ref()),
             &system_settings,
             Some(&user_settings),
             None,
-            admitted,
+            |merged| hosted.admit(&merged),
         );
         let shape = Shared::describe(Reach::Document);
         let reading = Reading::owning(&owned, &shape);
@@ -592,7 +591,7 @@ impl Configs {
             .map_err(|error| skyhook_display::Refusal::Misconfigured(error.workspace()))?;
         Ok(Effective {
             shared,
-            settings: settings.map_err(Error::Refused)?,
+            configure: configure.map_err(Error::Refused)?,
             hidden: Hidden {
                 rows: [(system, user), (system_settings, user_settings)],
                 laid,

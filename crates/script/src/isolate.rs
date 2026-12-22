@@ -10,30 +10,44 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-
 use tokio::{runtime::Handle, task::JoinSet};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use super::{
-    bridge::{Failure, Finished, Returned},
-    engine::{self, Engine, MemoryLimits},
-    errors::JsError,
-    runtime::ScriptConsole,
-    source::SubmittedSource,
+use crate::{
+    Failure, Finished, JsError, MemoryLimits, SubmittedSource,
+    engine::{self, Engine},
 };
 
 /// The script thread's own stack, well above the stack V8 limits JavaScript to,
 /// so deep recursion throws a RangeError whatever `RUST_MIN_STACK` says.
 const STACK: usize = 8 * 1024 * 1024;
 
-/// Starts a tool call or receive the script requested, when JavaScript makes it,
-/// for the JSON response it reads.
-type Request = Box<dyn FnMut(String) -> BoxFuture<'static, String> + Send>;
+/// Requests are issued synchronously on the script thread. The host can publish
+/// them as a batch when JavaScript yields, before any response task runs.
+pub trait Requests: Send + 'static {
+    fn issue(&mut self, request: String) -> BoxFuture<'static, String>;
+    fn start_turn(&mut self) {}
+}
+
+impl<F> Requests for F
+where
+    F: FnMut(String) -> BoxFuture<'static, String> + Send + 'static,
+{
+    fn issue(&mut self, request: String) -> BoxFuture<'static, String> {
+        self(request)
+    }
+}
+
+/// Receives console lines on the script thread, flushing before the script waits.
+pub trait Console: Send + 'static {
+    fn log(&mut self, line: &str, stderr: bool) -> Result<(), String>;
+    fn flush(&mut self);
+}
 
 /// The script's host state, kept in its isolate for the host functions.
-pub(super) struct Host {
-    request: Request,
-    console: ScriptConsole,
+pub struct Host {
+    requests: Box<dyn Requests>,
+    console: Box<dyn Console>,
     limits: MemoryLimits,
     started: Instant,
     /// Cancellation, or the caller letting go of the script.
@@ -55,17 +69,17 @@ pub(super) struct Host {
 }
 
 impl Host {
-    pub(super) fn new(
-        request: impl FnMut(String) -> BoxFuture<'static, String> + Send + 'static,
-        console: ScriptConsole,
+    pub fn new(
+        requests: impl Requests,
+        console: impl Console,
         limits: MemoryLimits,
         stop: CancellationToken,
     ) -> Self {
         Self {
-            request: Box::new(request),
-            console,
+            requests: Box::new(requests),
+            console: Box::new(console),
             limits,
-            stop,
+            stop: stop.child_token(),
             started: Instant::now(),
             issued: Vec::new(),
             calls: JoinSet::new(),
@@ -80,11 +94,31 @@ impl Host {
 
 /// Runs the script on its own thread, returning its outcome and the host work
 /// still in flight when it ended.
-pub(super) async fn run(
+pub async fn run(
     source: SubmittedSource,
     config: String,
     host: Host,
 ) -> (Result<Finished, JsError>, JoinSet<String>) {
+    on_thread(source, config, host, Finished::decode).await
+}
+
+/// Keep the runtime's envelope encoded for a host on another machine.
+pub async fn run_encoded(
+    source: SubmittedSource,
+    config: String,
+    host: Host,
+) -> (Result<String, JsError>, JoinSet<String>) {
+    on_thread(source, config, host, Ok).await
+}
+
+// Finish a local decode on the script thread, after releasing the isolate,
+// rather than parsing an arbitrarily large result on a Tokio worker.
+async fn on_thread<T: Send + 'static>(
+    source: SubmittedSource,
+    config: String,
+    host: Host,
+    finish: fn(String) -> Result<T, JsError>,
+) -> (Result<T, JsError>, JoinSet<String>) {
     let runtime = Handle::current();
     let _abandoned = host.stop.clone().drop_guard();
     let (sender, outcome) = tokio::sync::oneshot::channel();
@@ -92,7 +126,8 @@ pub(super) async fn run(
         .name("skyhook-script".into())
         .stack_size(STACK)
         .spawn(move || {
-            let _ = sender.send(execute(&runtime, &source, &config, host));
+            let (outcome, calls) = execute(&runtime, &source, &config, host);
+            let _ = sender.send((outcome.and_then(finish), calls));
         });
     if let Err(error) = spawned {
         return (
@@ -108,7 +143,7 @@ fn execute(
     source: &SubmittedSource,
     config: &str,
     host: Host,
-) -> (Result<Finished, JsError>, JoinSet<String>) {
+) -> (Result<String, JsError>, JoinSet<String>) {
     let _entered = runtime.enter();
     let limits = host.limits;
     let mut engine = match Engine::new(limits) {
@@ -154,6 +189,7 @@ fn settle_next(runtime: &Handle, scope: &mut v8::PinScope<'_, '_>) -> Result<(),
         Settled(v8::Global<v8::PromiseResolver>, String),
     }
     let Host {
+        requests,
         console,
         stop,
         issued,
@@ -167,6 +203,7 @@ fn settle_next(runtime: &Handle, scope: &mut v8::PinScope<'_, '_>) -> Result<(),
         .get_slot_mut::<Host>()
         .expect("the isolate keeps its host");
     console.flush();
+    requests.start_turn();
     for (resolver, task) in issued.drain(..) {
         pending.insert(calls.spawn(task).id(), resolver);
     }
@@ -271,7 +308,7 @@ fn call(
     let host = scope
         .get_slot_mut::<Host>()
         .expect("the isolate keeps its host");
-    let task = (host.request)(request);
+    let task = host.requests.issue(request);
     if let Some(resolver) = promise(scope, returned) {
         let host = scope
             .get_slot_mut::<Host>()
@@ -378,7 +415,7 @@ pub(super) fn script<'s>(
     source: &SubmittedSource,
     host: [v8::Local<'s, v8::Value>; 5],
     mut settle_next: impl FnMut(&mut v8::PinScope<'_, '_>) -> Result<(), JsError>,
-) -> Result<Finished, JsError> {
+) -> Result<String, JsError> {
     v8::tc_scope!(let scope, scope);
     let runtime = engine::runtime(scope);
     let export = |scope: &v8::PinScope<'s, '_>, name| -> Option<v8::Local<'s, v8::Function>> {
@@ -418,10 +455,9 @@ pub(super) fn script<'s>(
             .ok_or_else(|| raised(scope, JsError::Execution))?),
     };
     if let Err(error) = evaluated {
-        let failure = Some(thrown(scope, fail, error)?);
-        return Ok(Finished {
-            returned: Returned::default(),
-            failure,
+        return Err(JsError::Failure {
+            failure: thrown(scope, fail, error)?,
+            returned: Box::default(),
         });
     }
     let body = (module.get_module_namespace().to_object(scope))
@@ -431,8 +467,7 @@ pub(super) fn script<'s>(
         .and_then(|promise| promise.try_cast::<v8::Promise>().ok())
         .ok_or_else(|| raised(scope, JsError::Execution))?;
     match settle(scope, promise, &mut settle_next)? {
-        Ok(encoded) => serde_json::from_str(&encoded.to_rust_string_lossy(scope))
-            .map_err(|error| JsError::InvalidOutput(error.to_string())),
+        Ok(encoded) => Ok(encoded.to_rust_string_lossy(scope)),
         Err(error) => Err(JsError::Execution(error.to_rust_string_lossy(scope))),
     }
 }
@@ -486,104 +521,5 @@ fn raised(
         JsError::Cancelled
     } else {
         failure(engine::exception(scope))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use serde_json::{Value, json};
-
-    use crate::tests::bounded;
-    use crate::tool::catalog::ToolOptions;
-    use crate::tool::javascript::tests::TestScope;
-    use crate::tool::{ToolOutput, ToolRegistryBuilder};
-    use skyhook_tools::diagnostic::Cause;
-
-    #[tokio::test]
-    async fn cancellation_stops_sleep_and_pending_promises_without_keeping_unawaited_work_alive() {
-        // Cancellation ends the script only once a call in flight has ended, both
-        // when the script settles first and when it awaits what never settles.
-        for source in [
-            "await Promise.all([sleep(7200000), tool.entered({})]); return 'finished';",
-            "await new Promise(() => { tool.entered({}).then(() => {}); });",
-        ] {
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut builder = ToolRegistryBuilder::default();
-            let (notify, end) = (entered.clone(), ended.clone());
-            builder
-                .register::<skyhook_tools::arguments::Arguments>(
-                    "entered",
-                    "",
-                    ToolOptions::default().result::<Value>(),
-                    crate::tests::producing(move |context, _| {
-                        notify.notify_one();
-                        let end = end.clone();
-                        async move {
-                            context.cancelled().await;
-                            tokio::task::yield_now().await;
-                            end.store(true, std::sync::atomic::Ordering::SeqCst);
-                            Ok(ToolOutput::default())
-                        }
-                    }),
-                )
-                .unwrap();
-            let scope = TestScope::new(builder).await;
-            let cancellation = scope.context.cancellation_token();
-            let (result, ()) = bounded(async {
-                tokio::join!(scope.evaluate(source), async {
-                    bounded(entered.notified()).await;
-                    cancellation.cancel();
-                })
-            })
-            .await;
-            assert_eq!(result.unwrap_err().diagnostic().cause, Cause::Cancelled);
-            assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "{source}");
-        }
-        let scope = TestScope::plain().await;
-        let unawaited = bounded(scope.evaluate(
-            "sleep(7200000); setTimeout(() => {}, 7200000); \
-             setInterval(() => {}, 7200000); return 'finished';",
-        ));
-        assert_eq!(unawaited.await.unwrap().value["value"], "finished");
-    }
-
-    /// Timers due together run in the order they were set, and a later deadline
-    /// waits for its time whatever was set after it.
-    #[tokio::test]
-    async fn timers_run_by_deadline_then_the_order_they_were_set() {
-        let source = "const order = [];
-await new Promise(resolve => {
-  clearTimeout(setTimeout(() => order.push('cleared'), 0));
-  setTimeout(() => order.push('a'), 0);
-  setTimeout(() => order.push('b'), 0);
-  setTimeout(() => { order.push('later'); resolve(); }, 100);
-  setTimeout(() => order.push('c'), 0);
-  queueMicrotask(() => order.push('micro'));
-});
-return order;";
-        let scope = TestScope::plain().await;
-        let output = bounded(scope.evaluate(source)).await.unwrap();
-        assert_eq!(
-            output.value["value"],
-            json!(["micro", "a", "b", "c", "later"])
-        );
-    }
-
-    /// Timers that are always due do not starve a tool call's response.
-    #[tokio::test]
-    async fn due_timers_and_tool_responses_take_turns() {
-        let scope = TestScope::echo().await;
-        // Each tick outlasts the timer's resolution, so one interval is always
-        // overdue when the other's tick ends.
-        let source = "const tick = () => { const end = performance.now() + 2; while (performance.now() < end); };
-const intervals = [setInterval(tick, 0), setInterval(tick, 0)];
-const response = await tool.echo({value: 'answered'});
-intervals.forEach(clearInterval);
-return response.result;";
-        let output = bounded(scope.evaluate(source)).await.unwrap();
-        assert_eq!(output.value["value"], "answered");
     }
 }

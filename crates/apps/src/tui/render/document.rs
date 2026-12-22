@@ -6,6 +6,7 @@ use super::super::tool_view::{
 };
 use super::columns::RequestColumns;
 use super::row::Row;
+use super::rows::Laid;
 use crate::tui::model::Surface;
 use crate::tui::theme::theme;
 use crate::tui::wrapping::{cells, truncated, wrap_line, wrap_words};
@@ -171,7 +172,14 @@ impl EntryGeometry {
                     self.push_line(rows, line, Place::Body(id));
                 }
                 DocumentBlock::Markdown { source, indent } => {
-                    let laid = self.push_markdown(rows, &mut ids, source, indent, highlights);
+                    let laid = self.push_markdown(
+                        rows,
+                        ids.markdown(source),
+                        source,
+                        indent,
+                        highlights,
+                        &mut Default::default(),
+                    );
                     fences.sections.extend(laid.sections);
                 }
             }
@@ -224,15 +232,18 @@ impl EntryGeometry {
     fn push_markdown(
         &self,
         rows: &mut Vec<Row>,
-        ids: &mut markdown::TextIds,
+        segment: markdown::Segment,
         source: &str,
         indent: usize,
         highlights: &HighlightCache,
+        prefix: &mut markdown::Prefix,
     ) -> Document {
         let indent = u16::try_from(indent).unwrap_or(u16::MAX);
         let width = self.text_width(rows.is_empty()).saturating_sub(indent);
-        let segment = ids.markdown(source);
-        let layout = markdown::layout_highlighted(source, true, width.into(), Some(highlights));
+        let layout =
+            markdown::layout_suffix(source, true, width.into(), Some(highlights), prefix.through);
+        prefix.through = layout.prefix.through;
+        prefix.rows = rows.len() + layout.prefix.rows;
         for line in layout.lines {
             let layout = line.layout.in_segment(segment);
             let mut row = self.row(line.line, rows.is_empty(), layout);
@@ -244,27 +255,45 @@ impl EntryGeometry {
     }
 }
 
-/// Replace `rows` with the entry's layout at `width`, returning the fenced
-/// code its Markdown highlights.
+/// Replace the entry's layout at `width`. Only an appended body at the same
+/// width can carry a prefix of rows forward from the previous frame.
 pub(super) fn update_entry_rows(
-    rows: &mut Vec<Row>,
+    laid: &mut Laid,
     entry: &model::Entry,
     width: u16,
     highlights: &HighlightCache,
     request_columns: RequestColumns,
-) -> Document {
+) {
+    let Laid {
+        rows,
+        prefix,
+        sources,
+        fences: held,
+    } = laid;
+    sources.clear();
+    sources.extend(
+        entry
+            .document()
+            .into_iter()
+            .flat_map(|doc| doc.highlight_sources()),
+    );
+    let resume = skyhook_markdown::Prose::resumes(entry.body(), prefix.through);
+    if !resume {
+        *prefix = Default::default();
+    }
     let mut geometry = EntryGeometry::new(entry, width);
     let boxed = geometry.framing == Framing::Boxed;
-    rows.clear();
+    rows.truncate(if resume { prefix.rows } else { 0 });
     if let Some(request) = entry.request() {
         let line = request_columns.line(request, geometry.body_width, geometry.header_width);
         let mut row = geometry.row(line, true, markdown::RowLayout::default());
         // Request columns leave their first cells to the spinner.
         row.spinner = Some(row.inset);
         rows.push(row);
-        return Document::default();
+        *held = Document::default();
+        return;
     }
-    if boxed {
+    if boxed && !resume {
         // A panel keeps a margin above it; messages get theirs from the entry before.
         if entry.surface == Surface::Panel {
             rows.push(geometry.spacer());
@@ -302,7 +331,7 @@ pub(super) fn update_entry_rows(
         entry.surface,
         Surface::User | Surface::Agent | Surface::Reasoning
     ) {
-        if let Some(title) = title {
+        if !resume && let Some(title) = title {
             let mut text = match &title.label {
                 model::Label::Plain(label) => Line::from(label.to_string()),
                 model::Label::Markdown {
@@ -327,8 +356,8 @@ pub(super) fn update_entry_rows(
         let body = entry.body();
         // Expanded reasoning omits the empty body; message boxes retain it.
         if !entry.expandable() || !body.is_empty() || boxed {
-            let mut ids = markdown::TextIds::default();
-            fences = geometry.push_markdown(rows, &mut ids, body, 0, highlights);
+            let segment = markdown::TextIds::default().segment();
+            fences = geometry.push_markdown(rows, segment, body, 0, highlights, prefix);
         }
     } else {
         let body = entry.body();
@@ -354,7 +383,7 @@ pub(super) fn update_entry_rows(
     // The spinner paints only where layout kept room: over a card's state
     // glyph after its kept disclosure glyph, in the gap of a title's lead
     // when the lead kept it, or in an untitled body's gutter.
-    if let Some(row) = rows.iter_mut().find(|row| row.layout.header()) {
+    if !resume && let Some(row) = rows.iter_mut().find(|row| row.layout.header()) {
         let kept = kept as u16;
         row.spinner = match (entry.header(), title) {
             (Some(_), _) => Some(row.inset + kept),
@@ -385,7 +414,7 @@ pub(super) fn update_entry_rows(
     if !entry.compact_after {
         rows.push(geometry.spacer());
     }
-    fences
+    *held = fences;
 }
 
 #[cfg(test)]
@@ -400,6 +429,37 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use skyhook_display::tool::hints::Hints;
+
+    #[test]
+    fn growing_message_keeps_the_lines_and_source_positions_of_a_fresh_layout() {
+        let highlights = HighlightCache::default();
+        let source = "## Heading\n\nUnicode 界 *text*\nand **more**\n\n#\n\nLater\n\n```rust\nfn main() {}\n\n```\n\n> a quote\n\n[x][r]\n\n[r]: /path";
+        let mut shown = Laid::default();
+        for (at, ch) in source.char_indices() {
+            let body = &source[..at + ch.len_utf8()];
+            let entry = model::Entry::titled(
+                model::EntryKey::UnsavedStatus(1),
+                model::Title::plain("Agent"),
+                body.to_owned(),
+                Surface::Agent,
+            );
+            let draw = |laid: &mut Laid| {
+                update_entry_rows(laid, &entry, 19, &highlights, RequestColumns::default())
+            };
+            draw(&mut shown);
+            let mut fresh = Laid::default();
+            draw(&mut fresh);
+            assert_eq!(shown.rows.len(), fresh.rows.len(), "{body:?}");
+            for (row, expected) in shown.rows.iter().zip(&fresh.rows) {
+                assert_eq!(
+                    (&row.line, &row.layout, row.spinner),
+                    (&expected.line, &expected.layout, expected.spinner),
+                    "{body:?}"
+                );
+            }
+            assert_eq!(shown.fences, fresh.fences);
+        }
+    }
 
     fn arguments(tool: &str, args: &serde_json::Value) -> Document {
         let mut document = Document::default();
@@ -677,9 +737,10 @@ mod tests {
         );
         let header = vec![Run::new("agent", Role::ToolName)];
         let entry = model::Entry::card(model::EntryKey::UnsavedStatus(1), header, Some(body));
-        let mut rows = Vec::new();
+        let mut laid = Laid::default();
         let (highlights, columns) = (HighlightCache::default(), RequestColumns::default());
-        let fences = update_entry_rows(&mut rows, &entry, 40, &highlights, columns);
+        update_entry_rows(&mut laid, &entry, 40, &highlights, columns);
+        let Laid { rows, fences, .. } = laid;
         assert_eq!(fences.highlight_sources().count(), 1);
         let x = |text: &str| {
             let row = rows.iter().find(|row| row.text() == text).unwrap();

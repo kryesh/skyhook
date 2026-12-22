@@ -1,6 +1,8 @@
 //! One tab's editor bindings. The view follows its own key through changes of
 //! selection; the explorer supplies access, reads and the destination of a save.
 
+use std::sync::Arc;
+
 use leptos::prelude::*;
 use skyhook_display::words::Precision;
 
@@ -20,8 +22,8 @@ pub enum Drawn {
 pub struct FileView {
     pub drawn: Memo<Drawn>,
     pub partial: Memo<bool>,
-    pub text: Memo<String>,
-    pub typed: Callback<String>,
+    pub text: Memo<Arc<String>>,
+    pub typed: Callback<Arc<String>>,
     pub controls: FileControls,
 }
 
@@ -42,7 +44,7 @@ impl FileView {
             key.with_value(|key| {
                 opens.with(|opens| match opens.get(key).map(|open| &open.read) {
                     Some(Read::Text(..) | Read::Partial { .. }) => Drawn::Editor,
-                    Some(Read::Bytes(bytes)) => Drawn::Bytes(*bytes),
+                    Some(Read::Bytes(bytes, _)) => Drawn::Bytes(*bytes),
                     Some(Read::Failed(said)) => Drawn::Failed(said.clone()),
                     Some(Read::Loading) | None => Drawn::Loading,
                 })
@@ -59,13 +61,18 @@ impl FileView {
             })
         });
         // Typing in another file costs only a comparison, not a copy or an editor update.
-        let text = Memo::new_owning(move |held: Option<String>| {
+        let text = Memo::new_owning(move |held: Option<Arc<String>>| {
             key.with_value(|key| {
                 opens.with(|opens| {
-                    let now = opens.get(key).map(|open| open.text()).unwrap_or_default();
+                    let open = opens.get(key);
+                    if let Some(draft) = open.and_then(|open| open.draft.as_ref()) {
+                        let changed = held.as_ref() != Some(draft);
+                        return (draft.clone(), changed);
+                    }
+                    let now = open.map(|open| open.text()).unwrap_or_default();
                     match held {
-                        Some(held) if *held == *now => (held, false),
-                        _ => (now.into_owned(), true),
+                        Some(held) if **held == *now => (held, false),
+                        _ => (Arc::new(now.into_owned()), true),
                     }
                 })
             })

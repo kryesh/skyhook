@@ -317,7 +317,7 @@ mod tests {
     use crate::tui::render::columns::RequestColumns;
     use crate::tui::render::document::EntryGeometry;
     use crate::tui::render::document::update_entry_rows;
-    use crate::tui::render::rows::Laid;
+
     use ratatui::text::Line;
 
     fn source_row(text: &str) -> Row {
@@ -335,15 +335,9 @@ mod tests {
         let highlights = super::super::super::tool_view::HighlightCache::default();
         let mut blocks = RowBlocks::default();
         blocks.reset(entries.len());
-        blocks.layout(&Vec::from_iter(0..entries.len()), |index| {
+        blocks.layout(&Vec::from_iter(0..entries.len()), |index, laid| {
             let columns = RequestColumns::default();
-            let mut rows = Vec::new();
-            let fences = update_entry_rows(&mut rows, &entries[index], width, &highlights, columns);
-            Laid {
-                rows,
-                sources: Vec::new(),
-                fences,
-            }
+            update_entry_rows(laid, &entries[index], width, &highlights, columns);
         });
         blocks
     }
@@ -777,15 +771,9 @@ mod tests {
         assert_eq!(selection.text(), output[10..=12].join("\n"));
         // Narrow enough to wrap every line onto two rows.
         let highlights = super::super::super::tool_view::HighlightCache::default();
-        rows.layout(&[0], |_| {
+        rows.layout(&[0], |_, laid| {
             let columns = RequestColumns::default();
-            let mut rows = Vec::new();
-            let fences = update_entry_rows(&mut rows, &entry, 16, &highlights, columns);
-            Laid {
-                rows,
-                sources: Vec::new(),
-                fences,
-            }
+            update_entry_rows(laid, &entry, 16, &highlights, columns);
         });
         assert!(rows.len() > unwrapped + output.len() / 2);
         let end = find(&rows, "1400", true);

@@ -1,4 +1,4 @@
-//! Creating a response's tool calls as jobs, and the results of calls that never ran.
+//! Creating and draining a response's tool calls, and recovering missing results.
 
 use super::SessionRuntime;
 use crate::tool::executor::ToolExecutor;
@@ -12,7 +12,8 @@ use skyhook_display::tool::policy::CapabilitySet;
 pub(super) enum CreatedCall {
     Created {
         executor: ToolExecutor,
-        call: ToolCall,
+        call_id: String,
+        name: String,
         created: Box<crate::tool::executor::CreatedInvocation>,
     },
     /// Settled without a job: planning failed or the tool is unavailable.
@@ -31,28 +32,29 @@ impl CreatedCall {
     /// The call's result, with the delivery it reports for its commit to
     /// acknowledge. Tool dispatch owns its execution inputs. Erasing this future
     /// separates the driver's Send proof from the nested supervised executor graph.
-    pub(super) fn run(
+    fn run(
         self,
     ) -> futures_util::future::BoxFuture<'static, (ToolResult, Option<crate::job::Delivery>)> {
         Box::pin(async move {
-            let (executor, call, created) = match self {
+            let (executor, call_id, name, created) = match self {
                 Self::Settled(result) => return (result, None),
                 Self::Created {
                     executor,
-                    call,
+                    call_id,
+                    name,
                     created,
-                } => (executor, call, created),
+                } => (executor, call_id, name, created),
             };
             let reported = executor.run_reported(*created, None).await;
             let result = match reported.outcome {
                 Ok(result) => ToolResult {
-                    call_id: call.id().to_owned(),
-                    name: call.name().to_owned(),
-                    result: result.output.value,
+                    call_id,
+                    name,
+                    result: result.output.value.into(),
                     images: result.output.images,
                     is_error: result.is_error,
                 },
-                Err(error) => failed_result(&call, &executor, error),
+                Err(error) => failed_result(call_id, name, &executor, error),
             };
             (result, reported.acknowledges)
         })
@@ -60,13 +62,14 @@ impl CreatedCall {
 }
 
 fn failed_result(
-    call: &ToolCall,
+    call_id: String,
+    name: String,
     executor: &ToolExecutor,
     error: crate::tool::ToolError,
 ) -> ToolResult {
     let viewer = executor.diagnostic_viewer();
     let output = crate::tool::executor::failure_response(error, viewer);
-    failed_tool_result(call.id().to_owned(), call.name().to_owned(), output)
+    failed_tool_result(call_id, name, output)
 }
 
 /// One `error` result per call, in call order, closing each exchange: the
@@ -104,7 +107,7 @@ pub(super) fn failed_tool_result(
     ToolResult {
         call_id,
         name,
-        result: output.value,
+        result: output.value.into(),
         images: output.images,
         is_error: true,
     }
@@ -144,7 +147,7 @@ impl SessionRuntime {
                     ToolResult {
                         call_id,
                         name,
-                        result: view.into_value(),
+                        result: view.into_value().into(),
                         images: Vec::new(),
                         is_error: false,
                     }
@@ -175,7 +178,7 @@ impl SessionRuntime {
                     ToolResult {
                         call_id,
                         name,
-                        result,
+                        result: result.into(),
                         images: job.images,
                         is_error: job.state != skyhook_display::job::JobState::Completed,
                     }
@@ -195,40 +198,82 @@ impl SessionRuntime {
         &self,
         agent: &AgentId,
         parent: Option<JobId>,
-        calls: &[ToolCall],
+        calls: Vec<ToolCall>,
         origin: MessageSeq,
         location: &skyhook_tools::target::ExecutionLocation,
         capabilities: &CapabilitySet,
     ) -> Result<Vec<CreatedCall>, super::HarnessError> {
         let executor = &self.tools().await?.executor;
-        let executors: Vec<_> = (calls.iter())
+        let (calls, arguments): (Vec<_>, Vec<_>) = calls
+            .into_iter()
             .map(|call| {
-                (executor.clone())
+                let (call_id, name, arguments) = call.into_parts();
+                let executor = executor
+                    .clone()
                     .with_location(location.clone())
                     .with_capabilities(capabilities.clone())
                     .with_model_origin(skyhook_display::session::ModelCallOrigin {
                         message: origin,
-                        call_id: call.id().to_owned(),
-                    })
+                        call_id: call_id.clone(),
+                    });
+                ((executor, call_id, name), arguments)
             })
-            .collect();
-        let plans = calls.iter().zip(&executors).map(|(call, executor)| {
-            let arguments = serde_json::Value::Object(call.arguments().clone());
-            let kind = crate::tool::catalog::InvocationKind::Model;
-            executor.plan(kind, agent.clone(), call.name(), arguments, parent)
-        });
+            .unzip();
+        let plans = calls
+            .iter()
+            .zip(arguments)
+            .map(|((executor, _, name), arguments)| {
+                let arguments = serde_json::Value::Object(arguments);
+                let kind = crate::tool::catalog::InvocationKind::Model;
+                executor.plan(kind, agent.clone(), name, arguments, parent)
+            });
         let planned = futures_util::future::join_all(plans).await;
         let created = executor.publish(planned).await;
-        Ok((created.into_iter().zip(executors).zip(calls))
-            .map(|((created, executor), call)| match created {
+        Ok(created
+            .into_iter()
+            .zip(calls)
+            .map(|(created, (executor, call_id, name))| match created {
                 Ok(created) => CreatedCall::Created {
                     executor,
-                    call: call.clone(),
+                    call_id,
+                    name,
                     created: Box::new(created),
                 },
-                Err(error) => CreatedCall::Settled(failed_result(call, &executor, error)),
+                Err(error) => CreatedCall::Settled(failed_result(call_id, name, &executor, error)),
             })
             .collect())
+    }
+
+    /// Queue each result as it arrives, so ready siblings can share the core's
+    /// sync without waiting for unfinished calls. After the first commit error,
+    /// drain both the outstanding commits and the remaining calls without
+    /// submitting more results.
+    pub(super) async fn drain_calls(
+        &self,
+        agent: &AgentId,
+        created: Vec<CreatedCall>,
+    ) -> Result<(), super::HarnessError> {
+        use futures_util::StreamExt as _;
+        use futures_util::stream::{FuturesOrdered, FuturesUnordered};
+
+        // Bound the work one response can queue ahead of other core commands.
+        const IN_FLIGHT: usize = 16;
+        let mut calls: FuturesUnordered<_> = created.into_iter().map(CreatedCall::run).collect();
+        let mut commits = FuturesOrdered::new();
+        let mut committed = Ok(());
+        loop {
+            tokio::select! {
+                // Submit before polling the next call and take replies in submission order.
+                biased;
+                Some(done) = commits.next() => committed = committed.and(done),
+                Some((result, acknowledges)) = calls.next(), if commits.len() < IN_FLIGHT => {
+                    if committed.is_ok() {
+                        commits.push_back(self.commit_result(agent, result, acknowledges));
+                    }
+                }
+                else => break committed,
+            }
+        }
     }
 }
 
@@ -237,6 +282,59 @@ mod tests {
     use crate::agent::tests::*;
     use crate::tests::bounded;
     use crate::tests::new_id;
+
+    /// Ready siblings can reach the core before the first reply. Even then,
+    /// a failed write leaves the earlier result committed and the rest open.
+    #[tokio::test]
+    async fn ready_results_queue_together_but_commit_individually() {
+        use crate::session::tests::{committed, hold_connection, refuse};
+
+        for fails in [false, true] {
+            let (_root, _, session) = scripted_session([]).await;
+            let (store, agent) = (&session.runtime.store, &session.root);
+            let calls = ["first", "second", "third"];
+            let items = calls
+                .iter()
+                .enumerate()
+                .map(|(i, id)| tool_call(i as u32, id, "missing", json!({})))
+                .collect();
+            store
+                .append(agent.clone(), committed(Message::Assistant(items)))
+                .await
+                .unwrap();
+            let results = calls.map(|id| {
+                CreatedCall::Settled(super::unrun_result(
+                    id.into(),
+                    "missing".into(),
+                    "unavailable",
+                ))
+            });
+            let refused = fails.then(|| {
+                refuse(
+                    store,
+                    "BEFORE INSERT ON tool_result WHEN EXISTS (SELECT 1 FROM tool_result)",
+                )
+            });
+            let held = hold_connection(store);
+            let drain = session.runtime.drain_calls(agent, results.into());
+            tokio::pin!(drain);
+            assert!(futures_util::poll!(drain.as_mut()).is_pending());
+            drop(held);
+            // Let the core finish everything already queued, without polling the turn.
+            assert_eq!(bounded(store.drain()).await.is_err(), fails);
+            let open = store.read(|state| state.requests.unanswered().count());
+            assert_eq!(open, if fails { 2 } else { 0 });
+            let drained = bounded(drain).await;
+            if fails {
+                assert!(drained.unwrap_err().journal_failed());
+            } else {
+                drained.unwrap();
+            }
+            drop(refused);
+            assert_eq!(bounded(session.shutdown()).await.is_err(), fails);
+            assert_eq!(session.close().await.is_err(), fails);
+        }
+    }
 
     /// A call that fails before its job exists has no handle, and its metadata
     /// would only repeat the call.
@@ -301,6 +399,19 @@ mod tests {
                 let expected = [(1, "first".to_owned()), (2, "third".to_owned())];
                 assert_eq!(created(jobs), expected);
                 shutdown_session(session).await;
+                let requests = requests.lock().unwrap();
+                let results: Vec<_> = last_tool_results(&requests[1])
+                    .iter()
+                    .map(|r| (r.call_id.as_str(), r.name.as_str(), r.is_error))
+                    .collect();
+                assert_eq!(
+                    results,
+                    [
+                        ("first", "exec", false),
+                        ("unplanned", "missing", true),
+                        ("third", "exec", false),
+                    ]
+                );
                 continue;
             }
             let id = session.id();

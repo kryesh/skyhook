@@ -601,17 +601,25 @@ impl SessionRuntime {
         // Only giving the read up stops its wait for the root.
         let facts = root.facts(&CancellationToken::new()).await?;
         let workspace = &facts.authorization_root;
-        let instructions = harness.instructions.with_workspace(root, workspace);
-        let (instructions, mut warnings) = instructions.await.map_err(HarnessError::Execution)?;
+        use futures_util::TryFutureExt;
         use skyhook_display::product::Rooting;
-        let skills = match harness.root.rooting() {
-            Rooting::Workspace => harness.skills.clone().with_root(root, workspace).await?,
-            // The scratch place is the host's directory, and so is each above it.
-            Rooting::Scratch => harness.skills.clone(),
+        let instructions = harness.instructions.with_workspace(root, workspace);
+        let skills = async {
+            let skills = harness.skills.clone();
+            match harness.root.rooting() {
+                Rooting::Workspace => skills.with_root(root, workspace).await,
+                // The scratch place is the host's directory, and so is each above it.
+                Rooting::Scratch => Ok(skills),
+            }
         };
+        let ((instructions, mut warnings), skills, file) = tokio::try_join!(
+            biased;
+            instructions.map_err(HarnessError::Execution),
+            skills.map_err(HarnessError::from),
+            router.root_file().map_err(HarnessError::from),
+        )?;
         warnings.extend(skills.warnings().iter().map(ToString::to_string));
         warnings.extend_from_slice(&harness.warnings);
-        let file = router.root_file().await?;
         let host = harness.targets.definitions()?;
         let workspace = harness.workspace.clone();
         let files = [file.targets, workspace.targets];
@@ -1909,7 +1917,8 @@ pub(crate) mod tests {
     /// so the host's process reads nothing the redirect names.
     #[tokio::test]
     async fn a_scratch_place_reads_no_repository() {
-        use skyhook_root::{Base, Diffed, Node};
+        use skyhook_base::workspace::{Diffed, Node};
+        use skyhook_root::Base;
         let above = tempfile::tempdir().unwrap();
         let provider = scripted_provider(&Requests::default(), []);
         let (host, sessions) = ("test".parse().unwrap(), above.path().join("sessions"));
@@ -1948,7 +1957,10 @@ pub(crate) mod tests {
         let redirects: [&dyn Fn(&std::path::Path); 3] = [&gitdir, &common, &alternates];
         for redirect in redirects {
             redirect(&dot);
-            let diffed = files.diff(Base::Head, Default::default()).await.unwrap();
+            let diffed = files
+                .diff(Base::Head(Default::default()), Default::default())
+                .await
+                .unwrap();
             assert!(matches!(diffed, Ok(Diffed::NotARepository)), "{diffed:?}");
             let listing = files.tree(dir.clone()).await.unwrap().unwrap();
             assert_eq!(listing.changed, None);

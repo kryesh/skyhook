@@ -25,8 +25,8 @@ pub use event::{
     AttemptFailure, AttemptRef, ChangeAuthor, ChangeAuthorKind, ChangeKind, CompactionCheckpoint,
     CompactionFailure, CompactionTrigger, CompletedOutcome, DelegationSelection, Edited,
     EventRecord, FileChange, MessageSeq, ModeSelection, ModelCallOrigin, ModelContext,
-    ModelPurpose, ProfileSnapshot, RecordSeq, Refused, RequestSeq, ResponseOutcome, RetryDelay,
-    SessionEvent, TitleSource, Truncation,
+    ModelPurpose, ProfileSnapshot, RecordSeq, RecordedRun, Refused, RequestSeq, ResponseOutcome,
+    RetryDelay, SessionEvent, TitleSource, Truncation,
 };
 pub use failure::FaultKind;
 pub use failure::{
@@ -40,8 +40,9 @@ pub use observation::{
 };
 pub use observation::{ViewRead, live, stream};
 pub use pages::{
-    AgentOutline, AgentSummary, AgentsPage, Answer, Folded, Outlines, Page, PageFacts, RequestRow,
-    SortedPage, SortedStart, TranscriptPage,
+    AgentOutline, AgentSummary, AgentsPage, Answer, ConversationPage, ConversationRecord, Folded,
+    Outlines, Page, PageFacts, Presented, Reply, RequestRow, SortedPage, SortedStart,
+    TranscriptPage,
 };
 pub use phase::{JournalFailure, SessionPhase};
 pub use requests::{

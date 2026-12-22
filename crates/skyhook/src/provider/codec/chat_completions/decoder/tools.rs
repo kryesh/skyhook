@@ -30,11 +30,11 @@ impl Decoder {
     /// Apply a delta's tool fragments.
     pub(super) fn tool_deltas(
         &mut self,
-        calls: &[wire::ToolDelta],
+        calls: Vec<wire::ToolDelta>,
         events: &mut Vec<ResponseEvent>,
     ) {
         for call in calls {
-            let index = self.tool_index(call);
+            let index = self.tool_index(&call);
             // One delta may carry a header and argument fragments for the
             // same index. Apply each entry in wire order, not as a map.
             let id = *self.tool_ids.entry(index).or_insert_with(|| {
@@ -64,10 +64,10 @@ impl Decoder {
                     current.push_str(fragment);
                 }
             }
-            if let Some(fragment) = &call.function.arguments {
-                tool.arguments.push_str(fragment);
+            if let Some(fragment) = call.function.arguments {
+                tool.arguments.push_str(&fragment);
                 if !fragment.is_empty() {
-                    events.push(common::delta(id, ItemKind::ToolCall, fragment.clone()));
+                    events.push(common::delta(id, ItemKind::ToolCall, fragment));
                 }
             }
         }

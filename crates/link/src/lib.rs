@@ -53,7 +53,7 @@ pub use tether::{Offer, Peer, Terminal, Tether, Tethered, Untethered};
 /// on a control connection, how a stream names its ticket, and what a client's display
 /// connection offers. It changes with every breaking change to them, and a peer of
 /// another is refused as out of date.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -259,7 +259,7 @@ pub(crate) mod tests {
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let connector = Connector {
                 server: server(),
-                peer: Peer::Machine,
+                peer: Peer::machine(),
                 identity,
                 name: "peer".into(),
                 token: Some(Zeroizing::new(TOKEN.to_owned())),
@@ -338,7 +338,7 @@ pub(crate) mod tests {
         pub(crate) async fn control(&mut self) -> (Control, AbortOnDropHandle<()>) {
             let (key, socket) = self.accept(Purpose::Control(Role::Machine)).await.unwrap();
             let (control, connection) = self.tickets.control(key, socket);
-            control.held();
+            control.held(None);
             (control, AbortOnDropHandle::new(tokio::spawn(connection)))
         }
 
@@ -352,7 +352,7 @@ pub(crate) mod tests {
             };
             let opening = control.open("/work".into(), CancellationToken::new().cancelled_owned());
             let (opened, ()) = bounded(async { tokio::join!(opening, redeeming) }).await;
-            opened.unwrap()
+            opened.unwrap().0
         }
     }
 }

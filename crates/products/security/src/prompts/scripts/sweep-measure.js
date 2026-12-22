@@ -1,5 +1,5 @@
 const path = /* your path id */;
-const node = (await tool.research_node({id: path})).unwrap();
+const [node] = (await tool.research_node({ids: [path]})).unwrap();
 const files = new Set();
 for (let after = 0; after != null;) { const p = (await tool.research_list({record: {kind: "component", path, fields: ["files"]}, page: {after, limit: 1000}})).unwrap(); for (const c of p.items) for (const f of c.files) files.add(f); after = p.next_after; }
 const dirs = new Map();

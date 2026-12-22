@@ -38,8 +38,8 @@ use crate::product::Hosted;
 use crate::session::SessionError;
 use skyhook_display::wire::{SessionsRequest, ViewerRequest};
 use skyhook_display::{
-    Closure, Draft, DraftCatalog, Entry, ListPage, ListQuery, Offered, Opening, Perform, Refusal,
-    ViewerFacts, remote,
+    Begin, Closure, Draft, DraftCatalog, Entry, ListPage, ListQuery, Load, Loaded, Offered,
+    Opening, Outline, Outlined, Perform, Refusal, ViewerFacts, remote,
 };
 use std::sync::Arc;
 
@@ -122,6 +122,14 @@ impl Sessions {
     }
 }
 
+/// The first view of a session, with the stream from its snapshot boundary.
+pub struct Visit {
+    pub scope: Option<skyhook_display::product::form::ScopeForm>,
+    pub observation: Observation,
+    pub outlined: Outlined,
+    pub loaded: Loaded,
+}
+
 /// One viewer of one open session. Clones are the same viewer; the last to go leaves
 /// the session.
 #[derive(Clone)]
@@ -162,6 +170,32 @@ impl Viewer {
             Self::Local(viewer) => viewer.call(op).await,
             Self::Remote(viewer) => viewer.call(op).await,
         }
+    }
+
+    /// Begin a visit, observe and read its first view. Each operation has its own
+    /// reply; neither history read starts before the snapshot.
+    pub async fn visit(&self, begin: Begin, load: Load) -> Result<Visit, Refusal> {
+        let (scope, observation, (outlined, loaded)) = match self {
+            Self::Local(viewer) => {
+                let scope = viewer.call(begin).await?;
+                let observed = viewer.observe().await?;
+                let reads = tokio::join!(viewer.call(Outline), viewer.call(load));
+                (scope, observed, reads)
+            }
+            Self::Remote(viewer) => {
+                let (scope, visit) = viewer.visit(begin, load).await?;
+                let (snapshot, updates, outline, page) = visit.observe().await?;
+                let updates = Updates::Remote(updates);
+                let reads = tokio::join!(outline, page);
+                (scope, Observation { snapshot, updates }, reads)
+            }
+        };
+        Ok(Visit {
+            scope,
+            observation,
+            outlined: outlined?,
+            loaded: loaded?,
+        })
     }
 
     /// The session's live part and the stream of what follows it. It copies only what

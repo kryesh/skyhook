@@ -11,10 +11,8 @@ use skyhook_base::job::JobId;
 use skyhook_display::provider::protocol::AssistantItem;
 use skyhook_display::reasoning::ReasoningStatus;
 use skyhook_display::session::{
-    CompactionCheckpoint, CompactionFailure, EventRecord, JobEvent, Message, PageFacts,
-    SessionEvent, UserBlock, UserPart,
+    CompactionFailure, ConversationRecord, JobEvent, PageFacts, Presented, Reply, UserBlock,
 };
-use skyhook_display::session::{CompactionFault, Failure};
 use std::fmt::Write as _;
 
 /// A job's card, indented under its parents, and its tool group.
@@ -90,49 +88,18 @@ pub(super) fn source(place: &Place, inputs: Inputs<'_>) -> Built {
     built
 }
 
-/// What the conversation builds entries from.
-enum Presented<'a> {
-    Request,
-    User(&'a [UserPart]),
-    Assistant(&'a [AssistantItem]),
-    Job(JobId),
-    Compaction(&'a CompactionCheckpoint),
-    Status(&'a str),
-    AgentFailed(&'a Failure),
-    CompactionFailed(&'a CompactionFault),
-}
-
-impl<'a> Presented<'a> {
-    /// What `event` presents, if anything. Persisted runtime state is model context,
-    /// not conversation; a result shows with the call it answers, and a job its script
-    /// issued under its parent's card.
-    fn of(event: &'a SessionEvent) -> Option<Self> {
-        Some(match event {
-            SessionEvent::ModelRequested { .. } => Self::Request,
-            SessionEvent::MessageCommitted { message } => match message {
-                Message::User(parts) => Self::User(parts),
-                Message::Assistant(items) => Self::Assistant(items),
-                Message::State(_) | Message::Tool(_) => return None,
-            },
-            SessionEvent::JobCreated { job, spec } if !spec.nests() => Self::Job(*job),
-            SessionEvent::Compaction { checkpoint } => Self::Compaction(checkpoint),
-            SessionEvent::Status { message } => Self::Status(message),
-            SessionEvent::AgentFailed { failure } => Self::AgentFailed(failure),
-            SessionEvent::CompactionFailed { error, .. } => Self::CompactionFailed(error),
-            _ => return None,
-        })
-    }
-}
-
 /// Whether `conversation` can build entries from `event`. A window passes over the
 /// records it never builds from as it reads them, so a run of them costs a read, not
 /// what it holds; they show only through the facts of those it builds from.
-pub(in crate::tui::model) fn presents(event: &SessionEvent) -> bool {
-    Presented::of(event).is_some()
+pub(in crate::tui::model) fn presents(record: &ConversationRecord) -> bool {
+    !matches!(
+        record.presented(),
+        Presented::Position | Presented::Completed { .. }
+    )
 }
 
 fn conversation(
-    record: &EventRecord,
+    record: &ConversationRecord,
     place: &Place,
     facts: &PageFacts,
     inputs: Inputs<'_>,
@@ -150,13 +117,11 @@ fn conversation(
         all_details,
         ..
     } = presentation;
-    let key = EntryKey::Record(record.sequence);
-    let Some(presented) = Presented::of(&record.event) else {
-        return;
-    };
-    match presented {
+    let key = EntryKey::Record(record.sequence());
+    match record.presented() {
+        Presented::Position | Presented::Completed { .. } => {}
         Presented::Request => {
-            let request = record.sequence.request();
+            let request = record.sequence().request();
             built.deps.push(Dep::Request(request));
             if let Some(entry) = super::super::retry::retry_entry(inputs, agent, request) {
                 built.push(entry, None);
@@ -175,7 +140,7 @@ fn conversation(
                 }
             }
         }
-        Presented::User(parts) => {
+        Presented::User(_, parts) => {
             for (i, part) in parts.iter().enumerate() {
                 let (title, text, surface) = match part.block(agent) {
                     UserBlock::Input(sender, text) => {
@@ -185,10 +150,10 @@ fn conversation(
                         ("Attachment", pretty(attachment), Surface::User)
                     }
                     UserBlock::JobEvents(events) => {
-                        let group = ToolGroup::Notification(record.sequence, i);
+                        let group = ToolGroup::Notification(record.sequence(), i);
                         for (index, event) in events.iter().enumerate() {
                             let key = EntryKey::Notification {
-                                record: record.sequence,
+                                record: record.sequence(),
                                 block: i,
                                 event: index,
                             };
@@ -206,7 +171,7 @@ fn conversation(
                     UserBlock::Compaction(text) => ("Compaction", text.to_owned(), Surface::Muted),
                 };
                 let key = EntryKey::UserBlock {
-                    record: record.sequence,
+                    record: record.sequence(),
                     index: i,
                 };
                 let entry = Entry::titled(key, Title::plain(title), text, surface);
@@ -230,8 +195,8 @@ fn conversation(
         }
         Presented::Status(message) => built.push(status_entry(key, &message), None),
         // A failure its request's card reports is not repeated.
-        Presented::AgentFailed(failure) => {
-            if !facts.reported.contains(&record.sequence) {
+        Presented::AgentFailed(failure, _) => {
+            if !facts.reported.contains(&record.sequence()) {
                 built.push(super::super::retry::failure_entry(key, failure, view), None);
             }
         }
@@ -245,8 +210,8 @@ fn conversation(
 }
 
 fn assistant(
-    record: &EventRecord,
-    items: &[AssistantItem],
+    record: &ConversationRecord,
+    reply: Reply<'_>,
     facts: &PageFacts,
     inputs: Inputs<'_>,
     built: &mut Built,
@@ -263,13 +228,13 @@ fn assistant(
         ..
     } = presentation;
     let agent_name = projection.agent_name(agent);
-    let message = record.sequence.message();
+    let message = record.sequence().message();
     let answer = facts.answers.get(&message);
     let request = answer.map(|answer| answer.request);
     built.deps.extend(request.map(Dep::Request));
     let response = request.map_or(ResponseRef::Message(message), ResponseRef::Request);
     let mut final_text = None;
-    for item in items {
+    for item in reply.items {
         match item {
             AssistantItem::Text { id, blocks, .. } => {
                 for block in blocks.iter().filter(|block| !block.text.trim().is_empty()) {
@@ -315,7 +280,7 @@ fn assistant(
     // Only an answer gets a footer, under its last visible text block.
     if let Some(index) = final_text
         && let Some(answer) = answer
-        && !items.iter().any(|item| item.call().is_some())
+        && reply.answers()
         && let Some(request) = inputs.request(answer.request)
     {
         let model = request.profile.profile.model.as_str();
@@ -343,14 +308,13 @@ fn group(place: &Place, inputs: Inputs<'_>) -> Option<ToolGroup> {
         return None;
     };
     let record = inputs.window.transcript()?.record(ordinal)?;
-    match &record.event {
-        SessionEvent::JobCreated { job, spec } => {
-            Some(spec.origin.as_ref().map_or(ToolGroup::Job(*job), |origin| {
-                ToolGroup::Response(origin.message)
-            }))
-        }
-        _ => None,
-    }
+    let ConversationRecord::Job(_, job) = record else {
+        return None;
+    };
+    let origin = inputs.job(job)?.spec.origin.as_ref();
+    Some(origin.map_or(ToolGroup::Job(*job), |origin| {
+        ToolGroup::Response(origin.message)
+    }))
 }
 
 #[cfg(test)]

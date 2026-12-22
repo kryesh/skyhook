@@ -161,13 +161,12 @@ pub(crate) fn decode<'a, T: Deserialize<'a>>(message: &'a [u8]) -> io::Result<T>
 pub(crate) fn listen<S: Socket>(socket: S) -> (SplitSink<S, Sent>, Listening<SplitStream<S>>) {
     let (sink, heard) = socket.split();
     let silence = Box::pin(tokio::time::sleep(SILENCE));
-    let alive = tokio::sync::watch::Sender::new(());
     (
         sink,
         Listening {
             heard,
             silence,
-            alive,
+            alive: None,
         },
     )
 }
@@ -178,13 +177,15 @@ pub(crate) struct Listening<H> {
     heard: H,
     /// Ends [`SILENCE`] after the last thing heard.
     silence: Pin<Box<Sleep>>,
-    alive: tokio::sync::watch::Sender<()>,
+    alive: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl<H> Listening<H> {
     /// Told whenever anything at all is heard from now on, a ping's answer included.
-    pub(crate) fn alive(&self) -> tokio::sync::watch::Receiver<()> {
-        self.alive.subscribe()
+    pub(crate) fn alive(&mut self) -> tokio::sync::watch::Receiver<()> {
+        self.alive
+            .get_or_insert_with(|| tokio::sync::watch::Sender::new(()))
+            .subscribe()
     }
 }
 
@@ -205,7 +206,9 @@ impl<H: Stream<Item = io::Result<Heard>> + Unpin> Stream for Listening<H> {
                 }
             };
             self.silence.as_mut().reset(Instant::now() + SILENCE);
-            self.alive.send_replace(());
+            if let Some(alive) = &self.alive {
+                alive.send_replace(());
+            }
             if let Heard::Binary(message) = heard {
                 return Poll::Ready(Some(Ok(message)));
             }
@@ -285,7 +288,7 @@ pub(crate) fn transport<S: Socket>(
     }
 }
 
-/// Carry `socket` both ways: send `written` chunks, each a message, pinging between
+/// Carry `socket` both ways: send `written` chunks, pinging between
 /// them, then close the socket; and hand what is heard to `heard` as it is read. The
 /// stream ends once the other end closes it or either direction fails, which `ended`
 /// is told and neither direction outlasts, as it is once `ending` completes. All of it
@@ -298,8 +301,19 @@ async fn pump<S: Socket>(
     dropped: oneshot::Receiver<!>,
     ending: impl Future<Output = ()>,
 ) {
-    let (mut sink, mut listening) = listen(socket);
+    let (sink, mut listening) = listen(socket);
     let writing = async {
+        // A write spanning two messages still takes one flush. Never wait for
+        // another write to fill a message or to flush it.
+        let mut sink = sink.with_flat_map(|mut sent| {
+            let first = match &mut sent {
+                Sent::Binary(bytes) if bytes.len() > MESSAGE_BYTES => {
+                    Some(Sent::Binary(bytes.split_to(MESSAGE_BYTES)))
+                }
+                _ => None,
+            };
+            stream::iter(first.into_iter().chain([sent]).map(Ok))
+        });
         // An empty chunk is a writer's flush mark.
         let chunks = stream::poll_fn(|cx| written.poll_recv(cx))
             .filter(|chunk| std::future::ready(!chunk.is_empty()))
@@ -343,6 +357,8 @@ enum Flush {
     /// Everything written has been sent.
     Done,
     Written,
+    /// Both places (one sending, one waiting) taken in a single write.
+    Pair,
     /// An empty chunk follows what was written. The pump sends each chunk whole before
     /// it takes the next, so once it has taken this one, what was written has been sent.
     Marked,
@@ -361,15 +377,26 @@ impl AsyncWrite for Writer {
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if matches!(self.flush, Flush::Pair) {
+            ready!(self.as_mut().poll_flush(cx))?;
+        }
         ready!(self.chunks.poll_reserve(cx)).map_err(closed)?;
-        let chunk = &buffer[..buffer.len().min(MESSAGE_BYTES)];
+        // A full worker piece and its framing spill just into a second message.
+        // Hand both off together when neither place is in use.
+        let pair = matches!(self.flush, Flush::Done) && buffer.len() > MESSAGE_BYTES;
+        let room = if pair {
+            2 * MESSAGE_BYTES
+        } else {
+            MESSAGE_BYTES
+        };
+        let chunk = &buffer[..buffer.len().min(room)];
         (self.chunks.send_item(Bytes::copy_from_slice(chunk))).map_err(closed)?;
-        self.flush = Flush::Written;
+        self.flush = if pair { Flush::Pair } else { Flush::Written };
         Poll::Ready(Ok(chunk.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if matches!(self.flush, Flush::Written) {
+        if matches!(self.flush, Flush::Written | Flush::Pair) {
             ready!(self.chunks.poll_reserve(cx)).map_err(closed)?;
             self.chunks.send_item(Bytes::new()).map_err(closed)?;
             self.flush = Flush::Marked;
@@ -440,6 +467,13 @@ mod tests {
         bounded(stream.input.flush()).await.unwrap();
         let written = Sent::Binary(Bytes::from_static(b"written"));
         assert_eq!(far.received.try_recv().ok(), Some(written));
+        let bytes = vec![3; MESSAGE_BYTES + 1];
+        stream.input.write_all(&bytes).await.unwrap();
+        bounded(stream.input.flush()).await.unwrap();
+        for chunk in bytes.chunks(MESSAGE_BYTES) {
+            let sent = Sent::Binary(Bytes::copy_from_slice(chunk));
+            assert_eq!(far.received.try_recv().ok(), Some(sent));
+        }
     }
 
     /// A shutdown is the stream's end to the other end, which reads what was written

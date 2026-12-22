@@ -150,7 +150,7 @@ impl ToolExecutor {
         name: &str,
         arguments: Value,
         parent: Option<JobId>,
-    ) -> Result<InvocationPlan, ToolError> {
+    ) -> Result<(InvocationPlan, Option<Arc<Value>>), ToolError> {
         let surface = self.surface_for_agent(&agent);
         let spec = surface.offered(name)?;
         let tool = (self.shared.registry.get(name)).ok_or_else(|| ToolError::unknown_tool(name))?;
@@ -228,14 +228,7 @@ impl ToolExecutor {
             route,
             source: source_arguments,
         };
-        let output_schema = result_schema
-            .map(Arc::new)
-            .or_else(|| spec.result_schema.clone());
         let mut call = PlannedCall {
-            origin: match kind {
-                InvocationKind::Model => self.model_origin.clone(),
-                InvocationKind::Host | InvocationKind::Script => None,
-            },
             agent,
             tool,
             authorization_arguments,
@@ -248,7 +241,6 @@ impl ToolExecutor {
                 InvocationKind::Script => crate::job::output::Fit::Whole,
                 InvocationKind::Model | InvocationKind::Host => crate::job::output::Fit::Preview,
             },
-            output_schema,
             work,
         };
         let pending = Pending {
@@ -266,7 +258,8 @@ impl ToolExecutor {
                 pending,
             },
         };
-        Ok(InvocationPlan { call, admission })
+        let output_schema = result_schema.or_else(|| spec.result_schema.clone());
+        Ok((InvocationPlan { call, admission }, output_schema))
     }
 
     /// Plan a source argument's read where the file lives, authorized with the
@@ -460,6 +453,7 @@ pub(super) mod tests {
             .plan_registered(InvocationKind::Host, agent.clone(), name, arguments, None)
             .await
             .unwrap()
+            .0
     }
 
     /// A malformed URL fails before approval, path resolution or a job.
@@ -907,7 +901,7 @@ pub(super) mod tests {
             let latest = async || {
                 let (mut jobs, _) = executor
                     .jobs()
-                    .newest(&runtime.agent, vec![], 1)
+                    .newest(crate::job::JobFilter::owned(&runtime.agent), 1)
                     .await
                     .unwrap();
                 let job = jobs.pop()?;

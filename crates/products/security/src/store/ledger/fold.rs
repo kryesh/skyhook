@@ -91,11 +91,12 @@ const ENTERING: &str = "SELECT s.path FROM json_each(?1) j CROSS JOIN path_step 
     component_file cf ON cf.component=j.value CROSS JOIN code_location l ON l.file=cf.file \
     CROSS JOIN path_step s ON s.location=l.location AND s.position=0";
 /// The states a path of those bound accesses that no other unretracted path entering within
-/// the scope does: those whose reach from within it those paths can decide.
+/// the scope does: those whose reach from within it those paths can decide. The paths share
+/// most of what they access, so each state is looked up once.
 const REACHED: &str = concat!(
-    "WITH moved(path) AS MATERIALIZED (SELECT value FROM json_each(?1)) SELECT DISTINCT \
-     ps.state FROM moved m CROSS JOIN path_state ps ON ps.path=m.path WHERE NOT EXISTS (SELECT \
-     1 FROM path_state wa CROSS JOIN path wp ON wp.node=wa.path AND wp.status!='retracted' \
+    "WITH moved(path) AS MATERIALIZED (SELECT value FROM json_each(?1)) SELECT ps.state FROM \
+     (SELECT DISTINCT r.state FROM moved m CROSS JOIN path_state r ON r.path=m.path) ps WHERE \
+     NOT EXISTS (SELECT 1 FROM path_state wa CROSS JOIN path wp ON wp.node=wa.path AND wp.status!='retracted' \
      WHERE wa.state=ps.state AND wa.path NOT IN (SELECT path FROM moved) AND NOT ",
     unscoped!("wa.path"),
     ")"
@@ -103,9 +104,9 @@ const REACHED: &str = concat!(
 /// The components a path of those bound steps through that no other live unretracted path
 /// entering within the scope does: as [`REACHED`], for the flaws in them.
 const STEPPING: &str = concat!(
-    "WITH moved(path) AS MATERIALIZED (SELECT value FROM json_each(?1)) SELECT DISTINCT \
-     s.component FROM moved m CROSS JOIN path_step s ON s.path=m.path WHERE NOT EXISTS (SELECT \
-     1 FROM path_step ws CROSS JOIN path wp ON wp.node=ws.path AND wp.status!='retracted' \
+    "WITH moved(path) AS MATERIALIZED (SELECT value FROM json_each(?1)) SELECT s.component FROM \
+     (SELECT DISTINCT r.component FROM moved m CROSS JOIN path_step r ON r.path=m.path) s WHERE \
+     NOT EXISTS (SELECT 1 FROM path_step ws CROSS JOIN path wp ON wp.node=ws.path AND wp.status!='retracted' \
      CROSS JOIN node wn ON wn.id=ws.path AND wn.merged_into IS NULL WHERE \
      ws.component=s.component AND ws.path NOT IN (SELECT path FROM moved) AND NOT ",
     unscoped!("ws.path"),
@@ -257,8 +258,10 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     let mut named = BTreeMap::<_, Nodes>::new();
     let mut standing = BTreeMap::<_, Nodes>::new();
     let mut own_review = true;
+    let mut given = false;
     let roles = bearing::take(db, event, |node, kind, effect| {
         named.entry(kind).or_default().insert(node);
+        given |= kind == NodeKind::Component && effect == EventEffect::Changed;
         if effect >= EventEffect::Standing {
             standing.entry(kind).or_default().insert(node);
         }
@@ -296,7 +299,8 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
         changed.extend(taken(phase).keys());
         Ok(changed)
     };
-    if matches!(kind, Created | Edited) {
+    // Naming a component without changing it gives it no files or interfaces.
+    if given && matches!(kind, Created | Edited) {
         derive(Inventory, components)?;
     }
     // A merge rests the checks on the survivor without naming their states.

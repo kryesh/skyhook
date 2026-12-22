@@ -4,7 +4,7 @@ use super::{
     pool::{Node, TextRole},
     present::{Fit, Samples},
 };
-use crate::job::output::shape::COLLECTION_MEMBERS;
+use crate::output::preview::shape::COLLECTION_MEMBERS;
 
 /// Bounds beyond which sample counts and text clips cannot change a presentation.
 pub(super) struct Limits {
@@ -117,13 +117,13 @@ pub(super) fn shallower(depth: usize) -> Fit {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Accounting, Pooled, pool::pool};
+    use super::super::{Accounting, Pooled, Preview, pool::pool, present};
     use super::*;
-    use crate::job::output::stream::Clipped;
+    use crate::output::FieldPointer;
+    use crate::output::FieldPresentation;
+    use crate::output::Presented;
+    use crate::output::preview::Clipped;
     use serde_json::{Value, json};
-    use skyhook_tools::output::FieldPointer;
-    use skyhook_tools::output::FieldPresentation;
-    use skyhook_tools::output::Presented;
     use std::collections::BTreeSet;
 
     /// The reference deliberately presents every candidate, without pruning.
@@ -134,7 +134,24 @@ mod tests {
         let reference: Vec<_> = limits
             .candidates(pooled.covered)
             .chain(std::iter::once(shallower(0)))
-            .map(|fit| pooled.attempt(&field, complete, fit))
+            .map(|fit| {
+                let shown = present::present(&pooled.node, &field, fit, complete);
+                let shape = shown
+                    .cut
+                    .then(|| pooled.shape.render(pooled.accounting.shape_bytes()));
+                let bytes = (serde_json::to_vec(&shown.value).unwrap().len()
+                    + serde_json::to_vec(&shown.truncated).unwrap().len()
+                    + shape
+                        .as_ref()
+                        .map_or(0, |value| serde_json::to_vec(value).unwrap().len()))
+                .saturating_sub(shown.exempt);
+                let preview = Preview {
+                    value: shown.value,
+                    shape,
+                    truncated: shown.truncated,
+                };
+                (preview, bytes)
+            })
             .collect();
         let budgets: BTreeSet<_> = [0, pooled.accounting.budget()]
             .into_iter()
@@ -168,7 +185,7 @@ mod tests {
 
     fn pooled(value: &Value, presented: &Presented, accounting: Accounting) -> Pooled {
         let bytes = serde_json::to_vec(value).unwrap();
-        let mut reader = skyhook_tools::output::json::reader(bytes.as_slice());
+        let mut reader = crate::output::json::reader(bytes.as_slice());
         let (field, clipped) = (FieldPointer::result(), Clipped::new());
         pool(
             &mut reader,

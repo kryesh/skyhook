@@ -16,7 +16,10 @@ use crate::config::delegation::{DelegationName, ModelChoice};
 use crate::config::mode::ModeName;
 use crate::identity::AgentId;
 use crate::job::JobEnvelope;
-use crate::provider::{model::ModelRef, protocol::ToolResult};
+use crate::provider::{
+    model::ModelRef,
+    protocol::{AssistantItem, Position, ReasoningSpan, ToolResult},
+};
 use crate::session::UserPart;
 use crate::tool::policy::CapabilitySet;
 use skyhook_base::job::JobId;
@@ -81,17 +84,176 @@ pub type RequestRow = (RequestSeq, RequestRecord);
 
 /// Consecutive entries of one agent's transcript, in order.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct TranscriptPage {
+pub struct TranscriptPage<R = Arc<EventRecord>> {
     /// The ordinal of the first entry; where the page would start when it is empty.
     pub first: u64,
-    pub records: Vec<Arc<EventRecord>>,
+    pub records: Vec<R>,
     /// What presenting the records reads of the journal beyond them.
     pub facts: PageFacts,
 }
 
+/// A page for a conversation viewer. Unlike [`TranscriptPage`], this holds no
+/// runtime history, request tails, tool messages or provider replay payloads.
+/// Every ordinal has one record, shown or not.
+pub type ConversationPage = TranscriptPage<ConversationRecord>;
+
+/// What a conversation retains of one transcript ordinal. Requests and jobs
+/// have their own rows. A job nested under a script is read with its parent.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum ConversationRecord {
+    Position(RecordSeq),
+    Request(RecordSeq),
+    Job(RecordSeq, JobId),
+    /// Saved replies omit provider replay state and calls already shown by jobs.
+    Reply {
+        sequence: RecordSeq,
+        items: Arc<Vec<AssistantItem>>,
+        first_admitted: Option<Position>,
+    },
+    Completed {
+        sequence: RecordSeq,
+        message: MessageSeq,
+        at: i64,
+        reasoning: Vec<ReasoningSpan>,
+    },
+    Entry(Arc<EventRecord>),
+}
+
+impl ConversationRecord {
+    /// Project a live record without copying message content.
+    pub fn project(record: &Arc<EventRecord>) -> Self {
+        match Presented::of(record) {
+            Presented::Position => Self::Position(record.sequence),
+            Presented::Request => Self::Request(record.sequence),
+            Presented::Job(job) => Self::Job(record.sequence, job),
+            _ => Self::Entry(record.clone()),
+        }
+    }
+
+    pub fn sequence(&self) -> RecordSeq {
+        match self {
+            Self::Position(at) | Self::Request(at) | Self::Job(at, _) => *at,
+            Self::Reply { sequence, .. } | Self::Completed { sequence, .. } => *sequence,
+            Self::Entry(record) => record.sequence,
+        }
+    }
+
+    /// Present a saved page or a live update, borrowing the original content.
+    pub fn presented(&self) -> Presented<'_> {
+        match self {
+            Self::Position(_) => Presented::Position,
+            Self::Request(_) => Presented::Request,
+            Self::Job(_, job) => Presented::Job(*job),
+            Self::Reply {
+                items,
+                first_admitted,
+                ..
+            } => Presented::Assistant(Reply {
+                items,
+                first_admitted: *first_admitted,
+            }),
+            Self::Completed {
+                message,
+                reasoning,
+                at,
+                ..
+            } => Presented::Completed {
+                message: *message,
+                reasoning,
+                at: *at,
+            },
+            Self::Entry(entry) => Presented::of(entry),
+        }
+    }
+
+    /// The jobs this row shows, including those named by notifications.
+    pub fn shown(&self) -> impl Iterator<Item = JobId> {
+        let (job, delivered) = match self {
+            Self::Job(_, job) => (Some(*job), Vec::new()),
+            Self::Entry(record) => (None, crate::shown(record)),
+            _ => (None, Vec::new()),
+        };
+        job.into_iter().chain(delivered)
+    }
+}
+
+/// The content of a conversation row, including timing for an earlier reply.
+#[derive(Debug, PartialEq)]
+pub enum Presented<'a> {
+    Position,
+    Request,
+    User(&'a Arc<EventRecord>, &'a [UserPart]),
+    Assistant(Reply<'a>),
+    Job(JobId),
+    Completed {
+        message: MessageSeq,
+        reasoning: &'a [ReasoningSpan],
+        at: i64,
+    },
+    Compaction(&'a super::CompactionCheckpoint),
+    Status(&'a str),
+    AgentFailed(&'a super::Failure, i64),
+    CompactionFailed(&'a super::CompactionFault),
+}
+
+impl<'a> Presented<'a> {
+    fn of(entry: &'a Arc<EventRecord>) -> Self {
+        match &entry.event {
+            SessionEvent::ModelRequested { .. } => Self::Request,
+            SessionEvent::JobCreated { job, spec, .. } if !spec.nests() => Self::Job(*job),
+            SessionEvent::MessageCommitted {
+                message: Message::User(parts),
+            } => Self::User(entry, parts),
+            SessionEvent::MessageCommitted {
+                message: Message::Assistant(items),
+            } => Self::Assistant(Reply {
+                items,
+                first_admitted: None,
+            }),
+            SessionEvent::ResponseCompleted {
+                message, reasoning, ..
+            } => Self::Completed {
+                message: *message,
+                reasoning,
+                at: entry.timestamp_millis,
+            },
+            SessionEvent::Compaction { checkpoint } => Self::Compaction(checkpoint),
+            SessionEvent::Status { message } => Self::Status(message),
+            SessionEvent::AgentFailed { failure } => {
+                Self::AgentFailed(failure, entry.timestamp_millis)
+            }
+            SessionEvent::CompactionFailed { error, .. } => Self::CompactionFailed(error),
+            _ => Self::Position,
+        }
+    }
+}
+
+/// An admitted call still counts as a call and can still lead a reply, even
+/// though its row now belongs to its job.
+#[derive(Debug, PartialEq)]
+pub struct Reply<'a> {
+    pub items: &'a [AssistantItem],
+    first_admitted: Option<Position>,
+}
+
+impl<'a> Reply<'a> {
+    pub fn answers(&self) -> bool {
+        self.first_admitted.is_none() && !self.items.iter().any(|item| item.call().is_some())
+    }
+
+    /// The first item, unless omitted.
+    pub fn first(&self) -> Option<&'a AssistantItem> {
+        let first = self.items.first()?;
+        self.first_admitted
+            .is_none_or(|at| at > first.position())
+            .then_some(first)
+    }
+}
+
 /// What presenting a page's records reads beyond them, keyed by the records it
 /// concerns, as the journal leaves it when the page is read. The updates after the
-/// read extend it through [`PageFacts::observe`].
+/// read extend it through [`PageFacts::observe`] for history, or
+/// [`PageFacts::observe_conversation`] for conversation pages.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PageFacts {
     /// Requests made, answered or superseded here, and any earlier request whose
@@ -100,9 +262,11 @@ pub struct PageFacts {
     /// Each assistant message's request, and when the turn it answers began.
     pub answers: HashMap<MessageSeq, Answer>,
     /// Results for calls made on this page, and results on this page answering
-    /// earlier calls without jobs, by assistant message and call id.
+    /// earlier calls without jobs, by assistant message and call id. On a
+    /// [`ConversationPage`], excludes all calls with jobs.
     pub results: HashMap<(MessageSeq, String), ToolResult>,
     /// The calls its assistant messages made that started a job, whose card shows them.
+    /// A [`ConversationPage`] also includes earlier calls admitted on this page.
     pub admitted: HashSet<(MessageSeq, String)>,
     /// Its failed turns that ended on a request's failure, whose card reports them.
     pub reported: HashSet<RecordSeq>,
@@ -135,6 +299,27 @@ impl PageFacts {
         self.reported.extend(page.reported);
     }
 
+    /// Merge a [`ConversationPage`]. An admission can arrive after the answer
+    /// when the page covers a gap in the updates, or was still in flight.
+    pub fn merge_conversation(&mut self, mut page: Self) {
+        page.results.retain(|call, _| !self.admitted.contains(call));
+        for call in &page.admitted {
+            self.results.remove(call);
+        }
+        self.merge(page);
+    }
+
+    /// Like [`Self::observe`], but leave admitted calls to their job cards.
+    pub fn observe_conversation(
+        &mut self,
+        record: &EventRecord,
+        fact: Option<Fact>,
+        turn: Option<i64>,
+        holds: impl Fn(RecordSeq) -> bool,
+    ) -> Option<(MessageSeq, String)> {
+        self.fold(record, fact, turn, holds, false)
+    }
+
     /// Fold an update's record, which the live slice decided `fact` of (see
     /// [`Applied`](crate::session::Applied)), its agent's open turn having begun at
     /// `turn`, into what presenting the records `holds` holds reads. Returns the call
@@ -145,6 +330,17 @@ impl PageFacts {
         fact: Option<Fact>,
         turn: Option<i64>,
         holds: impl Fn(RecordSeq) -> bool,
+    ) -> Option<(MessageSeq, String)> {
+        self.fold(record, fact, turn, holds, true)
+    }
+
+    fn fold(
+        &mut self,
+        record: &EventRecord,
+        fact: Option<Fact>,
+        turn: Option<i64>,
+        holds: impl Fn(RecordSeq) -> bool,
+        historical: bool,
     ) -> Option<(MessageSeq, String)> {
         let at = record.sequence;
         match (&record.event, fact) {
@@ -159,6 +355,9 @@ impl PageFacts {
                 Some(Fact::Answered(message)),
             ) if holds(message.into()) => {
                 let call = (message, result.call_id.clone());
+                if !historical && self.admitted.contains(&call) {
+                    return None;
+                }
                 self.results.insert(call.clone(), result.clone());
                 Some(call)
             }

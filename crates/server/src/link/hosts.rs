@@ -65,30 +65,73 @@ impl Lister {
         let grants = (self.admin && machine.owner == Owner::System).then(|| shown(grantees));
         (uses, grants)
     }
+}
 
-    /// `client` as it lists it: of another account's, which only an admin lists, its
-    /// terminals' files by the names of their targets and MCP servers alone, each with no
-    /// settings.
-    fn reads(&self, mut client: display::Client) -> display::Client {
-        if client.account != self.name {
-            let files = client.terminals.iter_mut().filter_map(|terminal| {
-                let serving = terminal.serving.as_mut()?;
-                Some(&mut serving.file)
-            });
-            for file in files {
-                for settings in file.targets.values_mut().chain(file.mcp.values_mut()) {
-                    *settings = serde_json::Value::Object(Default::default());
-                }
+/// One snapshot for the whole audience. Clone a file's settings only into its
+/// owner's row, outside the lock that holds all the server's connections.
+struct Client {
+    peer: Peer,
+    account: AccountName,
+    terminals: Vec<Arc<display::Terminal>>,
+    totals: Option<skyhook_base::host::HostTotals>,
+}
+
+impl Client {
+    fn shown(&self, lister: &Lister) -> display::Client {
+        let owner = self.account == lister.name;
+        let terminals = self.terminals.iter().map(|terminal| {
+            if owner {
+                terminal.as_ref().clone()
+            } else {
+                names_only(terminal)
             }
+        });
+        display::Client {
+            id: display::ClientId(self.peer.id.0),
+            name: self.peer.name.to_string(),
+            account: self.account.clone(),
+            platform: self.peer.platform,
+            key: self.peer.key.clone(),
+            status: self.peer.status,
+            enrolled: self.peer.enrolled,
+            out_of_date: self.peer.out_of_date,
+            terminals: terminals.collect(),
+            totals: self.totals.clone(),
         }
-        client
+    }
+}
+
+/// An admin of another account sees target and MCP server names alone.
+fn names_only(terminal: &display::Terminal) -> display::Terminal {
+    let serving = terminal.serving.as_ref().map(|serving| {
+        let empty = || serde_json::Value::Object(Default::default());
+        let file = &serving.file;
+        display::Serving {
+            root: serving.root.clone(),
+            file: skyhook_config::shown::Shown {
+                targets: file
+                    .targets
+                    .keys()
+                    .map(|name| (name.clone(), empty()))
+                    .collect(),
+                mcp: file
+                    .mcp
+                    .keys()
+                    .map(|name| (name.clone(), empty()))
+                    .collect(),
+            },
+        }
+    });
+    display::Terminal {
+        connected: terminal.connected,
+        serving,
     }
 }
 
 impl Peer {
     /// A revocation's rows are read before commit. It ends every terminal at commit,
     /// though a machine's daemon stays connected while its sessions finish.
-    fn terminals(&self, online: &Online) -> Vec<display::Terminal> {
+    fn terminals(&self, online: &Online) -> Vec<Arc<display::Terminal>> {
         match self.status {
             display::PeerStatus::Enrolled => online.terminals(self.id),
             display::PeerStatus::Revoked => Vec::new(),
@@ -103,7 +146,11 @@ impl Machine {
         (uses, grants): (bool, Option<Vec<String>>),
     ) -> display::Machine {
         let peer = self.peer;
-        let terminals = peer.terminals(online);
+        let terminals = peer
+            .terminals(online)
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect();
         display::Machine {
             id: peer.id.into(),
             name: peer.name.to_string(),
@@ -188,7 +235,7 @@ enum Clients {
 }
 
 /// The clients `among` names, as `online` holds them now.
-fn clients(db: &Db, among: Clients, online: &Online) -> DbResult<Vec<display::Client>> {
+fn clients(db: &Db, among: Clients, online: &Online) -> DbResult<Vec<Client>> {
     macro_rules! clients {
         ($($filter:literal)?) => {
             concat!(
@@ -218,15 +265,9 @@ fn clients(db: &Db, among: Clients, online: &Online) -> DbResult<Vec<display::Cl
         } else {
             online.totals(peer.id)
         };
-        Ok(display::Client {
-            id: display::ClientId(peer.id.0),
-            name: peer.name.to_string(),
+        Ok(Client {
+            peer,
             account,
-            platform: peer.platform,
-            key: peer.key,
-            status: peer.status,
-            enrolled: peer.enrolled,
-            out_of_date: peer.out_of_date,
             terminals,
             totals,
         })
@@ -242,7 +283,7 @@ fn listed_clients(db: &Db, lister: &Lister, online: &Online) -> DbResult<Vec<dis
     let clients = clients(db, among, online)?;
     Ok(clients
         .into_iter()
-        .map(|client| lister.reads(client))
+        .map(|client| client.shown(lister))
         .collect())
 }
 
@@ -529,7 +570,7 @@ impl Watched {
                     return Ok(Vec::new());
                 };
                 let row = |lister: &Lister| {
-                    let client = lister.reads(client.clone());
+                    let client = client.shown(lister);
                     (lister.id, HostDelta::Client(client))
                 };
                 listers.iter().map(row).collect()

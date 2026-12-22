@@ -1,17 +1,24 @@
 //! Streaming access to saved fields, which pages read without hydrating them.
 use super::*;
-use super::{elements::Container, json::saved_json};
+use preview::{Clipped, ClippedText};
+use skyhook_tools::output::{
+    page::{self, Query},
+    text::Text,
+};
 use std::{collections::VecDeque, io::Cursor};
-use struson::reader::{JsonReader, JsonStreamReader, ValueType};
+
+/// One extra byte lets a cut see what follows it.
+pub(super) const PREFIX_BYTES: u64 = preview::STRING_BYTES as u64 + 1;
 
 /// How much of each stored string a reading needs.
 #[derive(Clone, Copy)]
 pub(super) enum Reading<'a> {
     /// Every byte of each stored field, for values read whole. A field its job's
-    /// target holds in a file is read there first and installed
-    /// ([`Saved::holding`]); one the session still holds only the first bytes of, or
-    /// whose file on the session host is gone, fails the reading as unavailable.
+    /// target holds in a file is read there first. A partial or missing field
+    /// fails the reading as unavailable.
     Whole,
+    /// Just the inline JSON on either side of a single stored field.
+    Around,
     /// Enough of each stored string to show or sample it: its prefix, with its
     /// whole extent from storage rather than from scanning the rest, and its
     /// last bytes too where its field keeps both ends. Strings in complete
@@ -26,9 +33,9 @@ impl<'a> Reading<'a> {
     };
 
     /// What a stored string at `field` is clipped for; none when it is read whole.
-    fn clips(self, field: &FieldPointer) -> Option<&'a Presented> {
+    pub(super) fn clips(self, field: &FieldPointer) -> Option<&'a Presented> {
         match self {
-            Self::Whole => None,
+            Self::Whole | Self::Around => None,
             Self::Sampled { presented } => {
                 let complete = (presented.complete().iter())
                     .any(|complete| complete == field || complete.contains(field));
@@ -56,14 +63,60 @@ pub(super) fn json_text(
     Ok(spliced)
 }
 
-/// Stored strings a sampled reading spliced as a prefix.
-pub(super) type Clipped = BTreeMap<FieldPointer, ClippedText>;
-
-/// What a sampled reading knows of a stored string beyond its prefix.
-pub(super) struct ClippedText {
-    pub(super) extent: crate::session::CaptureExtent,
-    /// The string's last bytes, up to `TEXT_BYTES`, when its field keeps both ends.
-    pub(super) end: Vec<u8>,
+/// Send only the root's own delegated data. A selection within the
+/// snapshot needs no inline result; enclosing pages and automatic previews
+/// can include the skipped files the same search reported. Keep small reads
+/// local when sending the selector and a budgeted page can cost more.
+pub(super) fn selection(
+    saved: &Saved,
+    field: &FieldPointer,
+    tool: &str,
+    bytes: u64,
+    query: Option<&Query>,
+) -> Option<skyhook_root::Selection> {
+    let budget = match query {
+        Some(query) => preview::Accounting::Page.budget() + query.selector_bytes(),
+        None => preview::Accounting::Preview.budget(),
+    };
+    if bytes <= budget as u64
+        || saved.captures.len() != 1
+        || saved.presented.fields().next().is_some()
+    {
+        return None;
+    }
+    let result = saved.product.as_ref()?.result.as_ref()?;
+    let root = FieldPointer::result();
+    let key = skyhook_tools::reads::json_field(tool, result)?;
+    if root.property(key) != *field {
+        return None;
+    }
+    if let Some(query) = query
+        && !query.field.contains(field)
+    {
+        return Some(skyhook_root::Selection {
+            before: Vec::new(),
+            after: Vec::new(),
+            page: Some((field.clone(), query.request())),
+        });
+    }
+    let mut input = json_text(saved, &root, result, Reading::Around).ok()?;
+    let Part::Inline(before) = input.parts.pop_front()? else {
+        return None;
+    };
+    let Part::Inline(after) = input.parts.pop_front()? else {
+        return None;
+    };
+    let (mut before, mut after) = (before.into_inner(), after.into_inner());
+    if query.is_some_and(|query| query.field.is_root()) {
+        before.splice(..0, br#"{"result":"#.iter().copied());
+        after.push(b'}');
+    }
+    let sent = budget + before.len() + after.len();
+    ((sent as u64) < bytes).then(|| skyhook_root::Selection {
+        before,
+        after,
+        page: query.map(|query| (query.field.clone(), query.request())),
+    })
 }
 
 pub(super) struct Spliced {
@@ -79,6 +132,11 @@ enum Part {
 }
 
 impl Spliced {
+    fn into_json(mut self) -> Box<JsonField<'static>> {
+        let clipped = self.take_clipped();
+        JsonField::new(Box::new(self), clipped)
+    }
+
     /// The stored strings spliced as a prefix, with their whole extents.
     pub(super) fn take_clipped(&mut self) -> Clipped {
         std::mem::take(&mut self.clipped)
@@ -94,52 +152,50 @@ impl Spliced {
         // A field whose file cannot be read stays the placeholder the document holds
         // where it is sampled, and fails what reads it whole.
         if let Some(capture) = saved.referenced(field)
-            && (matches!(reading, Reading::Whole) || saved.readable(field).is_ok())
+            && (matches!(reading, Reading::Whole) || !saved.unreadable.contains_key(field))
         {
-            use crate::session::CaptureBytes;
-            let on_target = matches!(capture.bytes, CaptureBytes::Target(_));
-            if matches!(reading, Reading::Whole) && on_target {
-                return Err(files::unavailable(field));
-            }
-            saved.readable(field)?;
             self.flush();
-            let clips = reading.clips(field).filter(|_| value.is_string());
-            let part = match clips {
-                None if !value.is_string() => Part::Json(saved.whole(capture)?),
-                None if !on_target => Part::Text(EscapedText::new(saved.whole(capture)?)),
-                // What the session holds of the string shows it: the first bytes,
-                // and of a file on the job's target, what was recorded of the rest.
-                clips => {
-                    let mut source = saved.reader(capture);
-                    let held = source.extent()?;
-                    let mut prefix = Vec::new();
-                    // One byte more, so that a cut sees what follows it.
-                    let limit = clips.map_or(u64::MAX, |_| preview::STRING_BYTES as u64 + 1);
-                    (&mut source).take(limit).read_to_end(&mut prefix)?;
-                    let ends = clips.is_some_and(|presented| presented.ends().contains(field));
-                    let clipped = match &capture.bytes {
-                        CaptureBytes::Target(kept) => ClippedText {
-                            extent: kept.file.extent,
-                            end: match ends {
-                                true => kept.file.tail.clone(),
-                                false => Vec::new(),
-                            },
-                        },
-                        CaptureBytes::Rows | CaptureBytes::Spilled { .. } => ClippedText {
-                            extent: held,
-                            end: match ends {
-                                true => source.end(held.bytes, preview::TEXT_BYTES)?,
-                                false => Vec::new(),
-                            },
-                        },
+            if matches!(reading, Reading::Around) {
+                return Ok(());
+            }
+            let clips = reading.clips(field);
+            let target = match &capture.bytes {
+                crate::session::CaptureBytes::Target(kept) => Some(&kept.file),
+                _ => None,
+            };
+            let part = if !value.is_string() {
+                Part::Json(saved.whole(capture)?)
+            } else if matches!(reading, Reading::Whole) || (clips.is_none() && target.is_none()) {
+                Part::Text(EscapedText::new(saved.whole(capture)?))
+            } else {
+                let ends = clips.is_some_and(|presented| presented.ends().contains(field));
+                let (mut prefix, extent, end) = if let Some(file) = target {
+                    let limit = clips.map_or(file.extent.bytes, |_| PREFIX_BYTES);
+                    let prefix = match saved.fetched.get(field) {
+                        Some(bytes) => bytes.clone(),
+                        None => saved.retained(capture.id, limit)?,
                     };
-                    self.clipped.insert(field.clone(), clipped);
-                    // Cut at a character boundary, so the prefix is still text.
-                    let whole = std::str::from_utf8(&prefix)
-                        .map_or_else(|error| error.valid_up_to(), str::len);
-                    prefix.truncate(whole);
-                    Part::Text(EscapedText::new(Box::new(Cursor::new(prefix))))
+                    let end = if ends { file.tail.clone() } else { Vec::new() };
+                    (prefix, file.extent, end)
+                } else {
+                    let mut source = saved.reader(capture);
+                    let mut prefix = Vec::new();
+                    (&mut source).take(PREFIX_BYTES).read_to_end(&mut prefix)?;
+                    let extent = source.extent()?;
+                    let end = if ends {
+                        source.end(extent.bytes, preview::TEXT_BYTES)?
+                    } else {
+                        Vec::new()
+                    };
+                    (prefix.into(), extent, end)
+                };
+                self.clipped
+                    .insert(field.clone(), ClippedText { extent, end });
+                // Cut at a character boundary, so the prefix is still text.
+                if let Err(error) = std::str::from_utf8(&prefix) {
+                    prefix.truncate(error.valid_up_to());
                 }
+                Part::Text(EscapedText::new(Box::new(Cursor::new(prefix))))
             };
             self.parts.push_back(part);
             return Ok(());
@@ -203,61 +259,44 @@ impl Read for Spliced {
 
 /// A stored string's bytes as a JSON string, escaped as they are read.
 struct EscapedText {
-    input: BufReader<Box<dyn Read>>,
-    pending: Vec<u8>,
-    position: usize,
-    stage: TextStage,
-}
-
-enum TextStage {
-    Open,
-    Body,
-    Closed,
+    input: Option<BufReader<Box<dyn Read>>>,
+    pending: Cursor<Vec<u8>>,
 }
 
 impl EscapedText {
     fn new(source: Box<dyn Read>) -> Self {
         Self {
-            input: BufReader::with_capacity(IO_BUFFER_BYTES, source),
-            pending: Vec::new(),
-            position: 0,
-            stage: TextStage::Open,
+            input: Some(BufReader::with_capacity(IO_BUFFER_BYTES, source)),
+            pending: Cursor::new(vec![b'"']),
         }
     }
 }
 
 impl Read for EscapedText {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        while self.position == self.pending.len() {
-            self.pending.clear();
-            self.position = 0;
-            match self.stage {
-                TextStage::Open => {
-                    self.pending.push(b'"');
-                    self.stage = TextStage::Body;
-                }
-                TextStage::Body => {
-                    let bytes = self.input.fill_buf()?;
-                    if bytes.is_empty() {
-                        self.pending.push(b'"');
-                        self.stage = TextStage::Closed;
-                    } else {
-                        escape(bytes, &mut self.pending);
-                        let count = bytes.len();
-                        self.input.consume(count);
-                    }
-                }
-                TextStage::Closed => return Ok(0),
+        if self.pending.position() == self.pending.get_ref().len() as u64 {
+            let Some(input) = &mut self.input else {
+                return Ok(0);
+            };
+            let bytes = input.fill_buf()?;
+            self.pending.set_position(0);
+            let out = self.pending.get_mut();
+            out.clear();
+            if bytes.is_empty() {
+                out.push(b'"');
+                self.input = None;
+            } else {
+                escape(bytes, out);
+                let count = bytes.len();
+                input.consume(count);
             }
         }
-        let count = buffer.len().min(self.pending.len() - self.position);
-        buffer[..count].copy_from_slice(&self.pending[self.position..][..count]);
-        self.position += count;
-        Ok(count)
+        self.pending.read(buffer)
     }
 }
 
-/// JSON string escapes for saved UTF-8 text; other bytes pass through.
+/// Match the compact encoding used to meter inline JSON. A buffer can split
+/// a UTF-8 character, so pass non-ASCII bytes through without decoding them.
 fn escape(bytes: &[u8], out: &mut Vec<u8>) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut run = 0;
@@ -268,6 +307,11 @@ fn escape(bytes: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(&bytes[run..index]);
         match byte {
             b'"' | b'\\' => out.extend_from_slice(&[b'\\', byte]),
+            8 => out.extend_from_slice(br"\b"),
+            b'\t' => out.extend_from_slice(br"\t"),
+            b'\n' => out.extend_from_slice(br"\n"),
+            12 => out.extend_from_slice(br"\f"),
+            b'\r' => out.extend_from_slice(br"\r"),
             _ => out.extend_from_slice(&[
                 b'\\',
                 b'u',
@@ -282,238 +326,49 @@ fn escape(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&bytes[run..]);
 }
 
-/// How a selected field is paged.
-pub(super) enum Resolved {
-    /// Text read by lines: a string, a scalar's JSON, or a capture that is not a
-    /// finished JSON field.
-    Text(TextField),
-    /// A reader positioned at an object or array.
-    Json {
-        json: Box<JsonField>,
-        container: Container,
-    },
-}
-
-/// A text field's bytes.
-pub(super) enum TextField {
-    Bytes(Source),
-    /// A reader positioned at a string inside a stored container.
-    Stored(Box<JsonField>),
-}
-
-impl Resolved {
-    /// The JSON value `json` is positioned at, which must be a container.
-    fn json(mut json: Box<JsonField>) -> Result<Self, ToolError> {
-        let container = match json.reader.peek().map_err(saved_json)? {
-            ValueType::Object => Container::Object,
-            ValueType::Array => Container::Array,
-            _ => return Err(saved_json("a stored field is not an object or array")),
-        };
-        Ok(Self::Json { json, container })
-    }
-}
-
-/// A reader positioned at a JSON value, and a meter that can bound what it reads
-/// from there on.
-pub(super) struct JsonField {
-    pub(super) reader: JsonStreamReader<Metered>,
-    pub(super) meter: Meter,
-    /// Stored strings the reading spliced as a prefix, with their whole extents.
-    pub(super) clipped: Clipped,
-}
-
-impl JsonField {
-    pub(super) fn new(input: Box<dyn Read>, clipped: Clipped) -> Box<Self> {
-        let meter = Meter::default();
-        let reader = skyhook_tools::output::json::reader(Metered {
-            input,
-            meter: meter.clone(),
-        });
-        Box::new(Self {
-            reader,
-            meter,
-            clipped,
-        })
-    }
-
-    fn spliced(mut text: Spliced) -> Box<Self> {
-        let clipped = text.take_clipped();
-        Self::new(Box::new(text), clipped)
-    }
-}
-
-/// The bytes a reader may still take from its source; unbounded until armed.
-#[derive(Clone, Default)]
-pub(super) struct Meter(std::rc::Rc<std::cell::Cell<Allowance>>);
-
-#[derive(Clone, Copy, Default)]
-enum Allowance {
-    #[default]
-    Unmetered,
-    Left(u64),
-    /// A read past the allowance was refused.
-    Refused,
-}
-
-impl Meter {
-    pub(super) fn arm(&self, bytes: u64) {
-        self.0.set(Allowance::Left(bytes));
-    }
-
-    pub(super) fn refused(&self) -> bool {
-        matches!(self.0.get(), Allowance::Refused)
-    }
-}
-
-pub(super) struct Metered {
-    input: Box<dyn Read>,
-    meter: Meter,
-}
-
-impl Read for Metered {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let left = match self.meter.0.get() {
-            Allowance::Unmetered => return self.input.read(buffer),
-            Allowance::Left(left) if left > 0 || buffer.is_empty() => left,
-            Allowance::Left(_) | Allowance::Refused => {
-                self.meter.0.set(Allowance::Refused);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::FileTooLarge,
-                    "input limit reached",
-                ));
-            }
-        };
-        let count = buffer
-            .len()
-            .min(usize::try_from(left).unwrap_or(usize::MAX));
-        let read = self.input.read(&mut buffer[..count])?;
-        self.meter.0.set(Allowance::Left(left - read as u64));
-        Ok(read)
-    }
-}
-
-/// The saved field at `field`; `None` when no output exists yet. A field inside
-/// a stored container is reached by streaming, never by loading the container.
-pub(super) fn resolve(
-    saved: &Saved,
-    field: &FieldPointer,
+/// Page a field of the saved product, streaming through any stored container
+/// that holds it. An absent product gives an empty page.
+pub(super) fn page(
+    saved: &mut Saved,
+    query: &Query,
+    terminal: bool,
     reading: Reading<'_>,
     cancellation: &crate::job::CancellationToken,
-) -> Result<Option<Resolved>, ToolError> {
-    let document = saved.product.as_ref().map(|product| product.document());
-    let value = document
-        .as_ref()
-        .and_then(|document| document.pointer(field.as_str()));
-    if let Some(capture) = saved.captures.get(field) {
-        if capture.referenced && value.is_some_and(|value| value.is_object() || value.is_array()) {
-            let source = saved.whole(capture)?;
-            return Resolved::json(JsonField::new(source, Clipped::new())).map(Some);
-        }
-        // Other captures, live or unfinished ones included, are their saved bytes.
-        let bytes = TextField::Bytes(saved.bytes(capture)?);
-        return Ok(Some(Resolved::Text(bytes)));
-    }
-    let Some(document) = &document else {
-        return Ok(None);
+) -> Result<OutputPreview, ToolError> {
+    let field = &query.field;
+    let show = |mut json: Box<JsonField>, at: &FieldPointer| {
+        json.page(at, query, terminal, cancellation)
+            .map_err(ToolError::from)
     };
-    if let Some(value) = value {
-        return Ok(Some(match value {
-            Value::String(text) => {
-                Resolved::Text(TextField::Bytes(memory(text.as_bytes().to_vec())))
-            }
+    let Some(product) = &mut saved.product else {
+        let total = terminal.then_some(0);
+        return Ok(OutputPreview::Lines(page::empty(query, total, terminal)));
+    };
+    let mut document = product.take_document();
+    if let Some(value) = document.pointer_mut(field.as_str()) {
+        let bytes = match value {
+            Value::String(text) => std::mem::take(text).into_bytes(),
             Value::Object(_) | Value::Array(_) => {
-                Resolved::json(JsonField::spliced(json_text(saved, field, value, reading)?))?
+                return show(json_text(saved, field, value, reading)?.into_json(), field);
             }
-            scalar => Resolved::Text(TextField::Bytes(memory(serde_json::to_vec(scalar)?))),
-        }));
+            scalar => serde_json::to_vec(scalar)?,
+        };
+        query.validate_lines()?;
+        let text = Text::new(bytes.as_slice(), 1, None);
+        let (page, _) = query.read_lines(text, terminal, cancellation)?;
+        return Ok(OutputPreview::Lines(page));
     }
-    let missing = || ToolError::invalid_arguments("field does not exist in this result");
     let ancestor = saved
         .fields()
         .map(|capture| &capture.pointer)
         .find(|stored| stored.contains(field))
-        .ok_or_else(missing)?;
+        .ok_or_else(page::missing)?;
     saved.readable(ancestor)?;
-    let placeholder = document.pointer(ancestor.as_str()).ok_or_else(missing)?;
-    let mut json = JsonField::spliced(json_text(saved, ancestor, placeholder, reading)?);
-    let reader = &mut json.reader;
-    let depth = ancestor.segments().count();
-    for segment in field.segments().skip(depth) {
-        check_cancelled(cancellation)?;
-        if !descend(reader, &segment, cancellation)? {
-            return Err(missing());
-        }
-    }
-    Ok(Some(match reader.peek().map_err(saved_json)? {
-        ValueType::Object | ValueType::Array => Resolved::json(json)?,
-        ValueType::String => Resolved::Text(TextField::Stored(json)),
-        ValueType::Number => {
-            let token = reader.next_number_as_str().map_err(saved_json)?;
-            Resolved::Text(TextField::Bytes(memory(token.as_bytes().to_vec())))
-        }
-        ValueType::Boolean => {
-            let value = reader.next_bool().map_err(saved_json)?;
-            Resolved::Text(TextField::Bytes(memory(value.to_string().into_bytes())))
-        }
-        ValueType::Null => {
-            reader.next_null().map_err(saved_json)?;
-            Resolved::Text(TextField::Bytes(memory(b"null".to_vec())))
-        }
-    }))
-}
-
-fn memory(bytes: Vec<u8>) -> Source {
-    Source::Memory(Cursor::new(bytes))
-}
-
-/// Position `reader` at member or element `segment` of its next value; false
-/// when that value has none.
-fn descend<R: Read>(
-    reader: &mut JsonStreamReader<R>,
-    segment: &str,
-    cancellation: &crate::job::CancellationToken,
-) -> Result<bool, ToolError> {
-    match reader.peek().map_err(saved_json)? {
-        ValueType::Object => {
-            reader.begin_object().map_err(saved_json)?;
-            while reader.has_next().map_err(saved_json)? {
-                check_cancelled(cancellation)?;
-                if reader.next_name().map_err(saved_json)? == segment {
-                    return Ok(true);
-                }
-                reader.skip_value().map_err(saved_json)?;
-            }
-            Ok(false)
-        }
-        ValueType::Array if let Some(index) = FieldPointer::array_index(segment) => {
-            reader.begin_array().map_err(saved_json)?;
-            for _ in 0..index {
-                check_cancelled(cancellation)?;
-                if !reader.has_next().map_err(saved_json)? {
-                    return Ok(false);
-                }
-                reader.skip_value().map_err(saved_json)?;
-            }
-            reader.has_next().map_err(saved_json)
-        }
-        _ => Ok(false),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saved_text_escapes_every_control_byte() {
-        let text: String = (0u8..=31)
-            .map(char::from)
-            .chain("\"\\é🦀".chars())
-            .collect();
-        let mut escaped = Vec::new();
-        EscapedText::new(Box::new(Cursor::new(text.clone().into_bytes())))
-            .read_to_end(&mut escaped)
-            .unwrap();
-        assert_eq!(serde_json::from_slice::<String>(&escaped).unwrap(), text);
-    }
+    let placeholder = document
+        .pointer(ancestor.as_str())
+        .ok_or_else(page::missing)?;
+    show(
+        json_text(saved, ancestor, placeholder, reading)?.into_json(),
+        ancestor,
+    )
 }

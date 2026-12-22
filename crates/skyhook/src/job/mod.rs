@@ -41,6 +41,7 @@ mod pages;
 mod persistence;
 mod progress;
 mod questions;
+mod recording;
 mod supervisor;
 pub(super) mod views;
 
@@ -63,7 +64,7 @@ pub(crate) use questions::Asked;
 use questions::{Asking, Unasked, Unrouted};
 pub(crate) use supervisor::Supervisor;
 pub use supervisor::{JobLease, stage};
-pub(crate) use views::{Waiting, release_records, unpresentable_view};
+pub(crate) use views::{JobFilter, Waiting, release_records, unpresentable_view};
 
 const JOB_INPUT_CAPACITY: usize = 32;
 
@@ -398,6 +399,11 @@ pub(crate) mod tests {
         state
             .jobs
             .modify(job, |entry, _| entry.live.finishing = held);
+    }
+
+    /// Abandon leases the way a process exit does: cancelled, never finalized.
+    pub(super) fn abandon(leases: impl Send + 'static) {
+        std::thread::spawn(move || drop(leases)).join().unwrap();
     }
 
     /// Drain owners, drop the manager, and replay the durable journal of the
@@ -749,8 +755,8 @@ pub(crate) mod tests {
 
     impl Shown {
         pub(crate) fn read(journal: &crate::session::Journal, owner: AgentId) -> Self {
-            let (created, _) =
-                (journal.newest_jobs(&owner, &[], usize::MAX)).expect("the journal reads");
+            let (created, _) = (journal.newest_jobs(&JobFilter::owned(&owner), usize::MAX))
+                .expect("the journal reads");
             let settled = Settled::read(journal, &created).expect("the journal reads");
             let jobs = settled
                 .into_iter()

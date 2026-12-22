@@ -1,11 +1,12 @@
 // The editor the client loads on first use: CodeMirror, and what mounts it in a shadow root
 // of its own, whose styles CodeMirror adopts rather than writes into the page. Its text is
 // coloured by the client's one highlighter.
+import { isolateHistory } from "@codemirror/commands";
 import { syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState, RangeSet, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { GutterMarker, gutter } from "@codemirror/view";
 import { EditorView, basicSetup } from "codemirror";
-import { contents, lineEndings, loaded } from "./endings.js";
+import { edited, lineEndings, loaded } from "./endings.js";
 import { described, grounds, style } from "./highlight.js";
 
 export { EditorState, EditorView, basicSetup };
@@ -62,7 +63,7 @@ const bars = StateField.define({
 });
 
 // Mount an editor of `text` in `host`; `cursor` is told the line and column of the cursor
-// whenever it moves, and `change` the text whenever it is typed: a move of the cursor, and
+// whenever it moves, and `change` each replacement as it is typed: a move of the cursor, and
 // a text `set` from outside, send none. A host drawn again in place keeps its shadow root, which the editor mounted
 // there before leaves as it is destroyed: the new one mounts in the same root. Read only, nothing can be typed in
 // it until `readonly` says otherwise; `end`, where given, is told each time the host is scrolled to within a screen of
@@ -95,8 +96,7 @@ export function mount(host, text, cursor, change, readOnly, end, word, file) {
       editable.of(writable(readOnly)),
       EditorView.updateListener.of((update) => {
         if (update.transactions.some((tr) => tr.docChanged && !tr.annotation(loaded))) {
-          text = contents(update.state);
-          change(text);
+          edited(update, change);
         }
         if (update.docChanged || update.selectionSet) tell(update.state);
       }),
@@ -114,16 +114,14 @@ export function mount(host, text, cursor, change, readOnly, end, word, file) {
   host.addEventListener("scroll", near, { passive: true });
   return {
     language: description?.name,
-    // A text that only adds to the end of what is held is appended, as a file read by pages is.
-    set(next) {
-      if (next === text) return;
-      const length = view.state.doc.length;
-      const append = next.startsWith(text) && !(text.endsWith("\r") && next[text.length] === "\n");
-      const changes = append
-        ? { from: length, insert: next.slice(text.length) }
-        : { from: 0, to: length, insert: next };
-      text = next;
-      view.dispatch({ changes, annotations: [loaded.of(changes), Transaction.addToHistory.of(false)] });
+    set(insert, append) {
+      const to = view.state.doc.length;
+      const changes = { from: append ? to : 0, to, insert };
+      // Local edit groups cannot span two versions of the file.
+      view.dispatch({
+        changes,
+        annotations: [loaded.of(changes), Transaction.addToHistory.of(false), isolateHistory.of("before")],
+      });
     },
     // Bar each `[line, colour, title]` of `marks`, lines counted from 1; a line the text no
     // longer holds is left bare.

@@ -67,7 +67,8 @@ impl Site {
         self.workspace().map(|(host, _)| host)
     }
 
-    pub(crate) fn workspace(&self) -> Option<(crate::HostId, &str)> {
+    /// The exact host and directory of this site, when rooted on a host.
+    pub fn workspace(&self) -> Option<(crate::HostId, &str)> {
         match self {
             Self::Machine {
                 machine, workspace, ..
@@ -129,7 +130,7 @@ pub struct Stats {
     pub session: SessionId,
 }
 
-/// The accounting of every saved session, read without opening any: one whose journal
+/// The totals of every saved session, read without opening any: one whose journal
 /// cannot be read is left out, as the list leaves it out.
 #[derive(Serialize, Deserialize)]
 pub struct StatsList;

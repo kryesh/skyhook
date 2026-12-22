@@ -1011,33 +1011,46 @@ pub(crate) enum DuplicateStatus {
     Inactive,
 }
 
+/// An edit follows a merge to its survivor. A duplicate input location returns its
+/// existing state, even when retracted, without editing it or recording a write.
+fn upsert(db: &Db, actor: &AgentId, upsert: &Upsert) -> Result<UpsertResult> {
+    match upsert {
+        Upsert::Create(new) => {
+            let text = new.text();
+            match new {
+                NewNode::Component(new) => create(db, actor, new, text),
+                NewNode::Path(new) => create(db, actor, new, text),
+                NewNode::State(new) => create_state(db, actor, new, text),
+                NewNode::Premise(new) => create(db, actor, new, text),
+                NewNode::Flaw(new) => create(db, actor, new, text),
+                NewNode::Candidate(new) => create(db, actor, new, text),
+            }
+        }
+        Upsert::Edit(change) => {
+            let text = change.text();
+            match change {
+                NodeEdit::Component(change) => edit(db, actor, change.id, change, text),
+                NodeEdit::Path(change) => edit(db, actor, change.id, change, text),
+                NodeEdit::State(change) => edit(db, actor, change.id, change, text),
+                NodeEdit::Premise(change) => edit(db, actor, change.id, change, text),
+                NodeEdit::Flaw(change) => edit(db, actor, change.id, change, text),
+                NodeEdit::Candidate(change) => edit(db, actor, change.id, change, text),
+            }
+        }
+    }
+}
+
 impl Store {
-    /// An edit follows a merge to its survivor. A duplicate input location returns its
-    /// existing state, even when retracted, without editing it or recording a write.
-    pub(crate) fn upsert(&self, actor: &AgentId, upsert: &Upsert) -> Result<UpsertResult> {
-        self.write(|db| match upsert {
-            Upsert::Create(new) => {
-                let text = new.text();
-                match new {
-                    NewNode::Component(new) => create(db, actor, new, text),
-                    NewNode::Path(new) => create(db, actor, new, text),
-                    NewNode::State(new) => create_state(db, actor, new, text),
-                    NewNode::Premise(new) => create(db, actor, new, text),
-                    NewNode::Flaw(new) => create(db, actor, new, text),
-                    NewNode::Candidate(new) => create(db, actor, new, text),
-                }
-            }
-            Upsert::Edit(change) => {
-                let text = change.text();
-                match change {
-                    NodeEdit::Component(change) => edit(db, actor, change.id, change, text),
-                    NodeEdit::Path(change) => edit(db, actor, change.id, change, text),
-                    NodeEdit::State(change) => edit(db, actor, change.id, change, text),
-                    NodeEdit::Premise(change) => edit(db, actor, change.id, change, text),
-                    NodeEdit::Flaw(change) => edit(db, actor, change.id, change, text),
-                    NodeEdit::Candidate(change) => edit(db, actor, change.id, change, text),
-                }
-            }
+    /// Each record in turn, all or none.
+    pub(crate) fn upserts(&self, actor: &AgentId, records: &[Upsert]) -> Result<Vec<UpsertResult>> {
+        self.write(|db| {
+            let written = records.iter().enumerate().map(|(at, record)| {
+                upsert(db, actor, record).map_err(|error| Error::Record {
+                    at,
+                    error: Box::new(error),
+                })
+            });
+            written.collect()
         })
     }
 

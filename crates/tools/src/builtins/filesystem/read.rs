@@ -1,27 +1,109 @@
 //! File snapshots, directory listings and images.
 use crate::diagnostic::PartialContext;
 use crate::output::ProducedOutput;
-use crate::schema::Absence;
-use crate::spec::TargetTool;
+use crate::reads::{Collected, DirectoryGroups, ReadOutput};
+use crate::spec::{LocalRead, TargetTool};
 use crate::{
     error::CallError,
+    schema::ResultSchema,
     spec::{Call, ended},
 };
 use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_base::failure::{Failure, Fault};
-use skyhook_base::files::{Entry, EntryKind, ReadFrom};
+use skyhook_base::files::ImageSignature;
 use skyhook_base::path::TargetPath;
 
 use super::super::ImageSummary;
 use crate::output::{AsyncOutput, FinishedOutput, TextCaptureField};
 use crate::path::{PathAccess, PathArgument};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use skyhook_media::{Classifier, DecodeError, Finished, MAX_IMAGE_BYTES, Step};
 use skyhook_worker::{op, op::PathKind};
+use tokio_util::sync::CancellationToken;
 
 /// Capture a text file or list a directory, or attach an image.
 pub struct Read;
+
+impl LocalRead for Read {
+    const TOOL: crate::spec::ReadTool = crate::spec::ReadTool::Read;
+
+    async fn collect(
+        local: &skyhook_worker::local::Local,
+        args: ReadArgs,
+        call: &Call,
+        paths: &[crate::path::PathNeed],
+    ) -> Result<Collected, CallError> {
+        if paths[0].path.directory {
+            let Ok(entries) = tokio::select! {
+                () = call.cancelled() => return Err(CallError::cancelled()),
+                result = skyhook_worker::target::list(local, &args.path) => result,
+            };
+            let mut groups = DirectoryGroups::default();
+            for entry in entries? {
+                groups.push(entry);
+            }
+            groups.sort();
+            return Ok(Collected::Directory(groups));
+        }
+
+        let stop = call.cancellation_token().child_token();
+        // A dropped future stops the blocking reader too. The worker counts it
+        // until even a read already in the kernel returns.
+        let _cancel = stop.clone().drop_guard();
+        let read = skyhook_base::blocking(move || collect_text(args.path, stop));
+        let (mut text, classifier) = tokio::select! {
+            () = call.cancelled() => return Err(CallError::cancelled()),
+            result = local.work().scope(read) => result.ok_or_else(|| CallError::unavailable(Self::NAME))?,
+        };
+        let Ok(Finished::Text(rest)) = classifier.finish().await else {
+            return Err(CallError::unavailable(Self::NAME));
+        };
+        text.push_str(&rest);
+        Ok(Collected::File(text))
+    }
+}
+
+/// JavaScript needs the whole text. Read on one blocking thread and reuse
+/// the classifier's allocation rather than sending each chunk to a capture.
+fn collect_text(path: TargetPath, stop: CancellationToken) -> Option<(String, Classifier)> {
+    use skyhook_worker::op::CHUNK_BYTES;
+    use std::io::Read as _;
+
+    let mut file = skyhook_worker::fs::open_regular_blocking(path.native(), u64::MAX).ok()?;
+    let mut classifier = Classifier::default();
+    let mut text = String::new();
+    let mut chunk = Vec::with_capacity(1024);
+    while !stop.is_cancelled() {
+        // Fill across short reads so a short first chunk really is the whole
+        // file. Only the classifier can decide a short signature at EOF.
+        let read = file
+            .by_ref()
+            .take(CHUNK_BYTES as u64)
+            .read_to_end(&mut chunk)
+            .ok()?;
+        if read == 0 {
+            break;
+        }
+        let part = match classifier.push(std::mem::take(&mut chunk)).ok()? {
+            Step::Text(part) => part,
+            Step::Pending if read < ImageSignature::BYTES => break,
+            Step::Pending | Step::Binary => return None,
+        };
+        if text.is_empty() {
+            text = part;
+        } else {
+            text.push_str(&part);
+            chunk = part.into_bytes();
+            chunk.clear();
+        }
+        if read < CHUNK_BYTES {
+            break;
+        }
+        chunk.reserve(CHUNK_BYTES);
+    }
+    (!stop.is_cancelled()).then_some((text, classifier))
+}
 
 impl TargetTool for Read {
     const NAME: &'static str = "read";
@@ -30,10 +112,7 @@ impl TargetTool for Read {
     type Input = ReadArgs;
     type Admitted = ReadArgs;
     type Op = op::Read;
-
-    fn result_schema() -> Option<serde_json::Value> {
-        Some(crate::schema::result_schema::<ReadOutput>())
-    }
+    const RESULT: Option<fn() -> ResultSchema> = Some(|| Self::TOOL.declaration().clone());
 
     fn admit(input: ReadArgs) -> Result<ReadArgs, crate::error::AdmissionError> {
         Ok(input)
@@ -48,14 +127,14 @@ impl TargetTool for Read {
     }
 
     fn op(args: &mut ReadArgs, call: &Call) -> Result<op::Read, CallError> {
+        let mode = op::ReadMode::Capture {
+            inline: call.spills().inline,
+            spill: call.spills().name("content"),
+        };
         Ok(op::Read {
             path: args.path.clone(),
             workspace: call.execution_location().workspace.clone(),
-            mode: op::ReadMode::Capture {
-                inline: call.spills().inline,
-                spill: call.spills().name("content"),
-            },
-            from: ReadFrom::Start,
+            mode,
         })
     }
 
@@ -81,12 +160,9 @@ impl TargetTool for Read {
                 None => break,
                 Some(op::ReadEvent::Opened { .. }) => {}
                 Some(op::ReadEvent::Bytes(chunk)) => {
-                    match file
-                        .push(&chunk)
-                        .map_err(|error| unreadable(error, &path))?
-                    {
+                    match file.push(chunk).map_err(|error| unreadable(error, &path))? {
                         Step::Pending => {}
-                        Step::Text(chunk) => text.write(call, &path, &chunk).await?,
+                        Step::Text(chunk) => text.write(call, &path, chunk).await?,
                         Step::Binary => return Err(unreadable(DecodeError::Unsupported, &path)),
                     }
                 }
@@ -102,7 +178,7 @@ impl TargetTool for Read {
             op::ReadEnd::Directory => {
                 entries.sort();
                 return Ok(ProducedOutput::serialized(ReadOutput::Directory {
-                    entries,
+                    entries: &entries,
                 })?);
             }
             op::ReadEnd::File { shown } => (Some(shown), None),
@@ -111,23 +187,23 @@ impl TargetTool for Read {
         };
         let image = match file.finish().await {
             Ok(Finished::Text(rest)) => {
-                text.write(call, &path, &rest).await?;
+                text.write(call, &path, rest).await?;
                 let capture = text.finish(call, &path).await?;
                 let capture = match spilled {
                     Some(file) => capture.in_file(file),
                     None => capture,
                 };
-                return Ok(ProducedOutput::serialized(ReadOutput::File {
-                    content: String::new(),
-                })?
-                .with_captures(vec![capture]));
+                return Ok(
+                    ProducedOutput::serialized(ReadOutput::File { content: "" })?
+                        .with_captures(vec![capture]),
+                );
             }
             Ok(Finished::Image(image)) => image,
             Ok(Finished::Binary) => return Err(unreadable(DecodeError::Unsupported, &path)),
             Err(error) => return Err(unreadable(error, &path)),
         };
         let reference = call
-            .store_image(shown, &image)
+            .store_image(shown, image)
             .await
             .map_err(|error| error.operation(Operation::StoreImage, Subject::path(&path)))?;
         Ok(ProducedOutput::serialized(ReadOutput::Image {
@@ -180,7 +256,12 @@ impl TextCapture {
         }
     }
 
-    async fn write(&mut self, call: &Call, path: &TargetPath, text: &str) -> Result<(), CallError> {
+    async fn write(
+        &mut self,
+        call: &Call,
+        path: &TargetPath,
+        text: String,
+    ) -> Result<(), CallError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -209,53 +290,6 @@ pub struct ReadArgs {
     path: TargetPath,
 }
 
-#[derive(Serialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum ReadOutput {
-    File { content: String },
-    Directory { entries: DirectoryGroups },
-    Image { image: ImageSummary },
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Default, Serialize, JsonSchema)]
-struct DirectoryGroups {
-    files: Vec<DirectoryFile>,
-    directories: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(transform = Absence::List)]
-    symlinks: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(transform = Absence::List)]
-    other: Vec<String>,
-}
-
-#[derive(Serialize, JsonSchema)]
-struct DirectoryFile {
-    name: String,
-    bytes: u64,
-}
-
-impl DirectoryGroups {
-    /// Classifies by the entry's own metadata, so a symlink is never followed.
-    fn push(&mut self, entry: Entry) {
-        let Entry { name, kind } = entry;
-        match kind {
-            EntryKind::File { bytes } => self.files.push(DirectoryFile { name, bytes }),
-            EntryKind::Directory => self.directories.push(name),
-            EntryKind::Symlink => self.symlinks.push(name),
-            EntryKind::Other => self.other.push(name),
-        }
-    }
-
-    fn sort(&mut self) {
-        self.files.sort_by(|left, right| left.name.cmp(&right.name));
-        for names in [&mut self.directories, &mut self.symlinks, &mut self.other] {
-            names.sort();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -266,7 +300,6 @@ mod tests {
     use super::*;
     use crate::diagnostic::Cause;
     use skyhook_base::failure::IoKind;
-    use tokio_util::sync::CancellationToken;
 
     /// Invalid UTF-8 and NUL bytes are not text, whichever chunk they arrive in,
     /// and a file that is neither text nor an image fails as one: one past the

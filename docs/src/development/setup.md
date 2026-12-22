@@ -4,7 +4,7 @@
 
 - Rust 1.100 or newer via rustup, and [just](https://just.systems/) on `PATH`.
 - [Zig](https://ziglang.org/download/) on `PATH` (or `CARGO_ZIGBUILD_ZIG_PATH`) for the debug
-  shims and daemons; debug builds of the applications and tests do not need it.
+  shims and daemons. The release image uses Zig 0.17.1.
 - `curl` on `PATH` to fetch the debug server's enrolment token on first use.
 - `python3` on `PATH` for the test suite, whose MCP tests run a scripted server.
 - npm on `PATH` for a debug build of the web client, whose editor it installs the packages of.
@@ -17,18 +17,27 @@ cd skyhook
 just setup
 ```
 
-`just setup` adds the `rustfmt` and `clippy` components, every target the shims and the
-daemons are built for and `wasm32-unknown-unknown`, which `just lint` checks the crates a
-browser links against, and installs `cargo-zigbuild`, `cargo-nextest` and Trunk with
-`cargo install`. It then names whichever of Zig, `curl`, `python3`, npm and the container tool is
-missing. See
-[remote transport and shims](remote-transport-and-shims.md) for their profiles and artifacts.
+`just setup` adds `rustfmt`, `clippy`, the worker targets and `wasm32-unknown-unknown` for
+browser checks. It installs the versions of `cargo-zigbuild`, [xwin](https://github.com/Jake-Shadle/xwin),
+`cargo-nextest` and Trunk pinned in the `justfile`, then reports any missing tools above.
+
+**Windows SDK license:** `just windows-sdk` runs `xwin --accept-license`, automatically
+accepting [Microsoft's license](https://go.microsoft.com/fwlink/?LinkId=2086102) when it
+downloads the Windows SDK and MSVC runtime. Building all daemons runs this recipe, including
+`just build`, `just run-server` when the Windows daemon is missing, `just build-release` and
+`just image`. The SDK and runtime are cached under `target/` or in the image build by xwin
+version and pinned Visual Studio manifest.
+
+For the Windows daemon, Zig compiles the C code and Rust's bundled `rust-lld` links the
+executable. The recipe appends its static runtime and linker flags to Cargo's effective
+`CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS` or target flags, in that order of precedence.
+See [remote transport and shims](remote-transport-and-shims.md) for worker profiles and artifacts.
 
 ## Release builds
 
 Release builds run in a container image build on a Linux host; only x86_64 hosts have been
-tested. The `Dockerfile` installs a pinned toolchain, so the host needs only just and Docker or
-Podman.
+tested. The `Dockerfile` installs the toolchain, so the host needs only just and Docker or
+Podman. Builds that include daemons [accept Microsoft's license](#prerequisites).
 
 - `just build-release` builds everything: it runs the five `build-*-release` recipes below.
 - `just build-cli-release` leaves `bin/skyhook` and `bin/skyhook-security`, which embed release
@@ -48,7 +57,7 @@ Podman.
 - `just image` builds the [server image](../guide/server.md#the-image) and the
   [daemon image](../guide/daemon.md#running-it-in-a-container) and tags them `skyhook-server`
   and `skyhook-daemon` in the machine's image store, each with the workspace's version from
-  `Cargo.toml`, such as `skyhook-server:0.8.3`, and with `latest`. It passes `--load`, so the
+  `Cargo.toml`, such as `skyhook-server:0.8.4`, and with `latest`. It passes `--load`, so the
   images reach the image store whichever Buildx builder makes them; Podman, which always
   stores what it builds, accepts the option from 3.4. No recipe pushes an image anywhere.
   The daemon image sets `SKYHOOK_AUTO_UPDATE=false`: replace the image to update the daemon.
@@ -57,8 +66,8 @@ The applications are linked dynamically against the image's C library, Debian 13
 use the name resolution of the machine they run on. That machine needs glibc 2.38 or newer and no
 other library: the unwinder is linked into the applications, and their build fails if they would
 need more than the C library. The server is linked statically with that C library inside, and its
-build fails unless it is. The shims and the daemons are static musl builds for Linux and
-`windows-gnu` builds for Windows.
+build fails unless it is. The shims and daemons are static musl builds for Linux. On Windows the
+shim targets `windows-gnu` and the daemon `windows-msvc` with the runtime linked statically.
 
 The applications, the server and the server image are built for the build machine's platform
 alone, and the build stops if it is asked for them on another. The daemon image is built for `linux/amd64`
@@ -73,13 +82,23 @@ docker buildx build --load --platform linux/arm64 --target daemon --tag skyhook-
 Podman keeps the layers it builds for each platform apart, so with it a build for another
 platform installs the toolchain and compiles the daemons again.
 
-The first build compiles V8 from source, taking several CPU-hours. The image build keeps the
-result until the `v8` version in `Cargo.lock`, the `Dockerfile`'s V8 steps or the pinned
-toolchain changes, so a source change rebuilds only what is compiled from this repository. To
-upgrade V8, bump `v8` in `crates/skyhook/Cargo.toml`, run `cargo update -p v8` and set
+Daemon builds, debug and release, use the `v8` crate's prebuilt archive for each target. The
+first release build of the applications or server compiles V8 from source, taking several
+CPU-hours. The image build keeps the result until the `v8` version in `Cargo.lock`, the
+`Dockerfile`'s V8 steps or the pinned toolchain changes.
+
+To upgrade V8, bump `v8` in `crates/script/Cargo.toml`, run `cargo update -p v8` and set
 `GN_REVISION` in the `Dockerfile` to the `gn_version` revision in the new crate's `v8/DEPS`.
-Check that V8 builds with the builder's clang, which follows Rust's LLVM major. Chromium's
-own clang pin is not a minimum version for a system clang build.
+Update `RUSTY_V8_ARCHIVE_SHA256` in the `justfile` with the digests of the three compressed
+release archives for the daemon targets from the [rusty_v8 release](https://github.com/denoland/rusty_v8/releases).
+The `v8` crate verifies these archives for release daemons. Check the source build with the
+builder's Clang, which follows Rust's LLVM major.
+
+To update the Windows SDK, MSVC runtime and Universal CRT together, replace the `Manifest`
+item in `.config/xwin.json` with the `VisualStudio.vsman` entry from Microsoft's
+[VS 17 release channel](https://aka.ms/vs/17/release/channel). Set `vs_manifest_sha256` in the
+`justfile` to the SHA-256 of the file downloaded from that entry's URL, **not** the digest
+in the channel. Run `just windows-sdk` to verify it, then `just build-daemons` to check the build.
 
 What the image build keeps is its intermediate layers, about 25 GB, which stay in the image
 store after the images are made; removing them makes the next build compile everything again, V8
@@ -96,16 +115,18 @@ just image_build='docker buildx build --memory 24g' build-release
 ```
 
 The image build runs the `compile-*` recipes. `just compile-web-release` builds the web client
-with Trunk, `wasm-bindgen`, `wasm-opt` and npm as the `Dockerfile` installs them, downloading
-nothing but the editor's packages its lockfile pins, and stages a brotli copy of each file a
-browser takes compressed beside it. `just compile-shims-release` and
-`just compile-daemons-release` cross-compile the shims and the daemons with Zig, and also run on
-any machine that has what the `Dockerfile` installs for them. `just compile-cli-release` builds the
-applications and `just compile-server-release` the statically linked server, each for the
-machine's own target, and each links the V8 that `RUSTY_V8_ARCHIVE` and
-`RUSTY_V8_SRC_BINDING_PATH` name, which the image sets to the one it compiled. Where nothing sets
-them, the `v8` crate downloads its prebuilt V8 as it does for a debug build, which is not the
-build the image makes.
+with Trunk, `wasm-bindgen`, `wasm-opt` and npm as the `Dockerfile` installs them, and stages a
+Brotli copy beside each file a browser takes compressed. Neither the documentation build nor
+the browser code needs V8.
+
+`just compile-shims-release` and `just compile-daemons-release` cross-compile all workers with
+`cargo zigbuild`. Both recipes also run on any machine with the tools the `Dockerfile` installs
+for them.
+
+`just compile-cli-release` builds the applications and `just compile-server-release` the
+statically linked server, each for the machine's own target. The image build sets
+`RUSTY_V8_ARCHIVE` and `RUSTY_V8_SRC_BINDING_PATH` for these recipes to use the V8 it compiled.
+Without them, the `v8` crate downloads its prebuilt V8 as it does for a debug build.
 
 ## Common tasks
 
@@ -114,6 +135,7 @@ Run `just` from the repository root to list the available commands by group.
 | Command | Purpose |
 | --- | --- |
 | `just setup` | Install the Rust-side tooling and the shims', the daemons' and the browser's targets for debug work, and name the other tools that are missing. |
+| `just windows-sdk` | Cache the Windows SDK and MSVC runtime for the Windows daemon. |
 | `just build` | Debug builds of everything: `build-cli`, `build-server`, `build-shims`, `build-daemons` and `build-web`; requires Zig, Trunk and npm. |
 | `just build-cli` | Debug builds of both applications; they read `target/shims` live at runtime. |
 | `just build-server` | A debug build of the server; it reads `target/web` on each page load. |
@@ -155,10 +177,10 @@ replaced. State outlives `cargo clean`.
 
 - `just run-server` keeps accounts, configuration and provider sign-ins in `server/`. It reuses the
   staged web client and every staged worker, including release builds. A missing web build needs
-  npm and Trunk; missing workers need Zig. `SKYHOOK_SHIMS_DIR` and `SKYHOOK_DAEMONS_DIR` select
-  your own artifacts instead. After web UI changes, run `just build-web` in another
-  terminal and refresh the browser. After worker changes, run `just build-shims` or
-  `just build-daemons`, then restart the server.
+  npm and Trunk; missing workers need Zig.
+  `SKYHOOK_SHIMS_DIR` and `SKYHOOK_DAEMONS_DIR` select your own artifacts instead. After web
+  UI changes, run `just build-web` in another terminal and refresh the browser. After worker
+  changes, run `just build-shims` or `just build-daemons`, then restart the server.
 - Start the server first, then run `just run-daemon`, `just run-tether` or `just run-security-tether`
   in another terminal. They use `SKYHOOK_SERVER` if set, otherwise the same
   [public URL](../guide/server.md#running-it) as `just run-server` given the same environment.
@@ -205,9 +227,9 @@ when changing Rust documentation examples. For documentation changes, run `just 
 `AGENTS.md` also covers test policy, including stress runs for tests that coordinate gated
 provider steps.
 
-These checks compile and test for the build machine only. Windows code is compiled by
-`just build-shims` and `just build-daemons` alone, so run them after changing anything under
-`cfg(windows)`.
+`just lint` also checks the browser crates on `wasm32-unknown-unknown`. The tests run on the
+build machine. Run `just build-shims` and `just build-daemons` after changing worker
+dependencies or anything under `cfg(windows)`.
 
 See [architecture](architecture.md#crate-layout) for the crates and
 [documentation and publishing](documentation.md) for local preview and manual GitHub Pages

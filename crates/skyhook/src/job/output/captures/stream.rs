@@ -11,7 +11,7 @@ use crate::{
     session::{CaptureExtent, SessionStore},
     tool::ToolOutput,
 };
-use skyhook_base::job::JobId;
+use skyhook_base::{job::JobId, path::TargetPath};
 use skyhook_tools::output::{
     Abandonment, CaptureEvent, CaptureId, FieldPointer, FinishedOutput, OutputContext, OutputEvent,
     OutputSink, ProducedOutput,
@@ -25,9 +25,78 @@ use skyhook_worker::fs::spill::SpillError;
 pub struct CompletedCapture {
     pub(in crate::job::output) capture: i64,
     pub(in crate::job::output) field: FieldPointer,
-    pub(in crate::job::output) kind: CaptureKind,
+    session: skyhook_display::identity::SessionId,
+    content: Option<Content>,
+    spill: Option<(TargetPath, u64)>,
     /// The file on the job's target that holds all of what this holds the first of.
     pub(in crate::job::output) file: Option<skyhook_worker::op::SpilledStream>,
+}
+
+/// Facts about the bytes accepted by the session, not the producer's claim.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::job::output) enum Content {
+    Text { possible_json: bool },
+    Json { first: u8, validated: bool },
+}
+
+impl CompletedCapture {
+    pub(in crate::job::output) fn bound(&self, output: &Output, registered: Option<&i64>) -> bool {
+        self.session == output.session && registered == Some(&self.capture)
+    }
+
+    pub(in crate::job::output) fn content(&self) -> Option<Content> {
+        let content = self.content?;
+        if let Some((path, bytes)) = &self.spill {
+            // A receipt does not keep the spill alive. Use the same guarded
+            // open as a capture reader, without fetching its bytes again.
+            let file = skyhook_worker::fs::open_regular_blocking(path.native(), u64::MAX).ok()?;
+            if file.metadata().ok()?.len() < *bytes {
+                return None;
+            }
+        }
+        Some(content)
+    }
+}
+
+/// At most one incomplete code point crosses a write boundary. A definite
+/// error is permanent, but never fails the write: the capture stays available
+/// as incomplete output.
+#[derive(Default)]
+struct Text {
+    tail: [u8; 4],
+    len: usize,
+}
+
+impl Text {
+    fn append(mut self, mut bytes: &[u8]) -> Option<Self> {
+        while self.len != 0 {
+            let Some((&next, rest)) = bytes.split_first() else {
+                return Some(self);
+            };
+            bytes = rest;
+            self.tail[self.len] = next;
+            self.len += 1;
+            match std::str::from_utf8(&self.tail[..self.len]) {
+                Ok(_) => self.len = 0,
+                Err(error) if error.error_len().is_some() => return None,
+                Err(_) => {}
+            }
+        }
+        if let Err(error) = std::str::from_utf8(bytes) {
+            if error.error_len().is_some() {
+                return None;
+            }
+            let tail = &bytes[error.valid_up_to()..];
+            self.tail[..tail.len()].copy_from_slice(tail);
+            self.len = tail.len();
+        }
+        Some(self)
+    }
+}
+
+enum Validation {
+    Text(Option<Text>),
+    Json { validated: bool },
 }
 
 fn database(error: crate::db::DbError) -> io::Error {
@@ -36,10 +105,13 @@ fn database(error: crate::db::DbError) -> io::Error {
 
 pub(crate) struct StoredCapture {
     output: Output,
-    completed: CompletedCapture,
+    capture: i64,
+    field: FieldPointer,
+    validation: Validation,
+    first: Option<u8>,
     extent: CaptureExtent,
     /// The file that holds it, once it passed the saved-field limit.
-    spilled: Option<std::fs::File>,
+    spilled: Option<(std::fs::File, TargetPath)>,
 }
 
 impl StoredCapture {
@@ -57,12 +129,13 @@ impl StoredCapture {
             })?;
         Ok(Self {
             output: output.clone(),
-            completed: CompletedCapture {
-                capture,
-                field: field.clone(),
-                kind,
-                file: None,
+            capture,
+            field: field.clone(),
+            validation: match kind {
+                CaptureKind::Text => Validation::Text(Some(Text::default())),
+                CaptureKind::Json => Validation::Json { validated: false },
             },
+            first: None,
             extent: CaptureExtent::default(),
             spilled: None,
         })
@@ -70,14 +143,14 @@ impl StoredCapture {
 
     /// Move the capture's rows to a new file in the session host's spill directory.
     fn spill(&mut self) -> io::Result<()> {
-        let (capture, extent) = (self.completed.capture, self.extent);
+        let (capture, extent) = (self.capture, self.extent);
         let (mut file, path) = self.output.spill_file(capture)?;
         let moved = (self.output.db).spill_capture(capture, extent, (&mut file, &path));
         if let Err(error) = moved {
             let _ = std::fs::remove_file(path.as_str());
             return Err(error);
         }
-        self.spilled = Some(file);
+        self.spilled = Some((file, path));
         Ok(())
     }
 
@@ -87,12 +160,8 @@ impl StoredCapture {
 
     /// The latest of the stream the capture holds the first bytes of, as its target
     /// told it: kept in memory, where each replaces the one before.
-    fn latest(&mut self, extent: CaptureExtent, text: String) {
-        let latest = crate::session::LiveTail {
-            extent,
-            text: text.into(),
-        };
-        (self.output.changes).latest(self.completed.capture, Some(latest));
+    fn latest(&mut self, tail: skyhook_worker::op::LiveTail) {
+        (self.output.changes).latest(self.capture, Some(Arc::new(tail)));
         self.changed();
     }
 
@@ -102,9 +171,9 @@ impl StoredCapture {
         {
             self.spill()?;
         }
-        let (db, capture) = (&self.output.db, self.completed.capture);
+        let (db, capture) = (&self.output.db, self.capture);
         self.extent = match &mut self.spilled {
-            Some(file) => {
+            Some((file, _)) => {
                 let after = self.extent.after(bytes);
                 io::Write::write_all(file, bytes).map_err(SpillError::At)?;
                 db.extend_spill(capture, after).map_err(database)?;
@@ -112,20 +181,57 @@ impl StoredCapture {
             }
             None => (db.append_capture(capture, self.extent, bytes)).map_err(database)?,
         };
+        if self.first.is_none() {
+            self.first = bytes
+                .iter()
+                .copied()
+                .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+        }
+        match &mut self.validation {
+            Validation::Text(text) => *text = text.take().and_then(|text| text.append(bytes)),
+            // A complete container often fits in a single write. Another write
+            // invalidates that proof; finish checks split values as a stream.
+            Validation::Json { validated } => {
+                *validated = self.extent.bytes == bytes.len() as u64
+                    && matches!(self.first, Some(b'[' | b'{'))
+                    && matches!(bytes.trim_ascii_end().last(), Some(b']' | b'}'))
+                    && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok();
+            }
+        }
         self.changed();
         Ok(())
     }
 
-    pub(crate) fn finish(&mut self) -> io::Result<CompletedCapture> {
-        if let Some(file) = &self.spilled {
+    pub(crate) fn finish(&self) -> io::Result<CompletedCapture> {
+        let spill = if let Some((file, path)) = &self.spilled {
             file.sync_data().map_err(SpillError::At)?;
-        }
-        Ok(self.completed.clone())
+            Some((path.clone(), self.extent.bytes))
+        } else {
+            None
+        };
+        let content = match &self.validation {
+            Validation::Text(Some(text)) if text.len == 0 => Some(Content::Text {
+                possible_json: matches!(self.first, Some(b'{' | b'[')),
+            }),
+            Validation::Text(_) => None,
+            Validation::Json { validated } => self.first.map(|first| Content::Json {
+                first,
+                validated: *validated,
+            }),
+        };
+        Ok(CompletedCapture {
+            capture: self.capture,
+            field: self.field.clone(),
+            session: self.output.session,
+            content,
+            spill,
+            file: None,
+        })
     }
 
     /// A discarded capture takes the file it was moved to with it.
     fn discard(&mut self) -> io::Result<()> {
-        let spilled = self.output.db.delete_capture(self.completed.capture);
+        let spilled = self.output.db.delete_capture(self.capture);
         if let Some(path) = spilled.map_err(database)? {
             let _ = std::fs::remove_file(path);
         }
@@ -138,7 +244,7 @@ impl StoredCapture {
 /// its job records what the target kept.
 impl Drop for StoredCapture {
     fn drop(&mut self) {
-        self.output.changes.latest(self.completed.capture, None);
+        self.output.changes.latest(self.capture, None);
     }
 }
 
@@ -261,7 +367,7 @@ impl OutputSink for CaptureCollector {
         image: skyhook_media::Image,
     ) -> io::Result<skyhook_media::ImageRef> {
         self.runtime
-            .block_on(self.store.store_image(file, &image))
+            .block_on(self.store.store_image(file, image))
             .map_err(io::Error::other)
     }
 
@@ -283,9 +389,7 @@ impl OutputSink for CaptureCollector {
                 )?));
             }
             CaptureEvent::Write { id, data } => writing(&mut captures, id)?.append(&data)?,
-            CaptureEvent::Latest { id, extent, text } => {
-                writing(&mut captures, id)?.latest(extent, text)
-            }
+            CaptureEvent::Latest { id, tail } => writing(&mut captures, id)?.latest(tail),
             CaptureEvent::Discard { id } => {
                 writing(&mut captures, id)?.discard()?;
                 captures.remove(&id);
@@ -309,6 +413,27 @@ mod tests {
         io::Write,
         task::Poll,
     };
+
+    #[test]
+    fn chunked_validation_agrees_with_utf8_at_every_split() {
+        let text = "aé€😀z".repeat(3);
+        for size in 1..=text.len() {
+            for end in 0..=text.len() {
+                let prefix = &text.as_bytes()[..end];
+                for tail in [&b""[..], b"\xff", b"\x82\xac", b"\xed\xa0\x80"] {
+                    let bytes = [prefix, tail].concat();
+                    assert_eq!(
+                        bytes
+                            .chunks(size)
+                            .try_fold(Text::default(), Text::append)
+                            .is_some_and(|text| text.len == 0),
+                        std::str::from_utf8(&bytes).is_ok(),
+                        "{size} {end} {tail:?}"
+                    );
+                }
+            }
+        }
+    }
 
     fn text(output: &Output, field: TextCaptureField) -> StoredCapture {
         StoredCapture::reserve(output, &field.pointer(), CaptureKind::Text).unwrap()
@@ -392,7 +517,7 @@ mod tests {
         let selected = writer.finish().unwrap();
         let image = crate::tests::png(b"source").await;
         let reference = context
-            .store_image(Some("image.png".into()), &image)
+            .store_image(Some("image.png".into()), image.clone())
             .await
             .unwrap();
         context.settle().await.unwrap();

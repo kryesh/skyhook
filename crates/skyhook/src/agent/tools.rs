@@ -76,7 +76,7 @@ pub(super) fn register(
     let (wait, ask, todo) = (runtime.clone(), runtime.clone(), runtime.clone());
     builder.register(
         "wait",
-        "Wait for any notification or input relevant to this agent. Cancellation fails the wait with reason `cancelled`. A timeout ends this wait, not background work; wait again if still dependent on it",
+        "Wait for notifications or input instead of polling. Background completions arrive automatically. A timeout ends only this wait; cancellation fails it with reason `cancelled`",
         ToolOptions::default().job_role(skyhook_display::job::JobRole::Wait).result::<super::wait::WaitOutput>(),
         move |args: super::wait::WaitArgs| {
             let runtime = wait.clone();

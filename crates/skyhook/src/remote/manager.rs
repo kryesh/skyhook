@@ -59,7 +59,7 @@ enum RootOrigin {
 #[derive(Clone)]
 pub(crate) struct ConnectedRoot {
     manager: RemoteManager,
-    connector: Arc<dyn RootConnector>,
+    pub(super) connector: Arc<dyn RootConnector>,
 }
 
 impl ConnectedRoot {
@@ -96,8 +96,7 @@ impl ConnectedRoot {
         caller: Caller,
     ) -> Result<skyhook_worker::op::Running<O, RemoteError>, RemoteError> {
         let prepared = self.connection(cancellation, caller).await?;
-        let running = prepared.connection.run(operation, None, prepared.release());
-        prepared.discard_failed(running)
+        prepared.run_root(operation)
     }
 
     /// What the root reported as the connection to it opened, while one stands.
@@ -205,7 +204,7 @@ type Admission<'a> = dyn Fn(&[(TargetName, u64)]) -> Result<(), RemoteError> + S
 pub(crate) struct PreparedConnection {
     manager: RemoteManager,
     slot: Arc<PooledSlot>,
-    connection: Arc<PooledConnection>,
+    pub(super) connection: Arc<PooledConnection>,
     workspace: TargetPath,
     /// The job whose call the connection was prepared for, counted among those using it
     /// while any clone of this lives; none for the session's own reads of its root.
@@ -231,6 +230,23 @@ impl PreparedConnection {
     /// Start `operation` on the connected machine. A connection that fails
     /// answering it leaves the pool, so the next call connects afresh.
     pub(crate) fn run<O: Wire>(
+        &self,
+        operation: O,
+    ) -> Result<skyhook_worker::op::Running<O, RemoteError>, RemoteError> {
+        self.start(operation)
+    }
+
+    /// A root operation on the connection already admitted for the caller. The
+    /// root alone has no target revisions; a shim never carries this operation.
+    pub(crate) fn run_root<O: skyhook_root::Wire>(
+        &self,
+        operation: O,
+    ) -> Result<skyhook_worker::op::Running<O, RemoteError>, RemoteError> {
+        assert!(self.admitted().is_empty());
+        self.start(operation)
+    }
+
+    fn start<O: skyhook_worker::protocol::Carried<skyhook_root::Operations>>(
         &self,
         operation: O,
     ) -> Result<skyhook_worker::op::Running<O, RemoteError>, RemoteError> {
@@ -457,7 +473,7 @@ impl RemoteManager {
                             && slot.offline.is_none()
                             && matches!(error.fault, RemoteFault::Connector { .. })
                         {
-                            offline = Some(Arc::new(error.not_started()));
+                            offline = Some(Arc::new(error));
                         } else {
                             return Err(error);
                         }
@@ -551,6 +567,13 @@ impl RemoteManager {
         let mut root = None;
         let (lent, carrier, inherited) = match reach {
             Reach::Root(connector) => {
+                if let Some(initial) = connector.initial().await.map_err(RemoteError::root)?
+                    && let Some(connection) = initial.take(&self.inner.tasks).await
+                {
+                    connector.resolved(&connection.facts().authorization_root);
+                    self.watch(&connection, reached, carried, Some(connection.closing()));
+                    return Ok(connection);
+                }
                 let connected = match waiting {
                     Some(_waiting) => connector.connect(Caller::Session).await,
                     None => connector.connect(Caller::Viewer).await,
@@ -624,24 +647,36 @@ impl RemoteManager {
         };
         let ending = CancellationToken::new();
         // Only a stream the host lent this connection is taken back by its own close.
-        let closing = inherited.is_none().then(|| lent.closing.clone());
         let (taken, carrying) = inherited.unzip();
         let opening = PooledConnection::handshake(
             lent,
             carrier,
             reached.clone(),
             &self.inner.tasks,
-            ending.clone(),
+            ending,
             taken,
         );
         let connection = Arc::new(opening.await?);
         if let Some(connector) = root {
             connector.resolved(&connection.facts().authorization_root);
         }
+        let closing = carrying.is_none().then(|| connection.closing());
         if let Some(carrying) = carrying {
             carrying.carry(&connection, carried.clone());
         }
-        let (manager, taken_back) = (Arc::downgrade(&self.inner), Arc::downgrade(&connection));
+        self.watch(&connection, reached, carried, closing);
+        Ok(connection)
+    }
+
+    fn watch(
+        &self,
+        connection: &Arc<PooledConnection>,
+        reached: Revisions,
+        carried: Carried,
+        closing: Option<tokio::sync::watch::Receiver<Option<Closing>>>,
+    ) {
+        let ending = connection.ending().clone();
+        let (manager, taken_back) = (Arc::downgrade(&self.inner), Arc::downgrade(connection));
         let shutdown = self.inner.shutdown.clone();
         self.inner.tasks.spawn(async move {
             let emptied = async {
@@ -684,7 +719,6 @@ impl RemoteManager {
                 () = taken => ending.cancel(),
             }
         });
-        Ok(connection)
     }
 }
 
@@ -697,7 +731,7 @@ pub(crate) mod tests {
     use skyhook_root::Op;
     use skyhook_worker::{
         origin::transport::Transport,
-        protocol::{CallId, Calls, FrameReader, PREAMBLE, Set, VERSION, write_frame},
+        protocol::{CallId, Calls, FrameReader, Outbox, PREAMBLE, Set, VERSION, write_frame},
     };
 
     /// A host's reason as a test gives it, told alike to a person and a model.
@@ -1036,6 +1070,10 @@ pub(crate) mod tests {
         reads: HeldReads,
         /// The calls given to a worker, each once it passes.
         pub(crate) calls: Gate,
+        pub(crate) answers: Gate,
+        pub(crate) input_end: Gate,
+        /// Lose only the client's writes, letting the worker finish sending.
+        pub(crate) half_close: tokio::sync::Notify,
     }
 
     /// What a test holds until it lets each through: from when `holding` is set, each that
@@ -1073,13 +1111,24 @@ pub(crate) mod tests {
 
     /// Reads a worker is never given, once they are held, and what became of them; and
     /// writes alike.
-    #[derive(Default)]
     struct HeldReads {
         holding: AtomicBool,
-        held: tokio::sync::Notify,
+        held: Semaphore,
         cancelled: tokio::sync::Notify,
         holding_writes: AtomicBool,
         held_write: tokio::sync::Notify,
+    }
+
+    impl Default for HeldReads {
+        fn default() -> Self {
+            Self {
+                holding: AtomicBool::new(false),
+                held: Semaphore::new(0),
+                cancelled: Default::default(),
+                holding_writes: AtomicBool::new(false),
+                held_write: Default::default(),
+            }
+        }
     }
 
     /// Serves each connection with this process's own worker, as a shim would, in its
@@ -1122,6 +1171,7 @@ pub(crate) mod tests {
     /// directory and `spills` as its spill directory if it has them: each connection a
     /// host's connector would hand over, counted, unless it is failing.
     pub(crate) struct ServingConnector {
+        daemon: Option<Arc<Daemon>>,
         directory: String,
         file: skyhook_config::file::RootFile,
         cache: Option<std::path::PathBuf>,
@@ -1131,6 +1181,23 @@ pub(crate) mod tests {
         failing: AtomicBool,
         /// What serves the latest connection.
         serving: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    }
+
+    struct Daemon {
+        scripts: skyhook_root::script::Scripts,
+        leases: Mutex<skyhook_base::job::ScriptLeases>,
+        process: AtomicUsize,
+    }
+
+    struct Lease(Arc<Daemon>, u64);
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            let mut leases = self.0.leases.lock().unwrap();
+            leases.through.number += 1;
+            leases.sessions.remove(&self.1);
+            self.0.scripts.reconcile(leases.clone());
+        }
     }
 
     impl std::ops::Deref for ServingConnector {
@@ -1153,12 +1220,42 @@ pub(crate) mod tests {
             connector
         }
 
+        pub(crate) fn daemon(directory: &std::path::Path, spills: &std::path::Path) -> Arc<Self> {
+            let mut connector = Self::spilling(directory, spills);
+            let through = skyhook_base::job::ScriptId {
+                server: [0; 16],
+                number: 0,
+            };
+            let leases = skyhook_base::job::ScriptLeases {
+                through,
+                sessions: HashMap::new(),
+            };
+            let scripts = skyhook_root::script::Scripts::default();
+            scripts.reconcile(leases.clone());
+            Arc::get_mut(&mut connector).unwrap().daemon = Some(Arc::new(Daemon {
+                scripts,
+                leases: Mutex::new(leases),
+                process: AtomicUsize::new(1),
+            }));
+            connector
+        }
+
+        pub(crate) fn restart(&self) {
+            self.daemon
+                .as_ref()
+                .unwrap()
+                .process
+                .fetch_add(1, Ordering::SeqCst);
+            self.cut();
+        }
+
         pub(crate) fn configured(
             directory: &std::path::Path,
             file: skyhook_config::file::RootFile,
             cache: Option<std::path::PathBuf>,
         ) -> Arc<Self> {
             Arc::new(Self {
+                daemon: None,
                 directory: crate::tests::text(directory).into(),
                 file,
                 cache,
@@ -1188,6 +1285,18 @@ pub(crate) mod tests {
     }
 
     impl RootConnector for ServingConnector {
+        fn script(&self, session: &str) -> Option<crate::remote::ScriptLease> {
+            let daemon = self.daemon.as_ref()?;
+            let mut leases = daemon.leases.lock().unwrap();
+            leases.through.number += 1;
+            let id = leases.through;
+            leases.sessions.insert(id.number, session.to_owned());
+            Some(crate::remote::ScriptLease {
+                id,
+                owner: Box::new(Lease(daemon.clone(), id.number)),
+            })
+        }
+
         fn connect(&self, _: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
             Box::pin(async move {
                 self.connects.fetch_add(1, Ordering::SeqCst);
@@ -1198,15 +1307,27 @@ pub(crate) mod tests {
                     authorization_root: self.directory.clone(),
                 };
                 let (file, cache) = (self.file.clone(), self.cache.clone());
+                let daemon = self
+                    .daemon
+                    .as_ref()
+                    .map(|daemon| [daemon.process.load(Ordering::SeqCst) as u8; 16]);
+                let scripts = self.daemon.as_ref().map(|daemon| daemon.scripts.clone());
                 let spills = self.spills.clone();
                 let root = |local: skyhook_worker::local::Local| {
                     let local = local.caching_in(cache).spilling_in(spills);
-                    skyhook_root::Root::configured(local, file)
+                    let root = skyhook_root::Root::configured(local, file);
+                    match scripts {
+                        None => root,
+                        Some(scripts) => root.with_scripts(scripts),
+                    }
                 };
                 let (transport, serving) =
                     (self.served).connect::<skyhook_root::Operations>(settings, root);
                 *self.serving.lock().unwrap() = Some(serving);
-                Ok(transport.into())
+                Ok(Lent {
+                    daemon,
+                    ..transport.into()
+                })
             })
         }
     }
@@ -1217,14 +1338,14 @@ pub(crate) mod tests {
             std::mem::take(&mut *self.operations.lock().unwrap())
         }
 
-        /// Leave the reads called from now on unanswered, and note their cancelling.
+        /// Leave file reads unanswered, but still serve directory listings.
         pub(crate) fn hold_reads(&self) {
             self.reads.holding.store(true, Ordering::SeqCst);
         }
 
         /// Once a read was left unanswered.
         pub(crate) async fn read_held(&self) {
-            bounded(self.reads.held.notified()).await;
+            bounded(self.reads.held.acquire()).await.unwrap().forget();
         }
 
         /// Leave the writes called from now on unanswered.
@@ -1251,9 +1372,8 @@ pub(crate) mod tests {
         ) -> (Transport, tokio::task::AbortHandle) {
             let (client, tapped) = tokio::io::duplex(64 * 1024);
             let (mut sent, mut answers) = tokio::io::split(tapped);
-            let (near, shim) = tokio::io::duplex(64 * 1024);
-            let (mut answered, mut forwarded) = tokio::io::split(near);
-            let (shim_input, shim_output) = tokio::io::split(shim);
+            let (mut forwarded, shim_input) = tokio_util::io::simplex::new(64 * 1024);
+            let (shim_output, mut answered) = tokio_util::io::simplex::new(64 * 1024);
             let served = self.clone();
             let serving = tokio::spawn(async move {
                 let serve = skyhook_worker::protocol::serve::serve::<S>(
@@ -1262,8 +1382,7 @@ pub(crate) mod tests {
                     settings,
                     machine,
                 );
-                let (forwarding, mut forwards) = tokio::sync::mpsc::unbounded_channel();
-                let tap = async move {
+                let tap = async {
                     // The client's version precedes its frames.
                     let Ok(version) = sent.read_u32().await else {
                         return;
@@ -1271,16 +1390,13 @@ pub(crate) mod tests {
                     if forwarded.write_u32(version).await.is_err() {
                         return;
                     }
-                    let writing = tokio::spawn(async move {
-                        while let Some(frame) = forwards.recv().await {
-                            if write_frame(&mut forwarded, &frame).await.is_err() {
-                                return;
-                            }
-                        }
-                    });
-                    let _writing = tokio_util::task::AbortOnDropHandle::new(writing);
+                    let (forwarding, writer) = Outbox::new();
+                    let _writing = writer.spawn(forwarded);
                     let mut sent = FrameReader::new(sent, Calls::Peer);
                     while let Ok(Some(frame)) = sent.next::<ClientFrame>().await {
+                        if matches!(frame, ClientFrame::InputEnd { .. }) {
+                            served.input_end.pass().await;
+                        }
                         let called = match &frame {
                             ClientFrame::Call {
                                 op,
@@ -1307,8 +1423,14 @@ pub(crate) mod tests {
                             continue;
                         }
                         match (&frame, reads.holding.load(Ordering::SeqCst)) {
-                            (ClientFrame::Call { op, .. }, true) if matches!(**op, Op::Read(_)) => {
-                                reads.held.notify_one();
+                            (ClientFrame::Call { op, .. }, true)
+                                if let Op::Read(read) = &**op
+                                    && !matches!(
+                                        read.mode,
+                                        skyhook_worker::op::ReadMode::Directory
+                                    ) =>
+                            {
+                                reads.held.add_permits(1);
                                 continue;
                             }
                             (ClientFrame::Cancel { .. }, true) => reads.cancelled.notify_one(),
@@ -1321,15 +1443,29 @@ pub(crate) mod tests {
                             let (served, forwarding) = (served.clone(), forwarding.clone());
                             tokio::spawn(async move {
                                 served.calls.held().await;
-                                let _ = forwarding.send(frame);
+                                forwarding.send(frame);
                             });
-                        } else if forwarding.send(frame).is_err() {
+                        } else {
+                            forwarding.send(frame);
+                        }
+                    }
+                };
+                let sending = async {
+                    tokio::select! {
+                        () = served.half_close.notified() => {}
+                        () = tap => {}
+                    }
+                };
+                let answer = async {
+                    let mut buffer = [0; 8192];
+                    while let Ok(n @ 1..) = answered.read(&mut buffer).await {
+                        served.answers.pass().await;
+                        if answers.write_all(&buffer[..n]).await.is_err() {
                             return;
                         }
                     }
                 };
-                let answer = tokio::io::copy(&mut answered, &mut answers);
-                drop(tokio::join!(serve, tap, answer));
+                drop(tokio::join!(serve, sending, answer));
             });
             let abort = serving.abort_handle();
             let (output, input) = tokio::io::split(client);
@@ -1881,7 +2017,11 @@ pub(crate) mod tests {
             Box::pin(async move {
                 let closing = closing.ok_or(Said(format!("`{name}` was taken back")))?;
                 let transport = self.shims.start(name.into(), skyhook_root::VERSION).await;
-                Ok(Lent { transport, closing })
+                Ok(Lent {
+                    transport,
+                    closing,
+                    daemon: None,
+                })
             })
         }
     }
@@ -2236,7 +2376,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn connected(
+    pub(in crate::remote) fn connected(
         runtime: &crate::tests::TestRuntime,
         connector: Arc<dyn RootConnector>,
     ) -> ConnectedRoot {

@@ -209,12 +209,11 @@ mod tests {
     /// History holding `messages`, committed at the sequences each names.
     fn history(messages: impl IntoIterator<Item = (u64, Message)>) -> Projection {
         let messages = messages.into_iter();
-        Projection {
-            checkpoint: None,
-            messages: messages
+        Projection::from_commits(
+            messages
                 .map(|(sequence, message)| Projected::unbound(RecordSeq::new(sequence), message))
                 .collect(),
-        }
+        )
     }
 
     fn sequences(retained: BTreeMap<MessageSeq, &Message>) -> Vec<u64> {
@@ -229,7 +228,7 @@ mod tests {
         Message::Tool(ToolResult {
             call_id: id.into(),
             name: "read".into(),
-            result: json!("ok"),
+            result: json!("ok").into(),
             images: vec![],
             is_error: false,
         })
@@ -266,7 +265,7 @@ mod tests {
             let results = Message::Tool(ToolResult {
                 call_id: "call".into(),
                 name: "agent".into(),
-                result: json!({"id":1}),
+                result: json!({"id":1}).into(),
                 images: vec![],
                 is_error: false,
             });
@@ -411,8 +410,8 @@ mod tests {
         assert_eq!(within(6_000), [calls, first, second, answer]);
         assert_eq!(within(3_000), [answer]);
         // Ending on the later-committed result, the tail starts at its call.
-        let mut unanswered = projected.clone();
-        unanswered.messages.pop();
+        let earlier = &projected.commits()[..projected.commits().len() - 1];
+        let unanswered = Projection::from_commits(earlier.to_vec());
         let last = retained(&unanswered, Retain::LastExchange);
         assert_eq!(last, [calls, first, second]);
     }
@@ -427,7 +426,8 @@ mod tests {
                 "status":{"id":3,"state":"running"},
                 "arguments":{"id":4,"state":"completed","result":"literal"},
                 "metadata":{"id":5,"state":"completed","meta":{"tool":"read"}}
-            }}),
+            }})
+            .into(),
             images: vec![],
             is_error: false,
         });

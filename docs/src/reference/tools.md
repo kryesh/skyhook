@@ -11,17 +11,29 @@ on a Windows target), or an array as a program and arguments without shell parsi
 over 4 MiB is kept in a file on the target that ran the command
 ([spill files](job-output.md#spill-files)).
 
-`jobs()` lists the current agent's active jobs, excluding the listing call and its containing script.
-`jobs({all:true})` includes completed history. A listing returns `{jobs, older}`: the newest
-`limit` jobs (100 by default), oldest first, and how many older ones it left out, omitted when
-none were. The listing payload is in the envelope's `.result`.
+`jobs()` lists the calling agent's active jobs. Set `all: true` to include finished jobs.
+Pass an agent job ID as `owner` to list that agent’s jobs, `"root"` for just the root agent,
+or `"session"` for all agents. Calls through a script belong to the agent running the script.
+`tool` matches the exact tool name. The listing excludes its own call and its containing script.
+
+`.result.jobs` holds the newest `limit` matching jobs (default 100), oldest first, without their
+output. A job owned by another agent carries `meta.owner`: the owning agent’s job ID or
+`"root"`. Pass that value back as `owner` to list its work. When `.result.older` gives a count
+of earlier matches, pass the first listed ID as `before` to get the preceding page.
+
+```js
+// Find agents across the session, then inspect commands owned by agent job 42.
+jobs({owner: "session", tool: "agent", all: true})
+jobs({owner: 42, tool: "exec", all: true})
+```
+
 `jobs({job})` reads that job's saved output and status immediately; it never waits for new output or
 completion. It returns the existing queried view, not another wrapper, and accepts the
 [output selections](job-output.md#paging-searching-and-querying) `field` and `limit`, with
 `start` and `pattern` for text or JSON, `offset` and `context` for text, and `unit` and `query`
 for JSON.
-`all` cannot be combined with `job`, and the other selections require `job` unless they restate
-their defaults.
+`owner`, `tool`, `before` and `all: true` are for listings only. Apart from `limit`, output selections
+require `job` unless they restate their defaults.
 
 `control({job, send})` delivers JSON input to a job and `control({job, cancel: true})` requests
 cancellation of it and its descendants. Both complete without a result. A `null` send counts as
@@ -29,13 +41,13 @@ absent. For `control`, `job` is a numeric job ID or the [name of one of the call
 installed children](../scripting/jobs-and-agents.md#job-names), even after it finishes.
 `jobs({job})` takes only the numeric ID.
 
-Use `wait({timeout?: seconds})` (or `await tool.wait(...)` in scripts) to yield until an agent
-event or a timeout, then inspect the relevant jobs. The returned view's `.result` is
-`{reason, waited_s}`: `reason` is `"event"`, `"timeout"` or `"cancelled"`, and `waited_s` counts the
-whole seconds waited. A cancelled wait is a failed view that still carries this result. A supplied
+When no independent work remains, use `wait({timeout?: seconds})` (or `await tool.wait(...)` in
+scripts) instead of polling. The model receives background completions as events. The returned
+view's `.result` is `{reason, waited_s}`: `reason` is `"event"`, `"timeout"` or `"cancelled"`, and
+`waited_s` counts the whole seconds waited. A cancelled wait is a failed view that still carries this result. A supplied
 timeout takes positive whole seconds within the host clock's range. Omitting it or passing
 `null` gives a 30-minute wait (1,800 seconds), not a limit on explicit timeouts.
-An event does not guarantee a particular job has completed; inspect its current status. See
+An event can concern a different job. See
 [waiting for background work](../scripting/jobs-and-agents.md#waiting-for-background-work) for when
 a wait resolves.
 

@@ -76,7 +76,7 @@ impl ShelfKind {
 /// A section's column: its heading, its [`Column::priority`], what the store orders the rows
 /// by where the column sorts them, and the cell it shows of each of its rows, so a section's
 /// columns, its records' cells and its orders come from one list.
-type ColumnOf<R, O> = (&'static str, u8, Option<O>, fn(&R) -> Cell);
+type ColumnOf<R, O> = (&'static str, u8, Option<O>, fn(&mut R) -> Cell);
 
 /// An order the store reads a section's rows in, as its column says it sorts.
 trait Order: Copy {
@@ -113,8 +113,11 @@ fn headings<R, O: Order>(fields: &[ColumnOf<R, O>]) -> Vec<Column> {
         .collect()
 }
 
-fn cells<R, O>(fields: &[ColumnOf<R, O>], row: &R) -> Vec<Cell> {
-    fields.iter().map(|(_, _, _, cell)| cell(row)).collect()
+fn cells<R, O>(fields: &[ColumnOf<R, O>], mut row: R) -> Vec<Cell> {
+    fields
+        .iter()
+        .map(|(_, _, _, cell)| cell(&mut row))
+        .collect()
 }
 
 /// The order `open` reads section `key` in, of those its `fields` sort by.
@@ -153,17 +156,7 @@ const TASK_FIELDS: &[TaskColumn] = &[
     // The brief's first line; the brief runs long, so it comes last, where the row's remaining
     // width clips it.
     ("brief", 0, None, |listed| {
-        let first = |brief: &String| {
-            brief
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .map(str::to_owned)
-        };
-        listed
-            .brief
-            .as_ref()
-            .and_then(first)
-            .map_or_else(dash, Cell::from)
+        listed.brief.take().map_or_else(dash, Cell::from)
     }),
 ];
 
@@ -203,7 +196,7 @@ const NODE_LAST: NodeColumn = ("last task", 2, Some(NodeOrder::LastTask), |node|
     last_task(node.row.last)
 });
 const NODE_TITLE: NodeColumn = ("title", 0, Some(NodeOrder::Title), |node| {
-    node.row.node.title.clone().into()
+    std::mem::take(&mut node.row.node.title).into()
 });
 const NODE_SCORE: NodeColumn = ("cvss", 0, Some(NodeOrder::Score), |node| {
     (node.assessed).map_or_else(dash, |assessed| {
@@ -354,7 +347,7 @@ fn node_record(
         assessed,
         behind,
     };
-    let cells = cells(node_fields(kind), &row);
+    let cells = cells(node_fields(kind), row);
     record(section, node, cells, open, |_| {
         node_record_detail(store, kind, node, behind)
     })
@@ -383,7 +376,7 @@ fn tasks(
     (store.tasks(order, limit)?.into_iter())
         .map(|listed| {
             let task = listed.task.id;
-            let cells = cells(TASK_FIELDS, &listed);
+            let cells = cells(TASK_FIELDS, listed);
             record(section, task, cells, open, |events| {
                 task_detail(store, task, events)
             })

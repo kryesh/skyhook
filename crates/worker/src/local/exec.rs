@@ -1,12 +1,14 @@
 //! Running a process on this machine until it exits or its deadline elapses.
-use std::{process::Stdio, time::Duration};
+use std::{borrow::Cow, process::Stdio, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::time::{sleep, timeout};
 
 use crate::fs::spill::SpillName;
 use crate::fs::{CommitMode, PermissionPolicy, StagedWriter};
-use crate::op::{Events, Exec, ExecEnd, ExecEvent, ExecStatus, Extent, SpilledStream, StreamRest};
+use crate::op::{
+    Events, Exec, ExecEnd, ExecEvent, ExecStatus, Extent, LiveTail, SpilledStream, StreamRest,
+};
 use crate::process::{ProcessGroup, Shell};
 use skyhook_base::{
     failure::{Effects, Failure, Fault, Operation, OsError, Subject},
@@ -193,11 +195,11 @@ impl Stream<'_> {
                 return Ok(());
             }
             let text = self.decoder.push(&buffer[..read]);
-            self.take(&text).await;
+            self.take(text).await;
         }
     }
 
-    async fn take(&mut self, text: &str) {
+    async fn take(&mut self, text: Cow<'_, str>) {
         let kept = match &mut self.output {
             Output::Sending(kept) => kept,
             Output::Spilling(spill) => {
@@ -209,10 +211,17 @@ impl Stream<'_> {
             Output::Lost(_) => return,
         };
         let room = usize::try_from(self.inline.saturating_sub(kept.len() as u64));
-        let head = &text[..text.floor_char_boundary(room.unwrap_or(usize::MAX))];
+        let head = text.floor_char_boundary(room.unwrap_or(usize::MAX));
         kept.extend_from_slice(text.as_bytes());
-        if !head.is_empty() {
-            let (pipe, text) = (self.pipe, head.to_owned());
+        if head > 0 {
+            let pipe = self.pipe;
+            let text = match text {
+                Cow::Borrowed(text) => text[..head].to_owned(),
+                Cow::Owned(mut text) => {
+                    text.truncate(head);
+                    text
+                }
+            };
             // Nobody reads the output any more: the call is being dropped.
             if (self.events.send(ExecEvent::Output { pipe, text }).await).is_err() {
                 return std::future::pending().await;
@@ -238,15 +247,22 @@ impl Stream<'_> {
 
     /// The latest of the stream `spill` keeps.
     fn latest(&self, spill: &Spill) -> ExecEvent {
-        let (pipe, extent) = (self.pipe, spill.extent);
-        let text = String::from_utf8_lossy(spill.end(self.tail)).into_owned();
-        ExecEvent::Latest { pipe, extent, text }
+        let end = spill.end(self.tail);
+        let skipped = &spill.tail[..spill.tail.len() - end.len()];
+        ExecEvent::Latest {
+            pipe: self.pipe,
+            tail: LiveTail {
+                extent: spill.extent,
+                offset: line_offset(spill.offset, skipped),
+                text: String::from_utf8_lossy(end).into_owned(),
+            },
+        }
     }
 
     /// What became of the stream past its events, its file committed whole.
     async fn finish(mut self) -> StreamRest {
         let rest = std::mem::take(&mut self.decoder).finish();
-        self.take(&rest).await;
+        self.take(rest.into()).await;
         match self.output {
             Output::Sending(_) => StreamRest::None,
             Output::Spilling(spill) => spill.commit(self.tail).await,
@@ -260,8 +276,18 @@ struct Spill {
     staged: StagedWriter,
     path: skyhook_base::path::TargetPath,
     extent: Extent,
+    /// Bytes into its line where the retained buffer starts.
+    offset: u64,
     /// Its last bytes, trimmed to those reported once twice as many are held.
     tail: Vec<u8>,
+}
+
+/// The offset in the current line after dropping another prefix of the stream.
+fn line_offset(offset: u64, dropped: &[u8]) -> u64 {
+    match memchr::memrchr(b'\n', dropped) {
+        Some(at) => (dropped.len() - at - 1) as u64,
+        None => offset + dropped.len() as u64,
+    }
 }
 
 impl Spill {
@@ -280,6 +306,7 @@ impl Spill {
             staged: staged.map_err(lost)?,
             path,
             extent: Extent::default(),
+            offset: 0,
             tail: Vec::new(),
         };
         spill.write(text, tail).await?;
@@ -290,10 +317,16 @@ impl Spill {
     async fn write(&mut self, text: &[u8], tail: u64) -> Result<(), StreamRest> {
         self.extent = self.extent.after(text);
         let tail = usize::try_from(tail).unwrap_or(usize::MAX);
-        self.tail.extend_from_slice(text);
-        if self.tail.len() > tail.saturating_mul(2) {
-            self.tail.drain(..self.tail.len() - tail);
+        // The first write includes the entire inline prefix. Never grow the tail
+        // for bytes already outside the suffix, even on that write.
+        let (dropped, suffix) = text.split_at(text.len().saturating_sub(tail));
+        let held = self.tail.len() + suffix.len();
+        if suffix.len() == tail || held > tail.saturating_mul(2) {
+            self.offset = line_offset(self.offset, &self.tail[..held - tail]);
+            self.offset = line_offset(self.offset, dropped);
+            self.tail.drain(..held - tail);
         }
+        self.tail.extend_from_slice(suffix);
         let written = self.staged.write(text).await;
         written.map_err(|error| lost(error.into()))
     }
@@ -339,10 +372,15 @@ fn lost(error: OsError) -> StreamRest {
 struct LossyText(Vec<u8>);
 
 impl LossyText {
-    fn push(&mut self, bytes: &[u8]) -> String {
+    fn push<'a>(&mut self, bytes: &'a [u8]) -> Cow<'a, str> {
         let pending = &mut self.0;
+        if pending.is_empty()
+            && let Ok(valid) = str::from_utf8(bytes)
+        {
+            return Cow::Borrowed(valid);
+        }
         pending.extend_from_slice(bytes);
-        let mut text = String::new();
+        let mut text = String::with_capacity(pending.len());
         let mut consumed = 0;
         while consumed < pending.len() {
             match std::str::from_utf8(&pending[consumed..]) {
@@ -365,7 +403,7 @@ impl LossyText {
             }
         }
         pending.drain(..consumed);
-        text
+        Cow::Owned(text)
     }
 
     /// The text of a sequence the stream's end cut short.
@@ -383,6 +421,7 @@ mod tests {
         let corpus: &[&[u8]] = &[
             b"",
             b"plain\ntext",
+            b"0012\x00\xff\n3",
             "aé€🦀z".as_bytes(),
             b"\xff\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80",
             b"a\xe2x\x82b\xf0\x9f",
@@ -430,6 +469,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn spill_tails_keep_whole_characters_across_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let local = crate::local::Local::new(root.path().to_owned())
+            .spilling_in(Some(root.path().join("spills")));
+        for tail in [0, 1, 4, 6, 11] {
+            let (sender, mut reader) = tokio::sync::mpsc::channel(2);
+            let events = Events::new(sender);
+            let mut stream = stream(&local, &events, 5, Output::Sending(Vec::new()));
+            stream.tail = tail;
+            let mut whole = String::new();
+            for chunk in ["001€\0\nfirst", "€", "🦀", "0123456789🦀", "\n", "z\n"] {
+                stream.take(chunk.into()).await;
+                whole.push_str(chunk);
+                let Output::Spilling(spill) = &stream.output else {
+                    panic!("expected a spill")
+                };
+                let start = whole.len().saturating_sub(tail as usize);
+                let expected = &whole[whole.ceil_char_boundary(start)..];
+                let ExecEvent::Latest { tail, .. } = stream.latest(spill) else {
+                    unreachable!()
+                };
+                assert_eq!(tail.text, expected);
+                let before = whole.strip_suffix(expected).unwrap();
+                assert_eq!(
+                    tail.offset,
+                    before.rsplit('\n').next().unwrap().len() as u64
+                );
+            }
+            assert!(
+                matches!(reader.try_recv(), Ok(ExecEvent::Output { text, .. }) if text == "001")
+            );
+            let StreamRest::Spilled(saved) = stream.finish().await else {
+                panic!("expected a spill")
+            };
+            assert_eq!(saved.extent, Extent::default().after(whole.as_bytes()));
+            assert_eq!(
+                std::fs::read(saved.path.native()).unwrap(),
+                whole.as_bytes()
+            );
+        }
+    }
+
     /// EOF reports the latest before the next interval, waiting even for a reader
     /// that has not taken the inline output yet.
     #[tokio::test]
@@ -441,14 +523,14 @@ mod tests {
         let (sender, mut reader) = tokio::sync::mpsc::channel(1);
         let events = Events::new(sender);
         let mut stream = stream(&local, &events, 4, Output::Sending(Vec::new()));
-        bounded(stream.take("123456789")).await;
+        bounded(stream.take("123456789".into())).await;
         let mut ended = std::pin::pin!(stream.forward(tokio::io::empty(), Duration::MAX));
         assert!(futures_util::poll!(&mut ended).is_pending());
         assert!(matches!(reader.try_recv(), Ok(ExecEvent::Output { .. })));
         bounded(ended).await.unwrap();
         assert!(
-            matches!(reader.try_recv(), Ok(ExecEvent::Latest { extent, text, .. })
-            if extent.bytes == 9 && text == "123456789")
+            matches!(reader.try_recv(), Ok(ExecEvent::Latest { tail, .. })
+            if tail.extent.bytes == 9 && tail.text == "123456789")
         );
     }
 
@@ -475,7 +557,7 @@ mod tests {
             let (release, held) = std::sync::mpsc::channel::<()>();
             let _held = tokio::task::spawn_blocking(move || held.recv());
             {
-                let taking = starting.take("123456789");
+                let taking = starting.take("123456789".into());
                 tokio::pin!(taking);
                 assert!(futures_util::poll!(taking).is_pending());
             }
@@ -495,11 +577,12 @@ mod tests {
                     staged: StagedWriter::writing_to(file, &path),
                     path: skyhook_base::path::TargetPath::new(path.to_str().unwrap()),
                     extent: Extent::default(),
+                    offset: 0,
                     tail: Vec::new(),
                 };
                 let mut stream = stream(&local, &events, 0, Output::Spilling(spill));
                 {
-                    let taking = stream.take(&text);
+                    let taking = stream.take(text.as_str().into());
                     tokio::pin!(taking);
                     assert!(futures_util::poll!(taking).is_pending());
                 }

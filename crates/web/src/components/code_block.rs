@@ -6,7 +6,7 @@
 
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
-use leptos::prelude::*;
+use leptos::{html, prelude::*, tachys::view::Mountable};
 use skyhook_display::code::Language;
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 use wasm_bindgen_futures::spawn_local;
@@ -31,7 +31,7 @@ extern "C" {
         text: &str,
         support: &JsValue,
         block: Option<&js_sys::Object>,
-    ) -> Result<js_sys::Uint32Array, JsValue>;
+    ) -> Result<Vec<u32>, JsValue>;
 
     type Grammar;
     #[wasm_bindgen(method, getter)]
@@ -132,14 +132,14 @@ pub(super) fn word(language: &Language) -> (JsValue, JsValue) {
 
 /// The lines of `text` in their language's colours, plain until its grammar has loaded.
 pub fn coloured(text: &str, language: Option<&Language>) -> Vec<Vec<Span>> {
-    highlight(text, language, None)
+    highlight(text, language, None).1.collect()
 }
 
 fn highlight(
     text: &str,
     language: Option<&Language>,
     block: Option<&js_sys::Object>,
-) -> Vec<Vec<Span>> {
+) -> (usize, impl Iterator<Item = Vec<Span>>) {
     let toned = language.and_then(|language| {
         MODULE.with(|loaded| {
             let ready = loaded.read_untracked();
@@ -159,20 +159,14 @@ fn highlight(
                 return None;
             };
             let runs = module.runs(text, &support, block).ok()?;
-            Some((runs.to_vec(), tones.clone()))
+            Some((runs, tones.clone()))
         })
     });
     let (runs, tones) = toned.unwrap_or_default();
-    (crate::highlight::lines(text, &runs).into_iter())
-        .map(|line| {
-            (line.into_iter())
-                .map(|(at, run)| {
-                    let tone = at.and_then(|at| tones.get(at as usize).copied());
-                    Span::new(run).tone(tone.unwrap_or_default())
-                })
-                .collect()
-        })
-        .collect()
+    crate::highlight::lines(text, runs, move |at, run| {
+        let tone = at.and_then(|at| tones.get(at as usize).copied());
+        Span::new(run).tone(tone.unwrap_or_default())
+    })
 }
 
 fn row(CodeLine { spans, mark }: CodeLine) -> impl IntoView {
@@ -195,6 +189,33 @@ fn row(CodeLine { spans, mark }: CodeLine) -> impl IntoView {
     }
 }
 
+// Reconcile just the changed suffix by position, keeping the rendered state (and
+// any selection) of lines the grammar still colours the same way.
+fn growing(host: NodeRef<html::Div>, text: Memo<String>, language: Language) -> impl IntoView {
+    let block = js_sys::Object::new();
+    let rows = StoredValue::new_local(Vec::new());
+    move || {
+        let Some(host) = host.get() else { return };
+        let text = text.read();
+        let (mut at, lines) = highlight(&text, Some(&language), Some(&block));
+        let mut rows = rows.write_value();
+        for spans in lines {
+            let line = row(CodeLine { spans, mark: None });
+            if let Some(state) = rows.get_mut(at) {
+                line.rebuild(state);
+            } else {
+                let mut state = line.build();
+                state.mount(&host, None);
+                rows.push(state);
+            }
+            at += 1;
+        }
+        for mut state in rows.drain(at..) {
+            state.unmount();
+        }
+    }
+}
+
 #[component]
 pub fn CodeBlock(
     #[prop(into)] code: Code,
@@ -203,29 +224,39 @@ pub fn CodeBlock(
     plain: bool,
     #[prop(optional)] wrap: bool,
 ) -> impl IntoView {
-    let source = |text: Signal<String>, language: Option<Language>, mark, growing: bool| {
-        let block = growing.then(js_sys::Object::new);
-        let rows = move || {
-            text.with(|text| highlight(text, language.as_ref(), block.as_ref()))
-                .into_iter()
-                .map(|spans| row(CodeLine { spans, mark }))
-                .collect_view()
-        };
-        (Some(text), rows.into_any())
-    };
-    let (text, rows) = match code {
+    let lines = html::div()
+        .class("code-block-lines")
+        .class(("code-block-wrap", wrap));
+    let (text, lines) = match code {
         Code::Text {
             text,
             language,
             mark,
-        } => source(Signal::stored(text), language, mark, false),
-        Code::Growing { text, language } => source(text.into(), Some(language), None, true),
-        Code::Lines(lines) => (None, lines.into_iter().map(row).collect_view().into_any()),
+        } => {
+            let text = Signal::stored(text);
+            let rows = move || {
+                let text = text.read();
+                highlight(&text, language.as_ref(), None)
+                    .1
+                    .map(|spans| row(CodeLine { spans, mark }))
+                    .collect_view()
+            };
+            (Some(text), lines.child(rows).into_any())
+        }
+        Code::Growing { text, language } => {
+            let host = NodeRef::new();
+            let lines = lines.node_ref(host).child(growing(host, text, language));
+            (Some(text.into()), lines.into_any())
+        }
+        Code::Lines(rows) => {
+            let rows = rows.into_iter().map(row).collect_view();
+            (None, lines.child(rows).into_any())
+        }
     };
     view! {
         <div class="code-block">
             <div class="code-block-box" class:code-block-plain=plain>
-                <div class="code-block-lines" class:code-block-wrap=wrap>{rows}</div>
+                {lines}
             </div>
             {text.map(|text| view! { <span class="code-block-copy"><CopyButton text=text tip="Copy code"/></span> })}
         </div>

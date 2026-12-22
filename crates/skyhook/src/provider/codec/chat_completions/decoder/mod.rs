@@ -124,20 +124,19 @@ impl Decoder {
         if self.settlement == Settlement::Ended {
             return Ok(Vec::new());
         }
-        let Some(wire::Chunk { id, choice, usage }) = native::decode(event, self.errors)? else {
+        let Some(wire::Chunk { choice, usage }) =
+            native::decode(event, self.errors, &mut self.response_id)?
+        else {
             return self.close().map(|end| vec![end]);
         };
-        if self.response_id.is_none() {
-            self.response_id = id;
-        }
         let mut events = Vec::new();
         if let Some(choice) = choice {
-            self.output(Source::Delta, &choice.delta, &mut events)?;
+            self.output(Source::Delta, choice.delta, &mut events)?;
             if let Some(mut message) = choice.message {
                 let calls = message.tool_calls.take();
                 let has_content = !message.is_noop(self.format);
                 if has_content {
-                    self.output(Source::Message, &self.unstreamed(message), &mut events)?;
+                    self.output(Source::Message, self.unstreamed(message), &mut events)?;
                 }
                 if has_content || calls.is_some() {
                     self.whole_calls(calls.unwrap_or_default(), &mut events)?;

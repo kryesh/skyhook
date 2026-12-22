@@ -124,8 +124,10 @@ has a result, and a loaded literal `null` result stays `result: null`. A tool wi
 return, such as `tool.control({job: id, send: value})`, completes without a result. `meta` is absent on an ordinary
 successful foreground call. Background handles, listings, inspections, and failures carry `meta`
 with what the caller does not already know: `tool` and `name` except in the response to the
-caller's own foreground call, `parent`, `target`, and `workspace` only when they differ from the
-calling agent's own, and `code` for a denial. A pre-admission failure lacks `id`, as does a call the runtime could not make
+caller's own foreground call, `target` and `workspace` only when they differ from the caller’s,
+and `code` for a denial. For calls made through a script, `parent` identifies the script job.
+In [job listings](tools.md), `owner` identifies another agent whose job this is.
+A pre-admission failure lacks `id`, as does a call the runtime could not make
 at all: a tool that is no longer available, or a call interrupted while the session was not
 running, is answered with this same failure shape.
 
@@ -245,7 +247,10 @@ defaults.
 Awaiting a builder executes it immediately. Returning builders recursively executes
 independent branches concurrently. Only returned values expand: inside the body, `await {a: builder}`
 awaits the object, not its members, so await each builder or use `Promise.all`. Calls use the same capabilities, approvals, path access checks,
-and saved-output behavior as direct tool calls. Scripts cannot invoke the `script` tool recursively.
+and result shapes as direct tool calls. Scripts cannot invoke the `script` tool recursively.
+[Where the script runs](../scripting/introduction.md#where-scripts-run) determines who sees
+those results and where [intermediate output](job-output.md#script-calls-on-a-connected-root)
+is saved.
 
 Failed tools retain any partial output (including captured process output on timeout) in the failed
 JobView's `.result`; JavaScript operational failures do not reject the builder promise. Use

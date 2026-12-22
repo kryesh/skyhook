@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use skyhook::remote::RootConnector;
 use skyhook_base::path::TargetPath;
 use skyhook_display::{
     MachineId, Refusal,
@@ -38,7 +37,7 @@ pub(super) async fn root(
     machine: MachineId,
     workspace: &TargetPath,
     resume: Option<SessionId>,
-) -> Result<Arc<dyn RootConnector>, Refusal> {
+) -> Result<Sought, Refusal> {
     let machine = PeerId::from(machine);
     let usable = links.usable_machine(account, machine).await;
     let Some(link::Machine { peer, .. }) = usable.map_err(failed)? else {
@@ -56,7 +55,7 @@ pub(super) async fn root(
         _ => {}
     }
     let workspace = workspace.clone();
-    Ok(links.root(account, Sought::Root { machine, workspace }))
+    Ok(Sought::Root { machine, workspace })
 }
 
 #[cfg(test)]
@@ -448,13 +447,17 @@ pub(super) mod tests {
         let (directory, moded) = configured(&file);
         let drafted = draft(Some(&moded)).await.unwrap();
         // One stream reads the file for the draft.
-        let mut streams = || daemon.running.as_mut().unwrap().begun_since();
-        assert_eq!(streams(), [moded.as_str()]);
+        let streams = daemon.running.as_mut().unwrap();
+        assert_eq!(streams.begun_since(), [moded.as_str()]);
+        assert_eq!(streams.ended().await.0, moded.as_str());
         assert!(drafted.catalog.modes.contains_key("look"));
         assert_eq!(drafted.default_mode.as_str(), "look");
         let unnamed = draft(None).await.unwrap();
         assert!(!unnamed.catalog.modes.contains_key("look"));
         assert_eq!(unnamed.default_mode.as_str(), "general");
+        // A launch never inherits the draft's connection or the file it read.
+        let path = directory.path().join(".skyhook/config.yaml");
+        std::fs::write(&path, file.replace("web.internal", "fresh.internal")).unwrap();
         let mut start = opening(&drafted, on(machine, &moded));
         if let Opening::New { blocked, .. } = &mut start {
             use skyhook_display::tool::policy::{Capability, CapabilitySet};
@@ -466,20 +469,29 @@ pub(super) mod tests {
         bounded(viewer.call(Begin { choice: None })).await.unwrap();
         assert_eq!(root_runs(&viewer).await.1.as_str(), "look");
         let web = called(&mut hosted, &viewer, "targets", json!({"target":"web"})).await;
-        assert!(web.contains("web.internal"), "{web}");
+        assert!(web.contains("fresh.internal"), "{web}");
         // The machine got the workspace's server, but the opening blocked MCP.
         let servers = bounded(viewer.observe()).await.unwrap().snapshot.mcp;
         assert!(matches!(
             servers["docs"],
             skyhook_display::mcp::McpServerStatus::Skipped
         ));
-        // The opening reads it once, and its session's root reads nothing of it.
-        assert_eq!(streams(), [moded.as_str(), moded.as_str()]);
+        // The session keeps the stream its launch used for the file.
+        assert_eq!(streams.begun_since(), [moded.as_str()]);
 
         let session = viewer.facts().id;
         drop(viewer);
         closed(&hosted, "alice", session).await;
-        let path = directory.path().join(".skyhook/config.yaml");
+        assert_eq!(streams.ended().await.0, moded.as_str());
+        // A reopen for history releases the stream even while the session is open.
+        let reopened = bounded(alice.open(Opening::resume(session, Attended)))
+            .await
+            .unwrap();
+        assert_eq!(root_runs(&reopened).await.1.as_str(), "look");
+        assert_eq!(streams.begun_since(), [moded.as_str()]);
+        assert_eq!(streams.ended().await.0, moded.as_str());
+        drop(reopened);
+        closed(&hosted, "alice", session).await;
         std::fs::write(&path, file.replace("web.internal", "a b")).unwrap();
         let refusal = draft(Some(&moded)).await.unwrap_err();
         let Refusal::Misconfigured(said) = &refusal else {

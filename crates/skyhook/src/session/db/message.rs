@@ -363,7 +363,7 @@ pub(super) fn image(row: &Row, at: i32) -> DbResult<ImageRef> {
     })
 }
 
-fn position(value: i64) -> DbResult<Position> {
+pub(super) fn position(value: i64) -> DbResult<Position> {
     u32::try_from(value)
         .map(Position::from)
         .map_err(|_| corrupt("position does not fit"))
@@ -574,7 +574,7 @@ impl Messages {
         }
         let mut users = read(users, || self::users(db, &scope))?;
         let mut states = read(states, || self::states(db, &scope, todos))?;
-        let mut assistants = read(assistants, || self::assistants(db, &scope))?;
+        let mut assistants = read(assistants, || self::assistants(db, &scope, true))?;
         let mut results = read(results, || self::results(db, &scope))?;
         let roles = scope.query("SELECT id, role FROM message {scope}", Owner::Column("id"));
         let messages = keyed(db, roles, |row| {
@@ -625,7 +625,7 @@ impl Messages {
     }
 }
 
-fn users(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec<UserPart>>> {
+pub(super) fn users(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec<UserPart>>> {
     const PART: Owner =
         Owner::Related("WHERE e.part IN (SELECT id FROM user_part WHERE message {keys})");
     let mut edited: HashMap<(i64, i64), Vec<TargetPath>> = HashMap::new();
@@ -751,28 +751,36 @@ fn states(
     )
 }
 
-fn assistants(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec<AssistantItem>>> {
+pub(super) fn assistants(
+    db: &Db,
+    scope: &Scope<String>,
+    historical: bool,
+) -> DbResult<HashMap<i64, Vec<AssistantItem>>> {
     const ITEM: Owner =
         Owner::Related("WHERE item IN (SELECT id FROM assistant_item WHERE message {keys})");
-    let mut replays = keyed(
-        db,
-        scope.query(
-            "SELECT item, format, model, scope, payload, binding FROM reasoning_replay \
+    let mut replays = if historical {
+        keyed(
+            db,
+            scope.query(
+                "SELECT item, format, model, scope, payload, binding FROM reasoning_replay \
                      {scope}",
-            ITEM,
-        ),
-        |row| {
-            Ok(Replay {
-                provenance: Provenance {
-                    format: enum_column(row, 1)?,
-                    model: row.get(2)?,
-                    scope: parsed(row.get(3)?)?,
-                },
-                payload: parse_json(&row.get::<String>(4)?)?,
-                binding: enum_column(row, 5)?,
-            })
-        },
-    )?;
+                ITEM,
+            ),
+            |row| {
+                Ok(Replay {
+                    provenance: Provenance {
+                        format: enum_column(row, 1)?,
+                        model: row.get(2)?,
+                        scope: parsed(row.get(3)?)?,
+                    },
+                    payload: parse_json(&row.get::<String>(4)?)?,
+                    binding: enum_column(row, 5)?,
+                })
+            },
+        )?
+    } else {
+        HashMap::new()
+    };
     let mut blocks = grouped(
         db,
         scope.query(
@@ -788,30 +796,26 @@ fn assistants(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec<Assis
             })
         },
     )?;
-    let mut calls = keyed(
-        db,
-        scope.query(
-            "SELECT item, call_id, name, arguments FROM tool_call {scope}",
-            ITEM,
-        ),
-        |row| {
-            let arguments = parse_json(&row.get::<String>(3)?)?;
-            ToolCall::new(row.get::<String>(1)?, row.get::<String>(2)?, arguments)
-                .map_err(|error| corrupt(error.to_string()))
-        },
-    )?;
     let items = grouped(
         db,
         scope.query(
-            "SELECT message, id, position, provider_id, kind FROM assistant_item \
-                     {scope} ORDER BY message, position",
-            Owner::Column("message"),
+            "SELECT i.message, i.id, i.position, i.provider_id, i.kind, c.call_id, c.name, c.arguments \
+             FROM assistant_item i LEFT JOIN tool_call c ON c.item = i.id \
+             {scope} ORDER BY i.message, i.position",
+            if historical {
+                Owner::Column("message")
+            } else {
+                Owner::Related(
+                    "WHERE message {keys} AND NOT EXISTS \
+                                (SELECT 1 FROM job WHERE origin_call = i.id)",
+                )
+            },
         ),
         |row| {
             let item = row.get(1)?;
             let position = position(row.get(2)?)?;
             let id = parsed(row.get(3)?)?;
-            Ok(match (enum_column(row, 4)?, calls.remove(&item)) {
+            Ok(match (enum_column(row, 4)?, row.get::<Option<String>>(5)?) {
                 (ItemKind::Text, None) => AssistantItem::Text {
                     id,
                     position,
@@ -823,18 +827,23 @@ fn assistants(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec<Assis
                     blocks: take(&mut blocks, item),
                     replay: replays.remove(&item),
                 },
-                (ItemKind::ToolCall, Some(call)) => AssistantItem::ToolCall { id, position, call },
+                (ItemKind::ToolCall, Some(call_id)) => {
+                    let arguments = parse_json(&row.get::<String>(7)?)?;
+                    let call = ToolCall::new(call_id, row.get::<String>(6)?, arguments)
+                        .map_err(|error| corrupt(error.to_string()))?;
+                    AssistantItem::ToolCall { id, position, call }
+                }
                 _ => return Err(corrupt("assistant item does not match its rows")),
             })
         },
     )?;
-    if !blocks.is_empty() || !replays.is_empty() || !calls.is_empty() {
+    if !blocks.is_empty() || !replays.is_empty() {
         return Err(corrupt("assistant rows belong to another item kind"));
     }
     Ok(items)
 }
 
-fn results(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, ToolResult>> {
+pub(super) fn results(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, ToolResult>> {
     let mut images = grouped(
         db,
         scope.query(

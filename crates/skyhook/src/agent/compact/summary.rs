@@ -7,25 +7,28 @@ use serde::{Deserialize, Serialize};
 
 use super::{HarnessError, SessionRuntime, TurnContext};
 use crate::agent::{CompactionError, turn::Attempted};
-use crate::provider::ProviderContext;
+use crate::provider::ResponseStream;
 use skyhook_display::provider::protocol::{
-    AssistantItem, Completion, CutReason, ModelRequest, Outcome, ResponseSchema, visible_text,
+    AssistantItem, Completion, CutReason, Outcome, ResponseEvent, ResponseSchema, visible_text,
 };
 use skyhook_display::session::TodoItem;
 use skyhook_display::session::{AttemptRef, Message, SessionEvent, UserPart};
 
 impl SessionRuntime {
-    /// The summary for the frozen `request` and the attempt that produced it.
+    /// The summary for the frozen request and the attempt that produced it.
     /// Transient failures do not consume the separate validation budget in
     /// `compact_history`.
     pub(super) async fn summarize(
         &self,
         turn: &mut TurnContext<'_>,
-        provider: &mut dyn ProviderContext,
-        request: ModelRequest,
+        stream: ResponseStream,
+        retry: impl FnMut() -> Result<ResponseStream, HarnessError>,
         current: &mut AttemptRef,
     ) -> Result<Option<(AttemptRef, Continuation)>, HarnessError> {
-        let attempted = self.attempt(turn, provider, request, current, |_| {});
+        let attempted = self.attempt(turn, stream, retry, current, |event| match event {
+            ResponseEvent::End(completion) => Some(completion),
+            _ => None,
+        });
         let (attempt, completion) = match attempted.await? {
             Attempted::Completed(attempt, completion) => (attempt, completion),
             Attempted::Steered => return Ok(None),
@@ -250,7 +253,7 @@ mod tests {
                 Message::Tool(skyhook_display::provider::protocol::ToolResult {
                     call_id: id.into(),
                     name: "read".into(),
-                    result: json!("bulk".repeat(1024)),
+                    result: json!("bulk".repeat(1024)).into(),
                     images: vec![],
                     is_error: false,
                 })

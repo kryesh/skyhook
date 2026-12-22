@@ -10,6 +10,8 @@
 //! nothing it draws goes stale, and a field being typed in is never drawn again under the
 //! person typing.
 
+use std::sync::Arc;
+
 use crate::settings::{self, Control as Kind, Edit, Path, Setting, State, Unnamed};
 use leptos::prelude::*;
 use serde_json::Value;
@@ -678,13 +680,14 @@ fn control_view(
         Drawn::Document => {
             let path = (look.placed.located.as_ref())
                 .map(|at| format!("{at} / {}", label.get_untracked()));
+            let text = held.text();
             view! {
             <span class="setting-rows-document">
                 <CodeEditor
                     path=path
                     language=Some(Language::Named("markdown".to_owned()))
-                    text=held.text()
-                    on_change=move |next: String| put(settings::typed(false, &next))
+                    text=Signal::derive(move || Arc::new(text.get()))
+                    on_change={move |next: Arc<String>| put(settings::typed(false, &next))}
                     on_load=move |loaded| usable.set(loaded)
                 />
             </span>

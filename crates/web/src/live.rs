@@ -17,13 +17,15 @@ use futures_util::{
 };
 use leptos::prelude::*;
 use skyhook_display::{
-    Attendance, Draft, DraftCatalog, DraftPlace, Hosts, HostsPush, ListPush, ListQuery, Missed,
-    PageRows, PreferencesFor, RecentPush, Refusal, SavedWorkspace, SessionList, WorkspacePush,
+    Attendance, Draft, DraftCatalog, DraftPlace, Hosts, HostsPush, List, ListEdit, ListPush,
+    ListQuery, Missed, PageRows, PreferencesFor, RecentPush, Refusal, SavedWorkspace, SessionList,
+    WorkspacePush,
     accounts::{self, AccountRecord, AccountsPush},
     config::delegation::ModelChoice,
     config::effective::{Configuration, ConfigurationPush},
     config::row::Named,
     config::skill::TheirSkills,
+    product::Presentation,
     remote::{
         AccountsSubscription, ConfigurationSubscription, DraftSubscription, HostsSubscription,
         ListSubscription, RecentSubscription, SavedWorkspacesSubscription, SelectionSubscription,
@@ -32,7 +34,11 @@ use skyhook_display::{
     tool::policy::ModeCapabilities,
 };
 
-use crate::{api, page::Tasks};
+use crate::{
+    api,
+    listing::{CHATS, SESSIONS, dock::Dock},
+    page::Tasks,
+};
 
 /// The page's connection as its screens hold it: the sessions it reaches while it stands.
 #[derive(Clone, Copy)]
@@ -335,26 +341,44 @@ impl Subject for ListQuery {
     }
 }
 
-/// The newest sessions a query finds, as many as it asks for and never more, however many
-/// arrive: a list that is never extended, and asked for more by asking for more of them.
-#[derive(Clone, PartialEq)]
-pub struct Newest(pub ListQuery);
+/// One of the frame's newest-first inventories. Maintain its dock positions in
+/// the same turn as the rows, even if several pushes arrive between renders.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Newest {
+    pub presentation: Presentation,
+    pub dock: WriteSignal<Dock>,
+}
+
+impl Newest {
+    fn index(self, list: &SessionList, edit: ListEdit) {
+        self.dock
+            .maybe_update(|dock| dock.apply(self.presentation, list.rows(), edit));
+    }
+}
 
 impl Subject for Newest {
     type Held = SessionList;
-    type Stream = ListSubscription;
+    type Stream = (ListSubscription, Self);
     type Push = ListPush;
 
-    async fn open(self, sessions: Sessions) -> Result<(SessionList, ListSubscription), Refusal> {
-        self.0.open(sessions).await
+    async fn open(self, sessions: Sessions) -> Result<(SessionList, Self::Stream), Refusal> {
+        let mut query = List::newest().query.uncounted();
+        query.filter = match self.presentation {
+            Presentation::Workbench => SESSIONS.filter(),
+            Presentation::Chat => CHATS.filter(),
+        };
+        let (list, stream) = query.open(sessions).await?;
+        self.index(&list, ListEdit::Reset);
+        Ok((list, (stream, self)))
     }
 
-    async fn next(stream: &mut ListSubscription) -> Result<ListPush, Missed> {
+    async fn next((stream, _): &mut Self::Stream) -> Result<ListPush, Missed> {
         stream.recv().await
     }
 
-    fn apply(stream: &mut ListSubscription, held: &mut SessionList, push: ListPush) {
-        stream.apply_newest(held, push);
+    fn apply((stream, subject): &mut Self::Stream, held: &mut SessionList, push: ListPush) {
+        let edit = stream.apply_newest(held, push);
+        subject.index(held, edit);
     }
 }
 

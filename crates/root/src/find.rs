@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use skyhook_base::{
     failure::{Failure, Fault, Operation as Step, Subject},
     path::TargetPath,
+    workspace::{FOUND, Found, Refusal},
 };
 use skyhook_worker::{
     local::Local,
@@ -10,7 +11,6 @@ use skyhook_worker::{
 
 use crate::{
     Root,
-    answer::{FOUND, Found, Refusal},
     git::{Walked, walk},
     workspace,
 };

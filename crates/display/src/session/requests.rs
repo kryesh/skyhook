@@ -888,7 +888,7 @@ mod tests {
             message: Message::Tool(ToolResult {
                 call_id: id.into(),
                 name: "exec".into(),
-                result: serde_json::Value::Null,
+                result: serde_json::Value::Null.into(),
                 images: Vec::new(),
                 is_error: false,
             }),

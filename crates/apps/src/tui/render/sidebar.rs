@@ -12,7 +12,12 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use skyhook_display::tool::policy::CapabilitySet;
-use skyhook_display::{mcp::McpServerStatus, session::TodoStatus};
+use skyhook_display::{
+    Catalog,
+    mcp::{McpDefault, McpServerStatus},
+    session::TodoStatus,
+};
+use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 /// The narrowest terminal that leaves room for a side column.
@@ -23,7 +28,6 @@ pub(super) fn sidebar_width(width: u16) -> u16 {
     (width / 4).clamp(32, 48)
 }
 
-#[derive(Clone)]
 enum SidebarLine {
     Title(String),
     /// Text, its colour, and the colour of a leading status marker.
@@ -31,47 +35,21 @@ enum SidebarLine {
     Blank,
 }
 
-/// What the sidebar shows from the session, read once per draw.
-pub(super) struct Sidebar {
-    width: u16,
-    capabilities: CapabilitySet,
-    servers: Vec<McpRow>,
-}
-
-impl Sidebar {
-    /// The sidebar narrows only the transcript. None when it is turned off, or
-    /// a cramped terminal or having nothing to list hides it without changing
-    /// the setting.
-    pub(super) fn of(app: &mut App, width: u16) -> Option<Self> {
-        if !app.prefs.saved.borrow().sidebar || width < SIDEBAR_MIN_TERMINAL {
-            return None;
-        }
-        app.read_grants();
-        let grants = Grants::of(app);
-        let capabilities = grants.shown().cloned().unwrap_or(CapabilitySet::empty());
-        let servers = mcp_servers(app, &grants);
-        Some(Self {
-            width: sidebar_width(width),
-            capabilities,
-            servers,
-        })
-    }
-
-    pub(super) fn width(&self) -> u16 {
-        self.width
-    }
-}
-
-pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, rect: Rect) {
-    let mut sections: Vec<Vec<SidebarLine>> = Vec::new();
-
-    let mut section = vec![SidebarLine::Title("MCP servers".into())];
+pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, rect: Rect) {
+    app.read_grants();
+    let catalog = app.catalog();
+    let sidebar = Sidebar::of(app, &catalog);
+    let mut lines = Vec::new();
     for McpRow {
         name,
         status,
         availability,
-    } in sidebar.servers
+    } in sidebar.servers()
     {
+        if lines.is_empty() {
+            lines.push(SidebarLine::Title("MCP servers".into()));
+            lines.push(SidebarLine::Blank);
+        }
         let (mark, detail, color) = match status {
             Some(McpServerStatus::Connected { tools }) => {
                 ("●", format!("{tools} tools"), theme().ui.emphasis)
@@ -89,26 +67,31 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
             Availability::Added => ("+", theme().ui.success, theme().ui.fg),
             Availability::Removed => (mark, theme().ui.muted, theme().ui.muted),
         };
-        section.push(SidebarLine::Item(
+        lines.push(SidebarLine::Item(
             format!("{mark} {name}"),
             text,
             Some(color),
         ));
-        section.push(SidebarLine::Item(
+        lines.push(SidebarLine::Item(
             format!("  {detail}"),
             theme().ui.muted,
             None,
         ));
     }
-    sections.push(section);
 
     let todos = (app.projection.outline(&app.selected)).map(|outline| &outline.todos);
     let todos = todos.map(Vec::as_slice).unwrap_or_default();
-    let done = todos
-        .iter()
-        .filter(|item| item.status == TodoStatus::Completed);
-    let title = format!("Todos {}/{}", done.count(), todos.len());
-    let mut section = vec![SidebarLine::Title(title)];
+    if !todos.is_empty() {
+        if !lines.is_empty() {
+            lines.push(SidebarLine::Blank);
+        }
+        let done = todos
+            .iter()
+            .filter(|item| item.status == TodoStatus::Completed)
+            .count();
+        lines.push(SidebarLine::Title(format!("Todos {done}/{}", todos.len())));
+        lines.push(SidebarLine::Blank);
+    }
     for item in todos {
         // The agent tree's status vocabulary.
         let (mark, mark_color, color) = match item.status {
@@ -117,38 +100,33 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
             TodoStatus::Completed => ("✓", theme().ui.success, theme().ui.muted),
         };
         let text = format!("{mark} {}", item.text);
-        section.push(SidebarLine::Item(text, color, Some(mark_color)));
+        lines.push(SidebarLine::Item(text, color, Some(mark_color)));
     }
-    sections.push(section);
-
-    // A title alone lists nothing.
-    sections.retain(|section| section.len() > 1);
-    for section in &mut sections {
-        section.insert(1, SidebarLine::Blank);
-    }
-    let lines = sections.join(&SidebarLine::Blank);
 
     // Host capabilities take this product's titles; undeclared ones keep their names.
-    let declared = &app.catalog().profile.capabilities;
-    let granted = (sidebar.capabilities.iter()).map(|capability| capability.title(declared));
-    let mut pinned = vec![SidebarLine::Title("Capabilities".into())];
-    pinned.extend(granted.map(|label| {
-        let line = clipped(
-            Line::from(format!("· {label}")),
-            rect.width.saturating_sub(5) as usize,
-        );
-        SidebarLine::Item(line.to_string(), theme().ui.fg, Some(theme().ui.muted))
-    }));
-    if pinned.len() == 1 {
-        pinned.clear();
-    } else {
-        pinned.insert(1, SidebarLine::Blank);
+    let declared = &catalog.profile.capabilities;
+    let mut pinned = Vec::new();
+    if let Some(capabilities) = sidebar.shown().filter(|set| !set.is_empty()) {
+        pinned.push(SidebarLine::Title("Capabilities".into()));
+        pinned.push(SidebarLine::Blank);
+        for capability in capabilities.iter() {
+            let label = capability.title(declared);
+            let line = clipped(
+                Line::from(format!("· {label}")),
+                rect.width.saturating_sub(5) as usize,
+            );
+            pinned.push(SidebarLine::Item(
+                line.to_string(),
+                theme().ui.fg,
+                Some(theme().ui.muted),
+            ));
+        }
     }
 
     fill(frame, rect, theme().ui.panel);
     // The product's name heads the column, then one row of padding above and below
     // what the session shows.
-    let name = &app.catalog().profile.display_name;
+    let name = &catalog.profile.display_name;
     let name_width = (name.width() as u16).min(rect.width.saturating_sub(2));
     text(
         frame,
@@ -190,7 +168,7 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
         None => rect,
     };
     // Capabilities keep the bottom rows; the rest scrolls off above a blank row.
-    let pinned = wrapped(&pinned, rect.width);
+    let pinned = wrapped(pinned, rect.width);
     let pinned_height = (pinned.len() as u16).min(rect.height);
     let bottom = r(
         rect.x,
@@ -205,50 +183,79 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
     draw_rows(
         frame,
         r(rect.x, rect.y, rect.width, above),
-        &wrapped(&lines, rect.width),
+        &wrapped(lines, rect.width),
     );
 }
 
-/// What the viewed agent holds now, and what the root agent's next message
-/// would hold when it goes out in another mode. A draft has no agent yet, so
-/// only its chosen mode counts.
-struct Grants<'a> {
+/// A draft uses the chosen mode's root grants and default servers; an open
+/// session keeps its own servers and can show what a pending mode would change.
+struct Sidebar<'a> {
+    catalog: &'a Catalog,
+    statuses: Option<&'a BTreeMap<String, McpServerStatus>>,
     running: Option<&'a CapabilitySet>,
-    pending: Option<std::borrow::Cow<'a, CapabilitySet>>,
+    pending: Option<&'a CapabilitySet>,
 }
 
-impl<'a> Grants<'a> {
-    fn of(app: &'a App) -> Self {
+impl<'a> Sidebar<'a> {
+    fn of(app: &'a App, catalog: &'a Catalog) -> Self {
         static NONE: CapabilitySet = CapabilitySet::empty();
         if app.viewer().is_none() {
-            let catalog = app.catalog();
             let mode = catalog.modes.get(&app.mode);
-            let root_grants = mode.map_or(&NONE, |mode| &mode.root_grants);
             return Self {
+                catalog,
+                statuses: None,
                 running: None,
-                pending: Some(std::borrow::Cow::Owned(root_grants.clone())),
+                pending: Some(mode.map_or(&NONE, |mode| &mode.root_grants)),
             };
         }
-        match app.grants() {
-            Some(grants) => Self {
-                running: grants.running.as_ref(),
-                pending: grants.sent.get(&app.mode).map(std::borrow::Cow::Borrowed),
-            },
+        let (running, pending) = match app.grants() {
+            Some(grants) => (grants.running.as_ref(), grants.sent.get(&app.mode)),
             // Until the session answers: what the journal recorded, which can
             // overstate a reopened session's agents.
             None => {
                 let outline = app.projection.outline(&app.selected);
-                Self {
-                    running: outline.map(|outline| &outline.capabilities),
-                    pending: None,
-                }
+                (outline.map(|outline| &outline.capabilities), None)
             }
+        };
+        Self {
+            catalog,
+            statuses: Some(&app.snapshot.mcp),
+            running,
+            pending,
         }
     }
 
-    /// A pending choice shows what that mode grants instead of what is running.
     fn shown(&self) -> Option<&CapabilitySet> {
-        self.pending.as_deref().or(self.running)
+        self.pending.or(self.running)
+    }
+
+    fn servers(&self) -> impl Iterator<Item = McpRow<'_>> {
+        self.catalog.mcp.iter().filter_map(move |(name, server)| {
+            let status = match self.statuses {
+                Some(statuses) => Some(statuses.get(name)?),
+                None if server.default == McpDefault::On => None,
+                None => return None,
+            };
+            let permits = |granted: Option<&CapabilitySet>| {
+                granted.map(|granted| {
+                    server
+                        .requires
+                        .iter()
+                        .all(|needed| granted.contains(needed))
+                })
+            };
+            let availability = match (permits(self.running), permits(self.pending)) {
+                (Some(false), Some(true)) => Availability::Added,
+                (Some(true), Some(false)) => Availability::Removed,
+                (_, Some(true)) | (Some(true), None) => Availability::Available,
+                _ => return None,
+            };
+            Some(McpRow {
+                name,
+                status,
+                availability,
+            })
+        })
     }
 }
 
@@ -261,70 +268,42 @@ enum Availability {
     Removed,
 }
 
-struct McpRow {
-    name: String,
+struct McpRow<'a> {
+    name: &'a str,
     /// Known once a session has started its servers.
-    status: Option<McpServerStatus>,
+    status: Option<&'a McpServerStatus>,
     availability: Availability,
-}
-
-/// The session's servers, a draft's those it would get, that the shown `grants`
-/// permit, plus, while a mode choice is pending for a running agent, those it would lose.
-fn mcp_servers(app: &App, grants: &Grants) -> Vec<McpRow> {
-    let statuses = app.facts().map(|_| &app.snapshot.mcp);
-    let drafted = app.catalog().default_mcp();
-    let gets =
-        |name: &String| statuses.map_or(drafted.contains(name), |got| got.contains_key(name));
-    let catalog = app.catalog();
-    let servers = catalog.mcp.iter().filter(|(name, _)| gets(name));
-    let rows = servers.filter_map(|(name, server)| {
-        let permits = |granted: Option<&CapabilitySet>| {
-            granted.map(|granted| {
-                server
-                    .requires
-                    .iter()
-                    .all(|needed| granted.contains(needed))
-            })
-        };
-        let availability = match (permits(grants.running), permits(grants.pending.as_deref())) {
-            (Some(false), Some(true)) => Availability::Added,
-            (Some(true), Some(false)) => Availability::Removed,
-            (_, Some(true)) | (Some(true), None) => Availability::Available,
-            _ => return None,
-        };
-        Some(McpRow {
-            name: name.clone(),
-            status: statuses.and_then(|statuses| statuses.get(name).cloned()),
-            availability,
-        })
-    });
-    rows.collect()
 }
 
 /// Continuation rows hang under the text, past the two-cell marker. Returns
 /// each visual row with its indent.
-fn wrapped(lines: &[SidebarLine], width: u16) -> Vec<(u16, SidebarLine)> {
+fn wrapped(lines: impl IntoIterator<Item = SidebarLine>, width: u16) -> Vec<(u16, SidebarLine)> {
     let width = width.saturating_sub(5) as usize;
-    let rows = lines.iter().flat_map(|line| {
-        let text = match line {
+    let mut rows = Vec::new();
+    for line in lines {
+        let text = match &line {
             SidebarLine::Title(text) | SidebarLine::Item(text, ..) => text.as_str(),
             SidebarLine::Blank => "",
         };
+        // Byte length bounds the number of cells, even for a multi-byte marker.
+        if text.len() <= width && !text.contains(char::is_control) {
+            rows.push((0, line));
+            continue;
+        }
         let wrapped = wrap_words(Line::from(format::clean(text).replace('\n', " ")), width);
-        let rows = wrapped.into_iter().enumerate();
-        rows.map(move |(index, row)| {
+        for (index, row) in wrapped.into_iter().enumerate() {
             let row = row.to_string();
-            let row = match line {
+            let row = match &line {
                 SidebarLine::Title(_) => SidebarLine::Title(row),
                 SidebarLine::Item(_, color, mark) => {
                     SidebarLine::Item(row, *color, mark.filter(|_| index == 0))
                 }
                 SidebarLine::Blank => SidebarLine::Blank,
             };
-            (u16::from(index > 0) * 2, row)
-        })
-    });
-    rows.collect()
+            rows.push((u16::from(index > 0) * 2, row));
+        }
+    }
+    rows
 }
 
 /// The rows that fit in `capacity`, and how many items the rest hold when they do
@@ -361,8 +340,10 @@ fn draw_rows(frame: &mut Frame, rect: Rect, rows: &[(u16, SidebarLine)]) {
         match row {
             // A title is bold and stands one column left of what it lists.
             SidebarLine::Title(title) => {
-                let title =
-                    Span::styled(title.clone(), Style::default().add_modifier(Modifier::BOLD));
+                let title = Span::styled(
+                    title.as_str(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                );
                 text(
                     frame,
                     r(rect.x + 1, y, width, 1),
@@ -373,7 +354,7 @@ fn draw_rows(frame: &mut Frame, rect: Rect, rows: &[(u16, SidebarLine)]) {
             }
             SidebarLine::Item(item, color, mark) => {
                 let rect = r(rect.x + 2 + indent, y, width.saturating_sub(*indent), 1);
-                text(frame, rect, item.clone(), *color, theme().ui.panel);
+                text(frame, rect, item.as_str(), *color, theme().ui.panel);
                 if let Some(mark) = mark {
                     frame.buffer_mut()[(rect.x, y)].set_fg(*mark);
                 }
@@ -394,7 +375,7 @@ pub(crate) mod tests {
         for capability in Capability::ALL {
             let text = format!("· {}", capability.title(&[]));
             let line = SidebarLine::Item(text, Color::Reset, None);
-            assert_eq!(wrapped(&[line], 32).len(), 1, "{capability}");
+            assert_eq!(wrapped([line], 32).len(), 1, "{capability}");
         }
     }
 
@@ -408,7 +389,7 @@ pub(crate) mod tests {
             item(&"wrapping ".repeat(8)),
             item("last"),
         ];
-        let rows = wrapped(&lines, 32);
+        let rows = wrapped(lines, 32);
         assert_eq!(overflow(&rows, rows.len()), (rows.len(), None));
         // The wrapping item would only partly fit above the count's row.
         assert_eq!(overflow(&rows, 5), (3, Some(2)));
@@ -456,8 +437,11 @@ pub(crate) mod tests {
             };
         let listed = |app: &mut App, mode: &str| {
             app.mode = mode.parse().unwrap();
-            let rows = mcp_servers(app, &Grants::of(app)).into_iter();
-            let rows = rows.map(|row| (row.name, row.availability, row.status.is_some()));
+            let catalog = app.catalog();
+            let sidebar = Sidebar::of(app, &catalog);
+            let rows = sidebar.servers();
+            let rows =
+                rows.map(|row| (row.name.to_owned(), row.availability, row.status.is_some()));
             rows.collect::<Vec<_>>()
         };
         let reader = |availability, started| vec![("reader".to_owned(), availability, started)];
@@ -484,7 +468,8 @@ pub(crate) mod tests {
             assert_eq!(listed(&mut app, running), kept, "{running}");
             assert_eq!(listed(&mut app, pending), changed, "{running}");
             // The capabilities shown are those the pending mode would grant.
-            let grants = Grants::of(&app);
+            let catalog = app.catalog();
+            let grants = Sidebar::of(&app, &catalog);
             let shown = grants.shown().unwrap();
             assert_eq!(shown.contains(&Capability::Mcp), pending == "tools");
             shut_down(&app).await;
@@ -519,7 +504,9 @@ pub(crate) mod tests {
         for (depth, expected) in [(0, &["reader"][..]), (1, &["delegator", "reader"])] {
             app.reconfigure(&format!("{CONFIG}{yaml}max_child_depth: {depth}\n"))
                 .await;
-            let rows = mcp_servers(&app, &Grants::of(&app)).into_iter();
+            let catalog = app.catalog();
+            let sidebar = Sidebar::of(&app, &catalog);
+            let rows = sidebar.servers();
             let listed: Vec<_> = rows.map(|row| row.name).collect();
             assert_eq!(listed, expected, "{depth}");
         }

@@ -14,6 +14,8 @@ pub mod accounts;
 pub mod completion;
 pub mod conversation;
 pub mod docs;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod document;
 pub mod draft;
 pub mod entries;
 pub mod highlight;

@@ -14,7 +14,7 @@ use std::{
 
 use pulldown_cmark::{Event, HeadingLevel, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
-use skyhook_display::markdown::events;
+use skyhook_markdown::events;
 
 use crate::markdown::{Block, ListItem, Target, joined, nodes, plain, scheme, untrusted};
 use search::{Index, Search};

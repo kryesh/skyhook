@@ -6,13 +6,14 @@ use skyhook_base::{
     failure::{Effects, Failure, Operation, Subject},
     files::{Expected, ReadFrom},
     path::TargetPath,
+    workspace::{Diffed, Found, Listing, MAX_LINES, Refusal},
 };
 use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::{ChangeAuthor, ChangeKind, FileChange, SessionEvent};
 use skyhook_display::tool::policy::Capability;
 use skyhook_display::{FileRead, PageEnd, WorkspaceEdit};
-use skyhook_root::{Base, Diff, Diffed, Digest, Find, Found, Listing, Refusal, Tree};
+use skyhook_root::{Base, Diff, Digest, Find, Tree};
 use skyhook_worker::{
     op::{self, Answer, Content, Input, PathKind, RemoveKind, Written},
     target::Target as _,
@@ -344,10 +345,7 @@ impl RootFiles {
     pub async fn diff(
         &self,
         base: Base,
-        extra: std::collections::BTreeMap<
-            TargetPath,
-            skyhook_base::bounded::Bounded<0, { skyhook_root::MAX_LINES }>,
-        >,
+        extra: std::collections::BTreeMap<TargetPath, skyhook_base::bounded::Bounded<0, MAX_LINES>>,
     ) -> Answer<Diffed, Refusal, Unviewed> {
         self.viewed(Diff { base, extra }).await
     }
@@ -377,8 +375,10 @@ impl RootFiles {
             let read = op::Read {
                 path: path.clone(),
                 workspace: path,
-                mode: op::ReadMode::File,
-                from,
+                mode: op::ReadMode::File(op::ReadRange {
+                    from,
+                    ..Default::default()
+                }),
             };
             let mut running = target.run(read).await?;
             let mut page = Page::new(limit);
@@ -911,7 +911,7 @@ pub(crate) mod tests {
         let path = || TargetPath::new("/work/a");
         assert!(crate::tests::bounded(files.tree(path())).await.is_err());
         assert!(
-            crate::tests::bounded(files.diff(Base::Head, Default::default()))
+            crate::tests::bounded(files.diff(Base::Head(Default::default()), Default::default()))
                 .await
                 .is_err()
         );

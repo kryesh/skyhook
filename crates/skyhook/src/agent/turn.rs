@@ -7,7 +7,7 @@ use super::{
     recovery,
 };
 use crate::job::CancellationToken;
-use crate::provider::{ProviderContext, ResponseStream};
+use crate::provider::ResponseStream;
 use crate::session::{Command, CoreState, Plan};
 use chrono::{SubsecRound, Utc};
 use futures_util::StreamExt as _;
@@ -17,7 +17,7 @@ use skyhook_display::provider::model::StateMode;
 use skyhook_display::provider::protocol::{CutReason, Outcome, ToolCall, Usage, visible_text};
 use skyhook_display::provider::{
     ProviderErrorKind,
-    protocol::{AssistantItem, Completion, ModelRequest, ResponseEvent},
+    protocol::{AssistantItem, Completion, ResponseEvent},
 };
 use skyhook_display::session::{
     AttemptFailure, AttemptRef, CompactionTrigger, Failure, Message, RecordSeq, RequestSeq,
@@ -94,13 +94,14 @@ impl SessionRuntime {
                 agent_context.projected.checkpoint,
                 agent_context.projected.through(),
             );
-            let (tail, history_lifetime) = (tail.into_iter().collect(), request.history_lifetime);
+            let history_lifetime = request.history_lifetime;
+            let recorded = tail.iter().cloned().collect();
             let requested = move |context| SessionEvent::ModelRequested {
                 context,
                 checkpoint,
                 through,
                 from: None,
-                tail,
+                tail: recorded,
                 history_lifetime,
             };
             let provider = agent_context.provider()?;
@@ -113,13 +114,17 @@ impl SessionRuntime {
             let sequence = current.request;
             // The attempt that answers is the last to end its stream.
             let mut reasoning = Vec::new();
-            let observe = |event: &ResponseEvent| {
-                let timed = self.store.stream(agent, sequence, event.clone());
-                if matches!(event, ResponseEvent::End(_)) {
-                    reasoning = timed.unwrap_or_default();
-                }
+            let observe = |event| {
+                let (completion, spans) = self.store.stream(agent, sequence, event)?;
+                reasoning = spans;
+                Some(completion)
             };
-            let attempted = self.attempt(turn, provider, request, current, observe);
+            let stream = provider.invoke(request);
+            let retry = || {
+                let (_, request) = agent_context.request(tail.as_ref());
+                agent_context.retry(request)
+            };
+            let attempted = self.attempt(turn, stream, retry, current, observe);
             let (attempt, completion) = match attempted.await? {
                 Attempted::Completed(attempt, completion) => (attempt, completion),
                 Attempted::Steered => {
@@ -224,7 +229,7 @@ impl SessionRuntime {
                 .ok_or(HarnessError::Interrupted)?;
             // A child's earlier replies are published at commit; only the eventual
             // answer is its job's result.
-            if owner_job.is_none() || calls.is_empty() {
+            if owner_job.is_none() || ends {
                 final_text.push_str(&text);
             }
             self.store.post(RuntimeEvent::ResponseSettled {
@@ -252,27 +257,12 @@ impl SessionRuntime {
                 }
                 let capabilities = &*turn.capabilities;
                 let created =
-                    (self.create_calls(agent, owner_job, &calls, origin, location, capabilities))
+                    (self.create_calls(agent, owner_job, calls, origin, location, capabilities))
                         .await?;
-                // Each result commits as its call finishes, so a crash keeps every
-                // completed result; history merges them back into call order.
+                // Results commit in completion order; history merges them back into call order.
                 let movable = created.iter().filter_map(CreatedCall::movable).collect();
                 let moving = self.move_blocked(agent, movable, tokio::time::Instant::now());
-                let mut calls: futures_util::stream::FuturesUnordered<_> =
-                    created.into_iter().map(CreatedCall::run).collect();
-                // Drain every call even after a failed commit; results that could not
-                // commit are closed when the turn ends.
-                let drained = async {
-                    let mut committed = Ok(());
-                    while let Some((result, acknowledges)) =
-                        futures_util::StreamExt::next(&mut calls).await
-                    {
-                        if committed.is_ok() {
-                            committed = self.commit_result(agent, result, acknowledges).await;
-                        }
-                    }
-                    committed
-                };
+                let drained = self.drain_calls(agent, created);
                 tokio::pin!(drained);
                 let committed = tokio::select! {
                     committed = &mut drained => committed,
@@ -287,7 +277,7 @@ impl SessionRuntime {
             // The answer stands however the boundary after it goes: what it
             // refuses is reported after the answer.
             let mut refused = None;
-            if calls.is_empty() && self.rejoin(agent).await {
+            if ends && self.rejoin(agent).await {
                 // Events that arrived during the request precede the answer.
                 let joined = async {
                     let viewer = turn.diagnostic_viewer();
@@ -314,7 +304,7 @@ impl SessionRuntime {
                     Err(error) => refused = Some(error),
                 }
             }
-            if calls.is_empty() {
+            if ends {
                 self.store.post(RuntimeEvent::TurnCompleted {
                     agent: agent.clone(),
                 });
@@ -381,7 +371,7 @@ impl SessionRuntime {
         .await
     }
 
-    /// A response to the frozen `request`, starting at `current` and
+    /// A response to the frozen request, starting at `current` and
     /// retrying transient failures until success, steering or permanent failure
     /// (returned with its unjournaled record). The failed stream is dropped before
     /// any recovery wait, as it may own the connection. Nothing from a failed
@@ -389,14 +379,13 @@ impl SessionRuntime {
     pub(super) async fn attempt(
         &self,
         turn: &mut TurnContext<'_>,
-        provider: &mut dyn ProviderContext,
-        request: ModelRequest,
+        mut stream: ResponseStream,
+        mut resend: impl FnMut() -> Result<ResponseStream, HarnessError>,
         current: &mut AttemptRef,
-        mut observe: impl FnMut(&ResponseEvent),
+        mut observe: impl FnMut(ResponseEvent) -> Option<Completion>,
     ) -> Result<Attempted, HarnessError> {
         let mut transient = 0u64;
         loop {
-            let stream = provider.invoke(request.clone());
             let streaming = turn.streaming.insert(Attempt {
                 id: *current,
                 usage: Usage::default(),
@@ -427,6 +416,7 @@ impl SessionRuntime {
                 return Ok(Attempted::Steered);
             };
             *current = retry;
+            stream = resend()?;
         }
     }
 }
@@ -438,7 +428,7 @@ impl Attempt {
         &mut self,
         cancellation: &CancellationToken,
         mut stream: ResponseStream,
-        mut observe: impl FnMut(&ResponseEvent),
+        mut observe: impl FnMut(ResponseEvent) -> Option<Completion>,
     ) -> Result<Option<Completion>, ProviderError> {
         loop {
             // An interrupt that lands before a poll wins even over a ready stream.
@@ -451,15 +441,15 @@ impl Attempt {
                 return Err(ProviderErrorKind::Protocol.error("stream ended without completion"));
             };
             let event = event?.checked()?;
-            observe(&event);
-            match event {
-                ResponseEvent::Delta { .. } => {}
-                ResponseEvent::Usage(reported) => self.usage = reported,
-                ResponseEvent::End(completion) if empty(&completion) => {
+            if let ResponseEvent::Usage(reported) = event {
+                self.usage = reported;
+            }
+            if let Some(completion) = observe(event) {
+                if empty(&completion) {
                     return Err(ProviderErrorKind::EmptyResponse
                         .error("provider returned no assistant content"));
                 }
-                ResponseEvent::End(completion) => return Ok(Some(completion)),
+                return Ok(Some(completion));
             }
         }
     }

@@ -15,11 +15,7 @@ use crate::{
     protocol::Wire,
 };
 
-use skyhook_base::{
-    failure::Failure,
-    files::{Entry, ReadFrom},
-    path::TargetPath,
-};
+use skyhook_base::{failure::Failure, files::Entry, path::TargetPath};
 
 /// A machine tools run on: the session's own ([`Local`](crate::local::Local)) or
 /// one reached over the protocol. Every operation runs there whole.
@@ -50,7 +46,6 @@ pub async fn list<T: Target>(
         path: directory.clone(),
         workspace: directory.clone(),
         mode: op::ReadMode::Directory,
-        from: ReadFrom::Start,
     };
     let mut running = target.run(read).await?;
     let mut entries = Vec::new();

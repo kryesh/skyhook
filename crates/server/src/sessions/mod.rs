@@ -449,37 +449,45 @@ impl Server {
         .await
     }
 
+    async fn sought(
+        &self,
+        viewing: &Viewing,
+        place: &Place,
+        resume: Option<SessionId>,
+    ) -> Result<Sought, Refusal> {
+        match place {
+            Place::Machine { machine, workspace } => {
+                viewing.reaches(Some(*machine))?;
+                let account = viewing.account().id;
+                machine::root(&self.links, account, *machine, workspace, resume).await
+            }
+            Place::Own => viewing.own()?.root().map_err(Refusal::Closed),
+            Place::Scratch => Err(Refusal::NoTerminal),
+        }
+    }
+
     async fn launch(
         &self,
         viewing: &Viewing,
         (product, place): (&HostName, &Place),
         resume: Option<SessionId>,
-        aside: local::Aside<'_>,
+        got: Got,
+        initial: Option<crate::link::InitialRoot>,
     ) -> Result<(Startup, Hosting), Refusal> {
         let account = viewing.account();
-        // Configured first, which a connection asks of no machine it does not reach.
-        let drafted = DraftPlace::from(place);
-        let got = viewing.workspace(product, &drafted, aside);
-        let got = match resume {
-            Some(_) => local::reopening(got).await,
-            None => got.await,
+        let on = match place {
+            Place::Machine { machine, .. } => Some(*machine),
+            Place::Scratch | Place::Own => None,
         };
-        let on = drafted.machine();
         let startup = self.configured(viewing, product, (place.kind(), on), resume, got);
         let startup = startup.await?;
-        let machines = |rooted_on| Some(origins::machines(&self.links, account.id, rooted_on));
         let (root, machines) = match place {
             Place::Scratch => (Root::Scratch, None),
-            Place::Machine { machine, workspace } => {
-                let root = machine::root(&self.links, account.id, *machine, workspace, resume);
-                (Root::Remote(root.await?), machines(Some((*machine).into())))
-            }
-            // Its root is the client's own machine, which runs whatever the account's
-            // configuration asks; of the server's files it reads only the skills it is
-            // offered, through the `skill` tool, which reads nothing outside them.
-            Place::Own => {
-                let root = viewing.own()?.root(&self.links).map_err(Refusal::Closed);
-                (Root::Remote(root?), machines(None))
+            Place::Machine { .. } | Place::Own => {
+                let sought = self.sought(viewing, place, resume).await?;
+                let root = self.links.launch_root(account.id, sought, initial);
+                let machines = origins::machines(&self.links, account.id, on.map(Into::into));
+                (Root::Remote(root), Some(machines))
             }
         };
         let hosting = self.hosting(root, account.id, machines);
@@ -536,11 +544,9 @@ impl Server {
         on: Option<MachineId>,
         workspace: Got,
     ) -> Result<(ConfiguredHost, Hidden, Workspace), Refusal> {
-        let hosted = self.configs.products().get(product);
-        let hosted = hosted.map_err(|unhosted| Refusal::Said(unhosted.to_string()))?;
         let Effective {
             shared,
-            settings,
+            configure,
             hidden,
             workspace,
         } = (self.configs)
@@ -557,11 +563,10 @@ impl Server {
         }
         let launching = Launching {
             config,
-            settings: &settings,
             sessions: self.layers.sessions(account.id),
             request,
         };
-        let mut host = hosted.configure(launching).await?;
+        let mut host = configure(launching).await?;
         crate::config::choose(&mut host.config.mcp, &mcp_defaults);
         host.product.backends = Backends::Of(own);
         Ok((host, hidden, workspace))
@@ -690,8 +695,13 @@ impl Front {
         }
         let (named, at) = (product.clone(), place.clone());
         let launch: local::HostFuture<'_, (Startup, Hosting)> = Box::pin(async move {
-            let (resume, viewing) = (Some(session), &self.viewing);
-            let launch = (self.server).launch(viewing, (&named, &at), resume, aside);
+            // A session reopened to view history may never need its root again.
+            let draft = DraftPlace::from(&at);
+            let read = self.viewing.workspace(&named, &draft, aside);
+            let got = local::reopening(read).await;
+            let launch = self
+                .server
+                .launch(&self.viewing, (&named, &at), Some(session), got, None);
             let launch = launch.await?;
             self.roots(session, &at)?;
             let (account, kind) = (&self.account().name, at.kind());
@@ -799,12 +809,27 @@ impl Front {
 impl local::Host for Front {
     fn launch<'a>(
         &'a self,
-        product: &'a HostName,
-        place: &'a Place,
-        aside: local::Aside<'a>,
+        opening: local::ForLaunch<'a>,
     ) -> local::HostFuture<'a, (Startup, Hosting)> {
-        let launch = (self.server).launch(&self.viewing, (product, place), None, aside);
-        Box::pin(launch)
+        Box::pin(async move {
+            let place = opening.place;
+            let at = (opening.product, place);
+            let (got, initial) = if matches!(place, Place::Scratch) {
+                (Got::default(), None)
+            } else {
+                let stream = async {
+                    let sought = self.server.sought(&self.viewing, place, None).await?;
+                    self.server
+                        .links
+                        .for_launch(self.account().id, &sought)
+                        .await
+                };
+                opening.workspace(stream).await
+            };
+            self.server
+                .launch(&self.viewing, at, None, got, initial)
+                .await
+        })
     }
 
     fn startup<'a>(
@@ -872,10 +897,11 @@ impl local::Host for Front {
                     }
                     online.root(session, on, account.id, open);
                 }
-                let which = Which::Session(account.id, session);
-                let watching = Watching::before(db, &watched, which)?;
-                index::insert(db, (account.id, session), &named, &rooted)?;
-                Ok(Ok(watching.after(db)?))
+                let key = (account.id, session);
+                index::insert(db, key, &named, &rooted)?;
+                let entered = index::watched(db, key, watched.listing(account.id))?
+                    .map(|now| (account.id, skyhook_display::RowChange::Entered(now)));
+                Ok(Ok(entered))
             };
             let pushed = move |admitted: Result<_, _>| admitted.map(|new| notices.push(new));
             let layers = &self.server.layers;
@@ -927,7 +953,8 @@ impl local::Host for Front {
         let (account, notices) = (self.account().id, self.server.links.notices.clone());
         Some(Box::pin(async move {
             let listed = scope.clone();
-            let followed = move || notices.rows(account);
+            let search = query.search.is_some();
+            let followed = move || notices.rows(account, search);
             let read = move |db: &Db, changes| {
                 Ok::<_, skyhook::db::DbError>((index::page(db, &listed, &query)?, changes))
             };
@@ -947,7 +974,7 @@ impl local::Host for Front {
                 .server
                 .layers
                 .system
-                .between(move |_| notices.rows(account))
+                .between(move |_| notices.rows(account, false))
                 .await;
             Ok(self.scope().follow(changes))
         })
@@ -1139,15 +1166,8 @@ impl local::Host for Front {
         place: &'a Place,
     ) -> local::HostFuture<'a, Arc<dyn RootConnector>> {
         Box::pin(async move {
-            let (links, account) = (&self.server.links, self.account().id);
-            match place {
-                Place::Machine { machine, workspace } => {
-                    self.viewing.reaches(Some(*machine))?;
-                    machine::root(links, account, *machine, workspace, None).await
-                }
-                Place::Own => self.viewing.own()?.root(links).map_err(Refusal::Closed),
-                Place::Scratch => Err(Refusal::NoTerminal),
-            }
+            let sought = self.server.sought(&self.viewing, place, None).await?;
+            Ok(self.server.links.root(self.account().id, sought))
         })
     }
 
@@ -1156,7 +1176,9 @@ impl local::Host for Front {
             if self.server.stopping.is_cancelled() {
                 return Err(Refusal::Closed(Closure::Stopping));
             }
-            self.server.stands(self.viewing.asker()).await.map(drop)
+            let asker = self.viewing.asker();
+            let admitted = self.server.layers.system.read(move |db| asker.admit(db));
+            admitted.await.map_err(failed)?.map_err(ended)
         })
     }
 

@@ -54,75 +54,76 @@ pub enum Finished {
 }
 
 impl Classifier {
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Step, DecodeError> {
-        match &mut self.0 {
+    pub fn push(&mut self, chunk: Vec<u8>) -> Result<Step, DecodeError> {
+        let bytes = match &mut self.0 {
             State::Opening(opening) => {
-                opening.extend_from_slice(chunk);
-                if opening.len() < ImageFormat::SIGNATURE_BYTES {
+                let bytes = join(opening, chunk);
+                if bytes.len() < ImageFormat::SIGNATURE_BYTES {
+                    *opening = bytes;
                     return Ok(Step::Pending);
                 }
-                let opening = std::mem::take(opening);
-                self.open(opening)
+                if ImageFormat::sniff(&bytes).is_some() {
+                    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                        return Err(DecodeError::TooLarge);
+                    }
+                    self.0 = State::Image(bytes);
+                    return Ok(Step::Pending);
+                }
+                bytes
             }
-            State::Text(pending) => {
-                pending.extend_from_slice(chunk);
-                let pending = std::mem::take(pending);
-                Ok(self.text(pending))
-            }
+            State::Text(pending) => join(pending, chunk),
             State::Image(image) => {
                 if (image.len() + chunk.len()) as u64 > MAX_IMAGE_BYTES {
                     return Err(DecodeError::TooLarge);
                 }
-                image.extend_from_slice(chunk);
-                Ok(Step::Pending)
+                image.extend(chunk);
+                return Ok(Step::Pending);
             }
-            State::Binary => Ok(Step::Binary),
-        }
+            State::Binary => return Ok(Step::Binary),
+        };
+        let Some((text, pending)) = text(bytes) else {
+            self.0 = State::Binary;
+            return Ok(Step::Binary);
+        };
+        self.0 = State::Text(pending);
+        Ok(Step::Text(text))
     }
 
-    pub async fn finish(mut self) -> Result<Finished, DecodeError> {
-        if let State::Opening(opening) = &mut self.0 {
-            let opening = std::mem::take(opening);
-            if let Step::Text(text) = self.open(opening)? {
-                return Ok(match self.0 {
-                    State::Text(pending) if !pending.is_empty() => Finished::Binary,
-                    _ => Finished::Text(text),
-                });
-            }
-        }
+    pub async fn finish(self) -> Result<Finished, DecodeError> {
         match self.0 {
+            State::Opening(opening) => classify(opening).await,
             // A sequence still split at the end is not text.
             State::Text(pending) if pending.is_empty() => Ok(Finished::Text(String::new())),
             State::Image(image) => Image::decode(image).await.map(Finished::Image),
-            State::Opening(_) | State::Text(_) | State::Binary => Ok(Finished::Binary),
+            State::Text(_) | State::Binary => Ok(Finished::Binary),
         }
     }
+}
 
-    /// Decide on the opening bytes: an image by their signature, else text or binary.
-    fn open(&mut self, opening: Vec<u8>) -> Result<Step, DecodeError> {
-        if ImageFormat::sniff(&opening).is_none() {
-            return Ok(self.text(opening));
-        }
-        if opening.len() as u64 > MAX_IMAGE_BYTES {
-            return Err(DecodeError::TooLarge);
-        }
-        self.0 = State::Image(opening);
-        Ok(Step::Pending)
+/// Only a split signature or character needs the chunk copied.
+fn join(prefix: &mut Vec<u8>, chunk: Vec<u8>) -> Vec<u8> {
+    if prefix.is_empty() {
+        return chunk;
     }
+    prefix.extend(chunk);
+    std::mem::take(prefix)
+}
 
-    /// The text `pending` completes, keeping a sequence it splits, or binary.
-    fn text(&mut self, mut pending: Vec<u8>) -> Step {
-        let valid = match std::str::from_utf8(&pending) {
-            _ if pending.contains(&0) => None,
-            Ok(text) => Some(text.len()),
-            Err(error) => error.error_len().is_none().then(|| error.valid_up_to()),
-        };
-        let Some(valid) = valid else {
-            self.0 = State::Binary;
-            return Step::Binary;
-        };
-        self.0 = State::Text(pending.split_off(valid));
-        Step::Text(String::from_utf8(pending).expect("a validated UTF-8 prefix"))
+/// The text completed and any partial character at the end, or neither for binary.
+fn text(bytes: Vec<u8>) -> Option<(String, Vec<u8>)> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some((text, Vec::new())),
+        Err(error) if error.utf8_error().error_len().is_none() => {
+            let valid = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            let pending = bytes.split_off(valid);
+            let text = String::from_utf8(bytes).expect("a validated UTF-8 prefix");
+            Some((text, pending))
+        }
+        Err(_) => None,
     }
 }
 
@@ -157,33 +158,39 @@ mod tests {
     async fn chunks_classify_as_their_whole() {
         let mut classifier = Classifier::default();
         let mut steps = Vec::new();
-        for chunk in [&b"text \xe2"[..], b"\x82\xac and more", b" text"] {
-            steps.push(classifier.push(chunk).unwrap());
+        for chunk in [
+            &b"text \xe2"[..],
+            b"\x82\xac and more\xf0\x9f",
+            b"\xa6",
+            b"\x80 text",
+        ] {
+            steps.push(classifier.push(chunk.to_vec()).unwrap());
         }
         assert_eq!(
             steps,
             [
                 Step::Pending,
                 Step::Text("text \u{20ac} and more".into()),
-                Step::Text(" text".into())
+                Step::Text(String::new()),
+                Step::Text("🦀 text".into())
             ]
         );
         assert_matches!(classifier.finish().await, Ok(Finished::Text(rest)) if rest.is_empty());
         let mut classifier = Classifier::default();
         assert_eq!(
-            classifier.push(b"long enough text").unwrap(),
+            classifier.push(b"long enough text".to_vec()).unwrap(),
             Step::Text("long enough text".into())
         );
-        assert_eq!(classifier.push(b"\0").unwrap(), Step::Binary);
+        assert_eq!(classifier.push(b"\0".to_vec()).unwrap(), Step::Binary);
         let png = crate::tests::png(b"").await;
         let mut classifier = Classifier::default();
         for chunk in png.bytes().chunks(5) {
-            assert_eq!(classifier.push(chunk).unwrap(), Step::Pending);
+            assert_eq!(classifier.push(chunk.to_vec()).unwrap(), Step::Pending);
         }
         assert_matches!(classifier.finish().await, Ok(Finished::Image(image)) if image == png);
         let mut classifier = Classifier::default();
-        classifier.push(png.bytes()).unwrap();
+        classifier.push(png.bytes().to_vec()).unwrap();
         let rest = vec![0; MAX_IMAGE_BYTES as usize];
-        assert_matches!(classifier.push(&rest), Err(DecodeError::TooLarge));
+        assert_matches!(classifier.push(rest), Err(DecodeError::TooLarge));
     }
 }

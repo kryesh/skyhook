@@ -16,7 +16,7 @@ use skyhook_config::target::{
     TargetRef,
 };
 use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
-use skyhook_tools::{error::AdmissionError, schema::result_schema};
+use skyhook_tools::{error::AdmissionError, schema::shared_result_schema};
 use skyhook_worker::origin::winrm::{AuthKind, TlsKind};
 
 #[derive(Deserialize, JsonSchema)]
@@ -309,7 +309,7 @@ pub(super) fn register(
                 };
                 serialized(view)
             });
-            Ok(Admitted::host(inspect).with_result_schema(result_schema::<TargetView>()))
+            Ok(Admitted::host(inspect).with_result_schema(shared_result_schema::<TargetView>()))
         },
     )?;
     builder.register(

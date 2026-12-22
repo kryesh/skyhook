@@ -1,4 +1,7 @@
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -308,6 +311,109 @@ impl AssistantItem {
     }
 }
 
+/// Immutable JSON shared by a call or its result and later requests. The wire
+/// representation is always the value, including on non-JSON transports. HTTP
+/// protocols that send JSON *text* can use the exact same spelling repeatedly.
+#[derive(Clone, Deserialize)]
+#[serde(from = "Value")]
+pub struct ToolJson(Arc<Json>);
+
+enum Json {
+    Value(Value, OnceLock<Box<str>>),
+    Text(Box<str>, OnceLock<Value>),
+}
+
+impl From<Value> for ToolJson {
+    fn from(value: Value) -> Self {
+        Self(Arc::new(Json::Value(value, OnceLock::new())))
+    }
+}
+
+impl ToolJson {
+    /// Compact JSON, preserving key order. Serialization of this wrapper still
+    /// emits the typed value, not a JSON string.
+    pub fn json(&self) -> &str {
+        match &*self.0 {
+            Json::Value(value, text) => text.get_or_init(|| value.to_string().into_boxed_str()),
+            Json::Text(text, _) => text,
+        }
+    }
+
+    /// Once a text protocol has sent this JSON and no other consumer needs the
+    /// tree, keep just its text. A switch to a typed protocol can then recover
+    /// the tree once. Only release values the JSON reader can reproduce.
+    pub fn release_tree(&mut self) {
+        fn recoverable(value: &Value, budget: usize) -> bool {
+            match value {
+                Value::Array(items) => {
+                    budget > 0 && items.iter().all(|item| recoverable(item, budget - 1))
+                }
+                Value::Object(items) => {
+                    // With raw_value or arbitrary_precision, serde_json treats a
+                    // reserved first key as a special value rather than a map.
+                    let first = items.keys().next();
+                    budget > 0
+                        && !first.is_some_and(|key| key.starts_with("$serde_json::"))
+                        && items.values().all(|item| recoverable(item, budget - 1))
+                }
+                _ => true,
+            }
+        }
+        // serde_json starts at 128 and rejects the 128th open container.
+        if let Some(inner) = Arc::get_mut(&mut self.0)
+            && let Json::Value(value, text) = inner
+            && text.get().is_some()
+            && recoverable(value, 127)
+        {
+            *inner = Json::Text(text.take().unwrap(), OnceLock::new());
+        }
+    }
+}
+
+impl std::ops::Deref for ToolJson {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        match &*self.0 {
+            Json::Value(value, _) => value,
+            Json::Text(text, value) => {
+                value.get_or_init(|| serde_json::from_str(text).expect("bounded serialized JSON"))
+            }
+        }
+    }
+}
+
+impl AsRef<Value> for ToolJson {
+    fn as_ref(&self) -> &Value {
+        self
+    }
+}
+
+impl std::fmt::Debug for ToolJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().fmt(f)
+    }
+}
+
+impl std::fmt::Display for ToolJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().fmt(f)
+    }
+}
+
+impl PartialEq for ToolJson {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || **self == **other
+    }
+}
+
+impl Eq for ToolJson {}
+
+impl Serialize for ToolJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_ref().serialize(serializer)
+    }
+}
+
 /// A completed call: identity is nonblank and arguments are a JSON object.
 /// Fields are private (also through serde); provider name rules stay at their boundaries.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -315,7 +421,7 @@ impl AssistantItem {
 pub struct ToolCall {
     id: String,
     name: String,
-    arguments: Map<String, Value>,
+    arguments: ToolJson,
 }
 
 /// Wire/journal DTO; its shape intentionally matches the original completed call.
@@ -350,13 +456,13 @@ impl ToolCall {
         if name.trim().is_empty() {
             return Err(ToolCallError::EmptyName);
         }
-        let Value::Object(arguments) = arguments else {
+        if !arguments.is_object() {
             return Err(ToolCallError::ArgumentsNotObject);
-        };
+        }
         Ok(Self {
             id,
             name,
-            arguments,
+            arguments: arguments.into(),
         })
     }
 
@@ -369,7 +475,25 @@ impl ToolCall {
     }
 
     pub fn arguments(&self) -> &Map<String, Value> {
-        &self.arguments
+        self.arguments.as_object().expect("validated object")
+    }
+
+    /// The same object as `arguments`, as compact JSON in its original key order.
+    pub fn arguments_json(&self) -> &str {
+        self.arguments.json()
+    }
+
+    /// Release a typed argument tree no longer in use; see [`ToolJson::release_tree`].
+    pub fn release_arguments(&mut self) {
+        self.arguments.release_tree();
+    }
+
+    pub fn into_parts(mut self) -> (String, String, Map<String, Value>) {
+        let arguments = match Arc::get_mut(&mut self.arguments.0) {
+            Some(Json::Value(Value::Object(value), _)) => std::mem::take(value),
+            _ => self.arguments().clone(),
+        };
+        (self.id, self.name, arguments)
     }
 }
 
@@ -385,7 +509,8 @@ impl TryFrom<RawToolCall> for ToolCall {
 pub struct ToolResult {
     pub call_id: String,
     pub name: String,
-    pub result: Value,
+    /// The JSON the model receives, shared by the committed message and later requests.
+    pub result: ToolJson,
     #[serde(default)]
     pub images: Vec<ImageRef>,
     #[serde(default)]
@@ -395,6 +520,36 @@ pub struct ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_json_text_preserves_the_typed_wire_value() {
+        let nested = (0..160).fold(Value::Null, |v, _| Value::Array(vec![v]));
+        let raw = "$serde_json::private::RawValue";
+        for object in [
+            json!({"z": -0.0, raw: "not JSON", "a": [1e300, null, "☄\n\""]}),
+            json!({"deep": nested}),
+            json!({raw: "1"}),
+            json!({"nested": [{raw: "not JSON"}]}),
+            json!({"$serde_json::private::Number": "1"}),
+        ] {
+            let mut call = ToolCall::new("c", "read", object.clone()).unwrap();
+            let mut result = ToolJson::from(object.clone());
+            let wire = object.to_string();
+            assert_eq!(call.arguments_json(), wire);
+            assert_eq!(result.json(), wire);
+            call.release_arguments();
+            result.release_tree();
+            assert_eq!(call.arguments(), object.as_object().unwrap());
+            assert_eq!(*result, object);
+            assert_eq!(serde_json::to_string(&result).unwrap(), wire);
+            assert_eq!(Value::Object(call.into_parts().2).to_string(), wire);
+            assert_eq!(
+                rmp_serde::to_vec_named(&result).unwrap(),
+                rmp_serde::to_vec_named(&object).unwrap()
+            );
+            assert_eq!(format!("{result:#}"), format!("{object:#}"));
+        }
+    }
 
     fn tool_call() -> AssistantItem {
         AssistantItem::tool_call(

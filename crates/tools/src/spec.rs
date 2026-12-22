@@ -3,9 +3,12 @@
 //! call has on the host.
 use std::future::Future;
 
+use crate::builtins::{Glob, Read, Search};
+use crate::reads::Collected;
+pub use crate::reads::ReadTool;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
-use skyhook_worker::{op::Running, protocol::Wire};
+use skyhook_worker::{local::Local, op::Running, protocol::Wire, target::Target as _};
 
 use crate::{
     error::AdmissionError,
@@ -13,7 +16,7 @@ use crate::{
     output::{
         CaptureKind, FieldPointer, OutputContext, PendingOutput, ProducedOutput, TextCaptureField,
     },
-    path::PathArgument,
+    path::{PathArgument, PathNeed},
     target::ExecutionLocation,
 };
 
@@ -32,7 +35,7 @@ pub trait TargetTool: Send + Sync + 'static {
     type Op: Wire;
 
     /// The result's schema; a tool without one completes without a result.
-    fn result_schema() -> Option<serde_json::Value>;
+    const RESULT: Option<fn() -> crate::schema::ResultSchema>;
 
     /// Validate `input` before approval.
     fn admit(input: Self::Input) -> Result<Self::Admitted, AdmissionError>;
@@ -83,8 +86,20 @@ impl Spills {
         }
     }
 
+    /// Which part of a job's output a generated spill file name identifies.
+    pub fn part(file: &str) -> Option<&str> {
+        let (job, rest) = file.strip_prefix("job")?.split_once('-')?;
+        let (part, token) = rest.rsplit_once('-')?;
+        if !matches!(job.as_bytes().first(), Some(b'1'..=b'9')) {
+            return None;
+        }
+        job.parse::<u64>().ok()?;
+        skyhook_base::hex::Digest::<16>::from_lowercase_hex(token)?;
+        Some(part)
+    }
+
     /// A file no other call names, for `part` of this call's output.
-    pub(crate) fn name(&self, part: &str) -> skyhook_worker::fs::spill::SpillName {
+    pub fn name(&self, part: &str) -> skyhook_worker::fs::spill::SpillName {
         let stem = format!("job{}-{part}", self.job);
         skyhook_worker::fs::spill::SpillName::unique(&self.session, &stem)
     }
@@ -164,10 +179,106 @@ impl Call {
     pub(crate) async fn store_image(
         &self,
         path: Option<String>,
-        image: &skyhook_media::Image,
+        image: skyhook_media::Image,
     ) -> Result<skyhook_media::ImageRef, CallError> {
         Ok(self.output.store_image(path, image).await?)
     }
+}
+
+impl ReadTool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => Read::NAME,
+            Self::Glob => Glob::NAME,
+            Self::Search => Search::NAME,
+        }
+    }
+}
+
+/// A read the caller can render in full, without a separate worker capture.
+pub trait LocalRead: TargetTool {
+    const TOOL: ReadTool;
+
+    fn collect(
+        local: &Local,
+        admitted: Self::Admitted,
+        call: &Call,
+        paths: &[PathNeed],
+    ) -> impl Future<Output = Result<Collected, CallError>> + Send;
+}
+
+impl LocalRead for Glob {
+    const TOOL: ReadTool = ReadTool::Glob;
+
+    async fn collect(
+        local: &Local,
+        admitted: Self::Admitted,
+        call: &Call,
+        _: &[PathNeed],
+    ) -> Result<Collected, CallError> {
+        run_op::<Self>(local, admitted, call).await?;
+        Ok(Collected::Glob)
+    }
+}
+
+impl LocalRead for Search {
+    const TOOL: ReadTool = ReadTool::Search;
+
+    async fn collect(
+        local: &Local,
+        mut admitted: Self::Admitted,
+        call: &Call,
+        _: &[PathNeed],
+    ) -> Result<Collected, CallError> {
+        let op = Self::op(&mut admitted, call)?;
+        let Ok(running) = local.run(op).await;
+        let (skipped, _) = Self::capture(admitted, running, call).await?;
+        Ok(Collected::Search(skipped))
+    }
+}
+
+/// Run a delegated read after checking the resolved paths remain inside the root.
+pub async fn run_local<S: LocalRead>(
+    local: &Local,
+    input: S::Input,
+    call: Call,
+) -> Result<Collected, CallError> {
+    let (admitted, needs) = resolve_local::<S>(local, input, &call).await?;
+    if needs.iter().any(|need| need.path.outside) {
+        return Err(CallError::unavailable(S::NAME));
+    }
+    S::collect(local, admitted, &call, &needs).await
+}
+
+async fn run_op<S: TargetTool + ?Sized>(
+    local: &Local,
+    mut admitted: S::Admitted,
+    call: &Call,
+) -> Result<ProducedOutput, CallError> {
+    let op = S::op(&mut admitted, call)?;
+    let Ok(running) = local.run(op).await;
+    S::render(admitted, running, call).await
+}
+
+async fn resolve_local<S: TargetTool>(
+    local: &Local,
+    input: S::Input,
+    call: &Call,
+) -> Result<(S::Admitted, Vec<PathNeed>), CallError> {
+    let mut admitted = S::admit(input)?;
+    let location = call.execution_location();
+    let paths = S::paths(&mut admitted);
+    let needs = if let Some(request) = crate::path::request(&paths, location) {
+        let Ok(Ok(resolved)) = local.call(request).await;
+        let paths = crate::path::admit(paths, resolved, location)?;
+        if let Some(error) = paths.unresolved {
+            return Err(error.into());
+        }
+        paths.needs
+    } else {
+        Vec::new()
+    };
+    Ok((admitted, needs))
 }
 
 /// How a running operation ended, its target's unreachable failures reported as a
@@ -183,10 +294,51 @@ pub(crate) mod tests {
     use super::*;
     use crate::error::OperationError;
     use crate::output::{CaptureEvent, CaptureId, OutputEvent, OutputSink};
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use tokio::sync::watch;
+
+    /// Both the file and its matches exceed an operation's event window. A blocked
+    /// producer must not occupy the only thread that can render or write a capture.
+    #[test]
+    fn local_captures_progress_with_one_blocking_thread() {
+        async fn delegated<S: LocalRead>(workspace: &Workspace, args: Value) -> Value {
+            let sink = Arc::<CapturedOutput>::default();
+            let output = OutputContext::new(sink.clone());
+            let call = call(workspace.path(), output, Default::default());
+            let input = serde_json::from_value(args).unwrap();
+            run_local::<S>(&workspace.local, input, call).await.unwrap();
+            serde_json::from_slice(&sink.bytes()).unwrap()
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let check = async {
+            let workspace = Workspace::new();
+            let line = "needle".repeat(128);
+            let text = format!("{line}\n").repeat(1024);
+            std::fs::write(workspace.path().join("input"), &text).unwrap();
+            let (search, glob, read) = tokio::join!(
+                delegated::<Search>(&workspace, json!({"path":"input", "pattern":"needle"})),
+                delegated::<Glob>(&workspace, json!({"pattern":"*"})),
+                workspace.run::<Read>(json!({"path":"input"})),
+            );
+            assert_eq!(read.unwrap()["content"], text);
+            assert_eq!(glob, json!(["input"]));
+            let expected: Vec<_> = (1..=1024).map(|n| format!("{n}: {line}")).collect();
+            assert_eq!(search["input"], json!(expected));
+        };
+        let result = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), check).await
+        });
+        // A stuck blocking task would hang the runtime's destructor after timeout.
+        runtime.shutdown_background();
+        result.unwrap();
+    }
 
     /// A capture as its sink received it.
     struct Captured {
@@ -276,8 +428,8 @@ pub(crate) mod tests {
                     };
                     captures.insert(id, captured);
                 }
-                CaptureEvent::Latest { id, extent, text } => {
-                    captures.get_mut(&id).unwrap().latest = Some((extent, text));
+                CaptureEvent::Latest { id, tail } => {
+                    captures.get_mut(&id).unwrap().latest = Some((tail.extent, tail.text));
                 }
                 CaptureEvent::Write { id, data } => {
                     captures.get_mut(&id).unwrap().bytes.extend(data)
@@ -294,23 +446,12 @@ pub(crate) mod tests {
     /// Exercise a spec with a local worker. The fixture supplies its typed input;
     /// only the host catalog decides what arguments to offer and admit.
     pub(crate) async fn run_spec<S: TargetTool>(
-        local: &skyhook_worker::local::Local,
+        local: &Local,
         input: S::Input,
         call: Call,
     ) -> Result<ProducedOutput, CallError> {
-        use skyhook_worker::target::Target as _;
-        let mut admitted = S::admit(input)?;
-        let location = call.execution_location();
-        let paths = S::paths(&mut admitted);
-        if let Some(request) = crate::path::request(&paths, location) {
-            let Ok(Ok(resolved)) = local.call(request).await;
-            if let Some(error) = crate::path::admit(paths, resolved, location)?.unresolved {
-                return Err(error.into());
-            }
-        }
-        let op = S::op(&mut admitted, &call)?;
-        let Ok(running) = local.run(op).await;
-        S::render(admitted, running, &call).await
+        let (admitted, _) = resolve_local::<S>(local, input, &call).await?;
+        run_op::<S>(local, admitted, &call).await
     }
 
     /// A call in `root`, whose target spills what passes the saved-field limit.

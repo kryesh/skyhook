@@ -51,7 +51,11 @@ targets:
 
 The built-in `root` is the machine the session is rooted on: the one running Skyhook, unless a
 server hosts the session and roots it elsewhere. It is not configured as a target and always
-identifies that machine, including when an agent's current target is remote. Named targets give their transport and its settings under `transport`: `ssh`, or
+identifies that machine, including when an agent's current target is remote. The root
+[runs that agent's JavaScript](../scripting/introduction.md#where-scripts-run) and sees
+results the script gets from named targets.
+
+Named targets give their transport and its settings under `transport`: `ssh`, or
 `winrm` (see [WinRM targets](#winrm-targets)); an SSH target with no settings is written
 `transport: {ssh: {}}`. A target's `workspace` is the directory its tools start in: an
 absolute path, `~` for the home directory of the user it connects as, or a path under `~/` or a

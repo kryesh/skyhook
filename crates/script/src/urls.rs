@@ -186,7 +186,7 @@ fn set_string(scope: &v8::PinScope<'_, '_>, mut returned: v8::ReturnValue<v8::Va
 mod tests {
     use serde_json::json;
 
-    use crate::tool::javascript::tests::evaluate_wrapper;
+    use crate::tests::evaluate_wrapper;
 
     /// `URL` and `URLSearchParams` follow the WHATWG URL standard.
     #[test]

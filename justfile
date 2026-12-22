@@ -1,4 +1,4 @@
-# Debug work uses the installed Rust toolchain, Zig, and just; `just setup` installs the cargo
+# Debug work uses the installed Rust toolchain, Zig and just; `just setup` installs the cargo
 # tools. Release builds run in the builder image the Dockerfile defines.
 set shell := ["bash", "-euo", "pipefail", "-c"]
 # Evaluate native_target only for recipes that use it, so the rest run without rustc.
@@ -10,7 +10,15 @@ default:
 
 # Targets of the binaries that run on other machines; each shim is staged as
 # target/shims/<os>-<arch> and each daemon as target/daemons/<os>-<arch>.
-worker_targets := "x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu"
+linux_targets := "x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
+windows_shim := "x86_64-pc-windows-gnu"
+# V8 publishes Windows archives for MSVC, not MinGW. Only the daemon links V8.
+windows_daemon := "x86_64-pc-windows-msvc"
+zigbuild_version := "0.25.1"
+xwin_version := "0.10.0"
+# xwin uses the channel digest as a cache key, not to check the downloaded .vsman bytes.
+vs_manifest_sha256 := "bd78f6c7cb9edc1e9247ef071a42c47fb0a5fe5c5636a118744c8388d801dae1"
+windows_sdk := "target/windows-sdk-" + xwin_version + "-" + sha256(read(".config/xwin.json") + vs_manifest_sha256)
 # The target a browser builds for, which `lint` checks the crates a browser links against.
 browser_target := "wasm32-unknown-unknown"
 # The Trunk that builds the web client, which `setup` and the builder image install.
@@ -40,16 +48,30 @@ version := `sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' 
 [group('Setup')]
 setup:
     rustup component add clippy rustfmt
-    rustup target add {{ worker_targets }}
-    rustup target add {{ browser_target }}
-    cargo install --locked cargo-zigbuild cargo-nextest "trunk@{{ trunk_version }}"
+    rustup target add {{ linux_targets }} {{ windows_shim }} {{ windows_daemon }} {{ browser_target }}
+    cargo install --locked "cargo-zigbuild@{{ zigbuild_version }}" "xwin@{{ xwin_version }}" \
+        cargo-nextest@0.9.154 "trunk@{{ trunk_version }}"
     missing=(); image=({{ image_build }}); \
-    command -v "${CARGO_ZIGBUILD_ZIG_PATH:-zig}" >/dev/null || missing+=("Zig, for the debug shims and daemons"); \
+    command -v "${CARGO_ZIGBUILD_ZIG_PATH:-zig}" >/dev/null || missing+=("Zig, for debug shims and daemons"); \
     command -v curl >/dev/null || missing+=("curl, for debug enrolment"); \
     command -v npm >/dev/null || missing+=("npm, for the web client's editor"); \
     command -v python3 >/dev/null || missing+=("python3, for the test suite"); \
     command -v "$image" >/dev/null || missing+=("$image, for release builds"); \
     [ ${#missing[@]} -eq 0 ] || { printf 'not on PATH: %s\n' "${missing[@]}" >&2; exit 1; }
+
+# Accept Microsoft's license and cache the Windows SDK and MSVC runtime for the daemon.
+[group('Setup')]
+windows-sdk:
+    if [[ ! -d {{ windows_sdk }} ]]; then \
+        mkdir -p target; \
+        tmp=$(mktemp -d "$PWD/target/xwin.XXXXXXXX"); \
+        trap 'rm -rf "$tmp"' EXIT; \
+        xwin=(xwin --accept-license --manifest .config/xwin.json --cache-dir "$tmp"); \
+        "${xwin[@]}" list >/dev/null; \
+        printf '%s  %s\n' {{ vs_manifest_sha256 }} "$tmp"/dl/*.vsman | sha256sum --check; \
+        "${xwin[@]}" splat --output "$tmp/sdk"; \
+        mv -T "$tmp/sdk" {{ windows_sdk }}; \
+    fi
 
 # Run the CLI with your configuration.
 [group('Run')]
@@ -152,7 +174,7 @@ fmt:
 [group('Checks')]
 lint:
     cargo clippy --locked --workspace --all-targets -- -D warnings
-    cargo clippy --locked -p skyhook-base -p skyhook-media -p skyhook-config -p skyhook-tools -p skyhook-root -p skyhook-display -p skyhook-web --target {{ browser_target }} -- -D warnings
+    cargo clippy --locked -p skyhook-base -p skyhook-markdown -p skyhook-media -p skyhook-config -p skyhook-tools -p skyhook-display -p skyhook-web --target {{ browser_target }} -- -D warnings
 
 # Run the workspace test suite with nextest.
 [group('Checks')]
@@ -292,13 +314,40 @@ pages-build: docs
 pages-publish remote='origin' branch='pages':
     bash scripts/pages-publish.sh {{ quote(remote) }} {{ quote(branch) }}
 
-# Build `package`'s `binary` with `profile`, whose output directory is `dir`, for every target in worker_targets, staged into target/`staged`.
+# Stage each platform's binary as target/<staged>/<os>-<arch>. For MSVC, Zig compiles and
+# archives the C dependencies, but rustc passes link.exe arguments that zig cc can't take.
+# Rust's LLD understands them; LIB preserves spaces in SDK paths. Append to the Rust flags
+# Cargo actually uses, in precedence order. LNK4099 reports debug symbols xwin omits for the CRT.
 _workers package binary staged profile dir features="" mode="refresh":
-    for triple in {{ worker_targets }}; do \
+    for triple in {{ linux_targets }} {{ if package == "skyhook-daemon" { windows_daemon } else { windows_shim } }}; do \
         os="${triple#*-*-}"; os="${os%%-*}"; \
-        file="target/{{ staged }}/$os-${triple%%-*}"; \
+        arch="${triple%%-*}"; file="target/{{ staged }}/$os-$arch"; \
         if [[ {{ quote(mode) }} == missing && -f $file ]]; then continue; fi; \
         exe=""; [ "$os" = windows ] && exe=.exe; \
+        if [[ {{ package }} == skyhook-daemon && {{ profile }} == release ]]; then \
+            case "$triple" in \
+                x86_64-unknown-linux-musl) export RUSTY_V8_ARCHIVE_SHA256=80d8a1159d7e95d917fc43207cf15e1887f1d383e53310092d95bd7c7b3d04c2 ;; \
+                aarch64-unknown-linux-musl) export RUSTY_V8_ARCHIVE_SHA256=7ce87b62fb255d922c232852517847ee990b8f7d232299f54b45c854306e4edf ;; \
+                {{ windows_daemon }}) export RUSTY_V8_ARCHIVE_SHA256=6eda664328789d105601de0388a136ab603c291a1ae2b77e6be99faae0b71745 ;; \
+            esac; \
+        fi; \
+        if [[ $triple == *-msvc ]]; then \
+            {{ just }} windows-sdk; \
+            root="$PWD/{{ windows_sdk }}"; \
+            export CC_SHELL_ESCAPED_FLAGS=1; \
+            export CFLAGS_x86_64_pc_windows_msvc="-fms-runtime-lib=static -isystem ${root@Q}/crt/include \
+                -isystem ${root@Q}/sdk/include/ucrt -isystem ${root@Q}/sdk/include/um -isystem ${root@Q}/sdk/include/shared"; \
+            export LIB="$root/crt/lib/$arch;$root/sdk/lib/ucrt/$arch;$root/sdk/lib/um/$arch"; \
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld; \
+            flags="-Ctarget-feature=+crt-static -Clink-arg=/ignore:4099"; \
+            if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then \
+                CARGO_ENCODED_RUSTFLAGS+="${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}${flags// /$'\x1f'}"; \
+            elif [[ -v RUSTFLAGS ]]; then \
+                RUSTFLAGS+=" $flags"; \
+            else \
+                export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS+=" $flags"; \
+            fi; \
+        fi; \
         cargo zigbuild --locked --profile {{ profile }} -p {{ package }} --target "$triple" {{ features }}; \
         install -CDm 755 "target/$triple/{{ dir }}/{{ binary }}$exe" "$file"; \
     done

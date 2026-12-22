@@ -4,10 +4,12 @@ use crate::identity::AgentId;
 use crate::interaction::{ApprovalMode, Asked, PromptId};
 use crate::mcp::McpServerStatus;
 use crate::tool::policy::ApprovalGrant;
-use crate::updates::{Change, Growth, Missed};
+use crate::updates::{Change, Growth, Missed, Refresh};
 use crate::{
     job::JobEnvelope,
-    provider::protocol::{LiveBlock, LiveResponse, ReasoningSpan, Step, UsageTotals},
+    provider::protocol::{
+        Completion, LiveBlock, LiveResponse, ReasoningSpan, ResponseEvent, Step, UsageTotals,
+    },
     session::{
         EventRecord, Fact, MessageSeq, ModelPurpose, RecordSeq, RequestRecord, RequestSeq,
         ResidentLedger, SessionEvent, SessionPhase, TurnFailure, requests::Folded,
@@ -200,10 +202,10 @@ impl ObservedResponse {
 
     /// Fold what streamed into it, as a whole copy read since would hold it; none
     /// where the growth was not cut from this copy.
-    fn grow(&mut self, growth: Growth) -> Option<()> {
+    fn grow(&mut self, growth: Growth) -> Option<Vec<usize>> {
         match self {
             Self::Streaming(live) => live.grow(growth),
-            Self::Ended(blocks) | Self::Settled { blocks, .. } => growth.extend(blocks).map(drop),
+            Self::Ended(blocks) | Self::Settled { blocks, .. } => growth.extend(blocks),
         }
     }
 
@@ -433,22 +435,31 @@ impl ObservationSnapshot {
     /// run ahead of updates still to come, which fold after it. A growth that does not
     /// fit the copy held is a stream out of step, which the copy follows no more, as
     /// updates lost do: observe the session again.
+    ///
+    /// Returns what to refresh in the transcript. Provisional tool arguments are not
+    /// shown, but a call can end a reasoning block. Always refresh on a whole response:
+    /// it can replace or reorder even equal-length blocks.
     pub fn streamed(
         &mut self,
         agent: AgentId,
         request: RequestSeq,
         change: Change,
-    ) -> Result<(), Missed> {
+    ) -> Result<Refresh, Missed> {
         match change {
             Change::Whole(mut response) => {
                 if !self.phase.runs() {
                     response.interrupt();
                 }
                 self.views.responses.insert((agent, request), response);
-                Ok(())
+                Ok(Refresh::Whole)
             }
             Change::Grew(growth) => (self.views.responses.get_mut(&(agent, request)))
                 .and_then(|response| response.grow(growth))
+                .map(|mut changed| {
+                    changed.sort_unstable();
+                    changed.dedup();
+                    Refresh::Blocks(changed)
+                })
                 .ok_or(Missed::Lagged),
         }
     }
@@ -581,17 +592,21 @@ impl Views {
 }
 
 /// Fold `event`, streamed for `request` and arrived at `now` on the host's clock (epoch
-/// milliseconds), into its response: the span of each reasoning item it streamed where
-/// the event ended it.
+/// milliseconds), into its response. An `End` returns its completion and the spans
+/// of its streamed reasoning, even if the response no longer accepts updates (in
+/// which case the spans are empty).
 pub fn stream(
     responses: &mut Responses,
     request: (AgentId, RequestSeq),
-    event: crate::provider::protocol::ResponseEvent,
+    event: ResponseEvent,
     now: i64,
-) -> Option<Vec<ReasoningSpan>> {
+) -> Option<(Completion, Vec<ReasoningSpan>)> {
     let response = responses.entry(request).or_default();
     let ObservedResponse::Streaming(live) = response else {
-        return None;
+        return match event {
+            ResponseEvent::End(completion) => Some((completion, Vec::new())),
+            _ => None,
+        };
     };
     match std::mem::take(live).push(event, now) {
         Step::Open(live) => {
@@ -599,10 +614,12 @@ pub fn stream(
             None
         }
         Step::Ended {
-            blocks, reasoning, ..
+            completion,
+            blocks,
+            reasoning,
         } => {
             *response = ObservedResponse::Ended(blocks);
-            Some(reasoning)
+            Some((completion, reasoning))
         }
     }
 }
@@ -733,7 +750,7 @@ pub enum RuntimeEvent {
 mod tests {
     use super::*;
     use crate::identity::SessionId;
-    use crate::provider::protocol::{BlockRef, ItemKind, ResponseEvent};
+    use crate::provider::protocol::{AssistantItem, BlockRef, ItemKind};
     use crate::session::Failure;
     use crate::session::{
         AttemptFailure, AttemptRef, Message, ModelPurpose,
@@ -769,7 +786,7 @@ mod tests {
             };
             let job = JobId::new(job).unwrap();
             let spec = Arc::new(spec);
-            SessionEvent::JobCreated { job, spec }
+            SessionEvent::job_created(job, spec)
         };
         record(&hub, &agent, 1, created(1, None, JobRole::Script));
         record(&hub, &agent, 2, created(2, Some(1), JobRole::Tool));
@@ -902,6 +919,22 @@ mod tests {
 
     fn lost() -> Settlement {
         Settlement::Failed(transport("connection lost").into())
+    }
+
+    #[test]
+    fn a_late_end_still_returns_its_completion_without_replacing_a_settled_response() {
+        let mut views = Views::default();
+        let key = (AgentId::root(SessionId::from_bytes([1; 16])), 1.into());
+        let response = views.responses.entry(key.clone()).or_default();
+        response.settle(lost());
+        let settled = response.clone();
+        let completion = Completion::answer(vec![AssistantItem::text("t", 0, "late")]).unwrap();
+        let event = ResponseEvent::End(completion.clone());
+        assert_eq!(
+            stream(&mut views.responses, key.clone(), event, 1),
+            Some((completion, Vec::new()))
+        );
+        assert_eq!(views.responses[&key], settled);
     }
 
     /// Streams `text` into `request`'s text block, telling observers as the session does.
@@ -1156,6 +1189,69 @@ mod tests {
             until: 40,
         };
         assert_eq!(ended, (JobState::Interrupted, took));
+    }
+
+    #[test]
+    fn tool_arguments_only_refresh_the_transcript_when_reasoning_changes() {
+        use crate::updates::Piece;
+        let agent = AgentId::root(SessionId::from_bytes([1; 16]));
+        let request = RecordSeq::new(1).request();
+        let mut client = ObservationSnapshot::default();
+        let mut fold = |change| client.streamed(agent.clone(), request, change).unwrap();
+        let began = |block, id, kind, text: &str| Piece::Began {
+            block,
+            live: LiveBlock {
+                block: BlockRef::single(id),
+                kind,
+                text: text.into(),
+                began: 0,
+            },
+        };
+        let append = |block, at, text: &str| Piece::Appended {
+            block,
+            at,
+            text: text.into(),
+        };
+        let grew = |held, current, pieces| {
+            Change::Grew(Growth {
+                held,
+                pieces,
+                current,
+            })
+        };
+        assert_eq!(
+            fold(Change::Whole(ObservedResponse::default())),
+            Refresh::Whole
+        );
+        let call = began(0, "c", ItemKind::ToolCall, "{");
+        assert_eq!(fold(grew(0, 0, vec![call])), Refresh::Blocks(vec![]));
+        let thought = began(1, "r", ItemKind::Reasoning, "why");
+        assert_eq!(fold(grew(1, 1, vec![thought])), Refresh::Blocks(vec![1]));
+        // The current block can change without extending either one.
+        assert_eq!(fold(grew(4, 0, vec![])), Refresh::Blocks(vec![1]));
+        assert_eq!(fold(grew(4, 1, vec![])), Refresh::Blocks(vec![1]));
+        assert_eq!(
+            fold(grew(4, 0, vec![append(0, 1, " ")])),
+            Refresh::Blocks(vec![1])
+        );
+        // Reasoning is no longer current, but its end time is now known.
+        let next = began(2, "d", ItemKind::ToolCall, "[");
+        assert_eq!(fold(grew(5, 2, vec![next])), Refresh::Blocks(vec![1]));
+        assert_eq!(
+            fold(grew(6, 0, vec![append(0, 2, "}")])),
+            Refresh::Blocks(vec![])
+        );
+        let text = began(3, "t", ItemKind::Text, "yes");
+        assert_eq!(
+            fold(grew(7, 2, vec![append(2, 1, "]"), text])),
+            Refresh::Blocks(vec![3])
+        );
+        assert_eq!(fold(grew(11, 3, vec![])), Refresh::Blocks(vec![]));
+        let response = &client.views.responses[&(agent, request)];
+        let blocks = response.blocks();
+        assert_eq!(blocks[0].text, "{ }");
+        assert_eq!(blocks[2].text, "[]");
+        assert!(response.streaming(&blocks[3]));
     }
 
     /// A growth folds into the copy it was cut from; one cut from a copy holding other

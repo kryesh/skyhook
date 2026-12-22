@@ -18,7 +18,13 @@ impl Perform<Sessions> for List {
         if let Some(page) = on.host().page(&self.query) {
             return page.await;
         }
-        let kept = on.host().kept(None).await?;
+        // A session filter narrows rows, not the totals on a counted page.
+        let one = if self.query.counts() {
+            None
+        } else {
+            self.query.filter.session
+        };
+        let kept = on.host().kept(one).await?;
         let prompts = self.query.search.is_some();
         let rows = SessionStore::read_each(kept, |kept| on.row(kept, prompts)).await;
         Ok(self.query.page(rows.into_iter().flatten()))
@@ -35,13 +41,13 @@ impl Perform<Sessions> for Stats {
     }
 }
 
-/// The accounting of every session the host keeps whose journal can be read.
+/// The totals of every session the host keeps whose journal can be read.
 impl Perform<Sessions> for StatsList {
     async fn perform(self, on: &Sessions) -> Result<Self::Reply, Refusal> {
         let kept = on.host().kept(None).await?;
         let read = async |kept: Kept| {
             let (sessions, product) = (on.host().sessions(), &kept.product);
-            let read = SessionStore::stats(sessions, kept.session, product, kept.schema);
+            let read = SessionStore::stats_row(sessions, kept.session, product, kept.schema);
             read.await.ok()
         };
         let stats = SessionStore::read_each(kept, read).await;

@@ -2,10 +2,6 @@
 use super::*;
 use std::io;
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
-
 /// Prepare a terminal product, referencing only its explicitly completed captures.
 /// JSON containers are referenced; JSON scalars are decoded inline. Existing
 /// null/bool/number fields remain authoritative; a capture can install a missing
@@ -19,33 +15,41 @@ pub(crate) fn prepare_completed(
     output: &Output,
     schema: &Value,
     mut product: crate::session::Product,
-    completed: Vec<CompletedCapture>,
+    mut completed: Vec<CompletedCapture>,
     mut presented: Presented,
 ) -> io::Result<OutputRows> {
     // An unreadable inventory leaves every receipt unbound (and so incomplete).
-    let saved = Saved::load(output).ok();
-    let empty = BTreeMap::new();
-    let registered = saved.as_ref().map_or(&empty, |saved| &saved.captures);
+    let registered = output.reads.registered(output.run()).unwrap_or_default();
     let has_result = product.result.is_some();
-    let mut document = json!({});
-    document["result"] = product.result.take().unwrap_or_default();
-    let mut references = BTreeSet::new();
+    let mut document = product.take_document();
+    let mut references = BTreeMap::new();
+    completed.retain(|capture| capture.bound(output, registered.get(&capture.field)));
     for capture in &completed {
         let field = &capture.field;
-        let Some(saved) = &saved else { break };
-        let Some(value) = admitted_value(&document, saved, capture).ok().flatten() else {
+        // A terminal primitive abandons even a completed capture.
+        if let Some(Value::Null | Value::Bool(_) | Value::Number(_)) =
+            document.pointer(field.as_str())
+        {
+            continue;
+        }
+        let Some(content) = capture.content() else {
             continue;
         };
-        let stored = capture.kind == CaptureKind::Text || value.is_array() || value.is_object();
-        if install(&mut document, field, value).is_ok() && stored {
-            references.insert(field.clone());
+        let Some(value) = admitted_value(output, capture.capture, content) else {
+            continue;
+        };
+        let stored = matches!(content, captures::Content::Text { .. })
+            || value.is_array()
+            || value.is_object();
+        if install(&mut document, field, value) && stored {
+            references.insert(field.clone(), content);
         }
     }
     let root = FieldPointer::result();
     // Cut-off output is never taken as JSON, however it happens to end, and neither
     // is a field whose capture holds only the first bytes of a file.
     let mut candidates = BTreeSet::new();
-    projection::annotate(
+    skyhook_tools::output::annotate(
         &document["result"],
         &root,
         schema,
@@ -57,14 +61,16 @@ pub(crate) fn prepare_completed(
         .filter_map(|capture| {
             let file = capture.file?;
             candidates.remove(&capture.field);
-            let registration = registered.get(&capture.field)?;
-            Some((registration.id, file))
+            Some(crate::session::WrittenCapture::Registered(
+                capture.capture,
+                file,
+            ))
         })
         .collect();
     product.result = has_result.then(|| document["result"].take());
     prepare_document(
         output,
-        registered,
+        &registered,
         product,
         Stored {
             referenced: &references,
@@ -75,106 +81,28 @@ pub(crate) fn prepare_completed(
     )
 }
 
-/// Interpret one bound receipt against the terminal document. `Ok(None)` is a
-/// deliberately unreferenced capture; errors are validation failures. Neither
-/// is a persistence failure, so the caller publishes both as incomplete.
-fn admitted_value(
-    document: &Value,
-    saved: &Saved,
-    capture: &CompletedCapture,
-) -> io::Result<Option<Value>> {
-    let field = &capture.field;
-    let source = || {
-        saved
-            .held(field)
-            .ok_or_else(|| invalid("completed capture is missing"))
+/// JSON scalars are decoded inline. For a split container validate the entire
+/// stream without constructing its tree, including any trailing bytes.
+fn admitted_value(output: &Output, id: i64, content: captures::Content) -> Option<Value> {
+    let captures::Content::Json { first, validated } = content else {
+        return Some(Value::String(String::new()));
     };
-    // A terminal primitive abandons the raw capture, even when the sender
-    // completed its bytes.
-    if let Some(Value::Null | Value::Bool(_) | Value::Number(_)) = document.pointer(field.as_str())
-    {
-        return Ok(None);
-    }
-    Ok(Some(match capture.kind {
-        CaptureKind::Text => {
-            validate_utf8(source()?, &mut [0; IO_BUFFER_BYTES])?;
-            Value::String(String::new())
-        }
-        CaptureKind::Json => validated_json_reference(source()?)?,
-    }))
-}
-
-/// Validate JSON without constructing its container tree. Scalars are then
-/// decoded inline; only the scalar string case can allocate proportional bytes.
-fn validated_json_reference(source: Source) -> io::Result<Value> {
-    let mut source = BufReader::new(source);
-    let first = loop {
-        let buffer = source.fill_buf()?;
-        if buffer.is_empty() {
-            return Err(invalid("completed JSON capture is empty"));
-        }
-        if let Some(first) = buffer
-            .iter()
-            .find(|byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
-        {
-            break *first;
-        }
-        let count = buffer.len();
-        source.consume(count);
-    };
+    let source = || BufReader::new(reader::CaptureReader::new(output.reads.clone(), id));
     if !matches!(first, b'{' | b'[') {
-        return serde_json::from_reader(source).map_err(invalid_json);
+        return serde_json::from_reader(source()).ok();
     }
-    let mut decoder = serde_json::Deserializer::from_reader(source);
-    serde::de::IgnoredAny::deserialize(&mut decoder).map_err(invalid_json)?;
-    decoder.end().map_err(invalid_json)?;
-    Ok(if first == b'{' { json!({}) } else { json!([]) })
-}
-
-fn invalid_json(error: serde_json::Error) -> io::Error {
-    invalid(format!("invalid completed JSON capture: {error}"))
-}
-
-/// Validate UTF-8 in bounded memory. At most three bytes of an incomplete
-/// trailing sequence carry over between chunks of the caller's buffer.
-fn validate_utf8(mut source: impl io::Read, buffer: &mut [u8]) -> io::Result<()> {
-    const CARRY: usize = 3;
-    assert!(buffer.len() > CARRY, "UTF-8 validation buffer is too small");
-    let not_utf8 = || invalid("completed text capture is not UTF-8");
-    let mut carried = 0;
-    loop {
-        let read = match source.read(&mut buffer[carried..]) {
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        if read == 0 {
-            return if carried == 0 {
-                Ok(())
-            } else {
-                Err(not_utf8())
-            };
-        }
-        let filled = carried + read;
-        carried = match std::str::from_utf8(&buffer[..filled]) {
-            Ok(_) => 0,
-            // Only a truncated final sequence may continue in the next chunk.
-            Err(error) if error.error_len().is_none() => {
-                let valid = error.valid_up_to();
-                buffer.copy_within(valid..filled, 0);
-                filled - valid
-            }
-            Err(_) => return Err(not_utf8()),
-        };
+    if !validated {
+        serde_json::from_reader::<_, serde::de::IgnoredAny>(source()).ok()?;
     }
+    Some(if first == b'{' { json!({}) } else { json!([]) })
 }
 
 /// Missing ancestors become objects. The whole path is checked before mutation,
 /// so a rejected field leaves the document unchanged.
-fn install(document: &mut Value, field: &FieldPointer, value: Value) -> io::Result<()> {
+fn install(document: &mut Value, field: &FieldPointer, value: Value) -> bool {
     if field.is_root() {
         *document = value;
-        return Ok(());
+        return true;
     }
     let keys = field.segments().collect::<Vec<_>>();
     let (last, ancestors) = keys.split_last().expect("split yields a component");
@@ -184,7 +112,7 @@ fn install(document: &mut Value, field: &FieldPointer, value: Value) -> io::Resu
             break;
         };
         let Value::Object(map) = current else {
-            return Err(invalid("completed capture ancestor is not an object"));
+            return false;
         };
         probe = map.get(key);
     }
@@ -193,7 +121,7 @@ fn install(document: &mut Value, field: &FieldPointer, value: Value) -> io::Resu
         cursor = slot(cursor, key);
     }
     *slot(cursor, last) = value;
-    Ok(())
+    true
 }
 
 fn slot<'a>(cursor: &'a mut Value, key: &str) -> &'a mut Value {
@@ -277,6 +205,16 @@ mod tests {
         let hydrated = saved(&output).result().unwrap().unwrap();
         let expected = json!({"text":"é\ntext","matches":{"a":[1,true]},"a/b":{"~key":[null,"x"]}});
         assert_eq!(hydrated, expected);
+        let mut args = OutputArgs::new(output.job);
+        args.field = Some(FieldPointer::root());
+        let view = manager
+            .inspect_output(args, Default::default(), &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&view["presentation"]["preview"]["members"]).unwrap(),
+            serde_json::to_vec(&json!({"result": expected})).unwrap()
+        );
         assert!(
             captures::available_captures(&saved(&output), true)
                 .iter()
@@ -292,15 +230,20 @@ mod tests {
         let (_root, manager, agent) = runtime().await;
         for (failure, bytes) in [
             ("missing", &b"valid"[..]),
+            ("replaced", &b"valid"[..]),
             ("json", &b"{} trailing"[..]),
+            ("split", &b"[] trailing"[..]),
+            ("lost", &b"valid"[..]),
             ("utf8", &b"ok\xff"[..]),
             ("ancestor", &b"valid"[..]),
-            // An existing primitive abandons even completed bytes, which are never
-            // inspected, since IO completion alone did not reference them.
+            // A terminal primitive still wins over a receipt.
             ("existing", &b"\xff"[..]),
         ] {
-            let output = output(&manager, &agent).await;
-            let kind = if failure == "json" {
+            let mut output = output(&manager, &agent).await;
+            if failure == "lost" {
+                output.spill.bytes = 4;
+            }
+            let kind = if matches!(failure, "json" | "split") {
                 CaptureKind::Json
             } else {
                 CaptureKind::Text
@@ -310,12 +253,29 @@ mod tests {
                 "existing" => "/result/number",
                 _ => "/result/raw",
             };
-            let mut proofs = vec![completed(&output, field, kind, bytes)];
+            let mut raw =
+                crate::job::output::tests::StoredCapture::reserve(&output, &pointer(field), kind)
+                    .unwrap();
+            for part in bytes.chunks(if failure == "split" { 2 } else { bytes.len() }) {
+                raw.append(part).unwrap();
+            }
+            let mut proofs = vec![raw.finish().unwrap()];
             // A valid sibling receipt is still referenced beside a rejected one.
             proofs.push(completed(&output, "/result/ok", CaptureKind::Text, b"fine"));
+            if failure == "lost" {
+                let crate::session::CaptureBytes::Spilled { path, .. } =
+                    &saved(&output).captures[&pointer(field)].bytes
+                else {
+                    panic!("expected spill")
+                };
+                std::fs::remove_file(path).unwrap();
+            }
             if failure == "missing" {
                 let raw = saved(&output).captures[&pointer(field)].id;
                 output.db.delete_capture(raw).unwrap();
+            }
+            if failure == "replaced" {
+                output.test_capture(field, CaptureKind::Text, b"other bytes");
             }
             let result = json!({"scalar":"text", "number":4});
             finish(&manager, &output, result, proofs).await;
@@ -339,25 +299,6 @@ mod tests {
             match failure {
                 "missing" => assert!(raw.is_none()),
                 _ => assert!(raw.is_some_and(|capture| !capture.complete), "{failure}"),
-            }
-        }
-    }
-
-    #[test]
-    fn chunked_validation_agrees_with_utf8_at_every_split() {
-        let text = "aé€😀z".repeat(3);
-        for size in 4..=text.len() {
-            let mut buffer = vec![0; size];
-            for end in 0..=text.len() {
-                let prefix = &text.as_bytes()[..end];
-                for tail in [&b""[..], b"\xff", b"\x82\xac", b"\xed\xa0\x80"] {
-                    let bytes = [prefix, tail].concat();
-                    assert_eq!(
-                        validate_utf8(bytes.as_slice(), &mut buffer).is_ok(),
-                        std::str::from_utf8(&bytes).is_ok(),
-                        "{size} {end} {tail:?}"
-                    );
-                }
             }
         }
     }

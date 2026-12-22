@@ -46,10 +46,11 @@ fn facts(shown: Shown, row: &ToolRow) -> impl IntoView + use<> {
         )),
         RunTiming::Unstarted => None,
     };
-    let place = row.workspace.as_ref().and_then(|workspace| {
+    let place = row.spec().and_then(|spec| {
+        let workspace = spec.location.workspace.as_str();
         let host = row.line.summary.target.clone().or_else(|| shown.machine());
         // A fetch reaches out from a host, rather than working in a directory there.
-        match (reaches(&row.tool), host) {
+        match (reaches(&spec.tool), host) {
             (true, Some(host)) => Some(format!("From {host}")),
             (true, None) => None,
             (false, Some(host)) => Some(format!("In {workspace} on {host}")),
@@ -71,7 +72,7 @@ fn cancel_job(shown: Shown, row: Memo<Option<ToolRow>>, job: JobId) -> impl Into
         asking.set(row.with_untracked(|row| {
             let row = row.as_ref()?;
             let (dir, subject) = row.line.summary.subject.first_line();
-            Some(format!("{} {dir}{subject}", row.tool))
+            Some(format!("{} {dir}{subject}", row.tool()))
         }));
     };
     let cancel = move |()| {
@@ -194,7 +195,7 @@ fn RowOutput(row: Memo<Option<ToolRow>>) -> impl IntoView {
                 {move || row.with(|row| {
                     let row = row.as_ref()?;
                     let returned = row.returned.as_ref()?;
-                    let parts = returned_parts(&row.tool, &row.arguments, returned);
+                    let parts = returned_parts(row.tool(), row.arguments(), returned);
                     Some(view! {
                         <ToolSection title=OUTPUT inline=true json>{parts.into_iter().map(output_part).collect_view()}</ToolSection>
                     })
@@ -207,12 +208,7 @@ fn RowOutput(row: Memo<Option<ToolRow>>) -> impl IntoView {
     let whole = shared.read;
     let paged = RwSignal::new_local(None::<Vec<String>>);
     let refused = RwSignal::new(None::<String>);
-    let spec = Memo::new(move |_| {
-        row.with(|row| {
-            row.as_ref()
-                .map(|row| (row.tool.clone(), row.arguments.clone()))
-        })
-    });
+    let spec = Memo::new(move |_| row.with(|row| row.as_ref()?.spec().cloned()));
     // On rejoin, keep the text in place until its replacement catches up or ends.
     let asked = RwSignal::new(None::<Output>);
     Effect::new(move |_| {
@@ -263,8 +259,8 @@ fn RowOutput(row: Memo<Option<ToolRow>>) -> impl IntoView {
         whole.with(|read| {
             let read = read.as_ref()?;
             spec.with(|spec| {
-                let (tool, arguments) = spec.as_ref()?;
-                Some(output(tool, arguments, read))
+                let spec = spec.as_ref()?;
+                Some(output(&spec.tool, &spec.arguments, read))
             })
         })
     });
@@ -306,8 +302,8 @@ fn RowOutput(row: Memo<Option<ToolRow>>) -> impl IntoView {
                         let lines = lines.as_ref()?;
                         let field = asked.with(|asked| asked.as_ref()?.field.clone())?;
                         let language = spec.with(|spec| {
-                            let (tool, arguments) = spec.as_ref()?;
-                            field_language(Hints::new(tool, arguments), &field)
+                            let spec = spec.as_ref()?;
+                            field_language(Hints::new(&spec.tool, &spec.arguments), &field)
                         });
                         Some(view! {
                             {output_part(OutputPart::Label(format!("Full text · {field}")))}

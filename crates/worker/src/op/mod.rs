@@ -11,7 +11,8 @@ mod search;
 
 pub use error::FsError;
 pub use exec::{
-    Exec, ExecEnd, ExecEvent, ExecStatus, Extent, Program, SpilledStream, StreamRest, StreamSpill,
+    Exec, ExecEnd, ExecEvent, ExecStatus, Extent, LiveTail, Program, SpilledStream, StreamRest,
+    StreamSpill,
 };
 pub use fetch::{
     ClientIdentity, ContentType, DownloadStep, Fetch, FetchBody, FetchEvent, FetchOutput,
@@ -19,8 +20,8 @@ pub use fetch::{
     SaveTo, UrlError,
 };
 pub use files::{
-    Content, CreateDir, CreateDirs, Mode, Read, ReadEnd, ReadEvent, ReadMode, Remove, RemoveKind,
-    Rename, Replace, SHOWN_LINES, Subdirectories, Write, Written,
+    Content, CreateDir, CreateDirs, Mode, Read, ReadEnd, ReadEvent, ReadMode, ReadPage, ReadRange,
+    Remove, RemoveKind, Rename, Replace, SHOWN_LINES, Subdirectories, Write, Written,
 };
 pub use path::{PathKind, Resolve, Workspace};
 pub use relay::{Open, StreamOutput};
@@ -188,11 +189,14 @@ impl<O: Operation, U> Running<O, U> {
         self.events.recv().await
     }
 
-    /// The events waiting, at least one; none once the operation emits no more.
-    pub async fn events(&mut self) -> Vec<O::Event> {
-        let mut events = Vec::new();
-        self.events.recv_many(&mut events, usize::MAX).await;
-        events
+    /// Each batch consists of the events waiting together, at least one.
+    pub fn batches(&mut self) -> impl futures_util::Stream<Item = Vec<O::Event>> + Unpin {
+        futures_util::stream::poll_fn(|cx| {
+            let mut events = Vec::new();
+            self.events
+                .poll_recv_many(cx, &mut events, usize::MAX)
+                .map(|count| (count != 0).then_some(events))
+        })
     }
 
     /// How the operation ended, once its events are taken.
@@ -219,6 +223,63 @@ impl<O: Operation, U> Running<O, U> {
 pub(crate) mod tests {
     use super::StreamSpill;
     use crate::fs::spill::SpillName;
+
+    /// A full read window must leave the consumer's blocking thread free. Even
+    /// with that thread occupied, dropping the read must release its producer.
+    #[test]
+    fn local_reads_count_towards_connection_work() {
+        use crate::{
+            local::{EVENTS, Local},
+            target::Target as _,
+            tests::bounded,
+        };
+        use skyhook_base::path::TargetPath;
+        use tokio::sync::oneshot;
+
+        async fn full(running: &super::Running<super::Read, !>) {
+            while running.events.len() < EVENTS {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let local = Local::new(root.path().to_owned());
+        let path = root.path().join("source");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len((2 * EVENTS * super::CHUNK_BYTES) as u64)
+            .unwrap();
+        let read = super::Read {
+            path: TargetPath::new(path.to_str().unwrap()),
+            workspace: TargetPath::new(root.path().to_str().unwrap()),
+            mode: super::ReadMode::File(Default::default()),
+        };
+        runtime.block_on(bounded(async {
+            let Ok(mut running) = local.run(read).await;
+            full(&running).await;
+            let (started, busy) = oneshot::channel();
+            let (release, held) = oneshot::channel::<()>();
+            let consumer = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                held.blocking_recv()
+            });
+            busy.await.unwrap();
+            std::assert_matches!(running.event().await, Some(super::ReadEvent::Opened { .. }));
+            full(&running).await;
+            let finished = local.work().finished();
+            tokio::pin!(finished);
+            assert!(futures_util::poll!(&mut finished).is_pending());
+            drop(running);
+            finished.await;
+            release.send(()).unwrap();
+            consumer.await.unwrap().unwrap();
+        }));
+    }
 
     /// Streams sent whole, however long.
     pub(crate) fn never_spilled() -> StreamSpill {

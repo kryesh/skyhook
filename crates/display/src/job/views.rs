@@ -135,11 +135,21 @@ fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, 
     Value::deserialize(value).map(Some)
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOwner {
+    Root,
+    #[serde(untagged)]
+    Agent(JobId),
+}
+
 /// Launch facts the viewer does not already know: `parent`, `target` and
 /// `workspace` only when they differ from the viewing agent's own
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 pub struct JobMetadata {
+    /// In listings, the owning agent when it isn't the caller.
+    pub owner: Option<JobOwner>,
     pub parent: Option<JobId>,
     pub tool: Option<String>,
     #[schemars(with = "String")]
@@ -281,8 +291,15 @@ impl JobView {
         }
     }
 
-    pub fn into_value(self) -> Value {
-        serde_json::to_value(self).expect("job view serializes")
+    pub fn into_value(mut self) -> Value {
+        // Leave a null in the result's place so serde still determines field order
+        // and omission without rebuilding the payload.
+        let result = self.result.as_mut().map(Value::take);
+        let mut view = serde_json::to_value(self).expect("job view serializes");
+        if let Some(result) = result {
+            *view.get_mut("result").expect("present result serializes") = result;
+        }
+        view
     }
 }
 
@@ -391,6 +408,7 @@ impl JobEnvelope {
         let workspace = (own.is_none_or(|own| own.workspace != self.spec.location.workspace))
             .then(|| self.spec.location.workspace.to_string());
         let meta = (inspection || failed).then(|| JobMetadata {
+            owner: None,
             parent: self
                 .spec
                 .parent
@@ -434,15 +452,15 @@ pub struct JobListing {
 
 /// The schemas of one job view and of a listing of them, as results declare them.
 pub struct JobViewSchemas {
-    pub view: Value,
-    pub listing: Value,
+    pub view: Arc<Value>,
+    pub listing: Arc<Value>,
 }
 
 pub static JOB_VIEW_SCHEMAS: std::sync::LazyLock<JobViewSchemas> = std::sync::LazyLock::new(|| {
-    use skyhook_tools::schema::result_schema;
+    use skyhook_tools::schema::shared_result_schema;
     JobViewSchemas {
-        view: result_schema::<JobView>(),
-        listing: result_schema::<JobListing>(),
+        view: shared_result_schema::<JobView>(),
+        listing: shared_result_schema::<JobListing>(),
     }
 });
 
@@ -508,6 +526,7 @@ mod tests {
             result: None,
             error: Some("denied".into()),
             meta: Some(JobMetadata {
+                owner: Some(JobOwner::Root),
                 parent: JobId::new(1).ok(),
                 tool: Some("read".into()),
                 name: Some("reader".parse().unwrap()),
@@ -518,6 +537,8 @@ mod tests {
             presentation: Some(Presentation {
                 preview: Some(output::OutputPreview::Lines(output::LinePage {
                     field: Some(FieldPointer::result()),
+                    start: None,
+                    offset: None,
                     lines: output::PageLines::Numbered(vec![output::NumberedLine {
                         line: 3,
                         text: "line".into(),
@@ -562,8 +583,10 @@ mod tests {
     fn views_omit_absent_fields_and_empty_lists_but_keep_a_null_result() {
         let capabilities = CapabilitySet::default();
         let validator = jsonschema::validator_for(&JOB_VIEW_SCHEMAS.view).unwrap();
-        let payload =
-            serde_json::json!({"nested": null, "array": [null], "presentation": {"preview": null}});
+        let payload = serde_json::json!({
+            "nested": null, "array": [null], "presentation": {"preview": null},
+            "a/b~\"": " \t🦀\n\\\"\u{0} ",
+        });
         let job = envelope();
         let view = job
             .response_view(&capabilities, Some(payload.clone()))
@@ -596,8 +619,16 @@ mod tests {
             failure.clone().into_value().get("result"),
             Some(&Value::Null)
         );
-        for view in [null, missing, noticed, presented(), failure] {
+        let with_result = JobView {
+            result: Some(payload),
+            ..presented()
+        };
+        for view in [null, missing, noticed, presented(), failure, with_result] {
             let value = view.clone().into_value();
+            assert_eq!(
+                serde_json::to_vec(&value).unwrap(),
+                serde_json::to_vec(&view).unwrap()
+            );
             assert!(validator.is_valid(&value), "{value}");
             assert_eq!(serde_json::from_value::<JobView>(value).unwrap(), view);
         }

@@ -1,8 +1,9 @@
 //! Validation and normalization of tool names and their input and output schemas.
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use skyhook_display::config::delegation::Delegates;
 use skyhook_display::tool::policy::CapabilitySet;
+use skyhook_tools::schema::{for_each_subschema, strip_annotations};
 
 use super::{
     RegistryError,
@@ -131,61 +132,6 @@ pub(super) fn validate_output_schema(schema: &Value) -> Result<(), RegistryError
     }
 }
 
-/// Visit `schema` and every nested schema node, never literal
-/// default/enum/example payloads or property names.
-fn for_each_subschema(schema: &mut Value, visit: &mut impl FnMut(&mut Value)) {
-    visit(schema);
-    let Some(object) = schema.as_object_mut() else {
-        return;
-    };
-    for (key, child) in object {
-        match (key.as_str(), child) {
-            (
-                "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
-                | "dependencies",
-                Value::Object(children),
-            ) => {
-                for child in children.values_mut() {
-                    for_each_subschema(child, visit);
-                }
-            }
-            (
-                "items"
-                | "additionalItems"
-                | "additionalProperties"
-                | "unevaluatedItems"
-                | "unevaluatedProperties"
-                | "contains"
-                | "propertyNames"
-                | "not"
-                | "if"
-                | "then"
-                | "else"
-                | "contentSchema"
-                | "allOf"
-                | "anyOf"
-                | "oneOf"
-                | "prefixItems",
-                child,
-            ) => match child {
-                Value::Array(children) => {
-                    for child in children {
-                        for_each_subschema(child, visit);
-                    }
-                }
-                child => for_each_subschema(child, visit),
-            },
-            _ => {}
-        }
-    }
-}
-
-/// Normalize a native result schema as [`sanitize_schema_inner`] does, keeping titles: results
-/// never reach providers, and a title names its type in tool descriptions.
-pub(super) fn normalize_result_schema(value: &mut Value) {
-    strip_annotations(value, &["$schema", "format"]);
-}
-
 /// Strip annotations providers reject.
 pub(super) fn sanitize_schema_inner(value: &mut Value, origin: SchemaOrigin) {
     let annotations: &[&str] = match origin {
@@ -193,21 +139,6 @@ pub(super) fn sanitize_schema_inner(value: &mut Value, origin: SchemaOrigin) {
         SchemaOrigin::External => &["title", "format"],
     };
     strip_annotations(value, annotations);
-}
-
-/// Remove `annotations` from every subschema. `true` becomes `{}` because some provider-side
-/// converters (including llama.cpp) only accept the object form; `false` stays, since internal
-/// validation relies on closed-object flags.
-fn strip_annotations(value: &mut Value, annotations: &[&str]) {
-    for_each_subschema(value, &mut |schema| {
-        if schema.as_bool() == Some(true) {
-            *schema = Value::Object(Map::new());
-        } else if let Some(object) = schema.as_object_mut() {
-            for annotation in annotations {
-                object.remove(*annotation);
-            }
-        }
-    });
 }
 
 #[cfg(test)]

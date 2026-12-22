@@ -72,7 +72,7 @@ pub struct Live {
     /// Told of each event folded, never of a streamed delta: what reads only what events
     /// change follows this and reads the observation untracked.
     pub events: Trigger,
-    /// Only the streaming ranges and the reader following their end need each delta.
+    /// Only the streaming ranges and the reader following their end need visible growth.
     pub responses: Trigger,
     pub outlines: RwSignal<Outlines, LocalStorage>,
     /// The jobs that run child agents, which name those agents, as the outlines' read left
@@ -197,7 +197,12 @@ impl Live {
         let (selections, asked) = mpsc::unbounded();
         self.selections.set_value(Some(selections));
         let live = *self;
-        let running = self.tasks.spawn(live.run(sessions, session, opened, asked));
+        let running = self.tasks.spawn(async move {
+            if let Err(refusal) = live.run(sessions, session, opened, asked).await {
+                live.viewer.set(None);
+                live.refused(refusal);
+            }
+        });
         self.running.set_value(Some(running));
     }
 
@@ -275,7 +280,7 @@ impl Live {
         let live = *self;
         self.pages.spawn(async move {
             if let Ok(Loaded {
-                read: Read::Transcript(_, page),
+                read: Read::Conversation(_, page),
                 jobs,
                 children,
             }) = viewer.call(load(&agent, Page::Before(before))).await
@@ -444,30 +449,38 @@ impl Live {
         session: SessionId,
         opened: Option<Viewer>,
         mut asked: mpsc::UnboundedReceiver<AgentId>,
-    ) {
+    ) -> Result<(), Refusal> {
         let viewer = match opened {
             Some(viewer) => viewer,
-            None => match sessions
-                .open(Opening::resume(session, Attendance::Attended))
-                .await
-            {
-                Ok(viewer) => viewer,
-                Err(refusal) => return self.refused(refusal),
-            },
+            None => {
+                sessions
+                    .open(Opening::resume(session, Attendance::Attended))
+                    .await?
+            }
         };
         self.viewer.set(Some(viewer.clone()));
         self.facts.set(Some(viewer.facts().clone()));
-        match viewer.call(Begin { choice: None }).await {
-            Ok(scope) => self.scope.set(scope),
-            Err(refusal) => return self.refused(refusal),
-        }
+        let mut begin = Some(Begin { choice: None });
         loop {
-            let (snapshot, mut updates) = match viewer.observe().await {
-                Ok(observed) => observed,
-                Err(refusal) => return self.refused(refusal),
+            let watched = self
+                .watched
+                .get_untracked()
+                .unwrap_or_else(|| viewer.facts().root.clone());
+            let page = load(&watched, Page::Last);
+            let (snapshot, mut updates, outline, page) = if let Some(begin) = begin.take() {
+                let (scope, visit) = viewer.visit(begin, page).await?;
+                self.scope.set(scope);
+                let (snapshot, updates, outline, page) = visit.observe().await?;
+                (snapshot, updates, Either::Left(outline), Either::Left(page))
+            } else {
+                let (snapshot, updates) = viewer.observe().await?;
+                (
+                    snapshot,
+                    updates,
+                    Either::Right(viewer.call(Outline)),
+                    Either::Right(viewer.call(page)),
+                )
             };
-            let root = viewer.facts().root.clone();
-            let watched = self.watched.get_untracked().unwrap_or(root);
             updates.watch(Some(&watched));
             // Read only jobs the old observation lost. Refresh them alongside the
             // outline and last page, before accepting updates from this observation.
@@ -486,15 +499,7 @@ impl Live {
                     viewer.call(JobViews(released)).await
                 }
             };
-            let reads = future::try_join3(
-                viewer.call(Outline),
-                viewer.call(load(&watched, Page::Last)),
-                refresh,
-            );
-            let (outlined, loaded, jobs) = match reads.await {
-                Ok(read) => read,
-                Err(refusal) => return self.refused(refusal),
-            };
+            let (outlined, loaded, jobs) = future::try_join3(outline, page, refresh).await?;
             self.turns.set(Turns::read(&outlined.agents));
             let outlines = Outlines::read(outlined.agents);
             let owners = (outlined.owners.into_iter())
@@ -513,9 +518,8 @@ impl Live {
             self.observed.update(|observed| *observed += 1);
             self.phase.set(Phase::Open);
             self.read_missed(viewer.clone());
-            match self.follow(&viewer, &mut updates, &mut asked).await {
-                Followed::Again => continue,
-                Followed::Ended => return,
+            if let Followed::Ended = self.follow(&viewer, &mut updates, &mut asked).await {
+                return Ok(());
             }
         }
     }
@@ -632,7 +636,7 @@ impl Live {
                 };
                 let page = from.checked_sub(1).map_or(Page::First, Page::After);
                 let Ok(Loaded {
-                    read: Read::Transcript(_, page),
+                    read: Read::Conversation(_, page),
                     jobs,
                     children,
                 }) = viewer.call(load(&agent, page)).await
@@ -653,14 +657,16 @@ impl Live {
         match update {
             skyhook_display::Update::Event(event) => self.fold(event),
             skyhook_display::Update::Response(streamed) => {
-                let fits = self.snapshot.try_update_untracked(|snapshot| {
+                let folded = self.snapshot.try_update_untracked(|snapshot| {
                     let snapshot = snapshot.as_mut()?;
-                    Some(snapshot.streamed(streamed.agent, streamed.request, streamed.change))
+                    self.windows
+                        .try_update_untracked(|windows| windows.streamed(snapshot, streamed))
                 });
-                if let Some(Some(Err(Missed::Lagged))) = fits {
-                    return Some(Followed::Again);
+                match folded.flatten() {
+                    Some(Err(Missed::Lagged)) => return Some(Followed::Again),
+                    Some(Ok(true)) => self.responses.notify(),
+                    _ => {}
                 }
-                self.responses.notify();
             }
         }
         None
@@ -767,7 +773,7 @@ enum Followed {
 fn load(agent: &AgentId, page: Page<u64>) -> Load {
     Load {
         agent: agent.clone(),
-        want: Want::Transcript(page),
+        want: Want::Conversation(page),
         page: PAGE,
         list: LIST,
     }
@@ -789,7 +795,7 @@ fn counted(holds: impl Fn() -> bool + Send + Sync + 'static) -> Memo<Option<u64>
 /// The window `loaded`, a transcript page of `agent`'s, opens.
 fn window(agent: AgentId, loaded: Loaded) -> Option<Window> {
     match loaded.read {
-        Read::Transcript(_, page) => {
+        Read::Conversation(_, page) => {
             Some(Window::opened(agent, *page, loaded.jobs, loaded.children))
         }
         _ => None,

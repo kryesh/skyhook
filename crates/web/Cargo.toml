@@ -30,8 +30,8 @@ serde_json.workspace = true
 skyhook-base.workspace = true
 skyhook-config.workspace = true
 skyhook-display.workspace = true
+skyhook-markdown.workspace = true
 skyhook-media.workspace = true
-skyhook-root.workspace = true
 skyhook-tools.workspace = true
 thiserror.workspace = true
 url.workspace = true
@@ -42,7 +42,7 @@ url.workspace = true
 pulldown-cmark.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
-skyhook-display.workspace = true
+skyhook-markdown.workspace = true
 thiserror.workspace = true
 
 # Its page, which builds for the browser alone.

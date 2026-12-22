@@ -298,21 +298,46 @@ impl JobStatus {
 impl JobFacts {
     /// The job `record` creates, as its creation leaves it.
     fn created(record: &EventRecord) -> Option<(JobId, Self)> {
-        let SessionEvent::JobCreated { job, spec } = &record.event else {
+        let SessionEvent::JobCreated {
+            job,
+            spec,
+            recorded,
+        } = &record.event
+        else {
             return None;
+        };
+        let (phase, delivery, timing) = match recorded {
+            Some(run) => (
+                Phase::Finished(Box::new(Finished {
+                    end: JobEnd::Completed,
+                    images: Vec::new(),
+                    diagnostic: None,
+                    outcome: None,
+                })),
+                DeliveryState::Acknowledged,
+                RunTiming::Took {
+                    since: run.started,
+                    until: run.ended,
+                },
+            ),
+            None => (
+                Phase::Queued,
+                DeliveryState::Pending {
+                    stamp: record.sequence.get(),
+                },
+                RunTiming::Unstarted,
+            ),
         };
         let entry = Self {
             spec: Arc::clone(spec),
             agent: record.agent.clone(),
             role: RoleState::new(spec.role),
             created_at_millis: record.timestamp_millis,
-            phase: Phase::Queued,
-            delivery: DeliveryState::Pending {
-                stamp: record.sequence.get(),
-            },
+            phase,
+            delivery,
             background: spec.background,
             invocation: Invocation::default(),
-            timing: RunTiming::Unstarted,
+            timing,
             cancel: CancelState::Open,
             changing: None,
             live: Live::default(),
@@ -333,6 +358,10 @@ impl JobFacts {
             changing,
         } = row;
         let (_, mut entry) = Self::created(&created)?;
+        // Only a job created already settled has no separate finish to restore.
+        if entry.end().is_some() {
+            return (finish.is_none() && status == JobStatus::of(&entry)).then_some(entry);
+        }
         let reply = |message: MessageSeq| {
             let record = messages.get(&message)?;
             let SessionEvent::MessageCommitted { message: committed } = &record.event else {
@@ -460,6 +489,10 @@ impl Settled {
     pub(super) fn into_iter(self) -> impl Iterator<Item = (JobId, JobFacts)> {
         self.0.into_iter()
     }
+
+    pub(super) fn view(&self, job: JobId) -> Option<JobEnvelope> {
+        Some(self.0.get(&job)?.envelope(job))
+    }
 }
 
 impl JobManager {
@@ -490,7 +523,7 @@ impl JobManager {
 mod tests {
     use super::*;
     use crate::job::JobOutcome;
-    use crate::job::tests::{answered, continued, reopen, resumes};
+    use crate::job::tests::{abandon, answered, continued, reopen, resumes, runtime};
     use crate::{job::output, tool::ToolOutput};
     use skyhook_base::job::JobId;
     use skyhook_display::job::JobRole;
@@ -530,23 +563,6 @@ mod tests {
                 self.spec.arguments,
             )
         }
-    }
-
-    /// An on-disk runtime, so `reopen` can open its journal again.
-    async fn runtime() -> (
-        tempfile::TempDir,
-        JobManager,
-        skyhook_display::identity::AgentId,
-    ) {
-        let crate::tests::TestRuntime {
-            root, jobs, agent, ..
-        } = crate::tests::TestRuntime::new().await;
-        (root, jobs, agent)
-    }
-
-    /// Abandon leases the way a process exit does: cancelled, never finalized.
-    fn abandon(leases: impl Send + 'static) {
-        std::thread::spawn(move || drop(leases)).join().unwrap();
     }
 
     #[tokio::test]
@@ -1034,12 +1050,21 @@ mod tests {
         jobs.test_finish(launched.id(), Value::Null).await;
         jobs.test_claim(launched.id()).await.unwrap();
         assert_eq!(held(&jobs), None);
-        let mut settled = Settled::read(&jobs.store().test_journal(), &[script]).unwrap();
+        let journal = jobs.store().test_journal();
+        let mut settled = Settled::read(&journal, &[script]).unwrap();
         let read = settled.take(script).unwrap();
         assert_eq!(
             (read.journaled(script), jobs.snapshot(script).await.unwrap()),
             before
         );
+        // Even a completed and claimed script child still needs its published finish
+        // when its creation did not record the outcome.
+        let mut rows = journal.jobs(&[launched.id()]).unwrap();
+        rows[0].finish = None;
+        assert!(matches!(
+            Settled::of(rows),
+            Err(SessionError::Database(DbError::Corrupt(_)))
+        ));
     }
 
     /// A model call can still be in planning when its parent is cancelled. If

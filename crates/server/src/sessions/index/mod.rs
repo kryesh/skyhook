@@ -138,9 +138,10 @@ macro_rules! sited {
 
 mod row;
 pub(crate) use row::placed;
-pub(super) use row::{page, prompted, unsettled, write};
+pub(super) use row::{page, prompted, reads_back, unsettled, write};
 
 mod told;
+pub(super) use told::watched;
 pub(crate) use told::{Watching, Which};
 
 fn kept(row: &Row, at: i32, session: SessionId) -> DbResult<(HostName, Kept)> {
@@ -224,12 +225,17 @@ pub(super) fn recorded(db: &Db) -> DbResult<HashMap<AccountId, HashSet<SessionId
     Ok(recorded)
 }
 
-pub(super) fn delete(db: &Db, session: SessionId) -> DbResult<()> {
-    db.execute(
-        "DELETE FROM session WHERE id = ?1",
-        params![session.to_string()],
+/// Take the machine, if any, with the record it belongs to. Only the deletion
+/// that actually removes the record can then ask that machine to drop snapshots.
+pub(super) fn delete(db: &Db, session: SessionId) -> DbResult<Option<PeerId>> {
+    let id = session.to_string();
+    let machine = db.query_row(
+        "SELECT machine FROM session_machine WHERE session = ?1",
+        params![id.clone()],
+        |row| Ok(PeerId(row.get(0)?)),
     )?;
-    Ok(())
+    db.execute("DELETE FROM session WHERE id = ?1", params![id])?;
+    Ok(machine)
 }
 
 /// Keep the sessions rooted on `peer`, a machine or a client of `kind`, as sessions

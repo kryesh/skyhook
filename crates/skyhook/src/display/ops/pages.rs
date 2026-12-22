@@ -10,9 +10,14 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// How long a product may take to read one page.
 const REFRESH: Duration = Duration::from_secs(10);
+
+/// How long a subscription rests after a read. A run can write many times a second, and each
+/// read is of the whole page.
+const REST: Duration = Duration::from_millis(250);
 
 impl Perform<Sessions> for Survey {
     async fn perform(self, on: &Sessions) -> Result<Page, Refusal> {
@@ -38,8 +43,8 @@ pub(in crate::display) type Pages = tokio::sync::Mutex<()>;
 
 /// A subscription to a product's page of a session open in this process, after the page
 /// first supplied: the page is read again once the product's tables are written or a
-/// job of the session moves, and yielded when the product supplies another. It holds
-/// nothing of the session, and ends as the session closes.
+/// job of the session moves, at most once every [`REST`], and yielded when the product
+/// supplies another. It holds nothing of the session, and ends as the session closes.
 pub struct PageSubscription {
     open: Weak<Open>,
     view: usize,
@@ -48,6 +53,8 @@ pub struct PageSubscription {
     /// nothing.
     last: Supplied,
     next: Next,
+    /// When the page may be read again.
+    rested: Instant,
     ending: watch::Receiver<Option<Closure>>,
 }
 
@@ -125,6 +132,7 @@ impl Viewer {
             disclosed,
             last: first.clone(),
             next,
+            rested: Instant::now() + REST,
             ending: open.ending.clone(),
         };
         Ok((first, subscription))
@@ -172,6 +180,10 @@ impl PageSubscription {
         loop {
             self.moved().await?;
             self.next = Next::Due;
+            tokio::select! {
+                missed = subscription::ending(&mut self.ending) => return Err(missed),
+                () = tokio::time::sleep_until(self.rested) => {}
+            }
             let open = self
                 .open
                 .upgrade()
@@ -179,6 +191,7 @@ impl PageSubscription {
             let (supplied, next) = Self::read(&open, self.view, &mut self.disclosed).await;
             drop(open);
             self.next = next;
+            self.rested = Instant::now() + REST;
             if supplied != self.last {
                 self.last = supplied.clone();
                 return Ok(supplied);
@@ -307,6 +320,14 @@ mod tests {
         bounded(written).await.unwrap();
     }
 
+    /// Pass the rest after a read. Sleeping has the timers see the time pass, which
+    /// advancing the clock leaves to their next turn.
+    async fn rest() {
+        tokio::time::pause();
+        tokio::time::sleep(REST).await;
+        tokio::time::resume();
+    }
+
     /// A page as it was supplied.
     fn page(supplied: Supplied) -> Arc<Page> {
         let Supplied::Page(page) = supplied else {
@@ -369,9 +390,11 @@ mod tests {
             assert_eq!(*page(first), *numbered(pass));
             let pushed = tokio::spawn(async move { subscription.recv().await });
             write(&tables).await;
+            rest().await;
             bounded(taken.recv()).await.unwrap();
             *product.page.lock().unwrap() = Some(numbered(pass));
             write(&tables).await;
+            rest().await;
             bounded(taken.recv()).await.unwrap();
             let another = numbered(pass + 1);
             *product.page.lock().unwrap() = Some(another.clone());
@@ -414,6 +437,7 @@ mod tests {
         bounded(begun.recv()).await.unwrap();
         product.gate.forget_permits(Semaphore::MAX_PERMITS);
         job_moves(&mut moved).await;
+        rest().await;
         {
             let mut held = std::pin::pin!(subscription.recv());
             assert!(
@@ -441,6 +465,7 @@ mod tests {
         let mut reading = std::pin::pin!(subscribe());
         assert!(reading.as_mut().now_or_never().is_none());
         write(&tables).await;
+        rest().await;
         let mut queued = Box::pin(subscription.recv());
         assert!(queued.as_mut().now_or_never().is_none());
         let mut opening = std::pin::pin!(subscribe());
@@ -457,17 +482,26 @@ mod tests {
         assert_eq!(*page(page2), *numbered(2));
         *product.page.lock().unwrap() = Some(numbered(3));
         assert_eq!(*page(bounded(first.recv()).await.unwrap()), *numbered(3));
+        rest().await;
         for sub in [&mut subscription, &mut opened] {
             assert!(
                 sub.recv().now_or_never().is_none(),
                 "moves before its turn were answered"
             );
         }
+        let reading = Instant::now();
         write(&tables).await;
         assert_eq!(
             *page(bounded(subscription.recv()).await.unwrap()),
             *numbered(3)
         );
+        *product.page.lock().unwrap() = Some(numbered(4));
+        write(&tables).await;
+        assert_eq!(
+            *page(bounded(subscription.recv()).await.unwrap()),
+            *numbered(4)
+        );
+        assert!(reading.elapsed() >= REST, "a read rests before the next");
         drop(moved);
         local.session().shutdown().await.unwrap();
     }

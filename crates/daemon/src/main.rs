@@ -138,9 +138,10 @@ async fn connect(config: Config) -> Result<ExitCode, Box<dyn std::error::Error>>
     let told = RefCell::new(Told::new(config.server.clone()));
     #[cfg(target_os = "linux")]
     let updates = update::Updates::new(&config, &identity);
+    let scripts = skyhook_root::script::Scripts::default();
     let connector = Connector {
         server: config.server,
-        peer: Peer::Machine,
+        peer: Peer::machine(),
         identity,
         name: config.name.to_string(),
         token: config.token,
@@ -148,9 +149,15 @@ async fn connect(config: Config) -> Result<ExitCode, Box<dyn std::error::Error>>
         dial: WebSocket::default(),
         serve: |root, stream| {
             let file = file.clone();
-            skyhook_root::serve(stream, root, |local| Root::configured(local, file))
+            let scripts = scripts.clone();
+            skyhook_root::serve(stream, root, move |local| {
+                Root::configured(local, file).with_scripts(scripts)
+            })
         },
         report: |state| {
+            if let State::Scripts(leases) = state {
+                return scripts.reconcile(leases);
+            }
             #[cfg(target_os = "linux")]
             updates.report(&state);
             told.borrow_mut().tell(&state).into_iter().for_each(say);
@@ -228,6 +235,7 @@ impl Told {
     /// What `state` adds to what was told already.
     fn tell(&mut self, state: &State) -> Option<String> {
         match state {
+            State::Scripts(_) => None,
             // Dialing again after a failure is news only once it ends otherwise.
             State::Connecting if matches!(self.connection, Connection::Unheld(Some(_))) => None,
             State::Connecting => Some(format!("connecting to {}", self.server)),

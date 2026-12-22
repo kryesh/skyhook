@@ -473,16 +473,13 @@ async fn keep(owner: OpenSessions, open: Arc<Open>, mut listed: watch::Receiver<
     let mut followed = None;
     let mut listing = true;
     let tell = |summary| (open.host).listed(open.facts.id, summary, Held::Here);
-    // The prompt is told as it first stands and as it changes; a change made just before
-    // the close is told once the loop ends.
-    let mut prompt = None;
+    // An opening's first text never changes. Check once more at close in case
+    // it arrived just before the loop ended.
+    let mut sent = false;
     let mut prompted = || {
-        let now = store.read(CoreState::prompt);
-        if now != prompt {
-            prompt.clone_from(&now);
-            if let Some(now) = now {
-                open.host.prompted(open.facts.id, now);
-            }
+        if !sent && let Some(prompt) = store.read(CoreState::prompt) {
+            open.host.prompted(open.facts.id, prompt);
+            sent = true;
         }
     };
     // Followed from before this is read, so no change after it goes untold.

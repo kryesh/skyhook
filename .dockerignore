@@ -4,6 +4,7 @@
 !Cargo.toml
 !Cargo.lock
 !justfile
+!.config/xwin.json
 !crates
 !docs/src
 !config.example.yaml

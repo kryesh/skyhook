@@ -511,7 +511,8 @@ mod tests {
         for absent in &fragments {
             assert!(!text.contains(absent), "{absent}");
         }
-        let role = library.render("skyhook/child.md", &bare).unwrap();
+        let task = library.render("skyhook/child.md", &bare).unwrap();
+        let role = format!("{task} Wait for needed work before returning.");
         assert!(after_role(&text, &role).is_some(), "{text}");
         assert!(!text.contains("cannot complete"));
         let interactive = [Capability::Read, Capability::Interactive]
@@ -519,8 +520,9 @@ mod tests {
             .collect();
         let asking = root(&interactive);
         let text = library.system(&asking, None, &[]).unwrap();
-        let role = library.render("skyhook/root.md", &asking).unwrap();
-        assert!(after_role(&text, &role).is_some(), "{text}");
+        let role = "Report jobs you leave running.";
+        assert!(after_role(&text, role).is_some(), "{text}");
+        assert!(!text.contains(&task));
 
         let declared = [HostCapabilityDeclaration {
             name: "host.look".parse().unwrap(),
@@ -598,7 +600,8 @@ mod tests {
         let text = prompts
             .system(&child, edition.instructions.as_ref(), &files)
             .unwrap();
-        assert!(text.contains("cannot complete while owned work is active"));
+        let role = format!("{task} You cannot complete while owned work is active.");
+        assert!(after_role(&text, &role).is_some(), "{text}");
         for name in gated {
             let fragment = prompts.render(name, &child).unwrap();
             assert!(text.contains(&fragment), "{name}");
@@ -663,7 +666,7 @@ mod tests {
     /// confined to its own directory.
     #[test]
     fn the_paragraph_after_the_role_describes_where_the_session_is_rooted() {
-        let capabilities = [Capability::Read].into_iter().collect();
+        let capabilities = [Capability::Interactive].into_iter().collect();
         let library = Prompts::default();
         for (rooting, fragment) in [
             (Rooting::Workspace, "skyhook/workspace.md"),
@@ -674,7 +677,7 @@ mod tests {
                 ..root(&capabilities)
             };
             let text = library.system(&agent, None, &[]).unwrap();
-            let role = library.render("skyhook/child.md", &agent).unwrap();
+            let role = library.render("skyhook/root.md", &agent).unwrap();
             let rooted = after_role(&text, &role).unwrap_or_else(|| panic!("{text}"));
             let given = library.render(fragment, &agent).unwrap();
             assert!(rooted.starts_with(&format!("{given}\n\n")), "{text}");

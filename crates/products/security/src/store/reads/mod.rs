@@ -2,6 +2,7 @@
 //! A read names the node asked for, merged or not; its view says what it was merged into.
 
 use skyhook::db::{enum_column, params};
+use skyhook_display::identity::SessionId;
 
 use self::neighbours::*;
 
@@ -28,40 +29,12 @@ pub(crate) use views::*;
 impl Store {
     /// The node `id`, merged or not, with its neighbourhood.
     pub(crate) fn node(&self, id: NodeId) -> Result<NodeView> {
-        let session = self.id();
-        self.read(|db| {
-            let (kind, head) = optional(
-                db,
-                "SELECT kind,title,body,merged_into FROM node WHERE id=?1",
-                params![id],
-                |row| {
-                    Ok((
-                        enum_column::<NodeKind>(row, 0)?,
-                        Head {
-                            id,
-                            title: row.get(1)?,
-                            body: row.get(2)?,
-                            merged_into: row.get::<Option<i64>>(3)?.map(NodeId),
-                            evidence: evidence(db, id)?,
-                            tasks: tasks::of_node(db, id)?,
-                        },
-                    ))
-                },
-            )?
-            .ok_or(Error::NotFound {
-                record: Record::Node(None),
-                id: Some(id.0),
-            })?;
-            Ok(match kind {
-                NodeKind::Component => NodeView::Component(component(db, head)?),
-                NodeKind::Path => NodeView::Path(path(db, head)?),
-                NodeKind::State => NodeView::State(state(db, head)?),
-                NodeKind::Premise => NodeView::Premise(premise(db, session, head)?),
-                NodeKind::Flaw => NodeView::Flaw(flaw(db, session, head)?),
-                NodeKind::Candidate => NodeView::Candidate(candidate(db, session, head)?),
-                NodeKind::Finding => NodeView::Finding(finding(db, head)?),
-            })
-        })
+        self.read(|db| node(db, self.id(), id))
+    }
+
+    /// As [`Self::node`], each of `ids` in that order.
+    pub(crate) fn nodes(&self, ids: &[NodeId]) -> Result<Vec<NodeView>> {
+        self.read(|db| ids.iter().map(|&id| node(db, self.id(), id)).collect())
     }
 
     /// A page of the run's environments, oldest first.
@@ -76,6 +49,40 @@ impl Store {
             Ok(Listing::keyset(items, page))
         })
     }
+}
+
+fn node(db: &Db, session: SessionId, id: NodeId) -> Result<NodeView> {
+    let (kind, head) = optional(
+        db,
+        "SELECT kind,title,body,merged_into FROM node WHERE id=?1",
+        params![id],
+        |row| {
+            Ok((
+                enum_column::<NodeKind>(row, 0)?,
+                Head {
+                    id,
+                    title: row.get(1)?,
+                    body: row.get(2)?,
+                    merged_into: row.get::<Option<i64>>(3)?.map(NodeId),
+                    evidence: evidence(db, id)?,
+                    tasks: tasks::of_node(db, id)?,
+                },
+            ))
+        },
+    )?
+    .ok_or(Error::NotFound {
+        record: Record::Node(None),
+        id: Some(id.0),
+    })?;
+    Ok(match kind {
+        NodeKind::Component => NodeView::Component(component(db, head)?),
+        NodeKind::Path => NodeView::Path(path(db, head)?),
+        NodeKind::State => NodeView::State(state(db, head)?),
+        NodeKind::Premise => NodeView::Premise(premise(db, session, head)?),
+        NodeKind::Flaw => NodeView::Flaw(flaw(db, session, head)?),
+        NodeKind::Candidate => NodeView::Candidate(candidate(db, session, head)?),
+        NodeKind::Finding => NodeView::Finding(finding(db, head)?),
+    })
 }
 
 fn vector_column(row: &libsql::Row, at: i32) -> Result<crate::cvss::Cvss40> {

@@ -4,14 +4,19 @@
 
 use std::sync::Arc;
 
-use skyhook::db::{Db, DbError};
+use skyhook::{
+    db::{Db, DbError},
+    display::local,
+};
+use skyhook_base::path::TargetPath;
 use skyhook_display::identity::SessionId;
 
-use super::index::{self, Watching, Which};
+use super::index;
 use crate::{
     Error, Server,
     account::{Account, AccountId, Caller},
     layer::removed,
+    link::Sought,
 };
 
 impl Server {
@@ -34,11 +39,12 @@ impl Server {
             let notices = server.links.notices.clone();
             let watched = notices.clone();
             let mark = move |account: &Account, db: &Db| {
-                let watching = Watching::before(db, &watched, Which::Session(account.id, session))?;
+                let left = index::watched(db, (account.id, session), watched.listing(account.id))?
+                    .map(|was| (account.id, skyhook_display::RowChange::Left(was)));
                 if !index::mark(db, account.id, session)? {
                     return Err(Error::NoSession(session));
                 }
-                Ok((account.id, watching.after(db)?))
+                Ok((account.id, left))
             };
             let pushed = move |(account, left)| {
                 notices.push(left);
@@ -89,10 +95,24 @@ impl Server {
         removing?;
         let unrecord = move |db: &Db| index::delete(db, session);
         let unrecorded = self.layers.system.write(unrecord).await;
-        unrecorded.inspect_err(|error| {
+        let machine = unrecorded.inspect_err(|error| {
             tracing::error!(%session, %error, "a deleted session's record was not removed");
         })?;
         drop(deleting);
+        if let Some(machine) = machine {
+            // The workspace might no longer exist. Ask only for the daemon's own
+            // cache, without resolving a user path or holding up deletion.
+            let sought = Sought::Root {
+                machine,
+                workspace: TargetPath::new("~"),
+            };
+            let root = self.links.root(account, sought);
+            let stopping = self.stopping.clone();
+            drop(self.tasks.spawn(async move {
+                let cleanup = local::forget_snapshots(&*root, session);
+                stopping.run_until_cancelled(cleanup).await;
+            }));
+        }
         Ok(())
     }
 }
@@ -107,10 +127,10 @@ pub(super) mod tests {
 
     use super::index;
     use crate::{
-        account::tests::caller,
+        account::tests::{caller, name},
         http::tests::{Answer, answered},
         sessions::{
-            machine::tests::{on, system, workspace},
+            machine::tests::{Daemon, on, system, workspace},
             tests::{Hosted, chat, ended, open},
         },
         tests::{bounded, until},
@@ -124,9 +144,17 @@ pub(super) mod tests {
         answered(&hosted.app, Method::DELETE, &path, &[bearer], None).await
     }
 
+    fn snapshot(daemon: &Daemon, session: &str) -> std::path::PathBuf {
+        use skyhook_worker::fs::spill::{self, SpillName};
+        let spills = daemon.running.as_ref().unwrap().cache.path().join("spill");
+        let name = SpillName::unique(&session, "job1-script");
+        let (_, path) = spill::create(Some(&spills), &name).unwrap();
+        path.native().to_owned()
+    }
+
     /// A session deleted while open on a connected machine is ended, and its viewer's
     /// stream of it ends, its next call told why; its journal and the output the server
-    /// saved for it go, while its workspace keeps what is in it. Another account deleting
+    /// saved and the daemon's script snapshot go, but its workspace stays. Another account deleting
     /// it is told it has no such session, as of one nobody has. One on a machine that is
     /// offline is deleted all the same.
     #[tokio::test]
@@ -141,6 +169,7 @@ pub(super) mod tests {
         let session = viewer.facts().id;
         let mut updates = bounded(viewer.observe()).await.unwrap().updates;
         let named = session.to_string();
+        let cached = snapshot(&daemon, &named);
         let account = hosted.app.accounts.named("alice").await.id;
         let saved = hosted.app.layers.spill(account).join(&named);
         std::fs::create_dir_all(&saved).unwrap();
@@ -155,7 +184,8 @@ pub(super) mod tests {
             let message = refused.body["message"].as_str().unwrap();
             assert_eq!(message, format!("you have no session {session}"));
         }
-        assert!(journal.is_dir());
+        until(async || hosted.app.tasks.is_empty().then_some(())).await;
+        assert!(journal.is_dir() && cached.is_file());
 
         assert_eq!(
             delete(&hosted, "alice", &named).await.status,
@@ -165,6 +195,7 @@ pub(super) mod tests {
         let told = bounded(viewer.call(Begin { choice: None })).await;
         assert_eq!(told.unwrap_err().to_string(), "This session was deleted");
         assert!(!journal.exists() && !saved.exists());
+        until(async || (!cached.exists()).then_some(())).await;
         let report = std::fs::read_to_string(directory.path().join("report.md"));
         assert_eq!(report.unwrap(), "kept");
         assert!(
@@ -180,12 +211,43 @@ pub(super) mod tests {
 
         let other = open(&alice, on(daemon.id, &workspace), None).await.unwrap();
         let other = other.facts().id.to_string();
+        let cache = daemon.running.as_ref().unwrap().cache.clone();
+        let offline = snapshot(&daemon, &other);
         daemon.stop(&alice).await;
         assert_eq!(
             delete(&hosted, "alice", &other).await.status,
             StatusCode::NO_CONTENT
         );
         assert!(!sessions.join(&other).exists());
+        until(async || hosted.app.tasks.is_empty().then_some(())).await;
+        assert!(offline.is_file());
+        drop(cache);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_session_cannot_reach_a_machine_after_withdrawal() {
+        let hosted = Hosted::start().await;
+        let daemon = system(&hosted, "peer", &["alice"]).await;
+        let alice = hosted.connect("alice").await;
+        let directory = tempfile::tempdir().unwrap();
+        let place = on(daemon.id, &workspace(directory.path()));
+        let viewer = open(&alice, place, None).await.unwrap();
+        let named = viewer.facts().id.to_string();
+        let cached = snapshot(&daemon, &named);
+        let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
+        hosted
+            .app
+            .links
+            .withdraw(root, daemon.id.into(), name("alice"))
+            .await
+            .unwrap()
+            .await;
+        assert_eq!(
+            delete(&hosted, "alice", &named).await.status,
+            StatusCode::NO_CONTENT
+        );
+        until(async || hosted.app.tasks.is_empty().then_some(())).await;
+        assert!(cached.is_file());
     }
 
     /// Whether no session is marked as being deleted any more on `hosted`, and so none

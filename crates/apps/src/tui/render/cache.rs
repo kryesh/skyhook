@@ -2,7 +2,7 @@
 
 use super::columns::RequestColumns;
 use super::document::update_entry_rows;
-use super::rows::{Laid, RowBlocks};
+use super::rows::RowBlocks;
 use crate::tui::app::App;
 use crate::tui::model;
 use crate::tui::model::Tab;
@@ -216,7 +216,11 @@ pub(super) fn prepare_rows(app: &mut App, width: u16, prompt: Option<&Document>)
     let reset = app.render.reset || !same;
     let changes = app.content_cache.take_changes();
     let changed = !changes.is_empty();
-    let model::Changes { splices, dirty } = changes;
+    let model::Changes {
+        splices,
+        dirty,
+        appended,
+    } = changes;
     let entries = app.content_cache.entries();
     let render = &mut app.render;
     let mut dirty = if reset {
@@ -239,17 +243,11 @@ pub(super) fn prepare_rows(app: &mut App, width: u16, prompt: Option<&Document>)
     dirty.sort_unstable();
     dirty.dedup();
     let (highlights, columns) = (&render.highlights, render.request_columns);
-    render.rows.layout(&dirty, |index| {
-        let entry = &entries[index];
-        let sources = entry.document().into_iter();
-        let sources = sources.flat_map(|doc| doc.highlight_sources()).collect();
-        let mut rows = Vec::new();
-        let fences = update_entry_rows(&mut rows, entry, width, highlights, columns);
-        Laid {
-            rows,
-            sources,
-            fences,
+    render.rows.layout(&dirty, |index, laid| {
+        if !appended.contains(&index) {
+            *laid = Default::default();
         }
+        update_entry_rows(laid, &entries[index], width, highlights, columns);
     });
     // Rows before the first changed entry keep their place and text, so a
     // selection ending before it needs no reflow.
@@ -483,8 +481,7 @@ pub(super) mod tests {
     /// child calls) keeps the requested ordinal with one or both ends still loading.
     #[tokio::test]
     async fn a_jump_into_a_page_with_no_visible_records_keeps_its_place() {
-        use skyhook_base::job::JobId;
-        use skyhook_display::session::{EventRecord, Page, RecordSeq, TranscriptPage};
+        use skyhook_display::session::{ConversationPage, ConversationRecord, Page, RecordSeq};
         use skyhook_display::{Loaded, Read};
 
         let (_root, mut app) = draft_fixture().await;
@@ -493,25 +490,15 @@ pub(super) mod tests {
         for count in [app.budget.page, 2] {
             let records = (first..)
                 .take(count)
-                .map(|n| {
-                    EventRecord {
-                        sequence: RecordSeq::new(n),
-                        timestamp_millis: 0,
-                        agent: app.selected.clone(),
-                        event: SessionEvent::JobClaimed {
-                            job: JobId::new(n).unwrap(),
-                        },
-                    }
-                    .into()
-                })
+                .map(|n| ConversationRecord::Position(RecordSeq::new(n)))
                 .collect();
-            let page = TranscriptPage {
+            let page = ConversationPage {
                 first,
                 records,
                 facts: Default::default(),
             };
             let loaded = Loaded {
-                read: Read::Transcript(Page::After(first - 1), Box::new(page)),
+                read: Read::Conversation(Page::After(first - 1), Box::new(page)),
                 jobs: Vec::new(),
                 children: Vec::new(),
             };

@@ -11,9 +11,10 @@ mod surface;
 pub(crate) use docs::{definitions, job_view_type};
 pub use envelope::{BACKGROUND, split_envelope};
 pub use envelope::{ExecutionEnvelope, JobLaunch, TARGET};
-pub use options::{ResultDocs, ResultSchema, ToolOptions};
+pub use options::{ResultDocs, ToolOptions};
 pub use registration::ToolRegistryBuilder;
 pub use schema::{MAX_TOOL_NAME_BYTES, is_tool_name_char, is_valid_tool_name};
+pub use skyhook_tools::schema::ResultSchema;
 pub use surface::AgentLevel;
 pub use surface::{ToolRegistry, ToolSpec, ToolSurface};
 
@@ -90,6 +91,7 @@ pub struct RegisteredTool {
     name: String,
     description: String,
     input_schema: Arc<Value>,
+    output_schema: Option<Arc<Value>>,
     compile_on_offer: bool,
     options: ToolOptions,
     admit: ArgumentAdmission,
@@ -196,7 +198,7 @@ pub struct Admitted {
     /// The schema the call's stored result follows, chosen from its input: it describes
     /// the result to detection, presentation and scripts, but tool descriptions leave
     /// it out. Fixed schemas belong to the registration regardless of documentation.
-    pub(crate) result_schema: Option<Value>,
+    pub(crate) result_schema: Option<Arc<Value>>,
 }
 
 impl Admitted {
@@ -211,9 +213,9 @@ impl Admitted {
     }
 
     #[must_use]
-    pub fn with_result_schema(self, schema: Value) -> Self {
+    pub fn with_result_schema(self, schema: impl Into<Arc<Value>>) -> Self {
         Self {
-            result_schema: Some(schema),
+            result_schema: Some(schema.into()),
             ..self
         }
     }
@@ -281,6 +283,8 @@ pub enum InvocationKind {
 pub enum ScriptBinding {
     #[default]
     TopLevel,
+    /// A built-in read the root can perform in a script on the session's behalf.
+    RootRead(skyhook_tools::spec::ReadTool),
     Unavailable,
 }
 

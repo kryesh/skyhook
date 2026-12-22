@@ -358,24 +358,6 @@ fn profile(db: &Db, snapshot: &ProfileSnapshot) -> DbResult<i64> {
     )
 }
 
-/// A tool definition by its allocation, which it keeps: the surface that generated it
-/// shares it with every context it opens.
-pub(super) struct Shared(std::sync::Arc<ToolDefinition>);
-
-impl PartialEq for Shared {
-    fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for Shared {}
-
-impl std::hash::Hash for Shared {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::sync::Arc::as_ptr(&self.0).hash(state);
-    }
-}
-
 impl Encoder {
     fn context(&mut self, db: &Db, seq: u64, context: &ModelContext) -> DbResult<()> {
         self::context(db, seq, context)?;

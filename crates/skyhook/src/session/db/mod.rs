@@ -37,15 +37,16 @@ pub(super) use encode::Encoder;
 pub use encode::agent_row;
 pub(crate) use job::JobRow;
 pub(in crate::session) use job::agent_job;
+pub use job::agent_job_briefs;
 pub(super) use job::{creations, job_rows, replies, write_status};
 pub(super) use message::Scope;
 pub(crate) use output::{
     CaptureBytes, CaptureExtent, CaptureRow, OutputRows, Product, SavedRows, StagedBytes,
-    StagedCapture, Stored, TargetFile,
+    StagedCapture, Stored, TargetFile, WrittenCapture,
 };
 pub(super) use output::{keep, remove_staged};
 pub(super) use pages::{
-    agent_summaries, child_jobs, newest_jobs, root_jobs, transcript, transcript_at,
+    agent_summaries, child_jobs, conversation, newest_jobs, root_jobs, transcript, transcript_at,
 };
 pub(crate) use reads::Reads;
 pub(super) use requests::requests;
@@ -58,7 +59,7 @@ pub(super) use summary::{
 pub(super) use wal::{COPY_PAUSE, Copies, Log};
 
 /// Store `bytes` under `digest`, their digest, once.
-pub(super) fn insert_blob(db: &Db, digest: BlobDigest, bytes: &[u8]) -> DbResult<()> {
+pub(super) fn insert_blob(db: &Db, digest: BlobDigest, bytes: Vec<u8>) -> DbResult<()> {
     db.execute(
         SqlText::Once(
             "INSERT INTO blob (sha256, bytes) VALUES (?1, ?2) ON CONFLICT (sha256) DO NOTHING",
@@ -122,14 +123,16 @@ sql_text!(
 const PAGE_CACHE: &str = "PRAGMA cache_size = -32768;";
 
 /// The writer never checkpoints inside a commit: its session copies the log into the
-/// database when the writer is idle (see [`Copies`]).
+/// database when the writer is idle (see [`Copies`]). It is mapped for opening a session,
+/// which reads the resident state through it.
 pub(super) fn configure_writer(db: &Db) -> DbResult<()> {
     db.configure_writer()?;
     db.batch("PRAGMA wal_autocheckpoint = 0;")?;
+    db.batch(MAPPED)?;
     db.batch(PAGE_CACHE)
 }
 
-/// A reader also reads through a memory map. SQLite empties a connection's own cache, and maps
+/// Read through a memory map. SQLite empties a connection's own cache, and maps
 /// the file again, whenever the database changed since its last read; what survives is the
 /// kernel's page cache, which a mapped read gets back for a page fault where an unmapped one
 /// pays a read call and a copy. The size asked is clamped to the largest map this build of
@@ -137,11 +140,11 @@ pub(super) fn configure_writer(db: &Db) -> DbResult<()> {
 /// read from the file. Hazard: an I/O error reading a mapped page, or the file truncated or
 /// rewritten in place by anything but SQLite, raises SIGBUS, which ends the process, where an
 /// unmapped read fails only the read.
+const MAPPED: &str = "PRAGMA mmap_size = 9223372036854775807;";
+
 fn configure_reader(db: &Db) -> DbResult<()> {
-    db.batch(concat!(
-        "PRAGMA foreign_keys = ON; PRAGMA query_only = 1; ",
-        "PRAGMA mmap_size = 9223372036854775807;"
-    ))?;
+    db.batch("PRAGMA foreign_keys = ON; PRAGMA query_only = 1;")?;
+    db.batch(MAPPED)?;
     db.batch(PAGE_CACHE)
 }
 
@@ -474,7 +477,7 @@ mod tests {
             message: Message::Tool(ToolResult {
                 call_id: id.into(),
                 name: name.into(),
-                result: json!({"ok": true, "nested": [1, null]}),
+                result: json!({"ok": true, "nested": [1, null]}).into(),
                 images,
                 is_error: false,
             }),

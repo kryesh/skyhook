@@ -3,7 +3,7 @@
 mod hosted;
 pub mod text;
 
-pub use hosted::{Configuring, Duplicate, Hosted, Launching, Products, Unhosted};
+pub use hosted::{Admitted, Configuring, Duplicate, Hosted, Launching, Products, Unhosted};
 
 use crate::{
     agent::{HarnessConfig, HostSession, HostStateFuture, SessionHandle},

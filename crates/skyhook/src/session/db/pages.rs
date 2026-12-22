@@ -2,7 +2,8 @@
 //! ordinal with what presenting it reads, the jobs of an owner or a parent, and
 //! every agent's summary.
 
-use std::{ops::ControlFlow, sync::Arc};
+use skyhook_display::provider::protocol::Position;
+use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
 
 use super::{
     decode::*,
@@ -10,12 +11,14 @@ use super::{
     message::Scope,
     *,
 };
+use crate::job::JobFilter;
 use skyhook_base::job::JobId;
 use skyhook_display::identity::{AgentId, SessionId};
 use skyhook_display::session::RequestSeq;
 use skyhook_display::session::{
-    AgentOutline, AgentSummary, AgentsPage, Answer, EntryKind, EventRecord, Message, MessageRole,
-    Page, PageFacts, RecordSeq, SessionEvent, SortedPage, SortedStart, TranscriptPage,
+    AgentOutline, AgentSummary, AgentsPage, Answer, ConversationPage, ConversationRecord,
+    EntryKind, EventRecord, Message, MessageRole, Page, PageFacts, RecordSeq, SessionEvent,
+    SortedPage, SortedStart, TranscriptPage,
 };
 use skyhook_display::{
     Direction, JobAt, JobColumn, JobValue, RequestAt, RequestColumn, RequestValue,
@@ -273,15 +276,19 @@ fn transcript_page(
         limit,
         |row| Ok((entry(row)?, u64_of(row.get(1)?))),
     )?;
-    let first = match (entries.first(), page) {
-        (Some((_, ordinal)), _) => *ordinal,
-        (None, Page::After(ordinal)) => ordinal.saturating_add(1),
-        // Nothing before a bound, or at all, starts at 0.
-        (None, _) => 0,
-    };
+    let first = first_ordinal(entries.first().map(|(_, ordinal)| *ordinal), page);
     let seqs: Vec<_> = entries.into_iter().map(|(seq, _)| seq).collect();
     let records = decode_records(db, session, Scope::Only(&seqs))?;
-    let facts = facts(db, agent, row, &records)?;
+    let mut selected = Selected::default();
+    for record in &records {
+        let role = match &record.event {
+            SessionEvent::MessageCommitted { message } => Some(message.kind()),
+            _ => None,
+        };
+        selected.include(record.sequence, record.event.kind(), role);
+    }
+    let range = seqs.first().copied().zip(seqs.last().copied());
+    let (facts, _) = selected.facts(db, agent, row, range, Some(&records))?;
     Ok(TranscriptPage {
         first,
         records,
@@ -315,136 +322,300 @@ pub(in crate::session) fn transcript_at(
     Ok((page, transcript_page(db, session, agent, row, page, limit)?))
 }
 
-/// What presenting `records`, entries of `agent`, reads beyond them.
-fn facts(db: &Db, agent: &AgentId, row: i64, records: &[Arc<EventRecord>]) -> DbResult<PageFacts> {
-    let (Some(first), Some(last)) = (records.first(), records.last()) else {
-        return Ok(PageFacts::default());
+fn first_ordinal(first: Option<u64>, page: Page<u64>) -> u64 {
+    match (first, page) {
+        (Some(ordinal), _) => ordinal,
+        (None, Page::After(ordinal)) => ordinal.saturating_add(1),
+        // Nothing before a bound, or at all, starts at 0.
+        (None, _) => 0,
+    }
+}
+
+/// Read the index before choosing any payloads. A tool result has no row of
+/// its own; only the call it answers can need its content, even across pages.
+pub(in crate::session) fn conversation(
+    db: &Db,
+    agent: &AgentId,
+    page: Page<u64>,
+    limit: usize,
+) -> DbResult<ConversationPage> {
+    let Some(row) = agent_row(db, agent)? else {
+        return Ok(ConversationPage {
+            first: 0,
+            records: Vec::new(),
+            facts: PageFacts::default(),
+        });
     };
-    let mut assistant = Vec::new();
-    let mut tools = Vec::new();
-    let mut requests = Vec::new();
-    let mut failed = Vec::new();
-    for record in records {
-        let entries = match record.event {
-            SessionEvent::MessageCommitted {
-                message: Message::Assistant(_),
-            } => &mut assistant,
-            SessionEvent::MessageCommitted {
-                message: Message::Tool(_),
-            } => &mut tools,
-            SessionEvent::ModelRequested { .. } => &mut requests,
-            SessionEvent::AgentFailed { .. } => &mut failed,
-            _ => continue,
-        };
-        entries.push(record.sequence);
+    let mut selected = Selected::default();
+    let mut users = Vec::new();
+    let mut assistants = Vec::new();
+    let mut other = Vec::new();
+    let mut completed = Vec::new();
+    enum Content {
+        Position,
+        Request,
+        Job(JobId),
+        User(i64),
+        Assistant(i64),
+        Status(String),
+        Completed(i64, MessageSeq),
+        Entry,
     }
-    let assistant = json(&assistant)?;
-    let mut facts = PageFacts::default();
-    let answers = db.query(
-        "SELECT a.answer, a.request, t.created_millis FROM answer_turn a \
-         LEFT JOIN entry t ON t.seq = a.turn WHERE a.answer IN (SELECT value FROM json_each(?1))",
-        params![assistant.clone()],
-        |row| {
-            let request = sequence(row.get(1)?).request();
-            let answer = Answer {
-                request,
-                turn: row.get(2)?,
-            };
-            Ok((entry(row)?.message(), answer))
-        },
-    )?;
-    // Only the last request before this page can still change. Include it if this
-    // page moved it to its phase or superseded it, even without an assistant reply.
-    let previous = db.query_row(
-        "SELECT request FROM request_state WHERE request = (\
-           SELECT request FROM request_state WHERE agent = ?1 AND request < ?2 \
-           ORDER BY request DESC LIMIT 1) AND (?4 OR phased BETWEEN ?2 AND ?3)",
-        params![row, first.sequence, last.sequence, !requests.is_empty()],
-        entry,
-    )?;
-    requests.extend(previous);
-    requests.extend(
-        answers
-            .iter()
-            .map(|(_, answer)| RecordSeq::from(answer.request)),
-    );
-    facts.answers = answers.into_iter().collect();
-    facts.requests = super::requests::requests_at(db, agent, &requests)?;
-    // A call's result and the job it started name it by its item.
-    macro_rules! calls {
-        ($join:literal) => {
-            concat!(
-                "SELECT mc.entry, c.call_id, ",
-                $join,
-                " WHERE mc.entry IN (SELECT value FROM json_each(?1))"
-            )
-        };
-    }
-    // Also follow results back to earlier calls without jobs. During catch-up
-    // they settle retained calls, whose provider ids can since have been reused.
-    let results = db.query(
-        concat!(
-            calls!(
-                "rc.entry FROM message_commit mc JOIN assistant_item i ON i.message = mc.message \
-                 JOIN tool_call c ON c.item = i.id JOIN tool_result r ON r.call = c.item \
-                 JOIN message_commit rc ON rc.message = r.message"
-            ),
-            " UNION ALL SELECT mc.entry, c.call_id, rc.entry FROM message_commit rc \
-             JOIN tool_result r ON r.message = rc.message JOIN tool_call c ON c.item = r.call \
-             JOIN assistant_item i ON i.id = c.item JOIN message_commit mc ON mc.message = i.message \
-             WHERE rc.entry IN (SELECT value FROM json_each(?2)) AND mc.entry < ?3 \
-             AND NOT EXISTS (SELECT 1 FROM job WHERE origin_call = c.item)"
+    let entries = paged(
+        db,
+        page,
+        paged_sql!(
+            "SELECT e.seq, e.agent_ordinal, e.kind, e.created_millis, c.message, m.role, j.id, \
+               CASE e.kind WHEN ?3 THEN (SELECT text FROM entry_text WHERE entry = e.seq) \
+                 WHEN ?4 THEN (SELECT mc.entry FROM model_response r \
+                   JOIN message_commit mc ON mc.message = r.message WHERE r.entry = e.seq) END \
+             FROM entry e LEFT JOIN message_commit c ON c.entry = e.seq \
+             LEFT JOIN message m ON m.id = c.message LEFT JOIN job j ON j.created = e.seq AND j.root",
+            "e.agent = ?2",
+            "e.agent_ordinal",
+            "?1"
         ),
-        params![assistant.clone(), json(&tools)?, first.sequence],
+        params![row, EntryKind::Status, EntryKind::ResponseCompleted],
+        limit,
         |row| {
-            Ok((
-                (entry(row)?.message(), row.get::<String>(1)?),
-                sequence(row.get(2)?),
-            ))
+            let seq = entry(row)?;
+            let kind = enum_column(row, 2)?;
+            let role = match kind {
+                EntryKind::MessageCommitted => Some(enum_column(row, 5)?),
+                _ => None,
+            };
+            selected.include(seq, kind, role);
+            let content = match (kind, role) {
+                (EntryKind::ModelRequested, _) => Content::Request,
+                (EntryKind::JobCreated, _) => match job_at(row, 6)? {
+                    Some(id) => {
+                        selected.jobs.push(seq);
+                        Content::Job(id)
+                    }
+                    None => Content::Position,
+                },
+                (_, Some(MessageRole::User)) => {
+                    let id = row.get(4)?;
+                    users.push(id);
+                    Content::User(id)
+                }
+                (_, Some(MessageRole::Assistant)) => {
+                    let id = row.get(4)?;
+                    assistants.push(id);
+                    Content::Assistant(id)
+                }
+                (EntryKind::Status, _) => Content::Status(row.get(7)?),
+                (EntryKind::ResponseCompleted, _) => {
+                    let entry = row.get::<i64>(0)?;
+                    completed.push(entry);
+                    Content::Completed(entry, sequence(row.get(7)?).message())
+                }
+                (
+                    EntryKind::AgentFailed | EntryKind::Compaction | EntryKind::CompactionFailed,
+                    _,
+                ) => {
+                    other.push(seq);
+                    Content::Entry
+                }
+                _ => Content::Position,
+            };
+            Ok((seq, u64_of(row.get(1)?), row.get::<i64>(3)?, content))
         },
     )?;
-    // Reuse committed results on this page. Only earlier or later entries need a read.
-    let mut missing = Vec::new();
-    for (call, sequence) in results {
-        match records.binary_search_by_key(&sequence, |record| record.sequence) {
-            Ok(at) => {
-                if let SessionEvent::MessageCommitted {
-                    message: Message::Tool(result),
-                } = &records[at].event
-                {
-                    facts.results.insert(call, result.clone());
+    let first = first_ordinal(entries.first().map(|entry| entry.1), page);
+    let range = entries
+        .first()
+        .zip(entries.last())
+        .map(|(first, last)| (first.0, last.0));
+    let (facts, first_admitted) = selected.facts(db, agent, row, range, None)?;
+    let mut users = batch(&users, |scope| message::users(db, scope))?;
+    let mut assistants = batch(&assistants, |scope| message::assistants(db, scope, false))?;
+    let mut reasoning = batch(&completed, |scope| requests::reasoning(db, scope))?;
+    let mut other = decode_records(db, agent.session(), Scope::Only(&other))?.into_iter();
+    let mut records = Vec::with_capacity(entries.len());
+    for (sequence, _, timestamp_millis, content) in entries {
+        let entry = |event| {
+            ConversationRecord::Entry(Arc::new(EventRecord {
+                sequence,
+                timestamp_millis,
+                agent: agent.clone(),
+                event,
+            }))
+        };
+        records.push(match content {
+            Content::Position => ConversationRecord::Position(sequence),
+            Content::Request => ConversationRecord::Request(sequence),
+            Content::Job(job) => ConversationRecord::Job(sequence, job),
+            Content::Status(message) => entry(SessionEvent::Status { message }),
+            Content::Completed(id, message) => ConversationRecord::Completed {
+                sequence,
+                message,
+                at: timestamp_millis,
+                reasoning: take(&mut reasoning, id),
+            },
+            Content::User(id) => entry(SessionEvent::MessageCommitted {
+                message: Message::User(take(&mut users, id)),
+            }),
+            Content::Assistant(id) => ConversationRecord::Reply {
+                sequence,
+                items: Arc::new(take(&mut assistants, id)),
+                first_admitted: first_admitted.get(&sequence).copied(),
+            },
+            Content::Entry => ConversationRecord::Entry(
+                other
+                    .next()
+                    .ok_or_else(|| corrupt("missing conversation entry"))?,
+            ),
+        });
+    }
+    Ok(ConversationPage {
+        first,
+        records,
+        facts,
+    })
+}
+
+fn batch<T: Default>(ids: &[i64], load: impl FnOnce(&Scope<String>) -> DbResult<T>) -> DbResult<T> {
+    if ids.is_empty() {
+        return Ok(T::default());
+    }
+    load(&Scope::Only(ids).bind()?)
+}
+
+#[derive(Default)]
+struct Selected {
+    assistant: Vec<RecordSeq>,
+    tools: Vec<RecordSeq>,
+    requests: Vec<RecordSeq>,
+    failed: Vec<RecordSeq>,
+    jobs: Vec<RecordSeq>,
+}
+
+impl Selected {
+    fn include(&mut self, sequence: RecordSeq, kind: EntryKind, role: Option<MessageRole>) {
+        match (kind, role) {
+            (EntryKind::ModelRequested, _) => self.requests.push(sequence),
+            (EntryKind::AgentFailed, _) => self.failed.push(sequence),
+            (EntryKind::MessageCommitted, Some(MessageRole::Assistant)) => {
+                self.assistant.push(sequence)
+            }
+            (EntryKind::MessageCommitted, Some(MessageRole::Tool)) => self.tools.push(sequence),
+            _ => (),
+        }
+    }
+
+    /// Facts shared by both reads. Only the historical read has already decoded
+    /// the tool messages themselves, and wants results even for admitted calls.
+    fn facts(
+        mut self,
+        db: &Db,
+        agent: &AgentId,
+        row: i64,
+        range: Option<(RecordSeq, RecordSeq)>,
+        history: Option<&[Arc<EventRecord>]>,
+    ) -> DbResult<(PageFacts, HashMap<RecordSeq, Position>)> {
+        let mut first_admitted = HashMap::new();
+        let Some((first, last)) = range else {
+            return Ok((PageFacts::default(), first_admitted));
+        };
+        // Only the last request before this page can still change. Include it if this
+        // page moved it to its phase or superseded it, even without an assistant reply.
+        let previous = db.query_row(
+            "SELECT request FROM request_state WHERE request = (\
+               SELECT request FROM request_state WHERE agent = ?1 AND request < ?2 \
+               ORDER BY request DESC LIMIT 1) AND (?4 OR phased BETWEEN ?2 AND ?3)",
+            params![row, first, last, !self.requests.is_empty()],
+            entry,
+        )?;
+        self.requests.extend(previous);
+        let assistant = json(&self.assistant)?;
+        let mut facts = PageFacts::default();
+        if !self.assistant.is_empty() {
+            db.scan(
+                "SELECT a.answer, a.request, t.created_millis FROM answer_turn a \
+                 LEFT JOIN entry t ON t.seq = a.turn WHERE a.answer IN (SELECT value FROM json_each(?1))",
+                params![&assistant],
+                |row| {
+                    let answer = Answer { request: sequence(row.get(1)?).request(), turn: row.get(2)? };
+                    self.requests.push(answer.request.into());
+                    facts.answers.insert(entry(row)?.message(), answer);
+                    DbResult::Ok(ControlFlow::Continue(()))
+                },
+            )?;
+        }
+        facts.requests = super::requests::requests_at(db, agent, &self.requests)?;
+        // Match calls by item, never by a reusable provider id alone. The first
+        // branch follows the page's calls forward. The other two follow a result
+        // without a job, or the job itself, back to a call on an earlier page.
+        if !self.assistant.is_empty() || !self.tools.is_empty() || !self.jobs.is_empty() {
+            let mut missing = Vec::new();
+            db.scan(
+                "SELECT mc.entry, c.call_id, CASE WHEN j.id IS NOT NULL THEN i.position END, \
+                   rc.entry, r.message FROM message_commit mc \
+                 JOIN assistant_item i ON i.message = mc.message JOIN tool_call c ON c.item = i.id \
+                 LEFT JOIN job j ON j.origin_call = c.item \
+                 LEFT JOIN tool_result r ON r.call = c.item AND (?5 OR j.id IS NULL) \
+                 LEFT JOIN message_commit rc ON rc.message = r.message \
+                 WHERE mc.entry IN (SELECT value FROM json_each(?1)) \
+                   AND (j.id IS NOT NULL OR rc.entry IS NOT NULL) \
+                 UNION ALL SELECT mc.entry, c.call_id, NULL, rc.entry, r.message \
+                 FROM message_commit rc JOIN tool_result r ON r.message = rc.message \
+                 JOIN tool_call c ON c.item = r.call JOIN assistant_item i ON i.id = c.item \
+                 JOIN message_commit mc ON mc.message = i.message \
+                 WHERE rc.entry IN (SELECT value FROM json_each(?2)) AND mc.entry < ?4 \
+                   AND NOT EXISTS (SELECT 1 FROM job WHERE origin_call = c.item) \
+                 UNION ALL SELECT mc.entry, c.call_id, i.position, NULL, NULL \
+                 FROM job j JOIN tool_call c ON c.item = j.origin_call \
+                 JOIN assistant_item i ON i.id = c.item JOIN message_commit mc ON mc.message = i.message \
+                 WHERE j.created IN (SELECT value FROM json_each(?3)) AND mc.entry < ?4",
+                params![assistant, json(&self.tools)?, json(&self.jobs)?, first, history.is_some()],
+                |row| {
+                    let at = entry(row)?;
+                    let call = (at.message(), row.get::<String>(1)?);
+                    let result = row.get::<Option<i64>>(3)?;
+                    if let Some(position) = row.get::<Option<i64>>(2)? {
+                        if history.is_none() && at >= first {
+                            let position = message::position(position)?;
+                            let leading = first_admitted.entry(at).or_insert(position);
+                            *leading = (*leading).min(position);
+                        }
+                        if result.is_none() {
+                            facts.admitted.insert(call);
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        facts.admitted.insert(call.clone());
+                    }
+                    if let Some(result) = result {
+                        let sequence = sequence(result);
+                        if let Some(records) = history
+                            && let Ok(at) = records.binary_search_by_key(&sequence, |record| record.sequence)
+                            && let SessionEvent::MessageCommitted { message: Message::Tool(result) } = &records[at].event
+                        {
+                            facts.results.insert(call, result.clone());
+                        } else {
+                            missing.push((call, row.get::<i64>(4)?));
+                        }
+                    }
+                    DbResult::Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            if !missing.is_empty() {
+                let ids: Vec<_> = missing.iter().map(|(_, id)| *id).collect();
+                let mut read = message::results(db, &Scope::Only(json(&ids)?))?;
+                for (call, id) in missing {
+                    let result = read.remove(&id).ok_or_else(|| corrupt("missing result"))?;
+                    facts.results.insert(call, result);
                 }
             }
-            Err(_) => missing.push((call, sequence.message())),
         }
-    }
-    if !missing.is_empty() {
-        let commits: Vec<_> = missing.iter().map(|(_, seq)| *seq).collect();
-        let mut read = message::committed(db, &commits)?;
-        for (call, seq) in missing {
-            if let Some(Message::Tool(result)) = read.remove(&seq) {
-                facts.results.insert(call, result);
-            }
+        if !self.failed.is_empty() {
+            facts.reported = db.query(
+                "SELECT entry FROM failed_turn WHERE entry IN (SELECT value FROM json_each(?1))",
+                params![json(&self.failed)?], entry,
+            )?.into_iter().collect();
         }
+        Ok((facts, first_admitted))
     }
-    facts.admitted = (db.query(
-        calls!(
-            "j.id FROM message_commit mc JOIN assistant_item i ON i.message = mc.message \
-             JOIN tool_call c ON c.item = i.id JOIN job j ON j.origin_call = c.item"
-        ),
-        params![assistant],
-        |row| Ok((entry(row)?.message(), row.get::<String>(1)?)),
-    )?)
-    .into_iter()
-    .collect();
-    facts.reported = (db.query(
-        "SELECT entry FROM failed_turn WHERE entry IN (SELECT value FROM json_each(?1))",
-        params![json(&failed)?],
-        entry,
-    )?)
-    .into_iter()
-    .collect();
-    Ok(facts)
 }
 
 impl Bound for JobAt {
@@ -545,43 +716,45 @@ pub(in crate::session) fn child_jobs(
     )
 }
 
-/// The newest `limit` jobs `owner` created but those `except` names, in id order,
-/// and how many older ones there are.
+/// The newest matching jobs in id order, and how many older matches remain.
 pub(in crate::session) fn newest_jobs(
     db: &Db,
-    owner: &AgentId,
-    except: &[JobId],
+    filter: &JobFilter,
     limit: usize,
 ) -> DbResult<(Vec<JobId>, usize)> {
-    let Some(row) = agent_row(db, owner)? else {
-        return Ok((Vec::new(), 0));
+    let owner = if let Some(agent) = &filter.owner {
+        let Some(row) = agent_row(db, agent)? else {
+            return Ok((Vec::new(), 0));
+        };
+        Some(row)
+    } else {
+        None
     };
-    let except = json(&except)?;
-    let params = || params![row, EntryKind::JobCreated, &except];
-    // The creating commit assigns ids in entry order, so the owner's creation
-    // index already gives the newest jobs first when read backwards.
-    let mut jobs = db.query_up_to(
-        "SELECT j.id FROM entry e JOIN job j ON j.created = e.seq \
-         WHERE e.agent = ?1 AND e.kind = ?2 AND j.id NOT IN (SELECT value FROM json_each(?3)) \
-         ORDER BY e.seq DESC",
-        params(),
-        limit,
-        |row| job(row.get(0)?),
+    let through = filter.before.map_or(u64::MAX, |id| id.get() - 1);
+    let mut older = 0;
+    // Keep only the page. Seek backwards by id, then count below the page
+    // only if it filled. Most older ids precede both the call and its script.
+    let jobs = db.query(
+        "WITH matching AS NOT MATERIALIZED (\
+           SELECT id FROM job WHERE (?1 IS NULL OR agent = ?1) AND (?2 IS NULL OR tool = ?2) \
+             AND (id < ?3 OR id NOT IN (SELECT value FROM json_each(?4)))), \
+         page AS (SELECT id FROM matching WHERE id <= ?5 ORDER BY id DESC LIMIT ?6) \
+         SELECT id, (SELECT count(*) FROM matching \
+                     WHERE id < (SELECT min(id) FROM page HAVING count(*) = ?6)) \
+         FROM page ORDER BY id",
+        params![
+            owner,
+            filter.tool.as_ref(),
+            filter.except.iter().min().map(|id| id.get()),
+            json(&filter.except)?,
+            through,
+            limit
+        ],
+        |row| {
+            older = usize::try_from(row.get::<i64>(1)?).unwrap_or_default();
+            job(row.get(0)?)
+        },
     )?;
-    jobs.reverse();
-    if jobs.is_empty() || jobs.len() < limit {
-        return Ok((jobs, 0));
-    }
-    // Probe the excluded ids once rather than testing every creation against them.
-    let listed = db.query_row(
-        "SELECT (SELECT count(*) FROM entry e JOIN job j ON j.created = e.seq \
-                 WHERE e.agent = ?1 AND e.kind = ?2) \
-              - (SELECT count(*) FROM job j CROSS JOIN entry e ON e.seq = j.created \
-                 WHERE e.agent = ?1 AND e.kind = ?2 AND j.id IN (SELECT value FROM json_each(?3)))",
-        params(),
-        |row| Ok(usize::try_from(row.get::<i64>(0)?).unwrap_or_default()),
-    )?;
-    let older = listed.map_or(0, |listed| listed - jobs.len());
     Ok((jobs, older))
 }
 
@@ -686,10 +859,11 @@ mod tests {
         // Catch-up can start at the failure, or just after it if the old live
         // request was still the only copy of its final phase.
         let read = |first, size| {
-            transcript_at(&fixture.db, root.session(), &root, first, size)
-                .unwrap()
-                .1
-                .facts
+            let (bound, history) =
+                transcript_at(&fixture.db, root.session(), &root, first, size).unwrap();
+            let page = conversation(&fixture.db, &root, bound, size).unwrap();
+            assert_eq!(page.facts, history.facts);
+            page.facts
         };
         let missed = read(seqs[0], 2);
         assert!(missed.reported.contains(&seqs[1]));
@@ -704,18 +878,82 @@ mod tests {
         assert_eq!(row, &read(next, 1).requests[&request]);
     }
 
+    /// A job takes over a call even across page boundaries. A later call can use
+    /// the same provider id and still need its own original result.
     #[test]
-    fn a_result_without_a_job_settles_a_call_on_an_earlier_page() {
+    fn conversation_pages_settle_calls_without_repeating_job_content() {
         use crate::session::db::tests::{call, result};
         use crate::session::tests::committed;
+        use skyhook_display::provider::protocol::{AssistantItem, ToolCall};
+        use skyhook_display::session::{Fact, ModelCallOrigin, Presented, ResidentLedger};
 
         let mut fixture = Fixture::new();
-        let root = fixture.start("/w");
-        let calls = Message::Assistant(vec![call("a", "read")]);
-        let message = fixture.one(root.clone(), committed(calls)).message();
-        fixture.one(root.clone(), result("a", "read", Vec::new()));
-        let page = transcript(&fixture.db, root.session(), &root, Page::Last, 1).unwrap();
-        assert_eq!(page.facts.results[&(message, "a".into())].name, "read");
+        let agent = fixture.start("/w");
+        let mut append = |event| fixture.one(agent.clone(), event);
+        let text = AssistantItem::text("answer", 5, "working");
+        let first = append(committed(Message::Assistant(vec![
+            call("a", "read"),
+            text.clone(),
+        ])))
+        .message();
+        let job = JobId::new(1).unwrap();
+        let mut spec = crate::tests::job_spec("read");
+        spec.origin = Some(ModelCallOrigin {
+            message: first,
+            call_id: "a".into(),
+        });
+        append(SessionEvent::job_created(job, Arc::new(spec)));
+        append(result("a", "read", Vec::new()));
+        let write = ToolCall::new("a", "write", serde_json::json!({"path": "other"})).unwrap();
+        let write = AssistantItem::tool_call("item-a", 0, write);
+        let reused = append(committed(Message::Assistant(vec![write.clone()]))).message();
+        append(result("a", "write", Vec::new()));
+
+        let history =
+            |size| transcript(&fixture.db, agent.session(), &agent, Page::Last, size).unwrap();
+        let result = history(1).facts.results;
+        let history = history(5);
+        let page = conversation(&fixture.db, &agent, Page::Last, 5).unwrap();
+        assert_eq!(page.first, history.first);
+        assert_eq!(page.records.len(), history.records.len());
+        let mut live = PageFacts::default();
+        let mut ledger = ResidentLedger::default();
+        for (saved, record) in page.records.iter().zip(&history.records) {
+            assert_eq!(saved.sequence(), record.sequence);
+            live.observe_conversation(record, ledger.fold(record).fact, None, |_| true);
+        }
+        assert_eq!(live, page.facts);
+        let made = (first, "a".to_owned());
+        let later = (reused, "a".to_owned());
+        assert_eq!(history.facts.results[&made].name, "read");
+        assert_eq!(page.facts.results.len(), 1);
+        assert_eq!(result[&later].name, "write");
+        assert_eq!(page.facts.results, result);
+        let [read, unadmitted] = [0, 3].map(|at: usize| match page.records[at].presented() {
+            Presented::Assistant(reply) => reply,
+            _ => panic!("expected a reply at {at}"),
+        });
+        assert!(!read.answers());
+        assert!(read.first().is_none());
+        assert_eq!(read.items, [text]);
+        assert_eq!(unadmitted.items, [write]);
+
+        let facts = |at| conversation(&fixture.db, &agent, at, 1).unwrap().facts;
+        let after = |offset| Page::After(page.first + offset);
+        let admission = facts(after(0));
+        assert!(admission.admitted.contains(&made));
+        assert!(facts(after(1)).results.is_empty());
+        assert!(facts(Page::Before(page.first + 1)).admitted.contains(&made));
+        assert_eq!(facts(after(2)).results, result);
+        assert_eq!(facts(Page::Last).results, result);
+        // The result can be observed while a gap still hides the admission.
+        let mut waiting = PageFacts::default();
+        let answer = &history.records[2];
+        waiting.observe_conversation(answer, Some(Fact::Answered(first)), None, |_| true);
+        assert!(waiting.results.contains_key(&made));
+        waiting.merge_conversation(admission);
+        assert!(waiting.results.is_empty());
+        fixture.assert_round_trip();
     }
 
     /// An agent's brief is the text of the first message it was given with any: one of
@@ -758,35 +996,26 @@ mod tests {
         fixture.one(root.clone(), job_created(script, JobRole::Script));
         let mut spec = crate::tests::job_spec("nested");
         spec.parent = Some(script);
-        fixture.one(
-            root.clone(),
-            SessionEvent::JobCreated {
-                job: nested,
-                spec: spec.into(),
-            },
-        );
+        fixture.one(root.clone(), SessionEvent::job_created(nested, spec.into()));
         fixture.one(child, job_created(foreign, JobRole::Tool));
-        let seq = fixture.one(root.clone(), job_created(last, JobRole::Tool));
+        fixture.one(root.clone(), job_created(last, JobRole::Tool));
 
-        let read =
-            |except: &[JobId], limit| newest_jobs(&fixture.db, &root, except, limit).unwrap();
+        let read = |before, except: &[JobId], limit| {
+            let filter = JobFilter {
+                before,
+                except: except.to_vec(),
+                ..JobFilter::owned(&root)
+            };
+            newest_jobs(&fixture.db, &filter, limit).unwrap()
+        };
         let except = [script, script, foreign, unknown];
-        assert_eq!(read(&except, 0), (vec![], 0));
-        assert_eq!(read(&except, 2), (vec![nested, last], 1));
+        assert_eq!(read(None, &except, 0), (vec![], 0));
+        assert_eq!(read(None, &except, 2), (vec![nested, last], 1));
+        assert_eq!(read(Some(nested), &except, 2), (vec![launch], 0));
         for limit in [3, usize::MAX] {
-            assert_eq!(read(&except, limit), (vec![launch, nested, last], 0));
+            assert_eq!(read(None, &except, limit), (vec![launch, nested, last], 0));
         }
-
-        // A job can reference an entry of the wrong kind despite the foreign key.
-        fixture
-            .db
-            .execute(
-                "UPDATE entry SET kind = ?1 WHERE seq = ?2",
-                params![EntryKind::Status, seq],
-            )
-            .unwrap();
-        assert_eq!(read(&[], 2), (vec![script, nested], 1));
-        assert_eq!(read(&[last], 2), (vec![script, nested], 1));
+        assert_eq!(read(Some(last), &[], 2), (vec![script, nested], 1));
     }
 
     /// Following the returned boundaries partitions each order, ties included, from

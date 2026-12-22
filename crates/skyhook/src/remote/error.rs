@@ -5,7 +5,7 @@ use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_base::host::{Os, Platform};
 use skyhook_config::target::TargetRef;
 use skyhook_tools::{
-    diagnostic::{ConnectionFault, PartialContext},
+    diagnostic::{ConnectionFault, PartialContext, RequestEffects},
     error::{AdmissionError, OperationError},
 };
 use skyhook_worker::target::SettingsError;
@@ -152,6 +152,15 @@ impl RemoteError {
         *self.facts = std::mem::take(&mut *self.facts).effects(Effects::NotStarted);
         self
     }
+
+    /// A failed attempt to reattach says nothing about the original request's effects.
+    #[must_use]
+    pub(super) fn reattaching(mut self) -> Self {
+        *self.facts = std::mem::take(&mut *self.facts)
+            .effects(Effects::Unknown)
+            .request(RequestEffects::MayHaveExecuted);
+        self
+    }
 }
 
 /// Who reads why a connection failed: a host's reason is told to each in its own words.
@@ -188,11 +197,10 @@ impl RemoteError {
             RemoteFault::Cancelled => Failed::cancelled(),
             RemoteFault::Refused { carrier, error } => {
                 connect(Failed::connection(Fault::Refused, *error), carrier.target())
-                    .effects(Effects::NotStarted)
             }
             RemoteFault::Connector { carrier, error } => {
                 let failed = Failed::connection(Fault::Connector, reason(error));
-                connect(failed, carrier.target()).effects(Effects::NotStarted)
+                connect(failed, carrier.target())
             }
             error @ RemoteFault::StartupFailed(_) => Failed::connection(Fault::Startup, error),
             RemoteFault::Unreached { target, fault } => match *fault {
@@ -225,9 +233,13 @@ impl RemoteError {
 
 impl<F: Into<RemoteFault>> From<F> for RemoteError {
     fn from(fault: F) -> Self {
-        Self {
+        let error = Self {
             fault: fault.into(),
             facts: Box::default(),
+        };
+        match error.fault {
+            RemoteFault::Refused { .. } | RemoteFault::Connector { .. } => error.not_started(),
+            _ => error,
         }
     }
 }

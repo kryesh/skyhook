@@ -354,7 +354,7 @@ mod tests {
         model.turn().await.answer("done");
         bounded(delegated).await.unwrap().unwrap();
         let created = |record: &skyhook_display::session::EventRecord| match &record.event {
-            SessionEvent::JobCreated { job, spec } if spec.tool == "agent" => Some(*job),
+            SessionEvent::JobCreated { job, spec, .. } if spec.tool == "agent" => Some(*job),
             _ => None,
         };
         let child: JobId = observe_seen_find(&mut app, |_, seen| {

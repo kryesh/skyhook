@@ -17,10 +17,13 @@ use super::{Schema, SessionError, blob::Attachments, db, store::SessionLock, tod
 use crate::target::TargetDefinition;
 use skyhook_base::job::JobId;
 use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::provider::protocol::{Completion, ReasoningSpan, ResponseEvent};
 use skyhook_display::session::{
     EventRecord, Message, RecordSeq, SessionEvent, SessionPhase, UserPart,
 };
 use skyhook_display::session::{ObservedEvent, RuntimeEvent};
+
+pub(super) type StreamEnd = (Completion, Vec<ReasoningSpan>);
 
 mod phase;
 use phase::Dated;
@@ -123,7 +126,7 @@ impl<T> Plan<T> {
         self
     }
 
-    /// Also save `outputs`, the products of the finishes the plan journals.
+    /// Also save `outputs`, the results the plan journals.
     pub(crate) fn saving(mut self, outputs: impl IntoIterator<Item = Prepared>) -> Self {
         self.outputs.extend(outputs);
         self
@@ -284,18 +287,18 @@ impl Shared {
     }
 
     /// Fold `event`, streamed for `request`, publishing `Observed::stream`'s notice,
-    /// if any, and returning its reasoning spans.
+    /// if any, and returning the completion and reasoning spans at the end.
     pub(super) fn stream(
         &self,
         request: (AgentId, skyhook_display::session::RequestSeq),
-        event: skyhook_display::provider::protocol::ResponseEvent,
-    ) -> Option<Vec<skyhook_display::provider::protocol::ReasoningSpan>> {
+        event: ResponseEvent,
+    ) -> Option<StreamEnd> {
         let mut observed = self.observed();
-        let (notice, timed) = observed.stream(request, event);
+        let (notice, end) = observed.stream(request, event);
         if let Some(notice) = notice {
             let _ = self.events.send(notice);
         }
-        timed
+        end
     }
 }
 
@@ -343,6 +346,7 @@ impl Core {
     ) -> Result<(Arc<Shared>, Self), SessionError> {
         state.seed_activity();
         let (told, row) = (state.listed.clone(), state.summary());
+        let prompted = state.prompt.is_some();
         let (commands, mut queue) = tokio::sync::mpsc::unbounded_channel::<Work>();
         let shared = Arc::new(Shared {
             id,
@@ -366,6 +370,7 @@ impl Core {
             synced: 0,
             outbox: Vec::new(),
             told,
+            prompted,
             copies: db::Copies::default(),
         };
         // What a command drops, as an abandoned job lease, may spawn its cleanup.
@@ -494,6 +499,7 @@ pub(super) struct Writer {
     outbox: Vec<Outgoing>,
     /// What a list row of the session showed as its host was last told it changed.
     told: Listed,
+    prompted: bool,
     /// When the log was last copied into the database.
     copies: db::Copies,
 }
@@ -595,7 +601,6 @@ impl Writer {
         let (db, encoder) = (self.db.clone(), &mut self.encoder);
         let work = |db: &crate::db::Db| {
             plan.attachments.insert(db)?;
-            (outputs.into_iter()).try_for_each(|output| output.insert(db))?;
             encoder.records(
                 db,
                 &records,
@@ -603,6 +608,8 @@ impl Writer {
                 plan.state_todos,
                 &shared.schema,
             )?;
+            // The same command can create a job and save its output.
+            (outputs.into_iter()).try_for_each(|output| output.insert(db))?;
             // Held through COMMIT, or through the rollback and what its rows reopen to,
             // so no reader sees the state ahead of the journal.
             let mut state = shared.write();
@@ -621,7 +628,7 @@ impl Writer {
                 {
                     state.listed.title = db::title(db)?;
                 }
-                db::write_status(db, &state.jobs.take_changed())?;
+                db::write_status(db, state.jobs.take_changed())?;
                 let folded = &mut *state;
                 let rows = folded.agent_states.take_unwritten();
                 encoder.write_rows(db, &rows, &folded.requests)?;
@@ -733,7 +740,8 @@ impl Writer {
         {
             self.shared.post(event);
         }
-        if state.listed != self.told {
+        if state.listed != self.told || state.prompt.is_some() != self.prompted {
+            self.prompted = state.prompt.is_some();
             self.told.clone_from(&state.listed);
             self.shared.listed.send_replace(state.summary());
         }
@@ -1017,7 +1025,9 @@ mod tests {
             RootTurn::Stopped(TurnFailure::Cancelled) => "cancelled",
             RootTurn::Stopped(TurnFailure::Failed(_)) => "failed",
         };
-        let title = summary.title.map(|title| (title.text, title.source));
+        let title = summary
+            .title
+            .map(|title| (title.text.to_string(), title.source));
         let mode = summary.mode.map(|mode| mode.to_string());
         (title, mode, turn, summary.asking.questions)
     }

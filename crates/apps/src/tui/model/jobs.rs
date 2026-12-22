@@ -256,7 +256,7 @@ mod tests {
         let result = ToolResult {
             call_id: "old-call".into(),
             name: "exec".into(),
-            result: value.clone(),
+            result: value.clone().into(),
             images: vec![],
             is_error: false,
         };

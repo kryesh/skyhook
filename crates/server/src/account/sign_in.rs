@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     layer::Layer,
-    link::{Online, PeerId},
+    link::{Online, PeerId, PeerStatus},
     store::time,
     token::Token,
 };
@@ -118,14 +118,68 @@ impl From<Leave> for Asker {
     }
 }
 
+/// The same live sign-in or enrolment, whether the caller needs the account or
+/// only leave to proceed.
+macro_rules! standing {
+    ($columns:expr) => {
+        (
+            concat!(
+                "SELECT ",
+                $columns,
+                " FROM sign_in s JOIN account a ON a.id = s.account WHERE s.id = ?1 AND s.used > ?2"
+            ),
+            concat!(
+                "SELECT ",
+                $columns,
+                " FROM peer p JOIN account a ON a.id = p.account WHERE p.id = ?1 AND p.status = ?2"
+            ),
+        )
+    };
+}
+
 impl Asker {
     /// The account it asks as, as the store holds it now, unless it no longer may: a
     /// leave as [`Leave::stands`] finds it, a peer while it is enrolled.
     pub(crate) fn stands(self, db: &Db) -> DbResult<Result<Account, Denied>> {
-        match self {
-            Self::Signed(leave) => leave.stands(db),
-            Self::Peer(peer) => Ok(Account::of_peer(db, peer)?.ok_or(Denied::Revoked)),
-        }
+        self.check(db, standing!(account_columns!()), |row| {
+            let account = Account::read(row, 0)?;
+            Ok((account.role, account))
+        })
+    }
+
+    pub(crate) fn admit(self, db: &Db) -> DbResult<Result<(), Denied>> {
+        self.check(db, standing!("a.role"), |row| {
+            Ok((skyhook::db::enum_column(row, 0)?, ()))
+        })
+    }
+
+    fn check<T>(
+        self,
+        db: &Db,
+        (signed, enrolled): (&'static str, &'static str),
+        read: impl FnOnce(&libsql::Row) -> DbResult<(Role, T)>,
+    ) -> DbResult<Result<T, Denied>> {
+        let (sql, values, asking, absent) = match self {
+            Self::Signed(leave) => (
+                signed,
+                params![leave.sign_in.0, stale(Utc::now())],
+                leave.asking,
+                Denied::SignedOut,
+            ),
+            Self::Peer(peer) => (
+                enrolled,
+                params![peer.0, PeerStatus::Enrolled],
+                Asking::Holder,
+                Denied::Revoked,
+            ),
+        };
+        Ok(match db.query_row(sql, values, read)? {
+            None => Err(absent),
+            Some((role, _)) if matches!(asking, Asking::Admin) && role != Role::Admin => {
+                Err(Denied::NotAdmin)
+            }
+            Some((_, value)) => Ok(value),
+        })
     }
 }
 
@@ -136,18 +190,7 @@ impl Leave {
     /// it, so that whatever ends the leave meanwhile comes either after the change or
     /// before it, and then nothing is changed.
     pub(crate) fn stands(self, db: &Db) -> DbResult<Result<Account, Denied>> {
-        let sql = concat!(
-            "SELECT ",
-            account_columns!(),
-            " FROM sign_in s JOIN account a ON a.id = s.account WHERE s.id = ?1 AND s.used > ?2"
-        );
-        let values = params![self.sign_in.0, stale(Utc::now())];
-        let account = db.query_row(sql, values, |row| Account::read(row, 0))?;
-        Ok(match (account, self.asking) {
-            (None, _) => Err(Denied::SignedOut),
-            (Some(account), Asking::Admin) if account.role != Role::Admin => Err(Denied::NotAdmin),
-            (Some(account), Asking::Holder | Asking::Admin) => Ok(account),
-        })
+        Asker::Signed(self).stands(db)
     }
 }
 

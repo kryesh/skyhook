@@ -7,10 +7,8 @@ use std::{
     sync::Arc,
 };
 
-use super::editor::{EditOutcome, SensitiveText, TextField, grapheme, push_history};
+use super::editor::{EditOutcome, SensitiveText, TextField, push_history};
 use skyhook_media::Attachment;
-
-use unicode_segmentation::UnicodeSegmentation;
 
 mod layout;
 pub use layout::ComposerLayout;
@@ -58,7 +56,7 @@ struct Snapshot {
     anchor: Option<usize>,
 }
 
-type LayoutKey = (u64, usize, Option<usize>, usize);
+type LayoutKey = (u64, usize);
 
 #[derive(Clone)]
 pub struct Composer {
@@ -71,7 +69,7 @@ pub struct Composer {
     /// Bumped by every edit, so a caller can tell whether the draft changed.
     revision: u64,
     /// The revision covers text and pastes; navigation changes only the caret and selection.
-    layout_cache: std::cell::RefCell<Option<(LayoutKey, Arc<ComposerLayout>)>>,
+    layout_cache: std::cell::RefCell<Option<(LayoutKey, Arc<layout::Geometry>)>>,
 }
 impl Default for Composer {
     fn default() -> Self {
@@ -88,59 +86,6 @@ impl Default for Composer {
     }
 }
 
-/// Selection and cursor mapping use the same wrapping decisions as these
-/// renderable runs. Paste runs are indivisible.
-#[derive(Clone)]
-struct Token {
-    source: Range<usize>,
-    text: String,
-    kind: Kind,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Word,
-    Space,
-    Newline,
-    /// An atomic item, which never joins a word.
-    Paste,
-}
-
-impl Token {
-    fn plain(text: &str, offset: usize) -> impl Iterator<Item = Self> + '_ {
-        text.grapheme_indices(true).map(move |(i, g)| {
-            let kind = if g == "\n" || g == "\r\n" {
-                Kind::Newline
-            } else if g.chars().all(char::is_whitespace) {
-                Kind::Space
-            } else {
-                Kind::Word
-            };
-            let text = if kind == Kind::Newline {
-                String::new()
-            } else if g == "\t" {
-                "    ".to_owned()
-            } else {
-                g.chars()
-                    .map(|c| if c.is_control() { '\u{fffd}' } else { c })
-                    .collect()
-            };
-            Self {
-                source: offset + i..offset + i + g.len(),
-                text,
-                kind,
-            }
-        })
-    }
-
-    fn boundary(tokens: &[Self], text_len: usize, offset: usize) -> usize {
-        let offset = offset.min(text_len);
-        tokens
-            .iter()
-            .find(|t| t.source.start < offset && offset < t.source.end)
-            .map_or(offset, |t| t.source.start)
-    }
-}
 impl Composer {
     pub fn is_empty(&self) -> bool {
         self.draft.text.is_empty() && self.draft.attachments.is_empty()
@@ -168,8 +113,7 @@ impl Composer {
     pub fn delete(&mut self, range: Range<usize>) {
         self.normalize();
         self.save();
-        self.draft.anchor = None;
-        self.delete_range(range);
+        self.replace(range, "");
     }
     pub fn has_pastes(&self) -> bool {
         !self.draft.pastes.is_empty()
@@ -198,13 +142,12 @@ impl Composer {
         self.normalize();
         self.save();
         let cursor = self.draft.cursor;
-        self.delete_range(offset..offset + OBJECT.len());
+        self.replace(offset..offset + OBJECT.len(), "");
         self.draft.cursor = if cursor > offset {
             cursor - OBJECT.len()
         } else {
             cursor
         };
-        self.draft.anchor = None;
         self.normalize();
         EditOutcome::Changed
     }
@@ -219,9 +162,8 @@ impl Composer {
         self.expand(0..self.draft.text.len())
     }
     pub fn selected_text(&self) -> Option<String> {
-        self.selection()
-            .filter(|r| !r.is_empty())
-            .map(|range| self.expand(range))
+        let range = self.selection();
+        (!range.is_empty()).then(|| self.expand(range))
     }
     fn expand(&self, range: Range<usize>) -> String {
         let mut out = String::new();
@@ -261,21 +203,6 @@ impl Composer {
         self.preferred_column = None;
         self.revision += 1;
     }
-    fn tokens(&self) -> Vec<Token> {
-        let mut tokens = Vec::new();
-        let mut offset = 0;
-        for (&start, paste) in &self.draft.pastes {
-            tokens.extend(Token::plain(&self.draft.text[offset..start], offset));
-            offset = start + OBJECT.len();
-            tokens.push(Token {
-                source: start..offset,
-                text: paste.label(),
-                kind: Kind::Paste,
-            });
-        }
-        tokens.extend(Token::plain(&self.draft.text[offset..], offset));
-        tokens
-    }
     fn boundary(&self, offset: usize) -> usize {
         self.unit(offset).start
     }
@@ -283,54 +210,22 @@ impl Composer {
         self.draft.cursor = self.boundary(self.draft.cursor);
         self.draft.anchor = self.draft.anchor.map(|a| self.boundary(a));
     }
-    fn delete_range(&mut self, range: Range<usize>) {
-        let removed = range.end - range.start;
-        if removed == 0 {
-            return;
-        }
-        let old = std::mem::take(&mut self.draft.pastes);
-        self.draft.pastes = old
-            .into_iter()
-            .filter_map(|(i, p)| {
-                if range.contains(&i) {
-                    None
-                } else {
-                    Some((if i >= range.end { i - removed } else { i }, p))
+    /// A replacement drops covered pastes and shifts the rest once, even when
+    /// typing over a selection.
+    fn replace(&mut self, range: Range<usize>, text: &str) {
+        let draft = &mut self.draft;
+        let pastes = &mut draft.pastes;
+        if pastes.range(range.start..).next().is_some() {
+            let tail = pastes.split_off(&range.start);
+            for (offset, paste) in tail {
+                if offset >= range.end {
+                    pastes.insert(offset - range.len() + text.len(), paste);
                 }
-            })
-            .collect();
-        self.draft.text.replace_range(range.clone(), "");
-        self.draft.cursor = range.start;
-    }
-    fn delete_selection(&mut self) -> bool {
-        let range = self.selection();
-        self.draft.anchor = None;
-        if let Some(range) = range.filter(|r| !r.is_empty()) {
-            self.delete_range(range);
-            true
-        } else {
-            false
+            }
         }
-    }
-    fn insert_raw(&mut self, text: &str) {
-        let old = std::mem::take(&mut self.draft.pastes);
-        self.draft.pastes = old
-            .into_iter()
-            .map(|(i, p)| {
-                (
-                    if i >= self.draft.cursor {
-                        i + text.len()
-                    } else {
-                        i
-                    },
-                    p,
-                )
-            })
-            .collect();
-        self.draft
-            .text
-            .replace_range(self.draft.cursor..self.draft.cursor, text);
-        self.draft.cursor += text.len();
+        draft.cursor = range.start + text.len();
+        draft.anchor = None;
+        draft.text.replace_range(range, text);
     }
     /// Insert `content` as an inline item. Pasting the same content again right
     /// after its item expands that item into editable text instead.
@@ -341,7 +236,8 @@ impl Composer {
         let content = SensitiveText::from(content);
         self.normalize();
         self.save();
-        if !self.delete_selection()
+        let range = self.selection();
+        if range.is_empty()
             && let Some(offset) = self.draft.cursor.checked_sub(OBJECT.len())
             && self
                 .draft
@@ -349,12 +245,11 @@ impl Composer {
                 .get(&offset)
                 .is_some_and(|p| p.content == content)
         {
-            self.delete_range(offset..self.draft.cursor);
-            self.insert_raw(&content);
+            self.replace(offset..self.draft.cursor, &content);
             return EditOutcome::Changed;
         }
-        let offset = self.draft.cursor;
-        self.insert_raw(OBJECT);
+        let offset = range.start;
+        self.replace(range, OBJECT);
         let id = self.next_id;
         self.next_id += 1;
         let lines = content.lines().count().max(1);
@@ -384,15 +279,6 @@ impl Composer {
         let attachments = attachments.into_iter().map(Arc::unwrap_or_clone).collect();
         Submission { text, attachments }
     }
-    /// Rows the draft takes at the composer's width.
-    pub fn rows(&self) -> usize {
-        self.layout(self.width).rows.len()
-    }
-    /// The first of `visible` rows shown while the view follows the cursor.
-    pub fn cursor_top(&self, visible: usize) -> usize {
-        let (row, _) = self.layout(self.width).cursor;
-        row.saturating_sub(visible.saturating_sub(1))
-    }
     /// Move the cursor `rows` rows, keeping its column, as a page key does.
     pub fn page(&mut self, rows: usize, down: bool) {
         let cursor = self.rows_away(rows, down);
@@ -400,11 +286,11 @@ impl Composer {
     }
     /// Where the cursor lands `rows` rows away, nearest its preferred column.
     fn rows_away(&mut self, rows: usize, down: bool) -> usize {
-        let layout = self.layout(self.width);
+        let layout = self.layout();
         let (row, column) = layout.cursor;
         let column = *self.preferred_column.get_or_insert(column);
         let target = if down {
-            (row + rows).min(layout.rows.len() - 1)
+            (row + rows).min(layout.rows() - 1)
         } else {
             row.saturating_sub(rows)
         };
@@ -432,21 +318,14 @@ impl TextField for Composer {
     fn anchor(&self) -> Option<usize> {
         self.draft.anchor
     }
-    /// A whole paste, or a grapheme of the text between pastes.
-    fn unit(&self, offset: usize) -> Range<usize> {
+    fn run(&self, offset: usize) -> Range<usize> {
         let before = self.draft.pastes.range(..=offset).next_back();
         let start = before.map_or(0, |(&paste, _)| paste + OBJECT.len());
         if offset < start {
             return start - OBJECT.len()..start;
         }
         let end = self.draft.pastes.range(offset..).next();
-        let segment =
-            &self.draft.text[start..end.map_or(self.draft.text.len(), |(&paste, _)| paste)];
-        let unit = grapheme(segment, offset - start);
-        start + unit.start..start + unit.end
-    }
-    fn is_object(&self, unit: &Range<usize>) -> bool {
-        self.draft.pastes.contains_key(&unit.start)
+        start..end.map_or(self.draft.text.len(), |(&paste, _)| paste)
     }
     fn vertical(&mut self, down: bool) -> usize {
         self.rows_away(1, down)
@@ -462,9 +341,10 @@ impl TextField for Composer {
         let changed = !range.is_empty();
         if changed {
             self.save();
+            self.replace(range, "");
+        } else {
+            self.draft.anchor = None;
         }
-        self.draft.anchor = None;
-        self.delete_range(range);
         self.normalize();
         changed
     }
@@ -473,15 +353,13 @@ impl TextField for Composer {
             return EditOutcome::Handled;
         }
         self.normalize();
-        let text_changed = self.selection().is_none_or(|range| {
-            self.draft.text[range.clone()] != *text
-                || self.draft.pastes.range(range).next().is_some()
-        });
+        let range = self.selection();
+        let text_changed = self.draft.text[range.clone()] != *text
+            || self.draft.pastes.range(range.clone()).next().is_some();
         if text_changed {
             self.save();
         }
-        self.delete_selection();
-        self.insert_raw(text);
+        self.replace(range, text);
         // Inserting a combining mark can merge with its neighbor. Never leave
         // the caret in the middle of the newly formed grapheme.
         let unit = self.unit(self.draft.cursor);
@@ -531,7 +409,7 @@ mod tests {
         }
     }
 
-    fn key(editor: &mut Composer, code: KeyCode, modifiers: M) {
+    pub(super) fn key(editor: &mut Composer, code: KeyCode, modifiers: M) {
         assert_ne!(
             editor.handle(KeyEvent::new(code, modifiers)),
             EditOutcome::Ignored
@@ -559,25 +437,10 @@ mod tests {
     }
 
     fn assert_document_invariants(editor: &Composer) {
-        let tokens = editor.tokens();
-        let len = editor.text().len();
-        for position in [Some(editor.cursor()), editor.anchor()]
-            .into_iter()
-            .flatten()
-        {
-            assert_eq!(Token::boundary(&tokens, len, position), position);
-        }
-        for token in &tokens {
-            let offsets = token.source.clone();
-            for offset in offsets.filter(|&offset| editor.draft.text.is_char_boundary(offset)) {
-                assert_eq!(editor.unit(offset), token.source);
-            }
-        }
+        editor.layout().assert_units(editor);
         for (&offset, paste) in &editor.draft.pastes {
             assert_eq!(&editor.text()[offset..offset + OBJECT.len()], OBJECT);
             assert!(paste.id < editor.next_id);
-            let mut tokens = tokens.iter();
-            assert!(tokens.any(|token| token.source.start == offset && token.kind == Kind::Paste));
         }
     }
 
@@ -697,7 +560,11 @@ mod tests {
 
     #[test]
     fn pastes_are_one_step_for_both_grapheme_and_word_movements() {
-        for (left, right, motion) in [("L", "R", M::NONE), ("first", "second", M::CONTROL)] {
+        for (left, right, motion) in [
+            ("L", "R", M::NONE),
+            ("first", "second", M::CONTROL),
+            ("👩‍💻🇦🇺🇳🇿", "🇨🇦🇧🇷e\u{301}", M::CONTROL),
+        ] {
             let mut editor = plain(left);
             editor.insert_paste("paste".into());
             editor.insert(right);
@@ -717,6 +584,19 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn word_motion_skips_spaces_but_not_the_paste_after_them() {
+        let mut editor = plain("left ");
+        editor.insert_paste("paste".into());
+        editor.insert("\tright");
+        let after = "left ".len() + OBJECT.len();
+        step(&mut editor, KeyCode::Left, M::CONTROL, after + 1);
+        step(&mut editor, KeyCode::Left, M::CONTROL, "left ".len());
+        step(&mut editor, KeyCode::Left, M::CONTROL, 0);
+        step(&mut editor, KeyCode::Right, M::CONTROL, "left".len());
+        step(&mut editor, KeyCode::Right, M::CONTROL, after);
     }
 
     #[test]
@@ -746,7 +626,7 @@ mod tests {
         );
 
         let mut editor = plain("a\r\nb");
-        editor.set_selection(editor.anchor(), 0);
+        editor.set_cursor(0);
         step(&mut editor, KeyCode::Char('e'), M::CONTROL, 1);
         key(&mut editor, KeyCode::Char('k'), M::CONTROL);
         assert_eq!(editor.text(), "ab");
@@ -775,34 +655,26 @@ mod tests {
     fn vertical_navigation_preserves_display_column_through_short_soft_and_wide_rows() {
         let mut editor = plain("abcdef\nx\nabcdef");
         editor.set_width(20);
-        editor.set_selection(editor.anchor(), 5);
+        editor.set_cursor(5);
         key(&mut editor, KeyCode::Down, M::NONE);
-        assert_eq!(editor.layout(20).cursor, (1, 1));
+        assert_eq!(editor.layout().cursor, (1, 1));
         key(&mut editor, KeyCode::Down, M::SHIFT);
-        assert_eq!(editor.layout(20).cursor, (2, 5));
+        assert_eq!(editor.layout().cursor, (2, 5));
         assert_eq!(editor.selected_text().as_deref(), Some("\nabcde"));
         key(&mut editor, KeyCode::Up, M::NONE);
         step(&mut editor, KeyCode::Up, M::NONE, 5);
 
         let mut editor = plain("界界 abc def ghi");
         editor.set_width(8);
-        editor.set_selection(editor.anchor(), "界".len());
+        editor.set_cursor("界".len());
         key(&mut editor, KeyCode::Down, M::NONE);
-        assert_eq!(editor.layout(8).cursor, (1, 2));
+        assert_eq!(editor.layout().cursor, (1, 2));
         step(&mut editor, KeyCode::Up, M::NONE, "界".len());
     }
 
     #[test]
-    fn outcomes_distinguish_noops_navigation_and_actual_rich_edits() {
-        let mut editor = Composer::default();
-        let outcome = editor.handle(KeyEvent::new(KeyCode::Esc, M::NONE));
-        assert_eq!(outcome, EditOutcome::Ignored);
-        let outcome = editor.handle(KeyEvent::new(KeyCode::Backspace, M::NONE));
-        assert_eq!(outcome, EditOutcome::Handled);
-        assert!(!editor.insert("").text_changed());
-        assert!(editor.insert("same").text_changed());
-        editor.set_selection(Some(0), editor.text().len());
-        assert!(!editor.insert("same").text_changed());
+    fn replacing_an_inline_paste_with_a_literal_marker_is_a_change() {
+        let mut editor = plain("same");
         assert!(!editor.set("same".into()).text_changed());
         assert!(editor.insert_paste("paste".into()).text_changed());
         editor.set_selection(Some(4), editor.text().len());

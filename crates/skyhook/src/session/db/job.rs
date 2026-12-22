@@ -18,7 +18,9 @@ use skyhook_display::identity::{AgentId, SessionId};
 use skyhook_display::{
     job::{AgentProgress, Invocation, JobSpec, Outcome, RunTiming},
     provider::protocol::visible_text,
-    session::{EntryKind, EventRecord, Message, ModelCallOrigin, RecordSeq, SessionEvent},
+    session::{
+        EntryKind, EventRecord, Message, ModelCallOrigin, RecordSeq, RecordedRun, SessionEvent,
+    },
 };
 use skyhook_media::BlobDigest;
 
@@ -38,8 +40,11 @@ pub(crate) struct JobRow {
 
 /// Write each job's status as the job fold leaves it, in the transaction of the
 /// records that changed it.
-pub(in crate::session) fn write_status(db: &Db, jobs: &[(JobId, JobStatus)]) -> DbResult<()> {
-    for (job, status) in jobs {
+pub(in crate::session) fn write_status(
+    db: &Db,
+    jobs: impl Iterator<Item = (JobId, Option<JobStatus>, JobStatus)>,
+) -> DbResult<()> {
+    for (job, before, status) in jobs {
         let (first_run, ended) = match status.timing {
             RunTiming::Unstarted => (None, None),
             RunTiming::Since(since) => (Some(since), None),
@@ -53,14 +58,13 @@ pub(in crate::session) fn write_status(db: &Db, jobs: &[(JobId, JobStatus)]) -> 
             "INSERT INTO job_status (job, agent, root, state, terminal, invocation, background, \
                cancel_recorded, pending, first_run_millis, ended_millis, answer, answer_kind, \
                turns, tool_calls, resident, changing) \
-             VALUES (?1, (SELECT agent FROM job WHERE id = ?1), \
-               (SELECT root FROM job WHERE id = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
-               ?12, ?13, ?14, ?15) \
+             SELECT id, agent, root, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15 \
+             FROM job WHERE id = ?1 \
              ON CONFLICT (job) DO UPDATE SET invocation = ?4, background = ?5, \
                cancel_recorded = ?6, pending = ?7, answer = ?10, answer_kind = ?11, \
                turns = ?12, tool_calls = ?13, changing = ?15",
             params![
-                *job,
+                job,
                 status.state,
                 status.state.is_terminal(),
                 status.invocation.number(),
@@ -77,31 +81,39 @@ pub(in crate::session) fn write_status(db: &Db, jobs: &[(JobId, JobStatus)]) -> 
                 status.changing.map(RecordSeq::get),
             ],
         )?;
-        // Apart, and each only where it moved, as setting an indexed column rewrites its
-        // index entries even unchanged.
-        db.execute(
-            "UPDATE job_status SET state = ?2, terminal = ?3, resident = ?4 \
-             WHERE job = ?1 AND (state <> ?2 OR resident <> ?4)",
-            params![
-                *job,
-                status.state,
-                status.state.is_terminal(),
-                status.resident
-            ],
-        )?;
-        db.execute(
-            "UPDATE job_status SET first_run_millis = ?2, ended_millis = ?3 \
-             WHERE job = ?1 AND (first_run_millis IS NOT ?2 OR ended_millis IS NOT ?3)",
-            params![*job, first_run, ended],
-        )?;
+        if let Some(before) = &before {
+            // Setting an indexed column rewrites its index entries even unchanged.
+            if before.state != status.state || before.resident != status.resident {
+                db.execute(
+                    "UPDATE job_status SET state = ?2, terminal = ?3, resident = ?4 WHERE job = ?1",
+                    params![
+                        job,
+                        status.state,
+                        status.state.is_terminal(),
+                        status.resident
+                    ],
+                )?;
+            }
+            if before.timing != status.timing {
+                db.execute(
+                    "UPDATE job_status SET first_run_millis = ?2, ended_millis = ?3 WHERE job = ?1",
+                    params![job, first_run, ended],
+                )?;
+            }
+        }
         let Some(child) = child else {
             continue;
         };
-        db.execute("DELETE FROM job_reply WHERE job = ?1", params![*job])?;
+        if let Some(previous) = before.and_then(|status| status.child) {
+            if previous.replies == child.replies {
+                continue;
+            }
+            db.execute("DELETE FROM job_reply WHERE job = ?1", params![job])?;
+        }
         for &(message, stamp) in &child.replies {
             db.execute(
                 "INSERT INTO job_reply (job, message, stamp) VALUES (?1, ?2, ?3)",
-                params![*job, message, stamp],
+                params![job, message, stamp],
             )?;
         }
     }
@@ -227,7 +239,11 @@ impl Encoder {
     pub(super) fn job(&mut self, db: &Db, entry: Entry, event: &SessionEvent) -> DbResult<()> {
         let seq = entry.seq;
         match event {
-            SessionEvent::JobCreated { job, spec } => {
+            SessionEvent::JobCreated {
+                job,
+                spec,
+                recorded,
+            } => {
                 let JobSpec {
                     parent,
                     origin,
@@ -261,29 +277,33 @@ impl Encoder {
                     call => (call.map(|(call, _)| call), Some(arguments)),
                 };
                 let output_schema = output_schema
-                    .as_deref()
-                    .map(|schema| schema_blob(db, schema));
+                    .as_ref()
+                    .map(|schema| self.schema_blob(db, schema))
+                    .transpose()?;
                 let target = self.target(db, &location.target)?;
                 db.execute(
                     "INSERT INTO job (id, created, agent, parent, origin_call, tool, name, role, \
                      arguments, output_schema, accepts_input, background, location_target, \
-                     location_workspace) \
-                     VALUES (?1, ?2, ?14, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     location_workspace, recorded_start_millis, recorded_end_millis) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+                             ?15, ?16)",
                     params![
                         job.get(),
                         seq,
+                        entry.agent,
                         parent.map(|parent| parent.get()),
                         origin,
                         tool,
                         name.as_ref(),
                         *role,
                         arguments,
-                        output_schema.transpose()?,
+                        output_schema,
                         *accepts_input,
                         *background,
                         target,
                         location.workspace.as_str(),
-                        entry.agent,
+                        recorded.map(|run| run.started),
+                        recorded.map(|run| run.ended),
                     ],
                 )
                 .map(drop)
@@ -339,14 +359,25 @@ impl Encoder {
             _ => unreachable!("{} is not a job event", event.kind()),
         }
     }
-}
 
-/// Store `schema` once in the blob table, returning its digest.
-fn schema_blob(db: &Db, schema: &Value) -> DbResult<BlobDigest> {
-    let bytes = json(schema)?.into_bytes();
-    let digest = BlobDigest::of(&bytes);
-    insert_blob(db, digest, &bytes)?;
-    Ok(digest)
+    /// Store each shared schema once, in its original property order.
+    fn schema_blob(&mut self, db: &Db, schema: &Arc<Value>) -> DbResult<BlobDigest> {
+        let address = Arc::as_ptr(schema).addr();
+        if let Some((_, digest)) = self.schemas.get(&address) {
+            return Ok(*digest);
+        }
+        let bytes = json(schema)?.into_bytes();
+        let digest = BlobDigest::of(&bytes);
+        insert_blob(db, digest, bytes)?;
+        // Reclaim one-off identities before growing, never on the shared path.
+        if self.schemas.len() == self.schemas.capacity() {
+            self.schemas
+                .retain(|_, (schema, _)| schema.strong_count() != 0);
+        }
+        self.schemas
+            .insert(address, (Arc::downgrade(schema), digest));
+        Ok(digest)
+    }
 }
 
 /// Output schemas by digest, each decoded once and shared by every job declaring it.
@@ -418,27 +449,55 @@ macro_rules! created {
     };
 }
 
+fn prompt(arguments: &str) -> DbResult<String> {
+    let launch: crate::agent::Brief = serde_json::from_str(arguments)
+        .map_err(|error| corrupt(format!("agent job arguments: {error}")))?;
+    Ok(launch.prompt)
+}
+
+/// Project each job's launch brief in `db`'s snapshot. Results follow `jobs`, with
+/// `None` for jobs that did not launch a child. Only the projections are retained.
+pub fn agent_job_briefs<T>(
+    db: &Db,
+    jobs: &[JobId],
+    project: impl Fn(&str) -> T,
+) -> DbResult<Vec<Option<T>>> {
+    let mut briefs = Vec::with_capacity(jobs.len());
+    briefs.resize_with(jobs.len(), || None);
+    db.scan(
+        created!(
+            "i.key",
+            "JOIN json_each(?1) i ON i.value = j.id WHERE j.role = 'agent'"
+        ),
+        params![json(&jobs)?],
+        |row| -> DbResult<_> {
+            let index = row.get::<i64>(0)? as usize;
+            briefs[index] = Some(project(&prompt(row.get_str(1)?)?));
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
+    Ok(briefs)
+}
+
 /// `job`'s brief, and its latest run that saved output, when it launched a child agent,
 /// read in `db`'s snapshot of the journal; none for another job.
 pub(in crate::session) fn agent_job(
     db: &Db,
     job: JobId,
 ) -> DbResult<Option<(String, Option<crate::job::Run>)>> {
-    let Some((generation, arguments)) = db.query_row(
+    let Some((generation, prompt)) = db.query_row(
         created!(
             "(SELECT max(generation) FROM job_output WHERE job = j.id)",
             "WHERE j.id = ?1 AND j.role = 'agent'"
         ),
         params![job],
-        |row| Ok((row.get::<Option<u32>>(0)?, row.get::<String>(1)?)),
+        |row| Ok((row.get::<Option<u32>>(0)?, prompt(row.get_str(1)?)?)),
     )?
     else {
         return Ok(None);
     };
-    let launch: crate::agent::Brief = serde_json::from_str(&arguments)
-        .map_err(|error| corrupt(format!("agent job arguments: {error}")))?;
     let run = generation.map(|generation| crate::job::Run(job, Invocation::nth(generation)));
-    Ok(Some((launch.prompt, run)))
+    Ok(Some((prompt, run)))
 }
 
 /// What child job `job` told its owner, in the order it was delivered, each with when
@@ -489,7 +548,8 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
     let mut schemas = Schemas::default();
     let creations = created!(
         "j.created, j.id, j.parent, j.origin_call, m.entry, c.call_id, j.tool, j.name, j.role, \
-         j.output_schema, j.accepts_input, j.background, t.name, j.location_workspace",
+         j.output_schema, j.accepts_input, j.background, t.name, j.location_workspace, \
+         j.recorded_start_millis, j.recorded_end_millis",
         "JOIN target t ON t.id = j.location_target \
          LEFT JOIN assistant_item i ON i.id = c.item \
          LEFT JOIN message_commit m ON m.message = i.message {scope}"
@@ -513,7 +573,7 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
             tool: row.get(6)?,
             role: enum_column(row, 8)?,
             name: parsed_at(row, 7)?,
-            arguments: parse_json(&row.get::<String>(14)?)?,
+            arguments: parse_json(&row.get::<String>(16)?)?,
             output_schema: row
                 .get::<Option<Vec<u8>>>(9)?
                 .map(|digest| schemas.get(db, BlobDigest::from_bytes(bytes(digest)?)))
@@ -526,6 +586,10 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
         Ok(SessionEvent::JobCreated {
             job,
             spec: Arc::new(spec),
+            recorded: row
+                .get::<Option<i64>>(14)?
+                .zip(row.get(15)?)
+                .map(|(started, ended)| RecordedRun { started, ended }),
         })
     })?;
     let transitions = "SELECT entry, job, state FROM job_transition {scope}";
@@ -621,6 +685,42 @@ mod tests {
     };
     use skyhook_tools::output::Presented;
 
+    #[test]
+    fn jobs_preserve_schema_order_across_rollback_without_retaining_call_schemas() {
+        let mut fixture = crate::session::db::tests::Fixture::new();
+        let root = fixture.start(".");
+        let created = |id, schema| {
+            let spec = JobSpec {
+                output_schema: Some(schema),
+                ..crate::tests::job_spec("read")
+            };
+            SessionEvent::job_created(JobId::new(id).unwrap(), Arc::new(spec))
+        };
+        let shared = Arc::new(json!({"properties": {"a": {}, "b": {}}}));
+        let other = Arc::new(json!({"properties": {"b": {}, "a": {}}}));
+        let expected = [shared.to_string(), other.to_string(), shared.to_string()];
+        let released = Arc::downgrade(&other);
+        fixture.one(root.clone(), created(1, shared.clone()));
+        // The duplicate job rolls back the first write of `other`.
+        fixture.reject(root.clone(), created(1, other.clone()));
+        fixture.one(root.clone(), created(2, other));
+        fixture.one(root, created(3, shared));
+        fixture.records.clear();
+        assert!(released.upgrade().is_none());
+        let schemas: Vec<_> = fixture
+            .decode()
+            .unwrap()
+            .iter()
+            .filter_map(|record| {
+                let SessionEvent::JobCreated { spec, .. } = &record.event else {
+                    return None;
+                };
+                Some(spec.output_schema.as_ref().unwrap().to_string())
+            })
+            .collect();
+        assert_eq!(schemas, expected);
+    }
+
     /// An agent job yields the brief it was launched with, whether its model call or
     /// itself holds its arguments with whatever envelope they carry, and its latest run that
     /// saved output; another job yields none.
@@ -695,5 +795,18 @@ mod tests {
         assert_eq!(read(called), Some(("child request".into(), Some((1, 1)))));
         assert_eq!(read(scripted), Some(("script request".into(), None)));
         assert_eq!(read(script), None);
+        let jobs = [scripted, script, called, scripted];
+        let briefs = store
+            .test_read(|db| agent_job_briefs(db, &jobs, str::to_owned))
+            .unwrap();
+        assert_eq!(
+            briefs.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                Some("script request"),
+                None,
+                Some("child request"),
+                Some("script request")
+            ]
+        );
     }
 }

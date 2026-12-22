@@ -15,7 +15,6 @@ pub mod config;
 pub mod identity;
 pub mod interaction;
 pub mod job;
-pub mod markdown;
 pub mod mcp;
 mod ops;
 pub mod product;
@@ -48,9 +47,9 @@ pub use ops::hosts::{
 };
 pub use ops::list::{
     Chats, Counting, Cursor, Direction, Filter, FilterCounts, Found, Groups, List, ListDelta,
-    ListPage, ListPush, ListQuery, NotAPage, NotASearch, NotGroups, OnHost, Order, PageRows,
-    PlaceOrder, Position, RowChange, RowDelta, Search, SessionActivity, SessionList, SortKey,
-    Sorted, Start, StateGroup, Told, Window, WorkspaceScope,
+    ListEdit, ListPage, ListPush, ListQuery, NotAPage, NotASearch, NotGroups, OnHost, Order,
+    PageRows, PlaceOrder, Position, RowChange, RowDelta, Search, SessionActivity, SessionList,
+    SortKey, Sorted, Start, StateGroup, Told, Window, WorkspaceScope,
 };
 pub use ops::logins::{
     Attempt, AttemptId, Authorizing, Checked, DeviceCode, Kept, ProviderLogin, Settle,
@@ -71,7 +70,7 @@ pub use ops::sessions::{
 };
 pub use ops::workspaces::{ForgetWorkspace, SaveWorkspace, SavedWorkspace, WorkspacePush};
 pub use refusal::Refusal;
-pub use updates::{Change, Closure, Growth, Missed, Piece, Streamed, Update};
+pub use updates::{Change, Closure, Growth, Missed, Piece, Refresh, Streamed, Update};
 
 use crate::config::mode::ModeName;
 use crate::identity::{AgentId, HostName, SessionId};

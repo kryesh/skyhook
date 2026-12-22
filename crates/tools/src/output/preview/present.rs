@@ -4,14 +4,13 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::{
-    LISTED_CUTS, TEXT_BYTES, TEXT_LINES, json_bytes,
+    LISTED_CUTS, Preview, json_bytes,
     pool::{Keep, Node, TextRole},
-    protects,
-    text::{ends, shorten},
+    protects, serialized_bytes, text,
 };
-use crate::job::output::shape::COLLECTION_MEMBERS;
-use skyhook_display::job::output::OutputTruncation;
-use skyhook_tools::output::FieldPointer;
+use crate::output::FieldPointer;
+use crate::output::OutputTruncation;
+use crate::output::preview::shape::COLLECTION_MEMBERS;
 
 /// How much of each pooled value a fit shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,6 +55,26 @@ pub(super) struct Shown {
     pub(super) cut: bool,
     /// Bytes of text fields and complete values, which the budget leaves out.
     pub(super) exempt: usize,
+}
+
+impl Shown {
+    pub(super) fn fits(&self, budget: usize, shape: usize) -> bool {
+        let Some(room) = budget.saturating_add(self.exempt).checked_sub(shape) else {
+            return false;
+        };
+        let Ok(value) = serialized_bytes(&self.value, room) else {
+            return false;
+        };
+        serialized_bytes(&self.truncated, room - value).is_ok()
+    }
+
+    pub(super) fn preview(self, shape: Option<Value>) -> Preview {
+        Preview {
+            value: self.value,
+            shape: shape.filter(|_| self.cut),
+            truncated: self.truncated,
+        }
+    }
 }
 
 pub(super) fn present(
@@ -108,8 +127,8 @@ impl Presenter<'_> {
             Node::Text(text) => match text.role {
                 TextRole::Field(keep) => {
                     let (value, cut) = match keep {
-                        Keep::Head => shorten(text, field, TEXT_BYTES, Some(TEXT_LINES)),
-                        Keep::Ends => ends(text, field),
+                        Keep::Head => text::head_only(text, field),
+                        Keep::Ends => text::ends(text, field),
                     };
                     self.exempt += json_bytes(&value);
                     self.fields.extend(cut);
@@ -117,21 +136,7 @@ impl Presenter<'_> {
                 }
                 TextRole::Sample => {
                     let clip = self.fit.clip.unwrap_or(text.limit);
-                    let (value, cut) = match shorten(text, field, clip, None) {
-                        // A cut is made only where it saves more than its record takes.
-                        (kept, Some(record)) if clip < text.limit => {
-                            match shorten(text, field, text.limit, None) {
-                                (whole, None)
-                                    if json_bytes(&whole)
-                                        <= json_bytes(&kept) + json_bytes(&record) =>
-                                {
-                                    (whole, None)
-                                }
-                                _ => (kept, Some(record)),
-                            }
-                        }
-                        shortened => shortened,
-                    };
+                    let (value, cut) = text::sample(text, field, clip);
                     self.cuts.extend(cut);
                     value
                 }

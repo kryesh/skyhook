@@ -148,8 +148,17 @@ mod tests {
     #[tokio::test]
     async fn an_interrupt_withdraws_a_prompt_waiting_on_the_root() {
         let (served, session) = reopened().await;
+        // The root gets the configuration request and both skills' reads even
+        // while the workspace instruction file and the first skill are held.
+        let second = served.directory.join(".agents/skills/other");
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(second.join("SKILL.md"), "Other instructions.").unwrap();
+        served.connector.served();
         let prompted = prompting(&session);
-        served.connector.read_held().await;
+        for _ in 0..3 {
+            served.connector.read_held().await;
+        }
+        assert!(served.connector.served().iter().any(|op| op == "RootFile"));
         assert_eq!(session.interrupt().await, 1);
         let withdrawn = bounded(prompted).await.unwrap();
         assert!(

@@ -14,7 +14,12 @@ use skyhook_link::{
 
 use skyhook_display::Closure;
 
-use crate::{Error, account::Account, notices::Notices, store::Database};
+use crate::{
+    Error,
+    account::{Account, Asker},
+    notices::Notices,
+    store::Database,
+};
 
 mod enrolment;
 mod hosts;
@@ -30,7 +35,7 @@ pub(crate) use peer::{
     Admitted, Class, Machine, MachineName, MachineSettings, Machines, Owner, OwnerKind, PeerId,
     PeerStatus, Role, Visibility, named, owned_machines,
 };
-pub(crate) use root::{Sought, Unreachable, Which};
+pub(crate) use root::{InitialRoot, Sought, Unreachable, Which};
 
 /// The version of the protocol a machine's daemon and a client's control connection
 /// speak on a link's streams.
@@ -259,7 +264,9 @@ impl Links {
 
     /// The account `peer`'s display connection stands for, while the peer is enrolled.
     pub(crate) async fn display(&self, peer: PeerId) -> DbResult<Option<Account>> {
-        self.db.read(move |db| Account::of_peer(db, peer)).await
+        self.db
+            .read(move |db| Ok(Asker::Peer(peer).stands(db)?.ok()))
+            .await
     }
 
     /// Hold `control`, the control connection `peer` was just admitted on, of
@@ -436,6 +443,7 @@ pub(crate) mod tests {
     /// A peer's connector, running until it is dropped or the server refuses it. Every
     /// stream it serves ends with it.
     pub(crate) struct Running {
+        pub(crate) cache: Arc<tempfile::TempDir>,
         states: mpsc::UnboundedReceiver<State>,
         /// The directory of each stream it serves, as the stream begins.
         begun: mpsc::UnboundedReceiver<String>,
@@ -509,9 +517,13 @@ pub(crate) mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         // What a served root keeps for sessions is the test's own, never the user's cache.
         let cache = Arc::new(tempfile::tempdir().unwrap());
+        let keeping = cache.clone();
         let muted = Arc::new(AtomicBool::new(false));
         let muting = muted.clone();
+        let scripts = skyhook_root::script::Scripts::default();
+        let serving = scripts.clone();
         let serve = move |root: String, stream: Transport| {
+            let scripts = serving.clone();
             let (ending, cache) = (ending.clone(), cache.clone());
             let muted = muting.clone();
             let _ = beginning.send(root.clone());
@@ -526,8 +538,12 @@ pub(crate) mod tests {
                             authorization_root: root.clone(),
                         };
                         let machine = move |local: skyhook_worker::local::Local| {
-                            let cache = Some(cache.path().to_owned());
-                            skyhook_root::Root::from(local.caching_in(cache))
+                            let spills = cache.path().join("spill");
+                            let local = local.spilling_in(Some(spills));
+                            skyhook_root::Root::from(
+                                local.caching_in(Some(cache.path().to_owned())),
+                            )
+                            .with_scripts(scripts)
                         };
                         let read = stream.output;
                         let served = serve::<skyhook_root::Operations>(
@@ -545,7 +561,7 @@ pub(crate) mod tests {
         let connector = Connector {
             server: url.parse().unwrap(),
             peer: match role {
-                Role::Machine => skyhook_link::Peer::Machine,
+                Role::Machine => skyhook_link::Peer::machine(),
                 Role::Client => skyhook_link::Peer::Client(Terminal::generate()),
             },
             identity: Identity::from_pkcs8(&identity.to_pkcs8()).unwrap(),
@@ -554,13 +570,17 @@ pub(crate) mod tests {
             protocol,
             dial,
             serve,
-            report: move |state| drop(report.send(state)),
+            report: move |state| match state {
+                State::Scripts(leases) => scripts.reconcile(leases),
+                state => drop(report.send(state)),
+            },
         };
         let stopped = async {
             let _ = stopped.await;
         };
         let ended = AbortOnDropHandle::new(tokio::spawn(connector.run(stopped)));
         Running {
+            cache: keeping,
             states,
             begun,
             served,
@@ -882,6 +902,8 @@ pub(crate) mod tests {
         let mut second = linked.peer(Role::Client, &identity, None);
         second.admitted().await;
         let listed = PeerId(linked.client().await.id.0);
+        let admitted = || links.db.read(move |db| Asker::Peer(listed).admit(db));
+        assert_eq!(admitted().await.unwrap(), Ok(()));
         for (by, kind) in [(bob.leave(), Role::Client), (root, Role::Machine)] {
             let another = links.revoke(by, kind, listed).await;
             assert!(matches!(another, Err(Error::NoPeer(..))), "{kind:?}");
@@ -892,6 +914,7 @@ pub(crate) mod tests {
             .unwrap()
             .await;
         client.told(Refusal::Revoked).await;
+        assert_eq!(admitted().await.unwrap(), Err(Denied::Revoked));
         second.told(Refusal::Revoked).await;
         let again = linked.peer(Role::Client, &identity, Some(&alices));
         assert_eq!(again.refused().await, Refusal::Revoked);
@@ -1147,22 +1170,139 @@ pub(crate) mod tests {
         );
     }
 
+    /// Dials the server's end of each connection into the channel, for the test to
+    /// serve.
+    struct Gated(mpsc::UnboundedSender<Tungstenite<DuplexStream>>);
+    impl Dial for Gated {
+        type Socket = Tungstenite<DuplexStream>;
+        async fn dial(&self, _: &ServerUrl, _: Purpose) -> io::Result<Self::Socket> {
+            let (peer, server) = sockets().await;
+            let _ = self.0.send(server);
+            Ok(peer)
+        }
+    }
+
+    #[tokio::test]
+    async fn control_alone_retires_detached_scripts_after_cancellation_and_server_restart() {
+        use futures_util::FutureExt as _;
+        use skyhook_root::script::{Attach, Frame, Script, Scripts};
+        let (dial, mut dialed) = mpsc::unbounded_channel();
+        let scripts = Scripts::default();
+        let registry = scripts.clone();
+        let (connected, mut held) = mpsc::unbounded_channel();
+        let connector = Connector {
+            server: URL.parse().unwrap(),
+            peer: skyhook_link::Peer::machine(),
+            identity: Identity::generate(),
+            name: "peer".into(),
+            token: None,
+            protocol: PROTOCOL,
+            dial: Gated(dial),
+            serve: |_, _| async { panic!("no session opened a stream") },
+            report: move |state| match state {
+                State::Scripts(leases) => registry.reconcile(leases),
+                State::Connected { .. } => connected.send(()).unwrap(),
+                _ => {}
+            },
+        };
+        let _daemon = AbortOnDropHandle::new(tokio::spawn(connector.run(std::future::pending())));
+        let peer = Admitted {
+            id: PeerId(1),
+            class: Class::Machine(Owner::System),
+            name: MachineName::reported("peer"),
+        };
+        let mut connect = async |online: &Arc<Online>| {
+            // Advance the connector's reconnect backoff, not the script.
+            tokio::time::pause();
+            let socket = bounded(dialed.recv()).await.unwrap();
+            tokio::time::resume();
+            let proven = challenge(socket, Purpose::Control(Role::Machine), None)
+                .await
+                .unwrap();
+            let key = proven.presented.key;
+            let admitted = proven.admit("peer".parse().unwrap()).await.unwrap();
+            let (control, connection) = Tickets::default().control(key, admitted);
+            let holding = online
+                .hold(&peer, None, control, None)
+                .unwrap_or_else(|_| panic!("old control"));
+            let connection = AbortOnDropHandle::new(tokio::spawn(connection));
+            bounded(held.recv()).await.unwrap();
+            (holding, connection)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            skyhook_root::Root::from(skyhook_worker::local::Local::new(dir.path().to_owned()))
+                .with_scripts(scripts);
+        let online = Arc::new(Online::default());
+        let first = connect(&online).await;
+        let detached = async |session: &str, lease: skyhook::remote::ScriptLease| {
+            let script = Script {
+                source: "await receive();".into(),
+                config: r#"{"builders":[],"terminal":[],"filename":"test.js"}"#.into(),
+                scope: None,
+                input: Default::default(),
+            };
+            let (_writer, input) = tokio::io::duplex(32);
+            let mut run = root.run(Attach {
+                id: lease.id,
+                session: session.to_owned(),
+                reconcile: online.offline_scripts(peer.id),
+                generation: 1,
+                received: 0,
+                start: Some(Arc::new(script)),
+                input: skyhook_worker::op::Input::new(input),
+            });
+            assert!(matches!(bounded(run.event()).await, Some(Frame::Ack(0))));
+            assert!(matches!(bounded(run.event()).await, Some(Frame::Data(_))));
+            lease
+        };
+        let start = |session| online.script(peer.id, session);
+        let previous = detached("previous", start("previous")).await;
+        drop(first);
+        // The surviving stream must retire even a release between admission
+        // and attachment, when the watermark is already newer than the start.
+        let cancel = start("cancel");
+        let keep = start("keep");
+        drop(previous);
+        let cancelled = detached("cancel", cancel).await;
+        bounded(root.script_writes_finished("previous")).await;
+        assert!(root.script_writes_finished("keep").now_or_never().is_none());
+        let _surviving = detached("keep", keep).await;
+        drop(cancelled);
+        assert!(
+            root.script_writes_finished("cancel")
+                .now_or_never()
+                .is_none()
+        );
+        // Cold starts wait for control. Its first update covers them all;
+        // their attachments have no old set to send again.
+        let pending: Vec<_> = (0..2048).map(|_| start("waiting")).collect();
+        let _other = online.script(PeerId(2), "other");
+        let second = connect(&online).await;
+        assert!(online.offline_scripts(peer.id).is_none());
+        assert!(
+            root.script_writes_finished("waiting")
+                .now_or_never()
+                .is_none()
+        );
+        bounded(root.script_writes_finished("other")).await;
+        drop(pending);
+        bounded(root.script_writes_finished("waiting")).await;
+        bounded(root.script_writes_finished("cancel")).await;
+        assert!(root.script_writes_finished("keep").now_or_never().is_none());
+        drop(detached("retired", start("retired")).await);
+        bounded(root.script_writes_finished("retired")).await;
+        drop(second);
+        let restarted = Arc::new(Online::default());
+        let _third = connect(&restarted).await;
+        bounded(root.script_writes_finished("keep")).await;
+    }
+
     /// Two daemons of one machine, both admitted while none of its connections is held,
     /// end with one serving it, which never loses its connection, and the other refused,
     /// whichever is held first.
     #[tokio::test]
     async fn of_two_daemons_admitted_together_the_one_held_first_stays() {
-        /// Dials the server's end of each connection into the channel, for the test to
-        /// serve.
-        struct Gated(mpsc::UnboundedSender<Tungstenite<DuplexStream>>);
-        impl Dial for Gated {
-            type Socket = Tungstenite<DuplexStream>;
-            async fn dial(&self, _: &ServerUrl, _: Purpose) -> io::Result<Self::Socket> {
-                let (peer, server) = sockets().await;
-                let _ = self.0.send(server);
-                Ok(peer)
-            }
-        }
         for first in [0, 1] {
             let linked = Linked::new().await;
             let token = linked.rotate(Role::Machine).await;
@@ -1287,7 +1427,7 @@ pub(crate) mod tests {
         type Open<'a> = std::collections::HashMap<&'a str, (&'a [u8], &'a str)>;
         let open = skyhook_base::msgpack::decode::<Open>(&request);
         let ticket = serde_bytes::Bytes::new(open.unwrap()["Open"].0);
-        let ticket = skyhook_display::codec::encode(&ticket).unwrap();
+        let ticket = skyhook_display::codec::encode(&(ticket, [0u8; 16])).unwrap();
         let url = URL.parse().unwrap();
         let endpoint = Endpoint {
             server: &url,

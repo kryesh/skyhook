@@ -5,13 +5,15 @@
 use super::*;
 use crate::mcp::RootUnreachable;
 use crate::session::TargetFile;
-use crate::tool::target_tools::{ExecutionTarget, read_file, streamed};
-use futures_util::future::BoxFuture;
-use skyhook_base::files::ReadFrom;
-use skyhook_tools::{diagnostic::Cause, target::ExecutionLocation};
+use crate::tool::target_tools::{ExecutionTarget, FileChunks, read_file, streamed};
+use futures_util::{TryStreamExt, future::BoxFuture};
+use skyhook_root::SpillAddress;
+use skyhook_tools::{
+    diagnostic::{Cause, FailureSite},
+    target::ExecutionLocation,
+};
 use skyhook_worker::{fs::spill::SpillName, op};
-use std::{pin::Pin, sync::Arc, task::Poll};
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use std::{io, sync::Arc};
 
 /// How a call reaches the files a job's target holds of its saved output.
 pub(crate) trait Reach: Send + Sync {
@@ -146,62 +148,140 @@ impl Reach for ViewerReach {
 }
 
 impl Viewing {
-    /// The spill `name`'s bytes from `from` on, as [`read_file`] answers a file's.
-    async fn read(
+    async fn run<O: skyhook_root::Wire>(
         &self,
-        name: SpillName,
-        from: ReadFrom,
-        location: &ExecutionLocation,
-    ) -> Result<(u64, u64, impl AsyncRead + Send + Unpin + 'static), ToolError> {
-        let spilled = skyhook_root::Spilled { name, from };
-        let running = self.root.run(spilled, crate::remote::Caller::Viewer).await;
-        let running = running.map_err(|error| {
+        operation: O,
+    ) -> Result<op::Running<O, crate::remote::RemoteError>, ToolError> {
+        let running = self
+            .root
+            .run(operation, crate::remote::Caller::Viewer)
+            .await;
+        running.map_err(|error| {
             *self.unanswered.lock().unwrap() = Some(RootUnreachable(error.clone()));
             ToolError::from(error)
-        })?;
-        streamed(running, location).await
+        })
     }
 }
 
 /// How reading `field` fails once the bytes saved for it cannot be read.
 pub(super) fn unavailable(field: &FieldPointer) -> ToolError {
-    ToolError::failed(format!("saved output for {field} is no longer available"))
+    skyhook_tools::output::page::unavailable(field).into()
 }
 
-/// How reading `field` fails with what kept its file from being reached or opened:
-/// as its reader was stopped or refused, and else as unavailable.
+/// A stopped or refused read fails even when a preview could use retained data.
+pub(super) fn stopped_or_refused(error: &ToolError) -> bool {
+    matches!(
+        error.facts().cause,
+        Cause::Cancelled | Cause::Interrupted | Cause::Denied(_) | Cause::Unavailable { .. }
+    )
+}
+
 fn lost(field: &FieldPointer) -> impl Fn(ToolError) -> ToolError + '_ {
-    |error| match error.facts().cause {
-        Cause::Cancelled | Cause::Interrupted | Cause::Denied(_) | Cause::Unavailable { .. } => {
+    |error| {
+        if stopped_or_refused(&error) {
             error
+        } else {
+            unavailable(field)
         }
-        _ => unavailable(field),
     }
 }
 
-/// The whole text of each of `held`, fields of the output of a job that ran at
-/// `ran`, read where its target keeps them: what a read that needs them whole
-/// installs before it reads on. A read of at most `limit` bytes of JSON fails as
-/// one over it does once a field alone is longer.
-pub(super) async fn texts(
+impl TargetFile {
+    /// Only a snapshot recorded on the root may receive a selector. Named
+    /// targets get ordinary ranges, never the session's search expressions.
+    pub(super) fn on_root(&self, ran: &ExecutionLocation) -> bool {
+        ran.is_root() && self.route.is_empty()
+    }
+}
+
+/// How much of a target file a selection needs, from its start.
+pub(super) struct Request {
+    pub field: FieldPointer,
+    pub file: TargetFile,
+    pub bytes: u64,
+    pub selection: Option<skyhook_root::Selection>,
+}
+
+/// Either the requested bytes were placed in the saved snapshot or its
+/// selection was already computed beside the data.
+pub(super) enum Fetched {
+    Bytes,
+    Selected(Result<String, Cause>),
+}
+
+/// Read the requested fields without holding a session reader. A JSON field
+/// stays in its compact encoding for the same readers as a local capture.
+pub(super) async fn fetch(
     reach: Option<&dyn Reach>,
     ran: &ExecutionLocation,
-    held: Held,
-    limit: Option<usize>,
+    requests: Vec<Request>,
+    saved: &mut Saved,
     cancellation: &crate::job::CancellationToken,
-) -> Result<Vec<(FieldPointer, String)>, ToolError> {
+) -> Result<Fetched, ToolError> {
     let read = async {
-        let mut texts = Vec::with_capacity(held.len());
-        for (field, file) in held {
+        for Request {
+            field,
+            file,
+            bytes,
+            selection,
+        } in requests
+        {
             let reach = reach.ok_or_else(|| unavailable(&field))?;
             let file = reach.reach(ran, file).await.map_err(lost(&field))?;
-            let text = file.text(&field, limit.map_or(u64::MAX, |limit| limit as u64));
-            texts.push((field.clone(), text.await?));
+            // A snapshot refusal is an answer, unlike a failed connection.
+            let mut missing = || {
+                if saved.json(&saved.captures[&field]) {
+                    saved
+                        .unreadable
+                        .insert(field.clone(), saved::Unreadable::Lost);
+                }
+            };
+            if let Some(selection) = selection {
+                let sample = |address| skyhook_root::Sample {
+                    address,
+                    bytes,
+                    selection,
+                };
+                if let Some(selected) = file.select(sample).await.map_err(lost(&field))? {
+                    return Ok(Fetched::Selected(selected.map_err(|()| {
+                        missing();
+                        unavailable(&field)
+                    })?));
+                }
+            }
+            let range = op::ReadRange {
+                end: Some(bytes),
+                ..Default::default()
+            };
+            let (offset, mut chunks) = file.open(range).await.map_err(|error| {
+                if matches!(error.diagnostic().context.site, FailureSite::Execution(_)) {
+                    missing();
+                }
+                lost(&field)(error)
+            })?;
+            if file.file.extent.bytes.saturating_sub(offset) < bytes {
+                return Err(unavailable(&field));
+            }
+            // A preview generally fits in one event. Keep that allocation even
+            // when a larger field needs more chunks appended to it.
+            let mut data = Vec::new();
+            while (data.len() as u64) < bytes {
+                let Some(chunk) = chunks.try_next().await.map_err(|_| unavailable(&field))? else {
+                    return Err(unavailable(&field));
+                };
+                if data.is_empty() {
+                    data = chunk;
+                } else {
+                    data.extend_from_slice(&chunk);
+                }
+            }
+            data.truncate(bytes as usize);
+            saved.fetched.insert(field, data.into());
         }
-        Ok(texts)
+        Ok(Fetched::Bytes)
     };
     tokio::select! {
-        texts = read => texts,
+        result = read => result,
         () = cancellation.cancelled() => Err(ToolError::cancelled()),
     }
 }
@@ -217,127 +297,162 @@ pub(super) async fn page(
     terminal: bool,
     cancellation: &crate::job::CancellationToken,
 ) -> Result<(LinePage, Option<u64>), ToolError> {
-    let field = query.field.clone();
-    let reach = reach.ok_or_else(|| unavailable(&field))?;
+    let field = &query.field;
+    let reach = reach.ok_or_else(|| unavailable(field))?;
+    let on_root = file.on_root(ran);
     let reaching = tokio::select! {
         file = reach.reach(ran, file) => file,
         () = cancellation.cancelled() => return Err(ToolError::cancelled()),
     };
-    let file = reaching.map_err(lost(&field))?;
+    let file = reaching.map_err(lost(field))?;
+    if on_root {
+        let read = file.select(|address| skyhook_root::SpillLines {
+            address,
+            request: skyhook_tools::output::text::FilePage {
+                extent: file.file.extent,
+                selection: query.lines(terminal),
+                byte: query.byte,
+                pattern: query.pattern().map(str::to_owned),
+            },
+        });
+        let selected = tokio::select! {
+            page = read => page.map_err(lost(field))?,
+            () = cancellation.cancelled() => return Err(ToolError::cancelled()),
+        };
+        check_cancelled(cancellation)?;
+        if let Some(selected) = selected {
+            let page = selected.map_err(|why| reader::refused(field, why))?;
+            return Ok(reader::response(&query, page));
+        }
+    }
     file.page(query, terminal, cancellation).await
 }
 
 impl HeldFile {
-    /// The file's bytes from `from` on, after the byte they start at. What a target
-    /// wrote is read no further than it recorded, and fails once the file holds less.
-    async fn open(
+    async fn select<O: skyhook_root::Wire>(
         &self,
-        from: ReadFrom,
-    ) -> Result<(u64, impl AsyncRead + Send + Unpin + 'static), ToolError> {
+        operation: impl FnOnce(SpillAddress) -> O,
+    ) -> Result<Option<Result<O::End, O::Error>>, ToolError> {
+        let running = match &self.at {
+            HeldAt::Spill { viewing, name } => {
+                viewing
+                    .run(operation(SpillAddress::Viewer(name.clone())))
+                    .await?
+            }
+            HeldAt::Target(ExecutionTarget::Remote(connection)) => {
+                connection.run_root(operation(SpillAddress::Recorded(self.file.path.clone())))?
+            }
+            HeldAt::Target(ExecutionTarget::Local(_)) => return Ok(None),
+        };
+        Ok(Some(running.end().await?))
+    }
+
+    /// Open the saved range, checking the whole file even for a prefix.
+    async fn open(&self, range: op::ReadRange) -> Result<(u64, FileChunks), ToolError> {
         let location = &self.location;
-        let (length, offset, bytes): (_, _, Pin<Box<dyn AsyncRead + Send>>) = match &self.at {
+        let (length, offset, chunks) = match &self.at {
             HeldAt::Target(target) => {
                 let read = op::Read {
                     path: self.file.path.clone(),
                     workspace: location.workspace.clone(),
-                    mode: op::ReadMode::File,
-                    from,
+                    mode: op::ReadMode::File(range),
                 };
-                let (length, offset, bytes) = read_file(target, read, location).await?;
-                (length, offset, Box::pin(bytes))
+                read_file(target, read, location).await?
             }
-            HeldAt::Spill { viewing, name, .. } => {
-                let (length, offset, bytes) = viewing.read(name.clone(), from, location).await?;
-                (length, offset, Box::pin(bytes))
+            HeldAt::Spill { viewing, name } => {
+                let read = skyhook_root::Spilled {
+                    name: name.clone(),
+                    range,
+                };
+                streamed(viewing.run(read).await?, location).await?
             }
         };
-        let recorded = self.file.extent.bytes;
-        if length < recorded {
-            return Err(ToolError::failed("the file is shorter than was saved"));
+        if length < self.file.extent.bytes {
+            return Err(ToolError::failed("the file is shorter than was saved")
+                .or(skyhook_tools::diagnostic::PartialContext::default()
+                    .at(FailureSite::Execution(location.clone()))));
         }
-        Ok((offset, bytes.take(recorded.saturating_sub(offset))))
-    }
-
-    /// All the text of the file, which holds `field`, within `limit` bytes.
-    async fn text(&self, field: &FieldPointer, limit: u64) -> Result<String, ToolError> {
-        let recorded = self.file.extent.bytes;
-        if recorded > limit {
-            return Err(query::too_large(
-                usize::try_from(limit).unwrap_or(usize::MAX),
-            ));
-        }
-        let (_, mut bytes) = self.open(ReadFrom::Start).await.map_err(lost(field))?;
-        let mut text = Vec::new();
-        bytes
-            .read_to_end(&mut text)
-            .await
-            .map_err(|_| unavailable(field))?;
-        if text.len() as u64 != recorded {
-            return Err(unavailable(field));
-        }
-        String::from_utf8(text).map_err(|_| reader::not_utf8())
+        Ok((offset, chunks))
     }
 
     /// One page of the file, read where it is from the first line the page reads, or
-    /// from the byte the page before said it starts at: nothing before it is sent. The read stops once `cancellation` is cancelled or the page's caller is
-    /// gone.
+    /// from the byte the page before said it starts at. The read stops once
+    /// `cancellation` is cancelled or the page's caller is gone.
     async fn page(
         &self,
         query: args::Query,
         terminal: bool,
         cancellation: &crate::job::CancellationToken,
     ) -> Result<(LinePage, Option<u64>), ToolError> {
-        let field = query.field.clone();
+        let field = &query.field;
         let stopped = cancellation.child_token();
         let _abandoned = stopped.clone().drop_guard();
-        let from = match (query.byte, &query.page().matcher) {
-            (Some(byte), None) => ReadFrom::Byte(byte),
-            _ => ReadFrom::Line(reader::first_line(query.page()) as u64),
-        };
-        let (offset, bytes) = tokio::select! {
-            bytes = self.open(from) => bytes.map_err(lost(&field))?,
+        let extent = self.file.extent;
+        let range = reader::file_range(&query, extent.bytes);
+        let (offset, chunks) = tokio::select! {
+            bytes = self.open(range) => bytes.map_err(lost(field))?,
             () = stopped.cancelled() => return Err(ToolError::cancelled()),
         };
-        let bytes = Stoppable {
-            bytes,
-            waiting: Box::pin(stopped.clone().cancelled_owned()),
-            stopped: stopped.clone(),
-        };
-        let lines = self.file.extent.lines();
-        let runtime = tokio::runtime::Handle::current();
-        // Paging reads as it goes, which a target's stream is bridged to on a thread
-        // that may block.
         let paged = tokio::task::spawn_blocking(move || {
-            let bytes = tokio_util::io::SyncIoBridge::new_with_handle(bytes, runtime);
-            reader::file_page(bytes, (lines, from), &query, terminal, &stopped)
+            let source = PageBytes {
+                chunks,
+                current: io::Cursor::default(),
+                stopped: &stopped,
+            };
+            let bytes = source.take(extent.bytes.saturating_sub(offset));
+            reader::file_page(
+                bytes,
+                (extent.lines(), range.from),
+                &query,
+                terminal,
+                &stopped,
+            )
+            // Only its target's stream fails a page with an I/O failure.
+            .map_err(|error| match error.facts().cause {
+                Cause::Io(_) => unavailable(&query.field),
+                _ => error,
+            })
         });
         let paged = paged.await.map_err(ToolError::failed)?;
         check_cancelled(cancellation)?;
-        // Only its target's stream fails a page with an I/O failure.
-        let (page, begun) = paged.map_err(|error| match error.facts().cause {
-            Cause::Io(_) => unavailable(&field),
-            _ => error,
-        })?;
+        let (page, begun) = paged?;
         Ok((page, begun.map(|begun| offset + begun)))
     }
 }
 
-/// A target's bytes, which fail to read once their reader is stopped.
-struct Stoppable<R> {
-    bytes: R,
-    stopped: crate::job::CancellationToken,
-    waiting: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+/// Read directly in the received buffers on the paging thread. Only crossing
+/// a chunk boundary needs to enter the runtime and wait on the target.
+struct PageBytes<'a> {
+    chunks: FileChunks,
+    current: io::Cursor<Vec<u8>>,
+    stopped: &'a crate::job::CancellationToken,
 }
 
-impl<R: AsyncRead + Unpin> AsyncRead for Stoppable<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-        buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.stopped.is_cancelled() || self.waiting.as_mut().poll(context).is_ready() {
-            return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
+impl BufRead for PageBytes<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.current.fill_buf()?.is_empty() {
+            let next = tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    biased;
+                    () = self.stopped.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+                    chunk = self.chunks.try_next() => chunk,
+                }
+            })?;
+            let Some(chunk) = next else { break };
+            self.current = io::Cursor::new(chunk);
         }
-        Pin::new(&mut self.bytes).poll_read(context, buffer)
+        self.current.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.current.consume(amount);
+    }
+}
+
+impl Read for PageBytes<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.fill_buf()?.read(buffer)?;
+        self.consume(count);
+        Ok(count)
     }
 }

@@ -130,33 +130,40 @@ ENV RUSTY_V8_ARCHIVE=/v8/librusty_v8.a
 ENV RUSTY_V8_SRC_BINDING_PATH=/v8/src_binding.rs
 COPY --from=v8 /v8/librusty_v8.a /v8/src_binding.rs /v8/
 
-# workers: the binaries that run on other machines, cross-compiled with Zig
+# workers: the binaries that run on other machines, cross-compiled on the build platform
 # ============================================
 FROM builder AS workers
 ARG ZIG_VERSION=0.17.1
-ARG ZIGBUILD_VERSION=0.25.1
 ENV PATH=/usr/local/zig:$PATH
 RUN mkdir /usr/local/zig \
     && curl -fsS "https://ziglang.org/download/$ZIG_VERSION/zig-$(uname -m)-linux-$ZIG_VERSION.tar.xz" \
-        | tar -xJ --strip-components=1 -C /usr/local/zig \
-    && cargo install --locked "cargo-zigbuild@$ZIGBUILD_VERSION"
+        | tar -xJ --strip-components=1 -C /usr/local/zig
 COPY justfile ./
-RUN rustup target add $(just --evaluate worker_targets)
-COPY . .
+RUN rustup target add $(just --evaluate linux_targets) \
+    && cargo install --locked "cargo-zigbuild@$(just --evaluate zigbuild_version)"
 
 # Each stage compiles one kind of worker, so that building what needs one kind does not compile
 # the other. Only what was staged stays in its layer.
 FROM workers AS shims
+RUN rustup target add $(just --evaluate windows_shim)
+COPY . .
 RUN just compile-shims-release \
     && mv target/shims /staged \
     && rm -rf target "$CARGO_HOME/registry"
 
+# These are cross builds: the v8 crate fetches its archive for each target, not the native
+# one we build from source. Cache the Windows SDK and CRT before copying the workspace.
 FROM workers AS daemons
+RUN rustup target add $(just --evaluate windows_daemon) \
+    && cargo install --locked "xwin@$(just --evaluate xwin_version)"
+COPY .config/xwin.json .config/
+RUN just windows-sdk
+COPY . .
 RUN just compile-daemons-release \
     && mv target/daemons /staged \
     && rm -rf target "$CARGO_HOME/registry"
 
-# web: the web client, built for browsers with nothing downloaded but the editor's packages
+# web: the browser client and its editor
 # ============================================
 FROM builder AS web
 # Debian's binaryen takes the wasm-opt feature flags crates/web/index.html passes.

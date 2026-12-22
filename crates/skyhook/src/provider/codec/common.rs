@@ -3,7 +3,9 @@
 use std::{collections::BTreeMap, fmt};
 
 use crate::provider::codec::StateRole;
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Map, Value};
 use skyhook_base::enums::NamedEnum;
 use skyhook_display::provider::{
     CodecName, ProviderError, ProviderErrorKind,
@@ -12,7 +14,9 @@ use skyhook_display::provider::{
         Position, Provenance, Replay, ReplayFormat, ResponseEvent, Scope, State, UserContent,
     },
 };
-use skyhook_media::{AttachmentRef, BlobDigest, Image, ImageRef, LoadError, Prepared, TextRef};
+use skyhook_media::{
+    AttachmentRef, BlobDigest, FitError, ImageFormat, ImageRef, LoadError, TextRef,
+};
 
 /// Tool-argument text as a JSON object: empty or null is `{}`, and a
 /// double-encoded object is unwrapped. Anything else is `None`.
@@ -74,8 +78,30 @@ pub(crate) fn blob_error(error: LoadError) -> ProviderError {
     ProviderErrorKind::InvalidRequest.error(format!("attachment: {error}"))
 }
 
-pub(crate) fn image_url(image: &Image) -> String {
-    format!("data:{};base64,{}", image.format().as_str(), image.base64())
+/// A provider needs only the fitted bytes in their wire encoding. The session
+/// keeps the original, not a second copy of the fitted image.
+#[derive(Debug)]
+pub(crate) struct EncodedImage {
+    pub(crate) format: ImageFormat,
+    pub(crate) data: String,
+}
+
+impl EncodedImage {
+    pub(crate) fn url(&self) -> String {
+        let media = self.format.as_str();
+        let mut url = String::with_capacity("data:;base64,".len() + media.len() + self.data.len());
+        url.push_str("data:");
+        url.push_str(media);
+        url.push_str(";base64,");
+        url.push_str(&self.data);
+        url
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    pub(crate) image: Result<EncodedImage, FitError>,
+    pub(crate) referenced: bool,
 }
 
 /// The images a request references, by stored original, as its provider context
@@ -95,9 +121,13 @@ impl<'a> PreparedImages<'a> {
         Self(prepared)
     }
 
-    pub(crate) fn get(self, image: &ImageRef) -> Result<&'a Prepared, ProviderError> {
+    pub(crate) fn get(
+        self,
+        image: &ImageRef,
+    ) -> Result<&'a Result<EncodedImage, FitError>, ProviderError> {
         self.0
             .get(&image.blob.sha256)
+            .map(|prepared| &prepared.image)
             .ok_or_else(|| blob_error(LoadError::NotLoaded))
     }
 
@@ -107,16 +137,16 @@ impl<'a> PreparedImages<'a> {
         self,
         image: &ImageRef,
         text_type: &str,
-        fitted: impl Fn(&Image) -> Value,
+        fitted: impl Fn(&EncodedImage) -> Value,
     ) -> Result<Value, ProviderError> {
         Ok(match self.get(image)? {
-            Prepared::Fitted(copy) => fitted(copy),
-            Prepared::Omitted(reason) => {
+            Ok(copy) => fitted(copy),
+            Err(reason) => {
                 let text = match &image.file {
                     Some(file) => format!("[Image {file} not sent: {reason}]"),
                     None => format!("[Image not sent: {reason}]"),
                 };
-                json!({"type": text_type, "text": text})
+                text_part(text_type, text)
             }
         })
     }
@@ -134,21 +164,32 @@ pub(crate) fn attachment_text(
     })
 }
 
+/// Move assembled content into its wire object. Interpolating it into `json!`
+/// would serialize it again, including every image and tool result.
+pub(super) fn role_message(role: &str, content: Value) -> Value {
+    Value::from_iter([("role", role.into()), ("content", content)])
+}
+
+pub(super) fn text_part(kind: &str, text: impl Into<String>) -> Value {
+    Value::from_iter([("type", kind.into()), ("text", Value::String(text.into()))])
+}
+
 /// User content parts, with `image` encoding the protocol's part for a fitted image.
 pub(crate) fn user_parts(
     request: &ModelRequest,
     images: PreparedImages<'_>,
     parts: &[UserContent],
     text_type: &str,
-    image: impl Fn(&Image) -> Value,
+    image: impl Fn(&EncodedImage) -> Value,
 ) -> Result<Vec<Value>, ProviderError> {
-    let part = |text: &str| json!({"type":text_type, "text":text});
     parts
         .iter()
         .map(|content| match content.text() {
-            Ok(text) => Ok(part(&text)),
+            Ok(text) => Ok(text_part(text_type, text)),
             Err(AttachmentRef::Image(reference)) => images.part(reference, text_type, &image),
-            Err(AttachmentRef::Text(file)) => Ok(part(&attachment_text(request, file)?)),
+            Err(AttachmentRef::Text(file)) => {
+                Ok(text_part(text_type, attachment_text(request, file)?))
+            }
         })
         .collect()
 }
@@ -175,7 +216,7 @@ pub(crate) fn push_state(
     if !state.is_read() {
         return None;
     }
-    let part = json!({"type": wire.text, "text": state.text});
+    let part = text_part(wire.text, &state.text);
     if role == StateRole::User
         && let Some(last) = messages.len().checked_sub(1)
         && messages[last]["role"] == "user"
@@ -221,12 +262,23 @@ impl Native {
             .ok_or_else(|| self.error(format_args!("missing or invalid {key}")))
     }
 
+    pub(crate) fn take_string(self, value: &mut Value, key: &str) -> Result<String, ProviderError> {
+        take_string(value, key).ok_or_else(|| self.error(format_args!("missing or invalid {key}")))
+    }
+
     pub(crate) fn index(self, value: &Value, key: &str) -> Result<usize, ProviderError> {
         value
             .get(key)
             .and_then(Value::as_u64)
             .and_then(|index| usize::try_from(index).ok())
             .ok_or_else(|| self.error(format_args!("missing or invalid {key}")))
+    }
+}
+
+pub(super) fn take_string(value: &mut Value, key: &str) -> Option<String> {
+    match value.get_mut(key)? {
+        Value::String(text) => Some(std::mem::take(text)),
+        _ => None,
     }
 }
 
@@ -454,6 +506,7 @@ pub(crate) fn replay(
 pub(crate) mod tests {
     use super::*;
     use crate::provider::http::images::FittedImages;
+    use serde_json::json;
     use skyhook_display::provider::protocol::{
         AssistantItem, Completion, LiveBlock, LiveResponse, Message, ModelRequest, Step,
         ToolResult, Usage,
@@ -693,7 +746,6 @@ pub(crate) mod tests {
 
     /// The data URL [`image`] is sent as.
     pub(crate) fn image_data() -> String {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let data = STANDARD.encode(crate::tests::png_bytes(b""));
         format!("data:image/png;base64,{data}")
     }
@@ -741,7 +793,7 @@ pub(crate) mod tests {
         Message::Tool(vec![ToolResult {
             call_id: call_id.into(),
             name: name.into(),
-            result,
+            result: result.into(),
             images,
             is_error,
         }])
@@ -769,10 +821,10 @@ pub(crate) mod tests {
         )]);
         assert!(attachment_text(&request, &text).is_err());
         let images = loaded(&mut request).await;
-        let Ok(Prepared::Fitted(fitted)) = images.prepared().get(&image) else {
+        let Ok(Ok(fitted)) = images.prepared().get(&image) else {
             panic!("a fitted copy");
         };
-        assert_eq!(image_url(fitted), image_data());
+        assert_eq!(fitted.url(), image_data());
         assert_eq!(
             attachment_text(&request, &text).unwrap(),
             "File: notes.txt\nnotes"

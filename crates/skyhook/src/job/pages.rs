@@ -7,7 +7,7 @@ use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::JobEnvelope;
 use skyhook_display::session::{Page, SortedPage};
-use skyhook_display::{JobAt, JobColumn};
+use skyhook_display::{ChildPage, JobAt, JobColumn};
 
 impl JobManager {
     /// An owner's jobs that nest under no parent. The continuation is the index's,
@@ -37,8 +37,37 @@ impl JobManager {
             .await
     }
 
+    /// One breadth of script families shares a reader and a settled-job read.
+    pub(crate) async fn child_pages(
+        &self,
+        parents: Vec<(JobId, Option<JobId>)>,
+        limit: usize,
+    ) -> Result<Vec<ChildPage>, JobError> {
+        let (jobs, (parents, lengths)) = self
+            .listed_with(move |journal| {
+                let (ids, lengths) = journal.child_pages(&parents, limit)?;
+                Ok((ids, (parents, lengths)))
+            })
+            .await?;
+        // A child id from the journal always names a job, unlike ids in `views`.
+        let mut jobs = jobs.into_iter();
+        Ok(parents
+            .into_iter()
+            .zip(lengths)
+            .map(|((parent, after), count)| ChildPage {
+                parent,
+                after,
+                more: count == limit,
+                jobs: jobs.by_ref().take(count).collect(),
+            })
+            .collect())
+    }
+
     /// The jobs `ids` names that exist, in id order.
     pub async fn views(&self, mut ids: Vec<JobId>) -> Result<Vec<JobEnvelope>, JobError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         ids.sort_unstable();
         ids.dedup();
         self.listed(move |_| Ok(ids)).await
@@ -66,27 +95,32 @@ impl JobManager {
             let journal = manager.store().journal();
             let (listed, read) = list(&journal)?;
             // Only held jobs move: one a commit not yet applied moves is held until then.
-            let (mut jobs, settled) = manager.inner.store.read(|state| {
+            let mut settled = Vec::new();
+            let mut jobs = Vec::with_capacity(listed.len());
+            manager.inner.store.read(|state| {
                 let stopped = state.stopped_at();
-                let held = |id: &JobId| {
-                    let mut job = state.jobs.view(*id)?;
-                    if let Some(at) = stopped {
-                        job.stop(at);
+                for &id in &listed {
+                    let mut job = state.jobs.view(id);
+                    match &mut job {
+                        Some(job) => {
+                            if let Some(at) = stopped {
+                                job.stop(at);
+                            }
+                        }
+                        None => settled.push(id),
                     }
-                    Some(job)
-                };
-                let jobs: Vec<_> = listed.iter().filter_map(held).collect();
-                let settled = listed.iter().filter(|id| !state.jobs.contains(**id));
-                (jobs, settled.copied().collect::<Vec<_>>())
+                    jobs.push(job);
+                }
             });
-            let settled = Settled::read(&journal, &settled)?;
-            jobs.extend(settled.into_iter().map(|(id, entry)| entry.envelope(id)));
-            let place: std::collections::HashMap<_, _> = listed
-                .iter()
-                .enumerate()
-                .map(|(at, id)| (*id, at))
-                .collect();
-            jobs.sort_by_key(|job| place.get(&job.id).copied());
+            if !settled.is_empty() {
+                let read = Settled::read(&journal, &settled)?;
+                for (id, slot) in listed.into_iter().zip(&mut jobs) {
+                    if slot.is_none() {
+                        *slot = read.view(id);
+                    }
+                }
+            }
+            let jobs = jobs.into_iter().flatten().collect();
             Ok::<_, SessionError>((jobs, read))
         };
         Ok(self.store().reads().hold(page).await?)

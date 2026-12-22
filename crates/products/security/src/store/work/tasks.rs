@@ -179,7 +179,7 @@ impl Keyed for Task {
     }
 }
 
-/// A listed task with the brief its job was launched with.
+/// A listed task with the first non-blank line of its job's brief.
 #[derive(Clone, Debug)]
 pub(crate) struct ListedTask {
     pub(crate) task: Task,
@@ -465,14 +465,13 @@ impl Store {
     }
 
     /// The first `limit` tasks, those whose job is live before those whose job ended, each
-    /// part in `order`, the newest first where it names none, each with the brief its job was
-    /// launched with.
+    /// part in `order`, the newest first where it names none, with a line of each brief.
     pub(crate) fn tasks(
         &self,
         order: Option<(TaskOrder, Direction)>,
         limit: usize,
     ) -> Result<Vec<ListedTask>> {
-        let listed = self.read(|db| {
+        self.read(|db| {
             let sql = match order.unwrap_or((TaskOrder::Id, Direction::Descending)) {
                 (TaskOrder::Id, Direction::Ascending) => task_select!(order "t.id"),
                 (TaskOrder::Id, Direction::Descending) => task_select!(order "t.id DESC"),
@@ -487,21 +486,28 @@ impl Store {
                     task_select!(order "coalesce(j.ended_millis,e.at) DESC,t.id DESC")
                 }
             };
-            let (tasks, jobs): (Vec<_>, Vec<_>) =
-                first_rows(db, sql, Vec::new(), limit, task_with_job)?
-                    .into_iter()
-                    .unzip();
-            Ok(with_subjects(db, tasks)?.into_iter().zip(jobs))
-        })?;
-        let brief = |job| Ok::<_, Error>(self.0.agent_job_brief(journal_job(job)?)?);
-        (listed.into_iter())
-            .map(|(task, job)| {
-                Ok(ListedTask {
+            let (tasks, jobs): (Vec<_>, Vec<_>) = first_rows(db, sql, Vec::new(), limit, |row| {
+                let (task, job) = task_with_job(row)?;
+                Ok((task, journal_job(job)?))
+            })?
+            .into_iter()
+            .unzip();
+            let tasks = with_subjects(db, tasks)?;
+            let briefs = skyhook::session::agent_job_briefs(db, &jobs, |brief| {
+                brief
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+            })?;
+            Ok(tasks
+                .into_iter()
+                .zip(briefs)
+                .map(|(task, brief)| ListedTask {
                     task,
-                    brief: brief(job)?,
+                    brief: brief.flatten(),
                 })
-            })
-            .collect()
+                .collect())
+        })
     }
 
     /// A page of tasks, oldest first.
@@ -556,9 +562,17 @@ impl Store {
     pub(crate) fn task_jobs(&self) -> Result<TaskJobs> {
         self.read(|db| {
             Ok(TaskJobs {
+                // Seek backwards from the newest finish, probing task_job only for that
+                // suffix. Cap the search at one journal entry per task (ids are append-only)
+                // before falling back to per-task seeks: unrelated jobs can run arbitrarily
+                // long, even before the first task ends.
                 finished: stored(
                     db,
-                    "SELECT max((SELECT max(entry) FROM job_finish WHERE job=t.job)) FROM task t",
+                    "SELECT coalesce(\
+                       (SELECT max(f.entry) FROM job_finish f WHERE f.entry > \
+                          (SELECT max(entry) FROM job_finish) - (SELECT max(id) FROM task) \
+                        AND EXISTS (SELECT 1 FROM task WHERE job=f.job)),\
+                       (SELECT max((SELECT max(entry) FROM job_finish WHERE job=t.job)) FROM task t))",
                     Vec::new(),
                     |row| Ok(row.get(0)?),
                 )?,
@@ -638,7 +652,17 @@ mod tests {
             })
         );
         let work = Begin::Review(Listed::of([first.candidate, second.candidate]));
-        let (_, _, task) = begun(&store, &work);
+        let (_, job, task) = begun(&store, &work);
+        let brief = "\u{2002}\r\n  brief  \r\nmore";
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE job SET arguments=json_object('prompt',?2) WHERE id=?1",
+                    params![job, brief],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let bases = store
             .read(|db| {
                 rows(
@@ -653,7 +677,7 @@ mod tests {
         assert!(created < merged);
 
         let tasks = store.tasks(None, 10).unwrap();
-        assert_eq!(tasks[0].brief.as_deref(), Some("brief"));
+        assert_eq!(tasks[0].brief.as_deref(), Some("  brief  "));
         let task0 = &tasks[0].task;
         assert_eq!(
             (task0.id, task0.phase, &task0.subjects[..], task0.state),
@@ -665,7 +689,7 @@ mod tests {
             )
         );
         let detail = store.task(task, 10).unwrap();
-        assert_eq!(detail.brief.as_deref(), Some("brief"));
+        assert_eq!(detail.brief.as_deref(), Some(brief));
         assert_eq!(
             detail
                 .events
@@ -942,9 +966,31 @@ mod tests {
         crate::store::tests::job_state(&store, job, JobState::WaitingInput);
         let waiting = store.task_jobs().unwrap();
         assert!(waiting != running);
-        end_job(&store, job);
+        let finish = |job| {
+            end_job(&store, job);
+            store.write(|db| {
+                let seq = db.insert(
+                    "INSERT INTO entry(agent,agent_ordinal,created_millis,kind) \
+                     SELECT j.agent,(SELECT max(agent_ordinal)+1 FROM entry WHERE agent=j.agent),0,?2 \
+                     FROM job j WHERE j.id=?1",
+                    params![job, skyhook_display::session::EntryKind::JobFinished],
+                )?;
+                db.execute(
+                    "INSERT INTO job_finish(entry,job,state) VALUES (?1,?2,?3)",
+                    params![seq, job, JobState::Completed.as_str()],
+                )?;
+                Ok(seq)
+            }).unwrap()
+        };
+        let first = finish(job);
         let ended = store.task_jobs().unwrap();
+        assert_eq!(ended.finished, Some(first));
+        let (_, unrelated) = child_agent(&store, JobState::Running);
+        finish(unrelated);
+        assert!(store.task_jobs().unwrap() == ended);
         crate::store::tests::job_state(&store, job, JobState::Running);
         assert!(store.task_jobs().unwrap() != ended);
+        let second = finish(job);
+        assert_eq!(store.task_jobs().unwrap().finished, Some(second));
     }
 }

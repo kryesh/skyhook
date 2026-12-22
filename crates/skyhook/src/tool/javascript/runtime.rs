@@ -1,25 +1,20 @@
 //! Script execution and the host side of its tool calls.
 
+mod connected;
+
 use std::{io::Write as _, sync::Arc};
 
 use futures_util::FutureExt;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, task::JoinSet};
 
-use super::{
-    bridge::{Absent, Config, Finished, HostRequest, HostResponse, Presented, Returned},
-    engine::MemoryLimits,
-    errors::{JsError, javascript_error},
-    isolate::{self, Host},
-    result::script_output,
-    source::{FILENAME, MAX_SOURCE_BYTES, SubmittedSource},
-};
+use super::{bridge::Config, errors::javascript_error, result::script_output};
 
 use crate::tool::catalog::InvocationKind;
 use crate::{
     job::{
         Issuing,
-        output::{CompletedCapture, HostOutput, annotate, fill_absent},
+        output::{CompletedCapture, HostOutput},
     },
     tool::{
         ToolContext, ToolError, ToolOutput,
@@ -29,10 +24,14 @@ use crate::{
 use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_display::job::JOB_VIEW_SCHEMAS;
 use skyhook_media::ImageRef;
+use skyhook_script::{
+    Absent, Console, FILENAME, Finished, Host, HostRequest, HostResponse, JsError,
+    MAX_SOURCE_BYTES, MemoryLimits, Presented, Returned, SubmittedSource,
+};
 use skyhook_tools::diagnostic::PartialContext;
 use skyhook_tools::{
     diagnostic::FailureSite,
-    output::{FieldPointer, OutputContext, OutputWriter, TextCaptureField},
+    output::{CaptureKind, OutputContext, OutputWriter, TextCaptureField},
 };
 
 struct ConsoleWriters {
@@ -44,36 +43,51 @@ struct ConsoleWriters {
 /// Lines are kept as the script logs them and written out each time it waits or
 /// the console closes, so a loop that logs costs no write per line.
 #[derive(Clone)]
-pub(super) struct ScriptConsole(Arc<std::sync::Mutex<ConsoleWriters>>);
+struct ScriptConsole(Arc<std::sync::Mutex<ConsoleWriters>>);
+
+impl Console for ScriptConsole {
+    fn log(&mut self, line: &str, stderr: bool) -> Result<(), String> {
+        self.write(stderr, |writer| writeln!(writer, "{line}"))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Each writer reports its own failure at its next line or its close.
+    fn flush(&mut self) {
+        let mut console = self.0.lock().expect("console lock poisoned");
+        let _ = console.log.flush();
+        if let Some(stderr) = &mut console.stderr {
+            let _ = stderr.flush();
+        }
+    }
+}
 
 impl ScriptConsole {
-    pub(super) fn log(&mut self, line: &str, stderr: bool) -> Result<(), String> {
+    /// Both the local isolate and the receiver of remote console chunks write
+    /// off the async worker threads: opening and flushing captures may block.
+    fn write(
+        &self,
+        stderr: bool,
+        write: impl FnOnce(&mut OutputWriter) -> std::io::Result<()>,
+    ) -> Result<(), ToolError> {
         let mut console = self.0.lock().expect("console lock poisoned");
         let failure = |error: std::io::Error, operation| {
-            console_failure(error.into(), operation, Effects::OutputIncomplete).to_string()
+            console_failure(error.into(), operation, Effects::OutputIncomplete)
         };
         let writer = if !stderr {
             &mut console.log
         } else if let Some(writer) = &mut console.stderr {
             writer
         } else {
-            // The isolate has its own thread. Reserve a second capture only on first use.
-            let capture = console.context.text_capture(TextCaptureField::Stderr);
-            let capture = tokio::runtime::Handle::current()
-                .block_on(capture)
+            let capture = console
+                .context
+                .pending_stream_capture_blocking(
+                    TextCaptureField::Stderr.pointer(),
+                    CaptureKind::Text,
+                )
                 .map_err(|error| failure(error, Operation::CreateCapture))?;
             console.stderr.insert(capture.open())
         };
-        writeln!(writer, "{line}").map_err(|error| failure(error, Operation::WriteCapture))
-    }
-
-    /// Each writer reports its own failure at its next line or its close.
-    pub(super) fn flush(&mut self) {
-        let mut console = self.0.lock().expect("console lock poisoned");
-        let _ = console.log.flush();
-        if let Some(stderr) = &mut console.stderr {
-            let _ = stderr.flush();
-        }
+        write(writer).map_err(|error| failure(error, Operation::WriteCapture))
     }
 
     /// Close both writers before settlement, keeping each capture even if the other failed.
@@ -112,8 +126,10 @@ pub(crate) async fn evaluate_captured(
 ) -> Result<ToolOutput, ToolError> {
     let output = HostOutput::new(context.jobs(), context.job()).await;
     let captures = output.context();
+    // Both streams must survive a forced cancellation that drops the writers
+    // before the script can close its console.
     let log = captures
-        .text_capture(TextCaptureField::Console)
+        .pending_stream_capture(TextCaptureField::Console.pointer(), CaptureKind::Text)
         .await
         .map_err(|error| {
             console_failure(error.into(), Operation::CreateCapture, Effects::NotStarted)
@@ -176,7 +192,6 @@ async fn evaluate_inner(
         return Err(javascript_error(JsError::SourceTooLarge));
     }
     let surface = executor.surface_for_agent(context.agent());
-    let source = SubmittedSource::new(&source);
     let config = Config {
         builders: super::bridge::script_calls(&surface),
         terminal: (skyhook_display::job::JobState::ALL.into_iter())
@@ -197,23 +212,17 @@ async fn evaluate_inner(
             self::request(request, issuing, executor, context, images).boxed()
         }
     };
-    let stop = context.cancellation_token().child_token();
-    let host = Host::new(request, console, limits, stop);
-    let (result, mut calls) = isolate::run(source, config, host).await;
-    if context.is_cancelled() {
-        // Cancellation terminates JavaScript and ends the calls in flight. The
-        // script may settle first, or await what can no longer settle; either way
-        // its calls are driven to their end, so none outlives it.
-        while calls.join_next().await.is_some() {}
-        return Err(javascript_error(JsError::Cancelled));
-    }
-    // Calls the script left unawaited end with it.
-    drop(calls);
-    let Finished { returned, failure } = result.map_err(javascript_error)?;
-    if let Some(failure) = failure {
-        let returned = Box::new(returned);
-        return Err(javascript_error(JsError::Failure { failure, returned }));
-    }
+    let returned = match executor.root_machine() {
+        crate::target::RootMachine::Here(_) => {
+            let host = Host::new(request, console, limits, context.cancellation_token());
+            let (result, calls) = skyhook_script::run(SubmittedSource(source), config, host).await;
+            finish_script(&context, calls, Ok(result)).await
+        }
+        crate::target::RootMachine::Connected(root) => {
+            let tools = executor.script_reads(&surface);
+            connected::run(tools, &context, root, source, config, request, console).await
+        }
+    }?;
     let Returned { value, presented } = returned;
     let mut images = std::mem::take(&mut *images.lock().await);
     images.sort();
@@ -221,6 +230,29 @@ async fn evaluate_inner(
     Ok(script_output(value, None)
         .with_images(images)
         .with_presented(presented.into_iter().collect()))
+}
+
+async fn finish_script<T: 'static>(
+    context: &ToolContext,
+    mut calls: JoinSet<T>,
+    result: Result<Result<Finished, JsError>, ToolError>,
+) -> Result<Returned, ToolError> {
+    if context.is_cancelled() {
+        // Explicit cancellation already signalled the whole tree and receive().
+        while calls.join_next().await.is_some() {}
+        return Err(javascript_error(JsError::Cancelled));
+    }
+    // Dropping the callbacks abandons startups, not jobs the supervisor has
+    // already launched, whether the script returned, threw or lost its root.
+    drop(calls);
+    let Finished { returned, failure } = result
+        .map_err(|error| error.with_result(script_output(Value::Null, None)))?
+        .map_err(javascript_error)?;
+    if let Some(failure) = failure {
+        let returned = Box::new(returned);
+        return Err(javascript_error(JsError::Failure { failure, returned }));
+    }
+    Ok(returned)
 }
 
 /// A tool call or receive the script requested, answered as the JSON it reads.
@@ -296,12 +328,7 @@ async fn request(
 fn script_view(output: ToolOutput, result: Option<&Value>) -> HostResponse {
     let view = &JOB_VIEW_SCHEMAS.view;
     let (mut value, mut presented) = (output.value, output.presented);
-    annotate(&value, &FieldPointer::root(), view, &mut presented, None);
-    let mut absent = match (result, value.get_mut("result")) {
-        (Some(schema), Some(result)) => fill_absent(result, &FieldPointer::result(), schema),
-        _ => Absent::new(),
-    };
-    absent.extend(fill_absent(&mut value, &FieldPointer::root(), view));
+    let absent = skyhook_tools::output::project_view(&mut value, &mut presented, view, result);
     let presented = presented
         .fields()
         .map(|(field, shown)| (field.clone(), shown));
@@ -325,12 +352,10 @@ mod tests {
     use crate::tests::{assert_loaded, bounded, image_runtime, script};
     use crate::tool::ToolRegistryBuilder;
     use crate::tool::catalog::ToolOptions;
-    use crate::tool::javascript::bridge::Failure;
-    use crate::tool::javascript::tests::{
-        Echo, TestScope, evaluate_wrapper, evaluate_wrapper_envelope,
-    };
+    use crate::tool::javascript::tests::{Echo, LIMITS, TestScope};
     use skyhook_base::failure::IoKind;
     use skyhook_display::job::JobState;
+    use skyhook_script::Failure;
     use skyhook_tools::diagnostic::Cause;
 
     #[tokio::test]
@@ -355,6 +380,204 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output.value["value"], true);
+    }
+
+    #[tokio::test]
+    async fn syntax_errors_report_body_positions() {
+        let scope = TestScope::plain().await;
+        // Input that closes the wrapper runs before the body, not at compilation.
+        let diagnostic = scope
+            .evaluate("}); throw new Error('escaped'); (0, async () => {")
+            .await
+            .unwrap_err()
+            .diagnostic();
+        assert_eq!(diagnostic.context.operation, Operation::Execute);
+        assert_eq!(diagnostic.context.effects, Effects::Unknown);
+        for (source, location) in [
+            ("\n\nconst value = ;", "line 3:15"),
+            ("let a = 1; let b = ;", "line 1:20"),
+            ("if (true) {", "end of source"),
+            ("return 1; }", "end of source"),
+        ] {
+            let diagnostic = scope.evaluate(source).await.unwrap_err().diagnostic();
+            assert_eq!(diagnostic.context.operation, Operation::Validate);
+            assert_eq!(diagnostic.context.effects, Effects::NotStarted);
+            assert_matches!(&diagnostic.cause, Cause::Message(message)
+                    if message.starts_with("SyntaxError: ") && message.ends_with(&format!("at {location}")),
+                "{diagnostic:?}"
+            );
+        }
+        // Input that ends early reads as such, wherever the parser stopped, and
+        // so does a body that closes the wrapper with a brace of its own.
+        for (source, message) in [
+            ("const items = [1, 2", "Unexpected end of input"),
+            ("return 1 +", "Unexpected end of input"),
+            (
+                "return 1; }\n",
+                "Unmatched '}': the body closes before its end",
+            ),
+        ] {
+            let diagnostic = scope.evaluate(source).await.unwrap_err().diagnostic();
+            let expected = format!("SyntaxError: {message} at end of source");
+            assert_eq!(diagnostic.cause, Cause::Message(expected), "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_limits_reject_buffers_and_end_scripts_that_exhaust_the_heap() {
+        let scope = TestScope::plain().await;
+        // ArrayBuffer storage counts together against its limit, before
+        // allocating; storage that is freed restores capacity.
+        let source = &format!(
+            "const half = {}; const kept = [new ArrayBuffer(half), new ArrayBuffer(half)]; \
+             new ArrayBuffer(1);",
+            LIMITS.buffers / 2
+        );
+        let (diagnostic, output) = bounded(scope.evaluate(source))
+            .await
+            .unwrap_err()
+            .into_parts();
+        assert_matches!(&diagnostic.cause, Cause::Message(message)
+                if message.starts_with("RangeError: Array buffer allocation failed"),
+            "{diagnostic:?}"
+        );
+        assert_eq!(output.unwrap().value["value"], Value::Null);
+
+        let output = bounded(scope.evaluate(&format!(
+            "const exceed = () => {{ {source} }}; let caught = false; \
+             try {{ exceed(); }} catch (_) {{ caught = true; }} \
+             return {{caught, bytes: new Uint8Array(1024).length}};"
+        )))
+        .await
+        .unwrap();
+        assert_eq!(
+            output.value["value"],
+            json!({"caught": true, "bytes": 1024})
+        );
+        // A refused buffer stays a catchable RangeError with the heap well past half full.
+        let output = bounded(scope.evaluate(&format!(
+            "const kept = new Array({}).fill(1.5); \
+             try {{ new ArrayBuffer({}); }} catch (error) {{ return [error.name, kept.length]; }}",
+            LIMITS.heap * 3 / 4 / 8,
+            LIMITS.buffers + 1
+        )))
+        .await
+        .unwrap();
+        assert_eq!(
+            output.value["value"],
+            json!(["RangeError", LIMITS.heap * 3 / 4 / 8])
+        );
+
+        // Exhausting the heap ends the script, which cannot catch it, and fails it
+        // even when a builtin that ignores termination lets it return.
+        for source in [
+            "const kept = []; \
+             try { for (;;) kept.push(new Array(1e5).fill(1)); } catch { return 'caught'; }"
+                .to_owned(),
+            // Two arrays of doubles, each as large as the whole heap.
+            format!(
+                "const a = new Array({0}).fill(1.5), b = new Array({0}).fill(1.5); \
+                 return a.length + b.length;",
+                LIMITS.heap / 8
+            ),
+        ] {
+            let diagnostic = bounded(scope.evaluate(&source))
+                .await
+                .unwrap_err()
+                .diagnostic();
+            assert_eq!(diagnostic.context.effects, Effects::Unknown);
+            assert_eq!(
+                diagnostic.cause,
+                Cause::Message("JavaScript heap limit (32 MiB) exceeded".into()),
+                "{source}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_sleep_and_pending_promises_without_keeping_unawaited_work_alive() {
+        // Cancellation ends the script only once a call in flight has ended, both
+        // when the script settles first and when it awaits what never settles.
+        for source in [
+            "await Promise.all([sleep(7200000), tool.entered({})]); return 'finished';",
+            "await new Promise(() => { tool.entered({}).then(() => {}); });",
+        ] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut builder = ToolRegistryBuilder::default();
+            let (notify, end) = (entered.clone(), ended.clone());
+            builder
+                .register::<skyhook_tools::arguments::Arguments>(
+                    "entered",
+                    "",
+                    ToolOptions::default().result::<Value>(),
+                    crate::tests::producing(move |context, _| {
+                        notify.notify_one();
+                        let end = end.clone();
+                        async move {
+                            context.cancelled().await;
+                            tokio::task::yield_now().await;
+                            end.store(true, std::sync::atomic::Ordering::SeqCst);
+                            Ok(ToolOutput::default())
+                        }
+                    }),
+                )
+                .unwrap();
+            let scope = TestScope::new(builder).await;
+            let cancellation = scope.context.cancellation_token();
+            let (result, ()) = bounded(async {
+                tokio::join!(scope.evaluate(source), async {
+                    bounded(entered.notified()).await;
+                    cancellation.cancel();
+                })
+            })
+            .await;
+            assert_eq!(result.unwrap_err().diagnostic().cause, Cause::Cancelled);
+            assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "{source}");
+        }
+        let scope = TestScope::plain().await;
+        let unawaited = bounded(scope.evaluate(
+            "sleep(7200000); setTimeout(() => {}, 7200000); \
+             setInterval(() => {}, 7200000); return 'finished';",
+        ));
+        assert_eq!(unawaited.await.unwrap().value["value"], "finished");
+    }
+
+    /// Timers due together run in the order they were set, and a later deadline
+    /// waits for its time whatever was set after it.
+    #[tokio::test]
+    async fn timers_run_by_deadline_then_the_order_they_were_set() {
+        let source = "const order = [];
+await new Promise(resolve => {
+  clearTimeout(setTimeout(() => order.push('cleared'), 0));
+  setTimeout(() => order.push('a'), 0);
+  setTimeout(() => order.push('b'), 0);
+  setTimeout(() => { order.push('later'); resolve(); }, 100);
+  setTimeout(() => order.push('c'), 0);
+  queueMicrotask(() => order.push('micro'));
+});
+return order;";
+        let scope = TestScope::plain().await;
+        let output = bounded(scope.evaluate(source)).await.unwrap();
+        assert_eq!(
+            output.value["value"],
+            json!(["micro", "a", "b", "c", "later"])
+        );
+    }
+
+    /// Timers that are always due do not starve a tool call's response.
+    #[tokio::test]
+    async fn due_timers_and_tool_responses_take_turns() {
+        let scope = TestScope::echo().await;
+        // Each tick outlasts the timer's resolution, so one interval is always
+        // overdue when the other's tick ends.
+        let source = "const tick = () => { const end = performance.now() + 2; while (performance.now() < end); };
+const intervals = [setInterval(tick, 0), setInterval(tick, 0)];
+const response = await tool.echo({value: 'answered'});
+intervals.forEach(clearInterval);
+return response.result;";
+        let output = bounded(scope.evaluate(source)).await.unwrap();
+        assert_eq!(output.value["value"], "answered");
     }
 
     #[tokio::test]
@@ -731,493 +954,6 @@ return {visible: typeof tool.script, imported, deniedResponse};
             })
         );
         assert_eq!(output.unwrap().value, json!({"value":{"computed":42}}));
-    }
-
-    #[test]
-    fn work_pool_accepts_native_arrays_completion_order_and_early_close() {
-        // A failure whatever is thrown still settles its task.
-        let value = evaluate_wrapper(
-            r#"
-const values = [2, 3];
-const pooled = [], settled = [];
-for await (const result of new WorkPool(2).map(values, async value => value * 2)) pooled.push(result);
-const tasks = values.map(value => async () => {
-  if (value === 3) throw new Error("three");
-  return value * 3;
-});
-for await (const result of new WorkPool(2).run(tasks)) settled.push(result);
-const thrown = [{tag: "structured"}, Object.create(null), {get message() { throw 0; }}];
-for await (const {index, error} of new WorkPool(1).run(thrown.map(value => () => { throw value; }))) {
-  settled.push({index, same: error === thrown[index]});
-}
-let rejected = false;
-try { new WorkPool(1).map(values, null); } catch (error) { rejected = error instanceof TypeError; }
-return {values, pooled, settled, rejected};
-"#,
-        );
-        assert_eq!(
-            value,
-            json!({
-                "values": [2, 3],
-                "pooled": [{ "index":0, "value":4 }, { "index":1, "value":6 }],
-                "settled": [
-                    {"index":0,"value":6}, {"index":1,"error":{"name":"Error","message":"three"}},
-                    {"index":0,"same":true}, {"index":1,"same":true}, {"index":2,"same":true},
-                ],
-                "rejected": true,
-            })
-        );
-        let value = evaluate_wrapper(
-            r#"
-const gates = Array.from({length:4}, () => {
-  let resolve; const promise = new Promise(done => { resolve = done; });
-  return {promise, resolve};
-}), started = [];
-const iterator = new WorkPool(2).map(gates, async (gate, index) => {
-  started.push(index);
-  const value = await gate.promise;
-  if (value === "fail") throw new Error("late failure");
-  return value;
-});
-const pending = iterator.next(); gates[1].resolve("second");
-const first = await pending;
-const next = iterator.next(); gates[2].resolve("third");
-const second = await next;
-const closing = iterator.return(); gates[0].resolve("fail");
-await closing;
-return {first, second, started};
-"#,
-        );
-        assert_eq!(value["first"]["value"]["index"], 1);
-        assert_eq!(value["second"]["value"]["index"], 2);
-        assert_eq!(value["started"], json!([0, 1, 2]));
-    }
-
-    /// A feed refills from `next` as items complete, keeps the items beyond its free slots
-    /// for later, never runs one key twice at once, returns failures and wake-ups as
-    /// values, and releases a wake still pending when it ends.
-    #[test]
-    fn work_pool_feeds_ready_items_by_key() {
-        let value = evaluate_wrapper(
-            r#"
-const queue = [{key: "a", n: 1}, {key: "b", n: 2}, {key: "a", n: 3}, {key: "c", n: 4}];
-const asked = [], order = [], live = new Set();
-let overlap = false, released = 0, wakes = 0;
-const gates = new Map();
-const feed = new WorkPool(2).feed(async (running, free) => {
-  asked.push(free);
-  return queue.splice(0, queue.length);
-}, async item => {
-  if (live.has(item.key)) overlap = true;
-  live.add(item.key);
-  await new Promise(resolve => gates.set(item.n, resolve));
-  live.delete(item.key);
-  if (item.n === 4) throw new Error("four");
-  return item.n;
-}, {wake: () => {
-  wakes++;
-  if (wakes === 1) return "ping";
-  return Object.defineProperty(new Promise(() => {}), "release", {value: () => released++});
-}});
-const open = () => { for (const [n, resolve] of gates) { gates.delete(n); resolve(); return; } };
-for await (const r of feed) {
-  order.push("wake" in r ? {wake: r.wake} : r.error ? {key: r.key, error: r.error} : {key: r.key, value: r.value});
-  await sleep(0);
-  open();
-}
-return {order, asked, overlap, released, wakes};
-"#,
-        );
-        assert_eq!(
-            value,
-            json!({
-                "order": [
-                    {"wake":"ping"}, {"key":"a","value":1}, {"key":"b","value":2},
-                    {"key":"a","value":3}, {"key":"c","error":{"name":"Error","message":"four"}},
-                ],
-                "asked": [2, 1, 2],
-                "overlap": false,
-                "released": 1,
-                "wakes": 2,
-            })
-        );
-    }
-
-    /// `JSON.parse` given a value a tool already decoded returns a copy of it, reviver applied.
-    #[test]
-    fn json_parse_takes_a_decoded_value_as_itself() {
-        let source = "const decoded = {a: [1, {b: 2}]}; const copy = JSON.parse(decoded);
-copy.a.push(3);
-const revived = JSON.parse({n: 1}, (_, x) => typeof x === 'number' ? x + 1 : x);
-return {copy, decoded, revived, text: JSON.parse('[1]')};";
-        assert_eq!(
-            evaluate_wrapper(source),
-            json!({"copy": {"a": [1, {"b": 2}, 3]}, "decoded": {"a": [1, {"b": 2}]},
-                   "revived": {"n": 2}, "text": [1]})
-        );
-    }
-
-    #[test]
-    fn response_methods_are_runtime_only_and_do_not_decorate_user_json() {
-        let result = evaluate_wrapper(
-            r#"
-const payload = {id:7, state:"completed", result:null};
-const response = await tool.echo({value:payload});
-const encoded = JSON.stringify(response);
-const received = await receive();
-let logged;
-__skyhookConsoleLog = message => { logged = message; };
-console.log(response);
-return {
-  response, encoded, logged,
-  nonEnumerable:!Object.getOwnPropertyDescriptor(response, "unwrap").enumerable,
-  samePayload:response.unwrap() === response.result,
-  plainPayload:typeof response.result.unwrap === "undefined"
-    && typeof response.result.value.unwrap === "undefined",
-  plainReceive:typeof received.unwrap === "undefined", received,
-};
-"#,
-        );
-        for key in [
-            "nonEnumerable",
-            "samePayload",
-            "plainPayload",
-            "plainReceive",
-        ] {
-            assert_eq!(result[key], true, "{key}: {result}");
-        }
-        let response = &result["response"];
-        for key in ["encoded", "logged"] {
-            assert_eq!(
-                serde_json::from_str::<Value>(result[key].as_str().unwrap()).unwrap(),
-                *response
-            );
-        }
-        assert_eq!(result["received"], json!({"id":99,"state":"completed"}));
-    }
-
-    /// `unwrap()` returns a completed view's result, its state absent or not, and
-    /// throws with the view for any other state.
-    #[test]
-    fn unwrap_returns_completed_results_and_throws_otherwise() {
-        let result = evaluate_wrapper(
-            r#"
-const results = [];
-const settled = {"/state": "completed"};
-for (const [value, absent] of [
-  [{result:{value:42}}, settled], [{}, settled], [{id:8, state:"completed", result:null}],
-  [{id:9, state:"failed", error:"boom", result:{partial:true}, meta:{code:"permission_denied"}}],
-  [{state:"failed", error:"unadmitted"}],
-  [{id:10, state:"running"}],
-]) {
-  __skyhookHostCall = () => JSON.stringify({outcome:"ok", value, presented:{}, absent});
-  const response = await tool.echo({value:null});
-  try { results.push({value:response.unwrap()}); }
-  catch (error) {
-    results.push({message:error.message, sameResponse:error.response === response,
-                  output:error.output ?? "absent", own:{...error}});
-  }
-}
-return results;
-"#,
-        );
-        assert_eq!(
-            result,
-            json!([
-                {"value":{"value":42}},
-                {"value":null},
-                {"value":null},
-                {"message":"boom", "sameResponse":true, "output":{"partial":true},
-                 "own":{"job":9, "code":"permission_denied"}},
-                {"message":"unadmitted", "sameResponse":true, "output":"absent", "own":{}},
-                {"message":"job 10 is not completed (state: running)", "sameResponse":true,
-                 "output":"absent", "own":{"job":10}}
-            ])
-        );
-    }
-
-    #[test]
-    fn returns_await_thenables_convert_errors_and_report_each_unconvertible_member() {
-        let value = evaluate_wrapper(
-            r#"
-const error = new TypeError("bad", {cause: "why"});
-error.code = 7;
-class Point { y = 2; [Symbol("hidden")] = 3; get inherited() { return 4; } }
-class Again { kept = 1; toJSON() { return "again"; } }
-class Itself { kept = 1; toJSON() { return this; } }
-// A serializer naming the parent it meets again, which JSON.stringify accepts.
-class TreeNode {
-  constructor(id, parent) { this.id = id; this.parent = parent; this.children = []; parent?.children.push(this); }
-  toJSON(key) { return key === "parent" ? this.id : {id: this.id, parent: this.parent ?? null, children: this.children}; }
-}
-const tree = new TreeNode(1);
-new TreeNode(2, tree);
-// A serializer that ends by remembering what it has given.
-const seen = new WeakSet();
-const node = {toJSON() { if (seen.has(this)) return "[seen]"; seen.add(this); return {node: this}; }};
-return {
-  awaited: [Promise.resolve(1), (async () => ({inner: tool.echo({value: "nested"})}))(),
-            Object.assign(() => 0, {then: resolve => resolve(2)})],
-  error, text: "\uD800", "a.b": [null], url: new URL("https://example.com/"),
-  dates: [new Date(0), new Date(NaN)], big: 12345678901234567890n, numbers: [NaN, -Infinity],
-  typed: [new Uint8Array([1, 2]), new Float64Array([0.5, NaN]), new BigInt64Array([-1n])],
-  buffers: [new Uint16Array([0x0201]).buffer, new DataView(new Uint8Array([1, 2, 3]).buffer, 1)],
-  set: new Set([1, "a", 1]), regexp: /x+/g, boxed: [Object(1), Object("s"), Object(false), Object(5n)],
-  maps: [new Map([["a", 1], [2, new Set([3])]]), new Map([[{k: 1}, "object"]]), new Map([[1, "n"], ["1", "s"]])],
-  point: Object.defineProperty(new Point(), "x", {enumerable: true, get: () => 1}),
-  custom: {toJSON: key => ({key, at: new Date(0)})},
-  absent: {toJSON: () => undefined}, absences: [{toJSON: () => undefined}, Promise.resolve()],
-  replaced: [{toJSON: () => new Again()}, {toJSON: async () => new Again()}],
-  shared: new SharedArrayBuffer(2),
-  itself: new Itself(), proto: JSON.parse('{"__proto__": {"kept": 1}}'), tree, stateful: {node},
-};
-"#,
-        );
-        assert_eq!(
-            value,
-            json!({
-                "awaited": [1, {"inner": {"id":1, "state":"completed", "result":{"value":"nested"}}}, 2],
-                "error": {"code":7, "name":"TypeError", "message":"bad", "cause":"why"},
-                "text": "\u{fffd}",
-                "a.b": [null],
-                "url": "https://example.com/",
-                "dates": ["1970-01-01T00:00:00.000Z", null],
-                "big": "12345678901234567890",
-                "numbers": [null, null],
-                "typed": [[1, 2], [0.5, null], ["-1"]],
-                "buffers": [[1, 2], [2, 3]],
-                "set": [1, "a"],
-                "regexp": "/x+/g",
-                "boxed": [1, "s", false, "5"],
-                "maps": [{"a": 1, "2": [3]}, [[{"k": 1}, "object"]], [[1, "n"], ["1", "s"]]],
-                "point": {"y": 2, "x": 1},
-                "custom": {"key": "custom", "at": "1970-01-01T00:00:00.000Z"},
-                "absences": [null, null],
-                "replaced": [{"kept": 1}, {"kept": 1}],
-                "shared": [0, 0],
-                "itself": {"kept": 1},
-                "proto": {"__proto__": {"kept": 1}},
-                "tree": {"id": 1, "parent": null, "children": [{"id": 2, "parent": 1, "children": []}]},
-                "stateful": {"node": {"node": "[seen]"}},
-            })
-        );
-        // Each member that does not convert is reported and kept as null.
-        let failed = evaluate_wrapper_envelope(
-            r#"
-const keys = new Error("keys");
-keys["\uD800"] = 1;
-let deep = [];
-for (let i = 0; i < 100; i++) deep = [deep];
-const loop = {toJSON: () => ({loop})};
-return {kept: 1, list: [1, , undefined], a: {b: undefined}, "b.c": () => 0, keys, deep,
-        get thrower() { throw new TypeError("boom"); },
-        symbol: Symbol("s"), weak: new WeakMap(),
-        odd: Object.defineProperty(new WeakSet(), "constructor", {value: {name: "\uD800"}}),
-        json: {toJSON() { throw new Error("late"); }}, loop,
-        rejected: Promise.reject(new Error("no"))};
-"#,
-        );
-        let message = failed.failure.unwrap().message;
-        assert!(
-            message.starts_with(
-                r#"the returned value has a function at $["b.c"]; an unpaired surrogate in a key at $.keys; nesting deeper than 100 at $.deep[0][0][0][0][0][0][0][0][0][0][0][0][0][0]…; a throwing property"#
-            ),
-            "{message}"
-        );
-        for problem in [
-            "; a throwing property at $.thrower: TypeError: boom; a symbol at $.symbol; \
-             a WeakMap at $.weak; a \u{fffd} at $.odd; a throwing toJSON at $.json: late; \
-             nesting deeper than 100 at $.loop.loop.loop.loop",
-            "; a rejected promise at $.rejected: no",
-        ] {
-            assert!(message.contains(problem), "{problem}: {message}");
-        }
-        let value = &failed.returned.value;
-        for member in [
-            "b.c", "thrower", "symbol", "weak", "odd", "json", "rejected",
-        ] {
-            assert_eq!(value.get(member), Some(&Value::Null), "{member}");
-        }
-        // Undefined converts as in JSON.stringify, as no problem.
-        assert_eq!(value["list"], json!([1, null, null]));
-        assert_eq!(value["a"], json!({}));
-        assert_eq!(value["keys"], json!({"name":"Error", "message":"keys"}));
-        assert_eq!(value["kept"], 1);
-    }
-
-    /// A feed offered only keys already running waits for a completion or a wake rather
-    /// than asking again.
-    #[test]
-    fn a_feed_offered_only_running_keys_waits_for_completion() {
-        let result = evaluate_wrapper(
-            r#"
-let open, done = false, wakes = 0;
-const gate = new Promise(resolve => { open = resolve; });
-const results = [];
-const feed = new WorkPool(2).feed(async () => done ? [] : [{key: "a"}], async () => {
-  await gate;
-  done = true;
-  return 1;
-}, {wake: () => wakes++ ? new Promise(() => {}) : "ping"});
-for await (const r of feed) {
-  results.push("wake" in r ? r.wake : r.value);
-  open();
-}
-return results;
-"#,
-        );
-        assert_eq!(result, json!(["ping", 1]));
-    }
-
-    /// A released receive returns its value to the oldest receive still waiting, and
-    /// values released by feeds that end with their wakes taken but unread reach later
-    /// receives in the order they arrived. A wake still waiting when its feed ends keeps
-    /// nothing: the value its receive was pulling reaches the next `receive()`.
-    #[test]
-    fn released_receives_keep_their_arrival_order() {
-        let result = evaluate_wrapper(
-            r#"
-const answers = [];
-__skyhookHostCall = () => new Promise(resolve => answers.push(value => {
-  resolve(JSON.stringify({outcome: "ok", value: {value}, presented: {}}));
-}));
-const first = receive();
-answers.shift()("one");
-await first;
-const second = receive();
-first.release();
-const third = receive();
-answers.shift()("two");
-return [await second, await third].map(received => received.value);
-"#,
-        );
-        assert_eq!(result, json!(["one", "two"]));
-        let result = evaluate_wrapper(
-            r#"
-const answers = [], wakes = [];
-__skyhookHostCall = () => new Promise(resolve => answers.push(value => {
-  resolve(JSON.stringify({outcome: "ok", value: {value}, presented: {}}));
-}));
-const fed = () => {
-  let offered = false;
-  const next = async () => offered ? [] : (offered = true, [{key: 1}]);
-  const wake = () => { const received = receive(); wakes.push(received); return received; };
-  return new WorkPool(1).feed(next, async () => "done", {wake});
-};
-const feeds = [fed(), fed()];
-for (const feed of feeds) await feed.next();
-for (const [index, value] of ["one", "two"].entries()) {
-  answers.shift()(value);
-  await wakes[index];
-}
-for (const feed of feeds) await feed.return();
-return [await receive(), await receive()].map(received => received.value);
-"#,
-        );
-        assert_eq!(result, json!(["one", "two"]));
-        let result = evaluate_wrapper(
-            r#"
-const answers = [];
-__skyhookHostCall = () => new Promise(resolve => answers.push(value => {
-  resolve(JSON.stringify({outcome: "ok", value: {value}, presented: {}}));
-}));
-for await (const _ of new WorkPool(1).feed(async () => [], async () => 0, {wake: receive})) {}
-const once = [{key: 1}];
-for await (const _ of new WorkPool(1).feed(async () => once.splice(0), async () => sleep(0), {wake: receive})) {}
-const first = receive(), second = receive();
-answers.shift()("one");
-await first;
-answers.shift()("two");
-return [await first, await second].map(received => received.value);
-"#,
-        );
-        assert_eq!(result, json!(["one", "two"]));
-    }
-
-    #[test]
-    fn arguments_convert_when_a_builder_is_made() {
-        let result = evaluate_wrapper(
-            r#"
-const rejected = [];
-for (const make of [
-  () => tool.echo({value: [undefined]}),
-  () => tool.echo({value: tool.echo({value: 1})}),
-  () => tool.echo({value: "\uD800"}),
-  () => tool.echo([]),
-  () => tool.echo(Promise.resolve({value: 1})),
-  () => tool.echo({value: [() => 0]}),
-  () => tool.echo({value: {symbol: Symbol()}}),
-  () => tool.echo({value: new WeakMap()}),
-  () => tool.echo({value: {toJSON() { throw new Error("no"); }}}),
-  () => tool.echo({value: [{toJSON() {}}]}),
-  () => {
-    // Its length is read once, so the elements a getter removes are still slots.
-    const shrinking = [0, 1, 2];
-    Object.defineProperty(shrinking, 0, {get() { shrinking.length = 1; return 0; }});
-    return tool.echo({value: shrinking});
-  },
-]) {
-  try { make(); rejected.push(null); } catch (error) { rejected.push(error.message); }
-}
-await tool.echo({value: {kept: 1, omitted: undefined}});
-await tool.echo({value: [new URL("https://example.com/a b"), new Date(0), 1n, new Map([[1, new Set([2])]])]});
-await tool.echo(new Map([["value", NaN]]));
-await tool.echo({value: {absent: {toJSON() {}}}});
-return {rejected, calls: __testCalls};
-"#,
-        );
-        assert_eq!(
-            result,
-            json!({
-                "rejected": [
-                    "tool.echo argument has undefined at $.value[0]",
-                    "tool.echo argument has an unawaited promise or tool call at $.value",
-                    "tool.echo argument has an unpaired surrogate at $.value",
-                    "tool.echo argument must be a plain object",
-                    "tool.echo argument has an unawaited promise or tool call at $",
-                    "tool.echo argument has a function at $.value[0]",
-                    "tool.echo argument has a symbol at $.value.symbol",
-                    "tool.echo argument has a WeakMap at $.value",
-                    "tool.echo argument has a throwing toJSON at $.value: no",
-                    "tool.echo argument has undefined at $.value[0]",
-                    "tool.echo argument has undefined at $.value[1]",
-                ],
-                "calls": [
-                    {"type":"call", "name":"echo", "arguments":{"value":{"kept":1}}},
-                    {"type":"call", "name":"echo", "arguments":{"value":
-                        ["https://example.com/a%20b", "1970-01-01T00:00:00.000Z", "1", {"1": [2]}]}},
-                    {"type":"call", "name":"echo", "arguments":{"value":null}},
-                    {"type":"call", "name":"echo", "arguments":{"value":{}}},
-                ],
-            })
-        );
-    }
-
-    /// Each returned thenable continues as soon as it settles, so a branch may wait
-    /// on a call nested in another's resolved value; members keep their order.
-    #[test]
-    fn returned_branches_continue_independently_in_source_order() {
-        let envelope = evaluate_wrapper_envelope(
-            r#"
-const reply = __skyhookHostCall;
-let release;
-const gate = new Promise(resolve => { release = resolve; });
-__skyhookHostCall = async encoded => {
-  const {value} = JSON.parse(encoded).arguments;
-  if (value === "waits") await gate;
-  if (value === "releases") release();
-  return reply(encoded);
-};
-return {waits: tool.echo({value: "waits"}), nested: (async () => ({releases: tool.echo({value: "releases"})}))()};
-"#,
-        );
-        let value = &envelope.returned.value;
-        assert_eq!(
-            value.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["waits", "nested"]
-        );
-        assert_eq!(value["waits"]["result"]["value"], "waits");
-        assert_eq!(value["nested"]["releases"]["result"]["value"], "releases");
     }
 
     /// Scripts read a field a response's schemas declare but it lacks as `null`,

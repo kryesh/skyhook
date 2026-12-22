@@ -149,9 +149,10 @@ question has `state: "waiting_input"`; `jobs({job})` returns its questions, head
 
 Jobs normally follow `queued → running → completed`, optionally cycling through
 `waiting_input → running`; `failed`, `cancelled`, and `interrupted` are terminal alternatives.
-A `jobs({job})` read acknowledges the question or result it returned, suppressing duplicate
-automatic notification; an outcome that arrives after the read is still notified. Explicit reads
-remain repeatable, and `jobs` itself never waits; see
+When the owner reads a question or result with `jobs({job})`, that read acknowledges it,
+suppressing duplicate notification. A listing, another agent's read or a read before the outcome
+arrives leaves the owner's notification pending. Explicit reads remain repeatable, and `jobs`
+itself never waits; see
 [waiting for background work](#waiting-for-background-work).
 Unanswered questions do not expire. Send answers to the stable child-agent job ID.
 
@@ -162,6 +163,16 @@ omission or null means no deadline. An explicit timeout is a positive whole numb
 When it expires, execution stops and captured output is retained. A nonzero command exit is a
 normal result; see [tool result shapes](../reference/job-output.md#tool-result-shapes) for process
 payloads.
+
+Cancelling a script stops its JavaScript and cancels the calls it owns. A thrown error
+or a failed script does not itself cancel jobs that have already started. Console output
+received before cancellation stays available.
+
+A script on a [machine daemon](../guide/daemon.md) can reconnect after a network drop.
+It continues the same run, without repeating calls. An ordinary call on the lost stream,
+such as `exec`, still fails; the script can read that failure. Restarting the daemon or
+server loses the run. A tethered script cannot reconnect. Work may have taken effect even
+if the session never received its result.
 
 ## Job names
 

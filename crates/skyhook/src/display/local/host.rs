@@ -1,6 +1,6 @@
 //! Where the sessions performed in this process are launched from: the host that keeps
 //! them, and the one a front end is when it opens one product's sessions itself.
-use super::Aside;
+use super::{Aside, ForLaunch};
 use crate::agent::SessionHandle;
 use crate::launch::Hosting;
 use crate::launch::startup::Startup;
@@ -113,19 +113,13 @@ pub enum Resumed<'a> {
 /// sessions launch for that opening ([`Startup::new_session`]), and says which sessions it
 /// keeps for that front end.
 pub trait Host: Send + Sync + 'static {
-    /// What a new session of `product` in `place` is launched from, and what hosts it,
-    /// reading what it needs of a machine first through `aside`.
-    fn launch<'a>(
-        &'a self,
-        product: &'a HostName,
-        place: &'a Place,
-        aside: Aside<'a>,
-    ) -> HostFuture<'a, (Startup, Hosting)>;
+    /// What the new session is launched from and what hosts it. The product is offered
+    /// in this place. Only this opening may keep the connection that read its file.
+    fn launch<'a>(&'a self, opening: ForLaunch<'a>) -> HostFuture<'a, (Startup, Hosting)>;
 
     /// What a new session of `product` in `place` would be launched from now, which its
     /// draft's catalog is of: what [`launch`](Self::launch) starts it from, reading through
-    /// `aside` as it does, before there is a session, and reaching nothing that would host
-    /// it.
+    /// `aside` and keeping no connection.
     fn startup<'a>(
         &'a self,
         product: &'a HostName,
@@ -134,8 +128,8 @@ pub trait Host: Send + Sync + 'static {
     ) -> HostFuture<'a, Startup>;
 
     /// How the front end resumes `session`, which every resume of it asks first, whether
-    /// the session is open here or not, a launch reading through `aside` as
-    /// [`launch`](Self::launch) does. A session the host keeps none of for its front end
+    /// the session is open here or not, a reopen reading through `aside`.
+    /// A session the host keeps none of for its front end
     /// is refused as one it has never heard of.
     fn resume<'a>(&'a self, session: SessionId, aside: Aside<'a>) -> HostFuture<'a, Resumed<'a>>;
 
@@ -283,11 +277,11 @@ pub trait Host: Send + Sync + 'static {
 impl Kept {
     /// Its row, showing `summary` and held as `held` says: what a listing reads, and
     /// what a host makes of what it is told.
-    pub(super) fn row(&self, summary: SessionSummary, held: Held) -> SessionRow {
+    pub(super) fn row(self, summary: SessionSummary, held: Held) -> SessionRow {
         SessionRow {
             id: self.session,
-            product: self.product.clone(),
-            site: self.site.clone(),
+            product: self.product,
+            site: self.site,
             summary,
             held,
         }
@@ -347,13 +341,10 @@ impl Own {
 }
 
 impl Host for Own {
-    fn launch<'a>(
-        &'a self,
-        product: &'a HostName,
-        place: &'a Place,
-        _: Aside<'a>,
-    ) -> HostFuture<'a, (Startup, Hosting)> {
-        let started = self.owns(product, place.kind()).map(|()| self.started());
+    fn launch<'a>(&'a self, opening: ForLaunch<'a>) -> HostFuture<'a, (Startup, Hosting)> {
+        let started = self
+            .owns(opening.product, opening.place.kind())
+            .map(|()| self.started());
         Box::pin(std::future::ready(started))
     }
 

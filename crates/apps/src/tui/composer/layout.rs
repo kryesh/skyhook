@@ -1,235 +1,300 @@
 //! Visual composer rows, source-to-cell cursor mapping, and atomic paste clipping.
-use super::{Composer, Kind, Token};
-use ratatui::{
-    style::Style,
-    text::{Line, Span},
-};
-use std::collections::BTreeMap;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use super::{Composer, OBJECT};
+use crate::tui::wrapping::{cells, fitting_prefix};
+use std::{ops::Range, sync::Arc};
 
-#[derive(Clone, Debug)]
-pub struct ComposerSpan {
-    pub(crate) text: String,
-    pub(crate) paste: bool,
-    pub(crate) selected: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Word,
+    Space,
+    Newline,
+    Tab,
+    Paste,
 }
-#[derive(Clone, Debug, Default)]
-pub struct ComposerRow {
-    pub(crate) spans: Vec<ComposerSpan>,
-    pub(crate) width: usize,
+
+/// One insertion point before each grapheme or atomic paste, and one at EOF.
+struct Stop {
+    source: usize,
+    display: usize,
+    column: usize,
+    width: usize,
+    kind: Kind,
 }
-impl ComposerRow {
-    pub fn line(&self, base: Style, paste: Style, selection: Style) -> Line<'static> {
-        Line::from(
-            self.spans
-                .iter()
-                .map(|span| {
-                    let style = if span.paste { base.patch(paste) } else { base };
-                    Span::styled(
-                        span.text.clone(),
-                        if span.selected {
-                            style.patch(selection)
-                        } else {
-                            style
-                        },
-                    )
-                })
-                .collect::<Vec<_>>(),
+
+/// Only edits and resizing affect wrapping. A moving selection just changes
+/// which stops are highlighted, including the space standing for a newline.
+#[derive(Default)]
+pub(super) struct Geometry {
+    text: String,
+    stops: Vec<Stop>,
+    rows: Vec<usize>,
+    width: usize,
+}
+
+impl Geometry {
+    fn layout(
+        mut self,
+        text: &str,
+        pastes: impl Iterator<Item = (usize, String)>,
+        width: usize,
+    ) -> Self {
+        self.width = width.max(1);
+        self.text = String::with_capacity(text.len());
+        self.stops.clear();
+        self.stops.reserve(text.chars().count() + 1);
+        self.rows.clear();
+        self.rows.push(0);
+        let mut offset = 0;
+        for (start, label) in pastes {
+            self.plain(&text[offset..start], offset);
+            let (label, used) = fitting_prefix(&label, self.width);
+            self.push(start, Kind::Paste, label, used);
+            offset = start + OBJECT.len();
+        }
+        self.plain(&text[offset..], offset);
+        self.push(text.len(), Kind::Space, "", 0);
+        self.wrap();
+        self
+    }
+
+    fn plain(&mut self, text: &str, offset: usize) {
+        for (i, g, width) in cells(text) {
+            let start = offset + i;
+            match g {
+                "\n" | "\r\n" => self.push(start, Kind::Newline, "", 0),
+                "\t" => {
+                    let n = self.width.min(4);
+                    self.push(start, Kind::Tab, &"    "[..n], n);
+                }
+                " " => self.push(start, Kind::Space, g, width),
+                _ if matches!(g.as_bytes(), [b'!'..=b'~']) => {
+                    self.push(start, Kind::Word, g, width)
+                }
+                _ => {
+                    let kind = if g.chars().all(char::is_whitespace) {
+                        Kind::Space
+                    } else {
+                        Kind::Word
+                    };
+                    // Controls form their own grapheme (except CRLF above).
+                    if g.contains(char::is_control) {
+                        self.push(start, kind, "�", 1);
+                    } else if width > self.width {
+                        self.push(start, kind, "�", width);
+                    } else {
+                        self.push(start, kind, g, width);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, source: usize, kind: Kind, text: &str, width: usize) {
+        self.stops.push(Stop {
+            source,
+            display: self.text.len(),
+            column: 0,
+            width,
+            kind,
+        });
+        self.text.push_str(text);
+    }
+
+    /// Move a word as a whole if it fits on a fresh row, otherwise split it at
+    /// grapheme boundaries. Whitespace and atomic paste labels wrap individually.
+    fn wrap(&mut self) {
+        let mut column = 0;
+        for i in 0..self.stops.len() {
+            let stop = &self.stops[i];
+            if stop.kind == Kind::Newline {
+                // Even an exactly full explicit line has its insertion point at
+                // the exclusive edge; only its *next* stop starts a fresh row.
+                self.stops[i].column = column;
+                self.rows.push(i + 1);
+                column = 0;
+                continue;
+            }
+            let mut needed = stop.width;
+            if column > 0 && stop.kind == Kind::Word && self.stops[i - 1].kind != Kind::Word {
+                let word: usize = self.stops[i..]
+                    .iter()
+                    .take_while(|s| s.kind == Kind::Word)
+                    .map(|s| s.width)
+                    .sum();
+                if word <= self.width {
+                    needed = word;
+                }
+            }
+            if column >= self.width || (column > 0 && column + needed > self.width) {
+                self.rows.push(i);
+                column = 0;
+            }
+            self.stops[i].column = column;
+            // An oversized grapheme still wraps at its full width, but the
+            // visible replacement consumes just one cell on its fresh row.
+            let width = self.stops[i].width;
+            column += if width > self.width { 1 } else { width };
+        }
+    }
+
+    fn stop(&self, offset: usize) -> usize {
+        self.stops.partition_point(|s| s.source <= offset) - 1
+    }
+
+    fn position(&self, index: usize) -> (usize, usize) {
+        (
+            self.rows.partition_point(|&start| start <= index) - 1,
+            self.stops[index].column,
         )
     }
+
+    fn view(self: Arc<Self>, cursor: usize, anchor: Option<usize>) -> ComposerLayout {
+        let index = self.stop(cursor);
+        let anchor = anchor.map_or(index, |a| self.stop(a));
+        ComposerLayout {
+            cursor: self.position(index),
+            selection: index.min(anchor)..index.max(anchor),
+            geometry: self,
+        }
+    }
 }
-#[derive(Clone, Debug)]
+
 pub struct ComposerLayout {
-    pub(crate) rows: Vec<ComposerRow>,
+    geometry: Arc<Geometry>,
+    selection: Range<usize>,
     /// (visual row, terminal-cell column). Before a newline terminating an
     /// exactly full row, column equals width; renderers must reserve one padding
     /// cell for that exclusive edge rather than clamp onto the final character.
     pub(crate) cursor: (usize, usize),
-    positions: BTreeMap<usize, (usize, usize)>,
 }
+
+pub(crate) struct Glyph<'a> {
+    pub column: usize,
+    pub text: &'a str,
+    pub paste: bool,
+    pub selected: bool,
+    pub expanded: bool,
+}
+
 impl ComposerLayout {
-    pub fn cursor_position(&self, offset: usize) -> (usize, usize) {
-        self.positions
-            .range(..=offset)
-            .next_back()
-            .map_or((0, 0), |(_, pos)| *pos)
+    pub fn plain_text(text: &str, cursor: usize, anchor: Option<usize>, width: usize) -> Self {
+        Arc::new(Geometry::default().layout(text, std::iter::empty(), width)).view(cursor, anchor)
     }
+
+    pub fn rows(&self) -> usize {
+        self.geometry.rows.len()
+    }
+
+    /// Follow the caret unless the user scrolled, clamping a pinned top after resize.
+    pub(crate) fn visible(&self, height: usize, scroll: Option<usize>) -> Range<usize> {
+        let top = match scroll {
+            Some(row) => row.min(self.rows().saturating_sub(height)),
+            None => self.cursor.0.saturating_sub(height.saturating_sub(1)),
+        };
+        top..(top + height).min(self.rows())
+    }
+
+    fn indices(&self, row: usize) -> Range<usize> {
+        let g = &self.geometry;
+        g.rows[row]..g.rows.get(row + 1).copied().unwrap_or(g.stops.len())
+    }
+
+    pub(crate) fn row(&self, row: usize) -> impl Iterator<Item = Glyph<'_>> {
+        let g = &self.geometry;
+        self.indices(row).filter_map(move |i| {
+            let stop = &g.stops[i];
+            let selected = self.selection.contains(&i);
+            let text = if stop.kind == Kind::Newline && selected && stop.column < g.width {
+                " "
+            } else if stop.width == 0 {
+                return None;
+            } else {
+                &g.text[stop.display..g.stops[i + 1].display]
+            };
+            Some(Glyph {
+                column: stop.column,
+                text,
+                paste: stop.kind == Kind::Paste,
+                selected,
+                expanded: matches!(stop.kind, Kind::Tab | Kind::Paste),
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub fn cursor_position(&self, offset: usize) -> (usize, usize) {
+        self.geometry.position(self.geometry.stop(offset))
+    }
+
     pub(crate) fn closest(&self, row: usize, column: usize) -> usize {
-        self.positions
+        self.geometry.stops[self.indices(row)]
             .iter()
-            .filter(|(_, (r, _))| *r == row)
-            .min_by_key(|(offset, (_, col))| (col.abs_diff(column), **offset))
-            .map_or(0, |(offset, _)| *offset)
+            .min_by_key(|s| s.column.abs_diff(column))
+            .unwrap()
+            .source
     }
 }
 
 impl Composer {
-    /// Word wrapping preserves all source whitespace, splits overlong words only
-    /// at grapheme boundaries, and clips a paste label rather than splitting it.
-    /// A full last row gets an empty caret row; callers must not wrap these rows
-    /// again. Tabs occupy four cells and other terminal controls are made visible.
-    pub fn layout(&self, width: usize) -> std::sync::Arc<ComposerLayout> {
-        let key = (self.revision, self.draft.cursor, self.draft.anchor, width);
+    pub fn layout(&self) -> ComposerLayout {
+        let key = (self.revision, self.width);
         let mut cache = self.layout_cache.borrow_mut();
-        if let Some((cached, layout)) = &*cache
+        if let Some((cached, geometry)) = &*cache
             && *cached == key
         {
-            return layout.clone();
+            return geometry.clone().view(self.draft.cursor, self.draft.anchor);
         }
-        let layout = std::sync::Arc::new(ComposerLayout::from_tokens(
-            self.tokens(),
-            self.draft.text.len(),
-            self.draft.cursor,
-            self.draft.anchor,
-            width,
-        ));
-        *cache = Some((key, layout.clone()));
-        layout
+        // Reuse the previous row and stop buffers when no view still needs them.
+        let previous = cache
+            .take()
+            .and_then(|(_, g)| Arc::into_inner(g))
+            .unwrap_or_default();
+        let pastes = self
+            .draft
+            .pastes
+            .iter()
+            .map(|(&start, paste)| (start, paste.label()));
+        let geometry = Arc::new(previous.layout(&self.draft.text, pastes, self.width));
+        *cache = Some((key, geometry.clone()));
+        geometry.view(self.draft.cursor, self.draft.anchor)
     }
-}
-
-impl ComposerLayout {
-    /// Lay out plain text with the composer's whitespace-preserving wrapping and
-    /// source-byte cursor/selection mapping. Offsets inside a grapheme snap to
-    /// its start.
-    /// Render these rows without further wrapping, reserving a padding cell for
-    /// the cursor at the exclusive edge of an exactly full explicit line.
-    pub fn plain_text(text: &str, cursor: usize, anchor: Option<usize>, width: usize) -> Self {
-        Self::from_tokens(
-            Token::plain(text, 0).collect(),
-            text.len(),
-            cursor,
-            anchor,
-            width,
-        )
-    }
-
-    fn from_tokens(
-        tokens: Vec<Token>,
-        text_len: usize,
-        cursor: usize,
-        anchor: Option<usize>,
-        width: usize,
-    ) -> Self {
-        let width = width.max(1);
-        let cursor = Token::boundary(&tokens, text_len, cursor);
-        let selection = anchor.map(|a| {
-            let a = Token::boundary(&tokens, text_len, a);
-            a.min(cursor)..a.max(cursor)
-        });
-        // Construction always has exactly one current (last) row.
-        let mut rows = vec![ComposerRow::default()];
-        let mut positions = BTreeMap::new();
-        positions.insert(0, (0, 0));
-        let mut i = 0;
-        while i < tokens.len() {
-            let token = &tokens[i];
-            if token.kind == Kind::Newline {
-                // Preserve the insertion point after a full row instead of
-                // clamping onto its final character or wide continuation cell.
-                // Rendering reserves a padding cell for this exclusive edge.
-                positions.insert(
-                    token.source.start,
-                    (rows.len() - 1, rows.last().unwrap().width),
-                );
-                let row = rows.last_mut().unwrap();
-                if selection
-                    .as_ref()
-                    .is_some_and(|r| r.start <= token.source.start && token.source.start < r.end)
-                    && row.width < width
-                {
-                    row.spans.push(ComposerSpan {
-                        text: " ".into(),
-                        paste: false,
-                        selected: true,
-                    });
-                }
-                rows.push(ComposerRow::default());
-                positions.insert(token.source.end, (rows.len() - 1, 0));
-                i += 1;
-                continue;
-            }
-            // Wrap a whole word when it fits on a fresh row. Whitespace is not
-            // discarded or bundled with the word, unlike Paragraph's trim mode.
-            if token.kind == Kind::Word && (i == 0 || tokens[i - 1].kind != Kind::Word) {
-                let word_width: usize = tokens[i..]
-                    .iter()
-                    .take_while(|t| t.kind == Kind::Word)
-                    .map(|t| UnicodeWidthStr::width(t.text.as_str()))
-                    .sum();
-                let column = rows.last().unwrap().width;
-                if column > 0 && word_width <= width && column + word_width > width {
-                    rows.push(ComposerRow::default());
-                }
-            }
-            let raw_width = UnicodeWidthStr::width(token.text.as_str());
-            let token_width = raw_width.min(width);
-            let current = rows.last().unwrap().width;
-            if current >= width || (current > 0 && current + token_width > width) {
-                rows.push(ComposerRow::default());
-            }
-            let row_index = rows.len() - 1;
-            let row = rows.last_mut().unwrap();
-            positions.insert(token.source.start, (row_index, row.width));
-            let (display, displayed_width) = clip(&token.text, width);
-            row.spans.push(ComposerSpan {
-                text: display,
-                paste: token.kind == Kind::Paste,
-                selected: selection
-                    .as_ref()
-                    .is_some_and(|r| r.start < token.source.end && token.source.start < r.end),
-            });
-            row.width += displayed_width;
-            positions.insert(token.source.end, (row_index, row.width));
-            i += 1;
-        }
-        if rows.last().unwrap().width >= width {
-            rows.push(ComposerRow::default());
-            positions.insert(text_len, (rows.len() - 1, 0));
-        }
-        let mut layout = ComposerLayout {
-            rows,
-            cursor: (0, 0),
-            positions,
-        };
-        layout.cursor = layout.cursor_position(cursor);
-        layout
-    }
-}
-
-fn clip(text: &str, width: usize) -> (String, usize) {
-    let mut out = String::new();
-    let mut used = 0;
-    for g in text.graphemes(true) {
-        let n = UnicodeWidthStr::width(g);
-        if used + n > width {
-            // A wide grapheme cannot be displayed on a one-cell terminal. Keep
-            // an atomic, visible replacement with the same source mapping.
-            if out.is_empty() {
-                out.push('�');
-                used = 1;
-            }
-            break;
-        }
-        out.push_str(g);
-        used += n;
-    }
-    (out, used)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::plain;
+    use super::super::tests::{key, plain};
     use super::*;
-    use crate::tui::editor::{EditOutcome, TextField};
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
-    use ratatui::style::Color;
+    use crate::tui::editor::TextField;
+    use crossterm::event::{KeyCode, KeyModifiers as M};
 
-    fn rows(editor: &Composer, width: usize) -> Vec<String> {
-        let layout = editor.layout(width);
-        let rows = layout.rows.iter();
-        rows.map(|r| r.spans.iter().map(|s| s.text.as_str()).collect())
+    impl ComposerLayout {
+        pub(in super::super) fn assert_units(&self, editor: &Composer) {
+            let g = &self.geometry;
+            for position in [Some(editor.cursor()), editor.anchor()]
+                .into_iter()
+                .flatten()
+            {
+                assert_eq!(g.stops[g.stop(position)].source, position);
+            }
+            for pair in g.stops.windows(2) {
+                let source = pair[0].source..pair[1].source;
+                assert_eq!(
+                    pair[0].kind == Kind::Paste,
+                    editor.draft.pastes.contains_key(&source.start)
+                );
+                for offset in source
+                    .clone()
+                    .filter(|&i| editor.text().is_char_boundary(i))
+                {
+                    assert_eq!(editor.unit(offset), source);
+                }
+            }
+        }
+    }
+
+    fn rows(layout: &ComposerLayout) -> Vec<String> {
+        (0..layout.rows())
+            .map(|row| layout.row(row).map(|s| s.text).collect())
             .collect()
     }
 
@@ -246,33 +311,39 @@ mod tests {
             ("abcd", 4, &["abcd", ""]),
             ("abcd\n", 4, &["abcd", ""]),
             ("", 0, &[""]),
+            ("a\tb", 2, &["a", "  ", "b"]),
             ("a\tb", 6, &["a    b", ""]),
             ("\u{1b}[31m", 80, &["�[31m"]),
             ("界", 1, &["�", ""]),
+            ("a\u{600}界", 2, &["a", "�"]),
             ("a\r\nb", 4, &["a", "b"]),
         ] {
-            assert_eq!(rows(&plain(text), width), expected, "{text:?}");
+            let layout = ComposerLayout::plain_text(text, text.len(), None, width);
+            assert_eq!(rows(&layout), expected, "{text:?}");
         }
-        assert_eq!(plain("abcd").layout(4).cursor, (1, 0));
+        assert_eq!(
+            ComposerLayout::plain_text("abcd", 4, None, 4).cursor,
+            (1, 0)
+        );
         // The cursor uses the full word layout, not prefix wrapping.
-        let mut editor = plain("hello world");
-        editor.set_selection(editor.anchor(), "hello w".len());
-        let layout = editor.layout(8);
+        let layout = ComposerLayout::plain_text("hello world", "hello w".len(), None, 8);
         assert_eq!((layout.cursor, layout.cursor_position(6)), ((1, 1), (1, 0)));
     }
 
     #[test]
     fn unicode_width_and_tabs() {
-        let editor = plain("界界 e\u{301} 👩‍💻");
-        let layout = editor.layout(5);
-        assert_eq!(rows(&editor, 5), ["界界 ", "e\u{301} 👩‍💻"]);
-        assert_eq!(
-            layout.rows.iter().map(|r| r.width).collect::<Vec<_>>(),
-            [5, 4]
-        );
+        let text = "界界 e\u{301} 👩‍💻";
+        let layout = ComposerLayout::plain_text(text, text.len(), None, 5);
+        let lines = rows(&layout);
+        assert_eq!(lines, ["界界 ", "e\u{301} 👩‍💻"]);
+        let widths = lines
+            .iter()
+            .map(|line| crate::tui::wrapping::cells_width(line));
+        assert_eq!(widths.collect::<Vec<_>>(), [5, 4]);
         assert_eq!(layout.cursor, (1, 4));
         // A literal object marker stays ordinary text in a plain editor.
-        assert!(!ComposerLayout::plain_text("\u{fffc}", 3, None, 4).rows[0].spans[0].paste);
+        let literal = ComposerLayout::plain_text(OBJECT, OBJECT.len(), None, 4);
+        assert!(!literal.row(0).next().unwrap().paste);
         let layout = ComposerLayout::plain_text("界e\u{301}\tq", 5, Some(3), 8);
         assert_eq!(layout.cursor, (0, 2)); // Inside the combining grapheme.
         assert_eq!(layout.cursor_position(2), (0, 0)); // Inside the wide UTF-8 glyph.
@@ -285,13 +356,12 @@ mod tests {
         let mut editor = plain("prefix ");
         editor.insert_paste("one\ntwo\n".into());
         let label = editor.draft.pastes.values().next().unwrap().label();
-        assert_eq!(
-            rows(&editor, label.len()),
-            ["prefix ".to_string(), label.clone()]
-        );
-        let narrow = editor.layout(5);
-        let spans = narrow.rows.iter().flat_map(|r| &r.spans);
-        let pastes: Vec<_> = spans.filter(|s| s.paste).map(|s| s.text.as_str()).collect();
+        editor.set_width(label.len());
+        assert_eq!(rows(&editor.layout()), ["prefix ", &label]);
+        editor.set_width(5);
+        let narrow = editor.layout();
+        let spans = (0..narrow.rows()).flat_map(|r| narrow.row(r));
+        let pastes: Vec<_> = spans.filter(|s| s.paste).map(|s| s.text).collect();
         assert_eq!(pastes, ["[Past"]);
         assert_eq!(
             (narrow.cursor_position(7).1, narrow.cursor_position(10).1),
@@ -304,56 +374,41 @@ mod tests {
     fn selection_styling_tracks_wrapped_source_and_atomic_paste() {
         let plain_layout = ComposerLayout::plain_text("a\t界\nx", 6, Some(1), 8);
         assert_eq!(plain_layout.cursor, (1, 0));
-        let spans = plain_layout.rows[0].spans.iter();
-        let selected: Vec<_> = spans.map(|s| (s.text.as_str(), s.selected)).collect();
+        let spans = plain_layout.row(0);
+        let selected: Vec<_> = spans.map(|s| (s.text, s.selected)).collect();
         assert_eq!(
             selected,
             [("a", false), ("    ", true), ("界", true), (" ", true)]
         );
-        assert!(!plain_layout.rows[1].spans[0].selected);
+        assert!(!plain_layout.row(1).next().unwrap().selected);
         let mut editor = plain("hello ");
         editor.insert_paste("contents".into());
         editor.insert(" end");
-        editor.set_selection(Some(6), editor.cursor());
-        editor.set_selection(editor.anchor(), 10);
-        let layout = editor.layout(10);
-        let spans: Vec<_> = layout.rows.iter().flat_map(|r| &r.spans).collect();
+        editor.set_selection(Some(6), 10);
+        editor.set_width(10);
+        let layout = editor.layout();
+        let spans: Vec<_> = (0..layout.rows()).flat_map(|r| layout.row(r)).collect();
         assert!(spans.iter().find(|s| s.paste).unwrap().selected);
         assert!(!spans[0].selected);
-        let (text, paste, selection) = (Color::White, Color::Blue, Color::Gray);
-        for row in &layout.rows {
-            let style = Style::default();
-            let line = row.line(style.fg(text), style.fg(paste), style.bg(selection));
-            for (source, rendered) in row.spans.iter().zip(line.spans) {
-                assert_eq!(rendered.style.bg, source.selected.then_some(selection));
-                assert_eq!(
-                    rendered.style.fg,
-                    Some(if source.paste { paste } else { text })
-                );
-            }
-        }
     }
 
     #[test]
     fn full_width_newline_caret_uses_exclusive_edge() {
         for (text, newline) in [("abcd\nx", 4), ("ab界\nx", 5)] {
             let mut editor = plain(text);
-            editor.set_selection(editor.anchor(), newline);
-            let layout = editor.layout(4);
+            editor.set_cursor(newline);
+            editor.set_width(4);
+            let layout = editor.layout();
             assert_eq!(layout.cursor, (0, 4));
             assert_eq!(layout.cursor_position(newline + 1), (1, 0));
             assert_eq!(
-                layout.rows.len(),
+                layout.rows(),
                 2,
                 "full explicit lines are not double-spaced"
             );
-            assert_eq!(rows(&editor, 4), [text.split('\n').next().unwrap(), "x"]);
-            editor.set_width(4);
+            assert_eq!(rows(&layout), [text.split('\n').next().unwrap(), "x"]);
             for code in [KeyCode::Down, KeyCode::Up] {
-                assert_ne!(
-                    editor.handle(KeyEvent::new(code, M::NONE)),
-                    EditOutcome::Ignored
-                );
+                key(&mut editor, code, M::NONE);
             }
             assert_eq!(
                 editor.draft.cursor, newline,

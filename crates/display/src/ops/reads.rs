@@ -6,8 +6,8 @@ use crate::job::output::{PageLimit, PageUnit};
 use crate::job::{FieldFile, JobEnvelope, JobState, JobView, RunTiming};
 use crate::session::requests::PhaseKind;
 use crate::session::{
-    AgentsPage, EventRecord, JobEvent, Message, Page, RecordSeq, RequestRow, RequestSeq,
-    SessionEvent, SortedPage, TranscriptPage, UserPart,
+    AgentsPage, ConversationPage, EventRecord, JobEvent, Message, Page, RecordSeq, RequestRow,
+    RequestSeq, SessionEvent, SortedPage, TranscriptPage, UserPart,
 };
 use crate::tool::policy::CapabilitySet;
 use indexmap::IndexMap;
@@ -58,6 +58,8 @@ pub enum Want {
     Roots(SortedPage<JobColumn, JobAt>),
     /// Parents' children, each after its key, or its first.
     Children(Vec<(JobId, Option<JobId>)>),
+    /// Transcript ordinals with only the content needed to present the conversation.
+    Conversation(Page<u64>),
 }
 
 /// A row and the boundary it would leave on a sorted page. Live changes and
@@ -299,6 +301,7 @@ pub enum Read {
     /// last one read, even when the job itself was read more recently.
     Roots(Page<JobId>, Option<JobAt>),
     Children,
+    Conversation(Page<u64>, Box<ConversationPage>),
 }
 
 /// The jobs `record` shows: one it creates, and those its notifications name.

@@ -61,13 +61,11 @@ impl<'a> Node<'a> {
     }
 
     /// A declared property, not a catch-all for dynamic keys.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn property(self, key: &str) -> Option<Self> {
         Some(self.child(self.schema.get("properties")?.get(key)?))
     }
 
     /// Subschemas in the caller's keyword order, retaining their resource scope.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn branches(
         self,
         keys: impl IntoIterator<Item = &'static str>,
@@ -81,17 +79,21 @@ impl<'a> Node<'a> {
     /// The schema at an array index: the tuple prefix, then the remaining items.
     /// Earlier drafts put the tuple in `items` and its tail in `additionalItems`.
     pub fn item(self, index: usize) -> Option<Self> {
-        let item = match self.schema.get("items") {
-            Some(Value::Array(tuple)) => tuple
-                .get(index)
-                .or_else(|| self.schema.get("additionalItems")),
-            items => self
-                .schema
-                .get("prefixItems")
-                .and_then(|tuple| tuple.get(index))
-                .or(items),
-        }?;
-        Some(self.child(item))
+        let (prefix, tail) = self.items();
+        Some(self.child(prefix.get(index).or(tail)?))
+    }
+
+    pub(crate) fn items(self) -> (&'a [Value], Option<&'a Value>) {
+        match self.schema.get("items") {
+            Some(Value::Array(tuple)) => (tuple, self.schema.get("additionalItems")),
+            items => (
+                self.schema
+                    .get("prefixItems")
+                    .and_then(Value::as_array)
+                    .map_or(&[], Vec::as_slice),
+                items,
+            ),
+        }
     }
 
     /// Whether both nodes are the same schema object.

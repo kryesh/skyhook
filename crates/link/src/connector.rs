@@ -30,6 +30,8 @@ const RETRY_LAST: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum State {
+    /// The server's live script leases on this daemon.
+    Scripts(skyhook_base::job::ScriptLeases),
     /// Dialing the server and proving itself to it.
     Connecting,
     /// Held by the server, which asks for streams on it and lists this peer by `name`, as
@@ -207,19 +209,28 @@ where
             std::future::pending::<io::Result<()>>().await
         };
         let mut pinging = std::pin::pin!(pinging.fuse());
+        let mut extra = std::collections::HashMap::new();
         let parted = loop {
             tokio::select! {
                 message = heard.next() => {
                     let message = message.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "the server closed the connection")
                     })??;
-                    match decode(&message)? {
-                        Request::Held => {
+                    let mut request = decode(&message)?;
+                    if let Request::Scripts(leases) | Request::Held(Some(leases)) = &mut request
+                        && !extra.is_empty() {
+                        leases.sessions = std::mem::take(&mut extra);
+                    }
+                    match request {
+                        Request::Held(scripts) => {
+                            if let Some(leases) = scripts { (self.report)(State::Scripts(leases)); }
                             (self.report)(State::Connected { name: name.clone() });
                         }
                         Request::Open { ticket, root } => {
                             dialing.push(self.stream(ticket, root, ending.clone()));
                         }
+                        Request::Scripts(leases) => (self.report)(State::Scripts(leases)),
+                        Request::MoreScripts(part) => extra.extend(part),
                         Request::Part(parting) => break parting,
                     }
                 }
@@ -262,7 +273,11 @@ where
     ) -> (Ticket, Result<(String, Transport), Unadmitted>) {
         let dialed = async {
             let mut socket = self.admitted(Purpose::Stream, None).await?.socket;
-            send(&mut socket, &ticket).await?;
+            let process = match self.peer {
+                Peer::Machine(process) => Some(process),
+                Peer::Client(_) => None,
+            };
+            send(&mut socket, &(ticket, process)).await?;
             Ok((root, transport(socket, ending.cancelled_owned())))
         };
         (ticket, dialed.await)
@@ -433,6 +448,30 @@ mod tests {
         assert_eq!(told, [reading(100), reading(110)]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_large_script_set_arrives_whole_before_the_next_open() {
+        use skyhook_base::job::{ScriptId, ScriptLeases};
+        use std::sync::{Arc, Mutex};
+        let mut link = Link::run(Identity::generate());
+        let (control, _connection) = link.control().await;
+        let leases = ScriptLeases {
+            through: ScriptId {
+                server: [0; 16],
+                number: 2048,
+            },
+            sessions: (1..=2048).map(|id| (id, format!("{id:032x}"))).collect(),
+        };
+        let [State::Connecting, State::Connected { .. }] = link.states().await else {
+            panic!("not connected")
+        };
+        control.scripts(Arc::new(Mutex::new(leases.clone())));
+        let [State::Scripts(live)] = link.states().await else {
+            panic!("missing leases")
+        };
+        assert_eq!(live.sessions, leases.sessions);
+        link.open(&control).await;
+    }
+
     /// A held peer tells the server its host's totals, and tells them again on its next
     /// connection, to which nothing was told yet.
     #[tokio::test(start_paused = true)]
@@ -502,7 +541,7 @@ mod tests {
     async fn a_refusal_told_before_the_close_outlasts_a_failed_send() {
         let connector = Connector {
             server: server(),
-            peer: Peer::Machine,
+            peer: Peer::machine(),
             identity: Identity::generate(),
             name: "peer".into(),
             token: None,

@@ -1,44 +1,42 @@
-use crate::diagnostic::PartialContext;
-use crate::output::ProducedOutput;
-use crate::schema::Absence;
-use crate::spec::TargetTool;
+use crate::reads::{GlobOutput, SearchOutput};
 use crate::{
+    diagnostic::PartialContext,
     error::{AdmissionError, CallError},
-    spec::{Call, ended},
+    output::{FinishedOutput, OutputWriter, ProducedOutput},
+    path::{PathAccess, PathArgument},
+    schema::ResultSchema,
+    spec::{Call, LocalRead, TargetTool, ended},
 };
+use futures_util::StreamExt;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_base::path::TargetPath;
-use std::collections::BTreeMap;
-
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
-use crate::output::{FinishedOutput, OutputWriter, PendingOutput};
-use crate::path::{PathAccess, PathArgument};
 use skyhook_worker::{
     op,
-    op::{Case, PathKind, Skipped},
+    op::{Case, PathKind},
+};
+use std::{
+    collections::HashMap,
+    io::{self, Write as _},
 };
 
 /// How many batches of a stream's events render at once.
 const RENDERERS: usize = 8;
 
-/// Stream `running`'s events into a capture of the `field` it fills in `tool`'s result,
-/// shaped as `shape`, each as `render` renders it and `push` then writes it, until the
-/// operation ends or `call` is cancelled while doing `operation` on `root`; its end and
-/// the capture. The events that waited together render as a batch, several batches at
-/// once, and are written in the order they arrived; writing a capture blocks, so both
-/// run on the blocking pool.
-async fn stream<O: op::Operation, U: Into<CallError> + Send + 'static, R: Send + 'static>(
+/// Render batches concurrently and write them in arrival order. Only the actual
+/// rendering and writing use blocking threads, never the wait for either.
+async fn stream<O: op::Operation, U: Into<CallError>, R: Send + 'static, F>(
     mut running: op::Running<O, U>,
     call: &Call,
-    (tool, field, shape): (&str, &str, Shape),
+    (tool, field, &[open, close]): (&str, &str, &[u8; 2]),
     (operation, root): (Operation, TargetPath),
-    render: impl Fn(O::Event) -> R + Send + Sync + 'static,
-    mut push: impl FnMut(&mut CapturedOutput, R) -> std::io::Result<()> + Send + 'static,
+    render: impl FnMut(Vec<O::Event>) -> F,
+    mut push: impl FnMut(&mut CapturedOutput, R) -> io::Result<()> + Send + 'static,
 ) -> Result<(O::End, FinishedOutput), CallError>
 where
     O::Error: Into<CallError>,
+    F: Future<Output = Vec<R>>,
 {
     let capture = (call.pending_stream_capture(
         crate::output::FieldPointer::result().property(field),
@@ -49,57 +47,43 @@ where
         let subject = Subject::Label(format!("{tool} {field}"));
         error.operation(Operation::CreateCapture, subject)
     })?;
-    // Dropping this call stops the writer, which then drops the operation, as
-    // cancelling the call does.
-    let stop = call.cancellation_token().child_token();
-    let _stop = stop.clone().drop_guard();
-    let runtime = tokio::runtime::Handle::current();
-    let render = std::sync::Arc::new(render);
-    let written = async move {
-        let mut output = CapturedOutput::new(capture, shape);
-        // The batches rendering on other threads, oldest first: each is written once it
-        // and those before it are rendered. An event that waited alone while none is
-        // rendering is rendered here, since handing it over takes longer than it does.
-        let mut rendering = std::collections::VecDeque::new();
-        let mut open = true;
-        while open || !rendering.is_empty() {
-            let rendered: Vec<R> = tokio::select! {
-                () = stop.cancelled() => {
-                    return Err(CallError::cancelled()
-                        .operation(operation, Subject::path(&root))
-                        .effects(Effects::OutputIncomplete));
+    let mut batches = running.batches().map(render).buffered(RENDERERS);
+    let write = async move {
+        let mut output = CapturedOutput {
+            file: capture.open(),
+            open: Some(open),
+            close,
+        };
+        while let Some(batch) = batches.next().await {
+            (output, push) = skyhook_base::blocking(move || {
+                for item in batch {
+                    push(&mut output, item)?;
                 }
-                Some(rendered) = async { Some(rendering.front_mut()?.await) } => {
-                    rendering.pop_front();
-                    skyhook_base::joined(rendered).await
-                }
-                events = running.events(), if open && rendering.len() < RENDERERS => {
-                    open = !events.is_empty();
-                    let alone = events.len() <= 1 && rendering.is_empty();
-                    let render = render.clone();
-                    let batch = move || events.into_iter().map(|event| render(event)).collect();
-                    if !alone {
-                        rendering.push_back(skyhook_base::spawn_blocking(batch));
-                        continue;
-                    }
-                    batch()
-                }
-            };
-            for entry in rendered {
-                push(&mut output, entry)
-                    .map_err(|error| capture_error(error, Operation::WriteCapture))?;
-            }
+                io::Result::Ok((output, push))
+            })
+            .await?;
         }
-        let end = ended(running).await?.map_err(Into::into)?;
-        let output =
-            (output.finish()).map_err(|error| capture_error(error, Operation::FinishCapture))?;
-        Ok((end, output))
+        io::Result::Ok(output)
     };
-    skyhook_base::blocking(move || runtime.block_on(written)).await
+    let output = tokio::select! {
+        () = call.cancelled() => return Err(CallError::cancelled()
+            .operation(operation, Subject::path(&root))
+            .effects(Effects::OutputIncomplete)),
+        written = write => written.map_err(|error| capture_error(error, Operation::WriteCapture))?,
+    };
+    let end = ended(running).await?.map_err(Into::into)?;
+    let capture = skyhook_base::blocking(move || output.finish())
+        .await
+        .map_err(|error| capture_error(error, Operation::FinishCapture))?;
+    Ok((end, capture))
 }
 
 /// Search file contents.
 pub struct Search;
+
+impl Search {
+    pub const FIELD: &'static str = "matches";
+}
 
 impl TargetTool for Search {
     const NAME: &'static str = "search";
@@ -107,10 +91,7 @@ impl TargetTool for Search {
     type Input = SearchArgs;
     type Admitted = SearchArgs;
     type Op = op::Search;
-
-    fn result_schema() -> Option<serde_json::Value> {
-        Some(crate::schema::result_schema::<SearchOutput>())
-    }
+    const RESULT: Option<fn() -> ResultSchema> = Some(|| Self::TOOL.declaration().clone());
 
     fn admit(input: SearchArgs) -> Result<SearchArgs, AdmissionError> {
         Ok(input)
@@ -139,63 +120,67 @@ impl TargetTool for Search {
     }
 
     async fn render<U: Into<CallError> + Send + 'static>(
-        SearchArgs { path: root, .. }: SearchArgs,
+        args: SearchArgs,
         running: op::Running<op::Search, U>,
         call: &Call,
     ) -> Result<ProducedOutput, CallError> {
+        let (skipped, matches) = Self::capture(args, running, call).await?;
+        Ok(
+            ProducedOutput::serialized(SearchOutput::captured(&skipped))?
+                .with_captures(vec![matches]),
+        )
+    }
+}
+
+impl Search {
+    pub(crate) async fn capture<U: Into<CallError> + Send + 'static>(
+        SearchArgs { path: root, .. }: SearchArgs,
+        running: op::Running<op::Search, U>,
+        call: &Call,
+    ) -> Result<(Vec<op::Skipped>, FinishedOutput), CallError> {
         // A part's lines, joined as they stand in their file's group.
         let lines = |event| {
             let (path, lines, last) = match event {
                 op::SearchEvent::Part { path, lines } => (path, lines, false),
                 op::SearchEvent::File { path, lines } => (path, lines, true),
             };
-            let mut rendered = Vec::new();
-            for line in &lines {
+            // A non-final part holds about a chunk; a whole file may be one short line.
+            let mut rendered = Vec::with_capacity(if last { 0 } else { op::CHUNK_BYTES });
+            for line in lines {
                 if !rendered.is_empty() {
                     rendered.extend_from_slice(b",\n");
                 }
-                let line = format!("{}: {}", line.number, shown(&line.excerpt));
-                render(&mut rendered, &line);
+                render_line(&mut rendered, line);
             }
             (path, rendered, last)
         };
         // Each file's group as rendered so far, until its last part: files searched in
         // parallel interleave their parts.
-        let mut pending = std::collections::HashMap::<String, Vec<u8>>::new();
+        let mut pending = HashMap::<String, Vec<Vec<u8>>>::new();
         let group = move |matches: &mut CapturedOutput,
                           (path, lines, last): (String, Vec<u8>, bool)| {
-            let mut group = pending.remove(&path).unwrap_or_else(|| {
-                let mut group = Vec::new();
-                render(&mut group, &path);
-                group.extend_from_slice(b": [");
-                group
-            });
-            if !lines.is_empty() {
-                // A group holding lines ends with a quote, so only its first follow `[`.
-                let separator: &[u8] = if group.ends_with(b"[") { b"\n" } else { b",\n" };
-                group.extend_from_slice(separator);
-                group.extend_from_slice(&lines);
-            }
             if !last {
-                pending.insert(path, group);
+                pending.entry(path).or_default().push(lines);
                 return Ok(());
             }
-            group.extend_from_slice(b"\n]");
-            matches.push_rendered(&group)
+            let parts = pending.remove(&path).unwrap_or_default();
+            matches.group(&path, parts.into_iter().chain([lines]))
         };
-        let capture = ("search", "matches", Shape::Object);
+        let render = move |batch: Vec<_>| {
+            skyhook_base::blocking(move || batch.into_iter().map(lines).collect())
+        };
+        let capture = (Self::NAME, Self::FIELD, b"{}");
         let reading = (Operation::Read, root);
-        let (skipped, matches) = stream(running, call, capture, reading, lines, group).await?;
-        let value = SearchOutput {
-            matches: BTreeMap::new(),
-            skipped,
-        };
-        Ok(ProducedOutput::serialized(value)?.with_captures(vec![matches]))
+        stream(running, call, capture, reading, render, group).await
     }
 }
 
 /// Find files by glob.
 pub struct Glob;
+
+impl Glob {
+    pub const FIELD: &'static str = "paths";
+}
 
 impl TargetTool for Glob {
     const NAME: &'static str = "glob";
@@ -203,10 +188,7 @@ impl TargetTool for Glob {
     type Input = GlobArgs;
     type Admitted = GlobArgs;
     type Op = op::Glob;
-
-    fn result_schema() -> Option<serde_json::Value> {
-        Some(crate::schema::result_schema::<GlobOutput>())
-    }
+    const RESULT: Option<fn() -> ResultSchema> = Some(|| Self::TOOL.declaration().clone());
 
     fn admit(input: GlobArgs) -> Result<GlobArgs, AdmissionError> {
         Ok(input)
@@ -235,92 +217,82 @@ impl TargetTool for Glob {
         running: op::Running<op::Glob, U>,
         call: &Call,
     ) -> Result<ProducedOutput, CallError> {
-        let capture = ("glob", "paths", Shape::Array);
+        let capture = (Self::NAME, Self::FIELD, b"[]");
         let listing = (Operation::ReadDirectory, root);
         let push = |paths: &mut CapturedOutput, found: Vec<String>| {
             found.iter().try_for_each(|path| paths.push(path))
         };
-        let ((), paths) = stream(running, call, capture, listing, |found| found, push).await?;
-        Ok(ProducedOutput::new(serde_json::json!({})).with_captures(vec![paths]))
+        let ((), paths) = stream(running, call, capture, listing, std::future::ready, push).await?;
+        Ok(ProducedOutput::serialized(GlobOutput::default())?.with_captures(vec![paths]))
     }
 }
 
-fn capture_error(error: std::io::Error, operation: Operation) -> CallError {
+fn capture_error(error: io::Error, operation: Operation) -> CallError {
     let capture = PartialContext::new(operation, Subject::Label("result capture".into()));
     CallError::io(error).or(capture.effects(Effects::OutputIncomplete))
 }
 
-/// Streams the complete result into the owning job's capture, one entry at a time. The
-/// handler returns completed ownership evidence; the finalizer publishes the captured
-/// field.
 struct CapturedOutput {
     file: OutputWriter,
-    shape: Shape,
-    empty: bool,
-}
-
-#[derive(Clone, Copy)]
-enum Shape {
-    Array,
-    Object,
+    // Defer the opening bracket so failure before the first entry leaves no bytes.
+    open: Option<u8>,
+    close: u8,
 }
 
 impl CapturedOutput {
-    fn new(capture: PendingOutput, shape: Shape) -> Self {
-        Self {
-            file: capture.open(),
-            shape,
-            empty: true,
+    /// Append an array item or object key.
+    fn push(&mut self, path: &str) -> io::Result<()> {
+        self.file
+            .write_all(&[self.open.take().unwrap_or(b','), b'\n'])?;
+        Ok(serde_json::to_writer(&mut self.file, path)?)
+    }
+
+    /// Write a file's parts in order without copying them into a file-sized buffer.
+    fn group(&mut self, path: &str, parts: impl Iterator<Item = Vec<u8>>) -> io::Result<()> {
+        self.push(path)?;
+        self.file.write_all(b": [")?;
+        let mut separator: &[u8] = b"\n";
+        for part in parts.filter(|part| !part.is_empty()) {
+            self.file.write_all(separator)?;
+            self.file.write_all(&part)?;
+            separator = b",\n";
         }
+        self.file.write_all(b"\n]")
     }
 
-    /// Open the container before its first entry, so one that takes none before its
-    /// call fails holds nothing.
-    fn separate(&mut self) -> std::io::Result<()> {
-        use std::io::Write as _;
-        let open: &[u8] = match self.shape {
-            Shape::Array => b"[\n",
-            Shape::Object => b"{\n",
-        };
-        let first = std::mem::replace(&mut self.empty, false);
-        self.file.write_all(if first { open } else { b",\n" })
-    }
-
-    /// Append `value` to the array.
-    fn push(&mut self, value: impl Serialize) -> std::io::Result<()> {
-        self.separate()?;
-        Ok(serde_json::to_writer(&mut self.file, &value)?)
-    }
-
-    /// Append one entry already rendered as JSON, such as an object's `"key": value`.
-    fn push_rendered(&mut self, entry: &[u8]) -> std::io::Result<()> {
-        use std::io::Write as _;
-        self.separate()?;
-        self.file.write_all(entry)
-    }
-
-    fn finish(mut self) -> std::io::Result<FinishedOutput> {
-        use std::io::Write as _;
-        if self.empty {
-            self.separate()?;
+    fn finish(mut self) -> io::Result<FinishedOutput> {
+        if let Some(open) = self.open {
+            self.file.write_all(&[open, b'\n'])?;
         }
-        self.file.write_all(match self.shape {
-            Shape::Array => b"\n]",
-            Shape::Object => b"\n}",
-        })?;
+        self.file.write_all(&[b'\n', self.close])?;
         self.file.finish()
     }
 }
 
-/// Append `text` to `out` as a JSON string.
-fn render(out: &mut Vec<u8>, text: &impl Serialize) {
-    serde_json::to_writer(out, text).expect("text serializes into memory");
+/// Append a numbered line as one JSON string. Copy plain text directly; leave
+/// escaping of control characters, quotes and backslashes to the serializer.
+fn render_line(out: &mut Vec<u8>, line: op::MatchLine) {
+    let number = line.number;
+    let text = shown(line.excerpt);
+    if text
+        .bytes()
+        .any(|byte| matches!(byte, 0..=31 | b'"' | b'\\'))
+    {
+        serde_json::to_writer(out, &format_args!("{number}: {text}"))
+            .expect("text serializes into memory");
+        return;
+    }
+    out.push(b'"');
+    serde_json::to_writer(&mut *out, &number).expect("number serializes into memory");
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(text.as_bytes());
+    out.push(b'"');
 }
 
 /// A matched line as shown: whole, or its window marked with how long the line was.
-fn shown(excerpt: &op::Excerpt) -> String {
+fn shown(excerpt: op::Excerpt) -> String {
     match excerpt.length {
-        None => excerpt.text.clone(),
+        None => excerpt.text,
         Some(length) => format!(
             "{}{}{} (line truncated, {length} bytes)",
             if excerpt.cut_before { "…" } else { "" },
@@ -333,7 +305,7 @@ fn shown(excerpt: &op::Excerpt) -> String {
 /// `line` whole when it is short; otherwise the window around `found`, its match,
 /// marked with how long the line was.
 pub fn excerpt(line: &[u8], found: Option<std::ops::Range<usize>>) -> String {
-    shown(&skyhook_worker::op::excerpt(line, found))
+    shown(skyhook_worker::op::excerpt(line, found))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -363,15 +335,6 @@ pub struct SearchArgs {
     no_ignore: bool,
 }
 
-#[derive(Serialize, JsonSchema)]
-struct SearchOutput {
-    matches: BTreeMap<String, Vec<String>>,
-    /// Files the search could not cover; when present, `matches` is incomplete
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(transform = Absence::List)]
-    skipped: Vec<Skipped>,
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GlobArgs {
@@ -388,11 +351,6 @@ pub struct GlobArgs {
     no_ignore: bool,
 }
 
-#[derive(Serialize, JsonSchema)]
-struct GlobOutput {
-    paths: Vec<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -402,7 +360,6 @@ mod tests {
     use crate::output::capture::tests::{CaptureStage, FailingCapture};
     use serde_json::json;
     use skyhook_base::failure::IoKind;
-    use skyhook_worker::target::Target as _;
     use std::sync::Arc;
 
     /// A search's admitted input rooted at `path`.
@@ -443,6 +400,19 @@ mod tests {
         assert_eq!(excerpt(b"short", None), "short");
     }
 
+    #[test]
+    fn numbered_lines_escape_like_json_strings() {
+        let number = u64::MAX;
+        for ch in ('\0'..='\x7f').chain(['é', '🌱']) {
+            let text = format!("a{ch}b");
+            let excerpt = op::excerpt(text.as_bytes(), None);
+            let mut rendered = Vec::new();
+            render_line(&mut rendered, op::MatchLine { number, excerpt });
+            let expected = serde_json::to_vec(&format!("{number}: {text}")).unwrap();
+            assert_eq!(rendered, expected, "{ch:?}");
+        }
+    }
+
     #[tokio::test]
     async fn capture_failures_preserve_their_phase() {
         let root = tempfile::tempdir().unwrap();
@@ -460,20 +430,9 @@ mod tests {
                 skip,
                 || std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             )));
-            let search = op::Search {
-                root: TargetPath::new(input.to_str().unwrap()),
-                workspace: TargetPath::new(root.path().to_str().unwrap()),
-                pattern: "needle".into(),
-                fixed: false,
-                word: false,
-                case: Case::Smart,
-                globs: Vec::new(),
-                hidden: false,
-                no_ignore: false,
-            };
-            let running = local.run(search).await.unwrap();
             let call = crate::spec::tests::call(root.path(), output.clone(), Default::default());
-            let rendered = Search::render(under(&input), running, &call).await;
+            let rendered =
+                crate::spec::tests::run_spec::<Search>(&local, under(&input), call).await;
             let diagnostic = rendered.unwrap_err().diagnostic();
             assert_eq!(diagnostic.context.operation, failure);
             assert_eq!(
@@ -514,8 +473,9 @@ mod tests {
         let events = [
             part(lines("a", 1..=2)),
             part(lines("b", 1..=2)),
-            file(lines("a", 3..=3)),
-            file(lines("b", 3..=3)),
+            part(lines("a", 3..=4)),
+            file(lines("b", 3..=5)),
+            file(lines("a", 5..=5)),
         ];
         let (sender, receiver) = tokio::sync::mpsc::channel(events.len());
         for event in events {
@@ -532,9 +492,10 @@ mod tests {
             .await
             .unwrap();
         crate::tests::bounded(output.settle()).await.unwrap();
-        let matches: BTreeMap<String, Vec<String>> = serde_json::from_slice(&sink.bytes()).unwrap();
+        let matches: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_slice(&sink.bytes()).unwrap();
         for name in ["a", "b"] {
-            let expected: Vec<_> = (1..=3).map(|line| format!("{line}: {name}")).collect();
+            let expected: Vec<_> = (1..=5).map(|line| format!("{line}: {name}")).collect();
             assert_eq!(matches[name], expected, "{name}");
         }
     }

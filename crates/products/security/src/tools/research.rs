@@ -41,7 +41,7 @@ impl JsonSchema for BeginArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct UpsertArgs {
-    record: Upsert,
+    records: Listed<Upsert>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -115,9 +115,9 @@ pub(super) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
     .writes(builder, |store, actor, BeginArgs(work)| store.begin(actor, &work))?;
     write(
         "research_upsert",
-        "Create a node, `{record: {kind: \"path\", title, body}}`, or edit node `id` of its `kind`, the fields given: `{record: {kind: \"path\", id, title}}`. Omitted fields stay unchanged; null clears a premise's `location` or a flaw's `cwe`. Naming a file or interface moves it to that component. Creates and edits return the node's id. Creating an input state at an existing location leaves it unchanged and returns its id, whether it is `reused` or `inactive` (retracted), and whether title, body or trust differs",
+        "Create nodes, `{records: [{kind: \"path\", title, body}]}`, or edit node `id` of its `kind`, the fields given: `{records: [{kind: \"path\", id, title}]}`. Records are written in order, all or none. Omitted fields stay unchanged; null clears a premise's `location` or a flaw's `cwe`. Naming a file or interface moves it to that component. The result is an array in the order of `records`: the id of each node created or edited. Creating an input state at an existing location leaves it unchanged and returns its id, whether it is `reused` or `inactive` (retracted), and whether title, body or trust differs",
     )
-    .writes(builder, |store, actor, args: UpsertArgs| store.upsert(actor, &args.record))?;
+    .writes(builder, |store, actor, args: UpsertArgs| store.upserts(actor, &args.records))?;
     write("research_link", "Remove and add edges")
         .writes(builder, |store, actor, args: LinkArgs| {
             store.relink(actor, &args.add, &args.remove)

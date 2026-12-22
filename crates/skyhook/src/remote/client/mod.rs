@@ -57,6 +57,7 @@ impl Carrier {
 }
 
 pub(crate) struct PooledConnection {
+    pub(super) daemon: Option<[u8; 16]>,
     /// What the worker reported about its machine as the connection opened.
     facts: Facts,
     /// The revision of each target on the route this connection was admitted at.
@@ -219,6 +220,16 @@ impl PooledConnection {
         &self.taken
     }
 
+    pub(in crate::remote) fn ending(&self) -> &CancellationToken {
+        &self.shutdown
+    }
+
+    pub(in crate::remote) fn closing(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<super::Closing>> {
+        self.taken.told.clone()
+    }
+
     /// The jobs using it: those with a call on the wire, and those holding it.
     pub(in crate::remote) fn jobs(&self) -> Vec<JobId> {
         let state = lock(&self.state);
@@ -276,7 +287,7 @@ impl PooledConnection {
                 lock(&self.state).workspaces.remove(&segments);
                 let carrier = self.carrier.clone();
                 let error = Box::new(error);
-                RemoteError::from(RemoteFault::Refused { carrier, error }).not_started()
+                RemoteFault::Refused { carrier, error }
             })?;
         lock(&self.state)
             .workspaces
@@ -331,7 +342,9 @@ impl PooledConnection {
         let received =
             |error: Unnamed| transport_error(&target, error, Operation::Receive).not_started();
         let own = carrier.version();
-        let peer = worker_version(&mut output).await.map_err(received)?;
+        let peer = worker_version(&mut output, lent.daemon.is_some())
+            .await
+            .map_err(received)?;
         // A worker of another version is told this one's, and nothing more.
         let told = async {
             input.write_u32(own).await?;
@@ -355,7 +368,10 @@ impl PooledConnection {
                     carrier,
                     error: Box::new(error),
                 };
-                return Err(RemoteError::from(refused).not_started());
+                return Err(refused.into());
+            }
+            None if lent.daemon.is_some() => {
+                return Err(received(Violation::ClosedBeforeReply.into()));
             }
             _ => return Err(received(Violation::InvalidHandshake.into())),
         };
@@ -377,6 +393,7 @@ impl PooledConnection {
             route_responses(output, writing, outbox, &state, shutdown, carrier, owner).await;
         });
         Ok(PooledConnection {
+            daemon: lent.daemon,
             facts,
             admitted,
             location,
@@ -533,18 +550,16 @@ impl PooledConnection {
     /// takes whatever arrived while the credit was awaited.
     async fn send_input(&self, id: CallId, input: Input, credits: Credits) {
         let mut reader = input.into_reader();
-        let mut buffer = vec![0; CHUNK_BYTES];
         loop {
             credits.take().await;
-            let frame = match reader.read(&mut buffer).await {
+            let mut data = Vec::with_capacity(CHUNK_BYTES);
+            let mut chunk = reader.as_mut().take(CHUNK_BYTES as u64);
+            let frame = match chunk.read_buf(&mut data).await {
                 Ok(0) => {
                     self.sending(id, |outbox| outbox.send(ClientFrame::InputEnd { id }));
                     return;
                 }
-                Ok(read) => ClientFrame::Input {
-                    id,
-                    data: buffer[..read].to_vec(),
-                },
+                Ok(_) => ClientFrame::Input { id, data },
                 Err(error) => {
                     let failure = (Unnamed::from(error).reaching(self.carrier.target()))
                         .or(PartialContext::default().request(RequestEffects::MayHaveExecuted));
@@ -615,7 +630,10 @@ impl PooledConnection {
 
 /// The version a worker states as `output` opens: its preamble, then the version. A
 /// stream that opens with anything else, or ends first, is no worker's.
-async fn worker_version(output: &mut (impl AsyncRead + Unpin)) -> Result<u32, Unnamed> {
+async fn worker_version(
+    output: &mut (impl AsyncRead + Unpin),
+    daemon: bool,
+) -> Result<u32, Unnamed> {
     let mut preamble = [0; PREAMBLE.len()];
     let opening = async {
         output.read_exact(&mut preamble).await?;
@@ -623,7 +641,9 @@ async fn worker_version(output: &mut (impl AsyncRead + Unpin)) -> Result<u32, Un
     };
     match opening.await {
         Ok(version) if preamble == PREAMBLE => Ok(version),
-        Err(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => Err(error.into()),
+        Err(error) if daemon || error.kind() != std::io::ErrorKind::UnexpectedEof => {
+            Err(error.into())
+        }
         _ => Err(Violation::InvalidHandshake.into()),
     }
 }
@@ -729,6 +749,7 @@ mod tests {
             output: Box::new(output),
             owner,
         };
+        let version = carrier.version();
         let connecting = PooledConnection::handshake(
             transport.into(),
             carrier,
@@ -738,14 +759,14 @@ mod tests {
             None,
         );
         let handshake = async {
-            let answered = exchange_versions(&mut frames, &mut sent, VERSION);
+            let answered = exchange_versions(&mut frames, &mut sent, version);
             let answered = answered.await.unwrap();
             let ready = WorkerFrame::Ready(facts());
             write_frame(&mut sent, &ready).await.unwrap();
             answered
         };
         let (connection, answered) = tokio::join!(connecting, bounded(handshake));
-        assert_eq!(answered, VERSION);
+        assert_eq!(answered, version);
         let frames = FrameReader::new(frames, Calls::Peer);
         (Arc::new(connection.unwrap()), Peer { frames, sent })
     }
@@ -1178,8 +1199,7 @@ mod tests {
         let read = |name: &str| Read {
             path: TargetPath::new(format!("{text}/{name}")),
             workspace: TargetPath::new(&text),
-            mode: ReadMode::File,
-            from: Default::default(),
+            mode: ReadMode::File(Default::default()),
         };
         let _stalled = connection.run(read("large"), None, || {}).unwrap();
         let paths = (0..5000).map(|index| {
@@ -1255,8 +1275,7 @@ mod tests {
         let read = Read {
             path: TargetPath::new(format!("{text}/file")),
             workspace: TargetPath::new(text),
-            mode: ReadMode::File,
-            from: Default::default(),
+            mode: ReadMode::File(Default::default()),
         };
         let mut running = connection.run(read, None, || {}).unwrap();
         let mut received = Vec::new();

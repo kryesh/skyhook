@@ -1,9 +1,28 @@
 //! Job presentation and live metadata queries.
 use super::*;
+use skyhook_display::job::JobOwner;
 use skyhook_display::session::StateJob;
 use skyhook_tools::diagnostic::DiagnosticViewer;
 
-/// An agent's live work, as an interrupt and a `wait` each need to see it.
+/// Jobs to list across the session or for one owner, including calls made by scripts.
+#[derive(Default)]
+pub(crate) struct JobFilter {
+    pub owner: Option<AgentId>,
+    pub tool: Option<String>,
+    pub before: Option<JobId>,
+    pub except: Vec<JobId>,
+}
+
+impl JobFilter {
+    pub(crate) fn owned(owner: &AgentId) -> Self {
+        Self {
+            owner: Some(owner.clone()),
+            ..Self::default()
+        }
+    }
+}
+
+/// An agent's live work as an interrupt sees it.
 #[derive(Default)]
 pub(crate) struct LiveWork {
     /// The foreground child agents an interrupt retains: those no blocking job
@@ -12,10 +31,6 @@ pub(crate) struct LiveWork {
     /// Foreground non-agent jobs. They hold the turn and have no resume point, so an
     /// interrupt cancels them; retained children and background work survive it.
     pub(crate) blocking: Vec<JobId>,
-    /// A foreground job, child agents included, that is working: neither parked in
-    /// a `wait` nor suspended. While one exists the agent cannot act, so a `wait`
-    /// defers to it.
-    pub(crate) holding: Option<JobId>,
 }
 
 /// What resolves a `wait`. Model calls share a request boundary; a script
@@ -28,20 +43,6 @@ pub(crate) enum Waiting {
 
 impl Jobs {
     pub(crate) fn live_work(&self, owner: &AgentId) -> LiveWork {
-        // A job parked in a `wait`, and the same agent's jobs hosting it, are waiting
-        // for events rather than doing work. Deferring to them would make concurrent
-        // waits each sleep until the other ended.
-        let mut parked = std::collections::HashSet::new();
-        let waits = (self.live(owner))
-            .filter(|(_, entry)| matches!(entry.role, RoleState::Wait { parked: true }));
-        for (id, _) in waits {
-            let mut next = Some(id);
-            while let Some(job) = next.filter(|job| parked.insert(*job)) {
-                next = (self.get(job))
-                    .and_then(|entry| entry.spec.parent)
-                    .filter(|host| self.get(*host).is_some_and(|host| &host.agent == owner));
-            }
-        }
         let mut work = LiveWork::default();
         for (id, entry) in self.live(owner) {
             if effectively_background(self, id) {
@@ -51,9 +52,6 @@ impl Jobs {
                 Some(_) if !launched_by_blocking(self, entry) => work.children.push(id),
                 Some(_) => {}
                 None => work.blocking.push(id),
-            }
-            if !parked.contains(&id) && !entry.suspended() {
-                work.holding.get_or_insert(id);
             }
         }
         work
@@ -203,6 +201,14 @@ impl Jobs {
         begun.count()
     }
 
+    pub(crate) fn reading(&mut self, script: JobId, active: bool) {
+        self.modify(script, |entry, _| {
+            if let RoleState::Script { reading, .. } = &mut entry.role {
+                *reading = active;
+            }
+        });
+    }
+
     /// Mark `caller`, a `wait`, parked: concurrent waits do not defer to it.
     pub(crate) fn park(&mut self, caller: JobId) {
         self.modify(caller, |entry, _| {
@@ -210,6 +216,13 @@ impl Jobs {
                 *parked = true;
             }
         });
+    }
+
+    /// Whether `job` is a live `wait` whose deadline is set.
+    pub(crate) fn parked(&self, job: JobId) -> bool {
+        self.get(job).is_some_and(|entry| {
+            entry.live() && matches!(entry.role, RoleState::Wait { parked: true })
+        })
     }
 
     /// Foreground work defers a wait. Input wakes it at once; deliveries once
@@ -226,12 +239,24 @@ impl Jobs {
         let Some(entry) = self.get(caller).filter(|entry| !entry.cancel_requested()) else {
             return Some(Waiting::Cancelled);
         };
-        if self.live_work(owner).holding.is_some() {
-            return None;
+        // Concurrent waits must not defer to each other or the scripts hosting
+        // them. A script with delegated reads or unpublished callbacks (including
+        // reads falling back to the host) still has work without a job of its own.
+        for (id, job) in self.unfinished(owner) {
+            let parked = match job.role {
+                RoleState::Wait { parked } => parked,
+                RoleState::Script { reading: false, .. } => {
+                    self.published(id).is_some() && self.children(id).any(|id| self.parked(id))
+                }
+                _ => false,
+            };
+            if !parked && !effectively_background(self, id) {
+                return None;
+            }
         }
         let pending = settled.then(|| self.newest_pending(owner)).flatten();
         if let Some(host) = entry.spec.parent
-            && let Some(RoleState::Script { wait_floor }) = self.get(host).map(|job| &job.role)
+            && let Some(RoleState::Script { wait_floor, .. }) = self.get(host).map(|job| &job.role)
         {
             let unseen =
                 pending.is_some_and(|stamp| wait_floor.is_none_or(|seen| stamp > seen.stamp));
@@ -272,7 +297,7 @@ impl Jobs {
     /// Record what a script's `wait` reported, so it is not told twice.
     pub(crate) fn shown(&mut self, host: JobId, shown: WaitFloor) {
         self.modify(host, |host, _| {
-            if let RoleState::Script { wait_floor } = &mut host.role {
+            if let RoleState::Script { wait_floor, .. } = &mut host.role {
                 *wait_floor = Some(shown);
             }
         });
@@ -342,26 +367,71 @@ impl JobManager {
         handles.await?.ok_or(JobError::AlreadyTerminal(id))
     }
 
-    /// The newest `limit` of `owner`'s jobs but those `except` names, in id order,
-    /// and how many older ones there are.
+    /// The newest matching jobs in id order, and how many older matches remain.
     pub(crate) async fn newest(
         &self,
-        owner: &AgentId,
-        except: Vec<JobId>,
+        filter: JobFilter,
         limit: usize,
     ) -> Result<(Vec<JobEnvelope>, usize), JobError> {
-        let owner = owner.clone();
-        self.listed_with(move |journal| journal.newest_jobs(&owner, &except, limit))
+        self.listed_with(move |journal| journal.newest_jobs(&filter, limit))
             .await
+    }
+
+    /// Like [`Self::newest`], but only unfinished jobs, which are always resident.
+    pub(crate) fn newest_active(
+        &self,
+        filter: &JobFilter,
+        limit: usize,
+    ) -> (Vec<JobEnvelope>, usize) {
+        self.facts(|jobs| {
+            let matches = |(id, entry): &(JobId, &JobFacts)| {
+                filter.before.is_none_or(|before| *id < before)
+                    && filter
+                        .tool
+                        .as_ref()
+                        .is_none_or(|tool| *tool == entry.spec.tool)
+                    && !filter.except.contains(id)
+            };
+            let active: Vec<_> = match &filter.owner {
+                Some(owner) => jobs.unfinished(owner).filter(matches).collect(),
+                None => {
+                    let mut active: Vec<_> = jobs.running().filter(matches).collect();
+                    active.sort_unstable_by_key(|(id, _)| *id);
+                    active
+                }
+            };
+            let older = active.len().saturating_sub(limit);
+            let page = active[older..]
+                .iter()
+                .map(|(id, entry)| entry.envelope(*id))
+                .collect();
+            (page, older)
+        })
+    }
+
+    pub(crate) fn listing_views(
+        &self,
+        listed: &[JobEnvelope],
+        caller: &AgentId,
+        viewer: DiagnosticViewer<'_>,
+    ) -> Vec<JobView> {
+        let mut views: Vec<_> = listed.iter().map(|job| job.metadata_view(viewer)).collect();
+        self.facts(|jobs| {
+            for (job, view) in listed.iter().zip(&mut views) {
+                if &job.agent != caller {
+                    let owner = jobs
+                        .launched(&job.agent)
+                        .map_or(JobOwner::Root, JobOwner::Agent);
+                    view.meta.get_or_insert_default().owner = Some(owner);
+                }
+            }
+        });
+        views
     }
 
     /// `owner`'s unfinished jobs, in id order.
     pub fn active(&self, owner: &AgentId) -> Vec<JobEnvelope> {
-        self.facts(|jobs| {
-            (jobs.unfinished(owner))
-                .map(|(id, entry)| entry.envelope(id))
-                .collect()
-        })
+        self.newest_active(&JobFilter::owned(owner), usize::MAX).0
     }
 
     /// Current request-time state.
@@ -387,19 +457,11 @@ impl JobManager {
 mod tests {
     use super::*;
 
-    impl Jobs {
-        /// Whether `job`, a `wait`, has parked: its deadline is set.
-        pub(crate) fn parked(&self, job: JobId) -> bool {
-            let parked = |entry: &JobFacts| matches!(entry.role, RoleState::Wait { parked: true });
-            self.get(job).is_some_and(parked)
-        }
-    }
-
     impl JobManager {
         /// Every job of `owner`, in id order: held, or as the journal leaves it. A
         /// read of the owner's whole history.
         pub(crate) async fn list(&self, owner: &AgentId) -> Result<Vec<JobEnvelope>, JobError> {
-            let (jobs, _) = self.newest(owner, Vec::new(), usize::MAX).await?;
+            let (jobs, _) = self.newest(JobFilter::owned(owner), usize::MAX).await?;
             Ok(jobs)
         }
     }

@@ -7,8 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use leptos::prelude::*;
 use leptos_router::{components::Outlet, hooks::use_location};
 use skyhook_display::{
-    FilterCounts, HostId, ListQuery, Offered, Order, PageRows, SessionList, SessionRow,
-    WorkspaceScope,
+    FilterCounts, HostId, Offered, SessionRow, WorkspaceScope,
     identity::{HostName, SessionId},
     product::Presentation,
     remote::Viewer,
@@ -46,10 +45,10 @@ pub struct Held {
     /// The server cannot be rejoined without reloading this tab.
     pub outdated: ReadSignal<bool>,
     pub hosts: Followed<AllHosts>,
-    /// Newest first, the non-chat list carrying the counts by host.
+    /// Newest first, without chats.
     pub recent: Followed<Newest>,
     chats: Followed<Newest>,
-    pub dock: Memo<Dock>,
+    pub dock: ReadSignal<Dock>,
     pub detail: Memo<Option<Detail>>,
     shown: Memo<Option<SessionRow>>,
     /// The time words of when are told at, read where they are drawn.
@@ -117,8 +116,8 @@ impl Held {
 
     /// How many of the account's sessions there are but its chats, by state and by host.
     pub fn counts(&self) -> Memo<Option<FilterCounts>> {
-        let recent = self.recent;
-        Memo::new(move |_| recent.held.with(|held| held.as_ref()?.counts().cloned()))
+        let dock = self.dock;
+        Memo::new(move |_| dock.with(|dock| dock.counts().cloned()))
     }
 }
 
@@ -128,24 +127,17 @@ pub fn Shell(link: Link, signed: Signed, outdated: ReadSignal<bool>) -> impl Int
     let catalog = Catalog::new(link);
     provide_context(catalog);
     let hosts = live::follow(link, || Some(AllHosts));
-    let every = |filter| ListQuery {
-        filter,
-        ..ListQuery::first(Order::NEWEST, PageRows::EVERY)
-    };
-    let recent = live::follow(link, move || Some(Newest(every(SESSIONS.filter()))));
-    let chats = live::follow(link, move || {
-        Some(Newest(every(CHATS.filter()).uncounted()))
-    });
-    let dock = Memo::new(move |_| {
-        recent.held.with(|sessions| {
-            chats.held.with(|chats| {
-                Dock::of(
-                    sessions.as_ref().map_or(&[], SessionList::rows),
-                    chats.as_ref().map_or(&[], SessionList::rows),
-                )
+    let (dock, update) = signal(Dock::default());
+    let inventory = |presentation| {
+        live::follow(link, move || {
+            Some(Newest {
+                presentation,
+                dock: update,
             })
         })
-    });
+    };
+    let recent = inventory(Presentation::Workbench);
+    let chats = inventory(Presentation::Chat);
     // As the last connection was welcomed, kept while the next is opened.
     let offered = RwSignal::new(Vec::new());
     Effect::new(move |_| {
@@ -171,7 +163,7 @@ pub fn Shell(link: Link, signed: Signed, outdated: ReadSignal<bool>) -> impl Int
             let (area, position) = dock.find(id)?;
             let list = if *area == Area::Chats { chats } else { recent };
             list.held
-                .with(|held| held.as_ref()?.rows().get(*position).cloned())
+                .with(|held| held.as_ref()?.rows().get(position).cloned())
         })
     });
     let recent_models = live::follow(link, || Some(live::Recent));

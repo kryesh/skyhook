@@ -2,7 +2,10 @@
 use super::{Dialect, SystemState, native::BlockType};
 use crate::provider::codec::{
     StateRole,
-    common::{PreparedImages, is_sealed, own_replay, signed_context, tagged, user_parts},
+    common::{
+        EncodedImage, PreparedImages, is_sealed, own_replay, role_message, signed_context, tagged,
+        text_part, user_parts,
+    },
     placement::{breakpoint, path, push_history},
     set_each,
 };
@@ -13,7 +16,6 @@ use skyhook_display::provider::{
     ProviderErrorKind::InvalidRequest,
     protocol::{AssistantItem, Entry, Message, ModelRequest, ReplayFormat, State, StateLifetime},
 };
-use skyhook_media::Image;
 
 /// The body fields this codec writes.
 pub(crate) const BODY_FIELDS: &[&str] = &[
@@ -36,20 +38,17 @@ pub(crate) fn encode(
     body.insert("stream".into(), json!(true));
     let limit = json!(request.max_output_tokens);
     set_each(dialect.output_limit.iter(), &mut body, limit)?;
-    let mut system = Vec::new();
+    let mut system = Vec::with_capacity(request.system.len());
+    let mut cached = 0;
     let breakpoint = || breakpoint(dialect.cache_ttl);
     for segment in &request.system {
-        let mut block = json!({"type": "text", "text": segment.text});
+        let mut block = text_part("text", &segment.text);
         if segment.cache {
+            cached += 1;
             block["cache_control"] = breakpoint();
         }
         system.push(block);
     }
-    let cached = request
-        .system
-        .iter()
-        .filter(|segment| segment.cache)
-        .count();
     if !system.is_empty() {
         body.insert("system".into(), Value::Array(system));
     }
@@ -73,18 +72,24 @@ pub(crate) fn encode(
     )?;
     body.insert("messages".into(), Value::Array(messages));
     if !request.tools.is_empty() {
-        let mut tools = Vec::new();
+        let mut tools = Vec::with_capacity(request.tools.len());
         for tool in &request.tools {
-            let mut native = json!({"name":tool.name, "input_schema":tool.input_schema});
+            let mut native = Value::from_iter([
+                ("name", tool.name.clone().into()),
+                ("input_schema", tool.input_schema.clone()),
+            ]);
             if !tool.description.is_empty() {
-                native["description"] = json!(tool.description);
+                native["description"] = Value::String(tool.description.clone());
             }
             tools.push(native);
         }
         body.insert("tools".into(), Value::Array(tools));
     }
     if let Some(schema) = &request.response_schema {
-        let format = json!({"type":"json_schema", "schema":schema.schema()});
+        let format = Value::from_iter([
+            ("type", "json_schema".into()),
+            ("schema", schema.schema().clone()),
+        ]);
         const { path("output_config.format") }.set(&mut body, format)?;
     }
     // Summarized thinking is the default only on older models; request it wherever thinking is on.
@@ -141,24 +146,34 @@ fn push_message(
                     AssistantItem::Text { blocks: text, .. } => blocks.extend(
                         text.iter()
                             .filter(|block| !block.text.trim().is_empty())
-                            .map(|block| json!({"type":"text", "text":block.text})),
+                            .map(|block| text_part("text", &block.text)),
                     ),
                     AssistantItem::ToolCall { call, .. } => {
-                        blocks.push(json!({"type":"tool_use", "id":call.id(), "name":call.name(), "input":call.arguments()}));
+                        blocks.push(Value::from_iter([
+                            ("type", "tool_use".into()),
+                            ("id", call.id().into()),
+                            ("name", call.name().into()),
+                            ("input", Value::Object(call.arguments().clone())),
+                        ]));
                     }
                 }
             }
             ("assistant", blocks)
         }
         Message::Tool(results) => {
-            let mut blocks = Vec::new();
+            let mut blocks = Vec::with_capacity(results.len());
             for result in results {
-                let mut content = vec![json!({"type":"text", "text":result.result.to_string()})];
+                let mut content = Vec::with_capacity(1 + result.images.len());
+                content.push(text_part("text", result.result.json()));
                 for image in &result.images {
                     content.push(images.part(image, "text", image_block)?);
                 }
-                blocks.push(json!({"type":"tool_result", "tool_use_id":result.call_id,
-                    "content":content, "is_error":result.is_error}));
+                blocks.push(Value::from_iter([
+                    ("type", "tool_result".into()),
+                    ("tool_use_id", result.call_id.clone().into()),
+                    ("content", Value::Array(content)),
+                    ("is_error", result.is_error.into()),
+                ]));
             }
             ("user", blocks)
         }
@@ -180,7 +195,7 @@ fn push(messages: &mut Vec<Value>, role: &str, content: Vec<Value>) -> Result<()
             .expect("constructed array")
             .extend(content);
     } else {
-        messages.push(json!({"role":role, "content":content}));
+        messages.push(role_message(role, Value::Array(content)));
     }
     Ok(())
 }
@@ -195,10 +210,10 @@ fn push_state(
     messages: &mut Vec<Value>,
     state: &State,
 ) -> Result<(), ProviderError> {
-    let content = vec![json!({"type":"text", "text":state.text})];
+    let content = || vec![text_part("text", &state.text)];
     match dialect.state_role {
         StateRole::User if !state.is_read() => Ok(()),
-        StateRole::User => push(messages, "user", content),
+        StateRole::User => push(messages, "user", content()),
         StateRole::System => {
             // A turn-scoped state is the model's for one turn.
             let scoped = dialect.system_state == SystemState::TurnScoped
@@ -208,7 +223,7 @@ fn push_state(
                     .last()
                     .is_some_and(|previous| previous["role"] == "user")
             {
-                let mut message = json!({"role":"system", "content":content});
+                let mut message = role_message("system", Value::Array(content()));
                 if scoped {
                     message["clear_at"] = json!("next_user_message");
                 }
@@ -219,9 +234,13 @@ fn push_state(
     }
 }
 
-fn image_block(image: &Image) -> Value {
-    json!({"type":"image", "source":{"type":"base64",
-        "media_type":image.format().as_str(), "data":image.base64()}})
+fn image_block(image: &EncodedImage) -> Value {
+    let source = Value::from_iter([
+        ("type", "base64".into()),
+        ("media_type", image.format.as_str().into()),
+        ("data", Value::String(image.data.clone())),
+    ]);
+    Value::from_iter([("type", "image".into()), ("source", source)])
 }
 
 /// The last block that accepts `cache_control`, by message and block: thinking and
@@ -255,7 +274,7 @@ mod tests {
     };
     use skyhook_display::provider::protocol::{Entry, StateLifetime};
     use skyhook_display::tool::ToolDefinition;
-    use skyhook_media::{AttachmentRef, ImageRef, Prepared};
+    use skyhook_media::{AttachmentRef, ImageRef};
 
     fn signed_envelope(model: &str, payload: serde_json::Value) -> Replay {
         envelope(
@@ -347,13 +366,13 @@ mod tests {
         );
         let user = &body["messages"][0]["content"];
         assert_eq!(user[0]["text"], "look");
-        let Ok(Prepared::Fitted(fitted)) = images.prepared().get(&image) else {
+        let Ok(Ok(fitted)) = images.prepared().get(&image) else {
             panic!("a fitted copy");
         };
         assert_eq!(
             user[1]["source"],
             json!({"type":"base64", "media_type":"image/jpeg",
-                "data":fitted.base64()})
+                "data":fitted.data})
         );
         // The earlier request's prefix ended before the response, and is marked.
         assert_eq!(
@@ -366,9 +385,7 @@ mod tests {
             (&result["tool_use_id"], &result["is_error"]),
             (&json!("tool_1"), &json!(true))
         );
-        let text: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(text, json!({"ok":false,"error":null}));
+        assert_eq!(result["content"][0]["text"], r#"{"ok":false,"error":null}"#);
         assert_eq!(result["content"][1]["type"], "image");
         // The prefix breakpoint precedes the request's own state, which joins that user turn.
         assert_eq!(result["cache_control"], json!({"type":"ephemeral"}));

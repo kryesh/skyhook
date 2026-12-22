@@ -573,7 +573,7 @@ impl Document {
                 };
                 merged.decode(Reach::Document, check).map(drop)
             }
-            Self::Settings(_, hosted) => hosted.admit(&merged),
+            Self::Settings(_, hosted) => hosted.admit(&merged).map(drop),
         }
     }
 }

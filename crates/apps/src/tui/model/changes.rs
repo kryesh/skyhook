@@ -29,6 +29,8 @@ impl Splice {
 pub struct Changes {
     pub splices: Vec<Splice>,
     pub dirty: Vec<usize>,
+    /// Dirty entries whose only change since layout was text appended to the body.
+    pub appended: Vec<usize>,
 }
 
 impl Changes {
@@ -37,7 +39,15 @@ impl Changes {
     }
 
     pub(super) fn changed(&mut self, index: usize) {
+        self.appended.retain(|&at| at != index);
         self.dirty.push(index);
+    }
+
+    pub(super) fn appended(&mut self, index: usize) {
+        if !self.dirty.contains(&index) {
+            self.appended.push(index);
+            self.dirty.push(index);
+        }
     }
 
     pub(super) fn splice(&mut self, at: usize, removed: usize, inserted: usize) {
@@ -49,6 +59,7 @@ impl Changes {
             removed,
             inserted,
         };
+        self.appended.retain(|&index| index < at);
         self.dirty.retain_mut(|index| match splice.follow(*index) {
             Some(moved) => {
                 *index = moved;
@@ -74,7 +85,9 @@ impl Changes {
     pub(super) fn replace(&mut self, old: &[Entry], new: &[Entry], offset: usize) {
         let common = old.len().min(new.len());
         let differ = (0..common).filter(|&index| old[index] != new[index]);
-        self.dirty.extend(differ.map(|index| offset + index));
+        for index in differ {
+            self.changed(offset + index);
+        }
         self.splice(offset + common, old.len() - common, new.len() - common);
     }
 }

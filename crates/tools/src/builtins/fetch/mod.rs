@@ -1,6 +1,6 @@
 //! HTTP requests.
 use crate::output::ProducedOutput;
-use crate::schema::Absence;
+use crate::schema::{Absence, ResultSchema};
 use crate::spec::TargetTool;
 use crate::{
     error::{AdmissionError, CallError},
@@ -206,10 +206,7 @@ impl TargetTool for Fetch {
     type Input = FetchArgs;
     type Admitted = FetchPlan;
     type Op = op::Fetch;
-
-    fn result_schema() -> Option<Value> {
-        Some(crate::schema::result_schema::<FetchOutput>())
-    }
+    const RESULT: Option<fn() -> ResultSchema> = Some(ResultSchema::of::<FetchOutput>);
 
     fn admit(args: FetchArgs) -> Result<FetchPlan, AdmissionError> {
         FetchPlan::try_from(args)

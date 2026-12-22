@@ -9,17 +9,19 @@ mod error;
 mod launch;
 mod manager;
 mod route;
+mod script;
 mod sessionless;
 pub(crate) mod stream;
 
 pub use artifact::{ArtifactError, EmbeddedShim, EmbeddedShimCatalog, ShimArtifact};
 pub use backend::{
     Caller, Closing, ConnectorError, Lender, Lent, MachineHost, MachineRequest, Machines, Reason,
-    RootConnector,
+    RootConnector, ScriptLease,
 };
 pub(crate) use client::{Flown, Landed};
 pub(crate) use error::{Reader, RemoteError, RemoteFault, Unnamed};
 pub(crate) use manager::{ConnectedRoot, PreparedConnection, RemoteManager};
+pub use sessionless::Initial;
 pub(crate) use sessionless::Sessionless;
 
 #[cfg(test)]

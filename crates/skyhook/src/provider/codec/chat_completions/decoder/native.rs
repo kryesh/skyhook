@@ -2,7 +2,7 @@
 use super::super::{NATIVE, wire};
 use crate::provider::{
     codec::{
-        common::lenient_u64,
+        common::{lenient_u64, take_string},
         errors::{self, ErrorSignals},
         usage::{Observed, Spelling},
     },
@@ -30,16 +30,18 @@ const USAGE: Spelling = Spelling {
 pub(super) fn decode(
     event: &SseEvent,
     signals: ErrorSignals,
+    response_id: &mut Option<String>,
 ) -> Result<Option<wire::Chunk>, ProviderError> {
-    let is_error_event = event.event.as_deref() == Some("error");
-    if event.data.trim() == "[DONE]" {
+    let is_error_event = event.name() == Some("error");
+    let data = event.data();
+    if data.trim() == "[DONE]" {
         if is_error_event {
             return Err(NATIVE.error("error event contained [DONE]"));
         }
         return Ok(None);
     }
     let mut value: Value =
-        serde_json::from_str(&event.data).map_err(|_| NATIVE.error("invalid SSE JSON"))?;
+        serde_json::from_str(data).map_err(|_| NATIVE.error("invalid SSE JSON"))?;
     if value.get("error").is_some_and(|value| !value.is_null()) || is_error_event {
         let reading = errors::read::<errors::Code>(&value);
         return Err(errors::classify(None, &value, reading, signals, None));
@@ -57,20 +59,14 @@ pub(super) fn decode(
                     Some(index) => lenient_u64(index) == Some(0),
                 })
         })
-        .map(|choice| {
-            serde_json::from_value::<wire::Choice>(choice.take())
-                .map_err(|_| NATIVE.error("invalid choice shape"))
-        })
-        .transpose()?;
+        .map(wire::Choice::read);
     let usage = value
         .get("usage")
         .and_then(|usage| Observed::read(usage, &USAGE));
-    let id = value
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-        .map(str::to_owned);
-    Ok(Some(wire::Chunk { id, choice, usage }))
+    if response_id.is_none() {
+        *response_id = take_string(&mut value, "id").filter(|id| !id.trim().is_empty());
+    }
+    Ok(Some(wire::Chunk { choice, usage }))
 }
 
 #[cfg(test)]

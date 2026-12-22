@@ -2,6 +2,7 @@
 //! the host serving it keeps it by, and what its subscriber holds of it.
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::{
     Cursor, FilterCounts, ListPage, ListQuery, Order, PageRows, Position, Start, StateGroup,
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Told {
     pub row: SessionRow,
-    pub prompt: Option<FirstPrompt>,
+    pub prompt: Option<Arc<FirstPrompt>>,
 }
 
 /// A change of one session's row as the host that keeps the rows tells it: listed now and
@@ -183,14 +184,27 @@ impl Window {
         let mut rows = Vec::new();
         for change in changes {
             let query = &self.query;
-            let found = |told: &&Told| {
-                let presentation = presents(&told.row);
-                presentation.is_some_and(|presentation| {
-                    query.finds(&told.row, presentation, told.prompt.as_ref())
-                })
+            let included = |told: &&Told| {
+                presents(&told.row)
+                    .is_some_and(|presentation| query.includes(&told.row, presentation))
             };
             let (was, now) = change.sides();
-            let (was, now) = (was.filter(found), now.filter(found));
+            let (mut was, mut now) = (was.filter(included), now.filter(included));
+            if let Some(search) = &query.search {
+                let found = |told: &&Told| search.finds(&told.row, told.prompt.as_deref());
+                // A change of activity or requests leaves the searchable text alone.
+                if let (Some(before), Some(after)) = (was, now)
+                    && before.prompt == after.prompt
+                    && before.row.summary.title == after.row.summary.title
+                {
+                    if !found(&before) {
+                        continue;
+                    }
+                } else {
+                    was = was.filter(found);
+                    now = now.filter(found);
+                }
+            }
             if let Some(counts) = &mut self.counts
                 && was.map(tally) != now.map(tally)
             {
@@ -227,6 +241,18 @@ impl Window {
     }
 }
 
+/// How a push changed a list's rows, for indexes over their positions. Counts can
+/// change independently. A replacement shifts just the intervening rows by one.
+pub enum ListEdit {
+    Unchanged,
+    Replaced {
+        from: usize,
+        to: usize,
+        was: Box<SessionRow>,
+    },
+    Reset,
+}
+
 /// What a subscriber holds of a list: its rows in their order, its counts, and whether
 /// any row is left after them, kept as its subscription's pushes say.
 #[derive(Clone, Debug)]
@@ -261,13 +287,13 @@ impl SessionList {
         self.more
     }
 
-    pub fn apply(&mut self, push: ListPush) {
+    pub fn apply(&mut self, push: ListPush) -> ListEdit {
         match push {
             ListPush::Changed(ListDelta { rows, counts }) => {
-                self.change(rows);
                 if counts.is_some() {
                     self.counts = counts;
                 }
+                self.change(rows)
             }
             ListPush::Extended(page) => {
                 // Every new position follows the window's end, but a session may have
@@ -276,30 +302,33 @@ impl SessionList {
                 self.rows.retain(|row| !ids.contains(&row.id));
                 self.rows.extend(page.rows);
                 self.more = page.next.is_some();
+                ListEdit::Reset
             }
             ListPush::Lagged(page) => {
                 self.more = page.next.is_some();
                 self.rows = page.rows;
                 self.counts = page.counts;
+                ListEdit::Reset
             }
         }
     }
 
     /// Take only the first `limit` rows. If a held row leaves that prefix, one we
-    /// discarded may take its place: return false and keep the last complete page.
-    pub(crate) fn apply_newest(&mut self, limit: PageRows, push: ListPush) -> bool {
+    /// discarded may take its place: return none and keep the last complete page.
+    pub(crate) fn apply_newest(&mut self, limit: PageRows, push: ListPush) -> Option<ListEdit> {
         if self.more
             && let ListPush::Changed(delta) = &push
             && delta.rows.iter().any(|row| self.leaves(row))
         {
-            return false;
+            return None;
         }
-        self.apply(push);
+        let edit = self.apply(push);
         if self.rows.len() > limit.get() {
             self.rows.truncate(limit.get());
             self.more = true;
+            return Some(ListEdit::Reset);
         }
-        true
+        Some(edit)
     }
 
     fn leaves(&self, change: &RowDelta) -> bool {
@@ -312,22 +341,32 @@ impl SessionList {
         self.rows.iter().any(|row| row.id == id)
     }
 
-    fn change(&mut self, rows: Vec<RowDelta>) {
-        let changes = rows.into_iter().map(|delta| match delta {
+    fn change(&mut self, rows: Vec<RowDelta>) -> ListEdit {
+        let mut changes = rows.into_iter().map(|delta| match delta {
             RowDelta::Upsert(row) => (row.id, Some(row)),
             RowDelta::Removed(id) => (id, None),
         });
         if changes.len() <= 1 {
-            for (id, row) in changes {
-                if let Some(at) = self.rows.iter().position(|held| held.id == id) {
+            let Some((id, row)) = changes.next() else {
+                return ListEdit::Unchanged;
+            };
+            let at = self.rows.iter().position(|held| held.id == id);
+            match (at, row) {
+                (Some(from), Some(mut row)) => {
+                    std::mem::swap(&mut self.rows[from], &mut row);
+                    let to = self.reposition(from);
+                    return ListEdit::Replaced { from, to, was: row };
+                }
+                (Some(at), None) => {
                     self.rows.remove(at);
                 }
-                if let Some(row) = row {
+                (None, Some(row)) => {
                     let at = self.rows.partition_point(self.before(&row));
                     self.rows.insert(at, *row);
                 }
+                (None, None) => return ListEdit::Unchanged,
             }
-            return;
+            return ListEdit::Reset;
         }
 
         // A change to a host can touch every session on it. Take the last change to
@@ -349,6 +388,24 @@ impl SessionList {
             .extend(changes.into_values().flatten().map(|row| *row));
         if moved || self.rows.len() > kept {
             self.order.sort(&mut self.rows);
+        }
+        ListEdit::Reset
+    }
+
+    /// Only the row at `at` can be out of order. Usually the active session is
+    /// already first, and even when it moves only the rows it crosses need to shift.
+    fn reposition(&mut self, at: usize) -> usize {
+        let before = self.before(&self.rows[at]);
+        if at > 0 && !before(&self.rows[at - 1]) {
+            let to = self.rows[..at].partition_point(before);
+            self.rows[to..=at].rotate_right(1);
+            to
+        } else if self.rows.get(at + 1).is_some_and(&before) {
+            let to = at + self.rows[at + 1..].partition_point(before);
+            self.rows[at..=to].rotate_left(1);
+            to
+        } else {
+            at
         }
     }
 
@@ -426,7 +483,7 @@ mod tests {
             let was = was.map(|i| truth.remove(i));
             let told = |found: &Found| Told {
                 row: found.row.clone(),
-                prompt: found.prompt.clone(),
+                prompt: found.prompt.clone().map(Arc::new),
             };
             changes.extend(RowChange::between(
                 was.as_ref().map(told),
@@ -459,10 +516,13 @@ mod tests {
                 let push = ListPush::Changed(delta);
                 if mode != Mode::Newest {
                     list.apply(push);
-                } else if !list.apply_newest(query.rows, push) {
+                } else if list.apply_newest(query.rows, push).is_none() {
                     let page = query.page(truth.clone());
                     window = Window::of(query.clone(), &page);
-                    assert!(list.apply_newest(query.rows, ListPush::Lagged(page)));
+                    assert!(
+                        list.apply_newest(query.rows, ListPush::Lagged(page))
+                            .is_some()
+                    );
                 }
             }
 

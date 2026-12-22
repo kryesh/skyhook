@@ -106,12 +106,15 @@ pub(in crate::session) fn candidate(
     db: &Db,
     prompts: bool,
 ) -> DbResult<(SessionSummary, Option<FirstPrompt>)> {
-    db.query_row(
+    static CANDIDATE: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT t.*, coalesce(({LAST_ACTIVITY}), 0), \
                (SELECT coalesce(max(seq), 0) FROM entry) FROM ({}) t",
             *TITLE
-        ),
+        )
+    });
+    db.query_row(
+        super::SqlText::Once(CANDIDATE.as_str()),
         title_params(prompts),
         |row| {
             let (title, prompt) = title_at(row)?;

@@ -34,6 +34,9 @@ impl Jobs {
             if *count == 0 {
                 self.issuing.remove(&parent);
                 self.dirty.job(parent);
+                if let Some(entry) = self.entries.get(&parent) {
+                    self.dirty.agent(&entry.agent);
+                }
             }
         }
     }

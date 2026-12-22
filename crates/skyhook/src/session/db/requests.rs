@@ -599,6 +599,33 @@ fn ended(outcomes: &mut HashMap<i64, AttemptRef>, seq: i64) -> DbResult<AttemptR
     (outcomes.remove(&seq)).ok_or_else(|| corrupt(format!("entry {seq} ends no attempt")))
 }
 
+pub(super) fn reasoning(
+    db: &Db,
+    scope: &Scope<String>,
+) -> DbResult<HashMap<i64, Vec<ReasoningSpan>>> {
+    grouped(
+        db,
+        scope.query(
+            "SELECT r.entry, i.provider_id, s.began, s.ended, i.kind FROM model_response r \
+             JOIN assistant_item i ON i.message = r.message \
+             JOIN reasoning_span s ON s.item = i.id {scope} ORDER BY r.entry, i.position",
+            message::Owner::Column("r.entry"),
+        ),
+        |row| {
+            if enum_column::<ItemKind>(row, 4)? != ItemKind::Reasoning {
+                return Err(corrupt(
+                    "a reasoning span times an item that is not reasoning",
+                ));
+            }
+            Ok(ReasoningSpan {
+                item: parsed(row.get(1)?)?,
+                began: row.get(2)?,
+                ended: row.get(3)?,
+            })
+        },
+    )
+}
+
 /// Requests, attempts and their outcomes, usage, failures and compaction.
 pub(super) fn events(
     events: &mut Events,
@@ -701,27 +728,7 @@ pub(super) fn events(
             )
         },
     )?;
-    let mut reasoning = grouped(
-        events.db,
-        events.scoped(
-            "SELECT r.entry, i.provider_id, s.began, s.ended, i.kind FROM model_response r \
-             JOIN assistant_item i ON i.message = r.message \
-             JOIN reasoning_span s ON s.item = i.id {scope} ORDER BY r.entry, i.position",
-            "r.entry",
-        ),
-        |row| {
-            if enum_column::<ItemKind>(row, 4)? != ItemKind::Reasoning {
-                return Err(corrupt(
-                    "a reasoning span times an item that is not reasoning",
-                ));
-            }
-            Ok(ReasoningSpan {
-                item: parsed(row.get(1)?)?,
-                began: row.get(2)?,
-                ended: row.get(3)?,
-            })
-        },
-    )?;
+    let mut reasoning = reasoning(db, &events.scope)?;
     events.load(
         "SELECT r.entry, m.entry, r.outcome, r.cut_reason FROM model_response r \
          JOIN message_commit m ON m.message = r.message {scope}",

@@ -6,9 +6,10 @@ use std::{
     sync::LazyLock,
 };
 
+use indexmap::IndexMap;
 use skyhook_display::{
-    ClientId, Direction, Filter, FilterCounts, Groups, HostId, Hosts, MachineId, Offered, Order,
-    SessionRow, SortKey, StateGroup, WorkspaceScope,
+    ClientId, Direction, Filter, FilterCounts, Groups, HostId, Hosts, ListEdit, MachineId, Offered,
+    Order, SessionRow, SortKey, StateGroup, WorkspaceScope,
     identity::{HostName, SessionId},
     product::Presentation,
 };
@@ -219,10 +220,20 @@ impl Group {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct Dock {
-    groups: BTreeMap<Area, Group>,
-    positions: HashMap<SessionId, (Area, usize)>,
+    sessions: Index,
+    chats: Index,
+}
+
+#[derive(Default)]
+struct Index {
+    groups: IndexMap<Area, Group>,
+    /// The Machines screen counts the complete workbench inventory, not chats.
+    /// None until its first snapshot, including when that snapshot will be empty.
+    counts: Option<FilterCounts>,
+    /// Group number and slot within that group. A directory is owned just once.
+    positions: HashMap<SessionId, (usize, usize)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -234,55 +245,154 @@ pub struct Place {
     pub create: Option<String>,
 }
 
-impl Dock {
-    pub fn of(sessions: &[SessionRow], chats: &[SessionRow]) -> Self {
-        let mut dock = Self::default();
-        dock.groups.insert(Area::Chats, Group::default());
-        for (rows, chat) in [(sessions, false), (chats, true)] {
-            for (position, row) in rows.iter().enumerate() {
-                let area = if chat {
-                    Area::Chats
-                } else {
-                    Area::Sessions(WorkspaceScope::of(&row.site))
+impl Index {
+    fn of(rows: &[SessionRow], presentation: Presentation) -> Self {
+        let mut groups = IndexMap::new();
+        let mut counts = (presentation == Presentation::Workbench).then(FilterCounts::default);
+        let mut positions = HashMap::with_capacity(rows.len());
+        // Group by borrowed paths so a snapshot never copies one per session.
+        let mut numbers = HashMap::new();
+        for (position, row) in rows.iter().enumerate() {
+            let workspace = match presentation {
+                Presentation::Chat => None,
+                Presentation::Workbench => row.site.workspace(),
+            };
+            let number = *numbers.entry(workspace).or_insert_with(|| {
+                let area = match presentation {
+                    Presentation::Chat => Area::Chats,
+                    Presentation::Workbench => Area::Sessions(WorkspaceScope::of(&row.site)),
                 };
-                let group = dock.groups.entry(area.clone()).or_default();
-                group.latest.get_or_insert(row.id);
-                group.rows.push(position);
-                group.counts.count(row, true);
-                dock.positions.insert(row.id, (area, position));
+                groups.insert_full(area, Group::default()).0
+            });
+            let group = &mut groups[number];
+            positions.insert(row.id, (number, group.rows.len()));
+            group.latest.get_or_insert(row.id);
+            group.rows.push(position);
+            group.counts.count(row, true);
+            if let Some(all) = &mut counts {
+                all.count(row, true);
             }
         }
+        Self {
+            groups,
+            positions,
+            counts,
+        }
+    }
+
+    fn find(&self, id: SessionId) -> Option<(&Area, usize)> {
+        let &(number, slot) = self.positions.get(&id)?;
+        let (area, group) = self.groups.get_index(number)?;
+        Some((area, group.rows[slot]))
+    }
+
+    fn replace(&mut self, rows: &[SessionRow], from: usize, to: usize, was: &SessionRow) -> bool {
+        let now = &rows[to];
+        let before = StateGroup::of(&was.summary);
+        let after = StateGroup::of(&now.summary);
+        if from == to && before == after {
+            return false;
+        }
+        let (number, mut slot) = self.positions[&now.id];
+        let group = &mut self.groups[number];
+        if before != after {
+            for counts in std::iter::once(&mut group.counts).chain(&mut self.counts) {
+                *counts.of(before) -= 1;
+                *counts.of(after) += 1;
+            }
+        }
+        if from != to {
+            // Follow the displaced rows from the old position to the new one.
+            // Only rows in the moving session's group also trade slots with it.
+            let mut at = from;
+            while at != to {
+                let (other, local) = self.positions.get_mut(&rows[at].id).unwrap();
+                if *other == number {
+                    std::mem::swap(local, &mut slot);
+                }
+                self.groups[*other].rows[*local] = at;
+                at = if at < to { at + 1 } else { at - 1 };
+            }
+            self.positions.get_mut(&now.id).unwrap().1 = slot;
+            let group = &mut self.groups[number];
+            group.rows[slot] = to;
+            group.latest = Some(rows[group.rows[0]].id);
+        }
+        true
+    }
+}
+
+impl Dock {
+    #[cfg(test)]
+    pub(super) fn of(sessions: &[SessionRow], chats: &[SessionRow]) -> Self {
+        let mut dock = Self::default();
+        dock.apply(Presentation::Workbench, sessions, ListEdit::Reset);
+        dock.apply(Presentation::Chat, chats, ListEdit::Reset);
         dock
+    }
+
+    /// Keep the two subscriptions independent. Notify the dock's readers only if
+    /// positions, group membership or counts may have changed.
+    pub fn apply(
+        &mut self,
+        presentation: Presentation,
+        rows: &[SessionRow],
+        edit: ListEdit,
+    ) -> bool {
+        let index = match presentation {
+            Presentation::Chat => &mut self.chats,
+            Presentation::Workbench => &mut self.sessions,
+        };
+        match edit {
+            ListEdit::Unchanged => false,
+            ListEdit::Replaced { from, to, was } if was.site == rows[to].site => {
+                index.replace(rows, from, to, &was)
+            }
+            ListEdit::Replaced { .. } | ListEdit::Reset => {
+                *index = Index::of(rows, presentation);
+                true
+            }
+        }
+    }
+
+    pub fn counts(&self) -> Option<&FilterCounts> {
+        self.sessions.counts.as_ref()
     }
 
     /// A saved directory with no sessions has no entry in the row index.
     pub fn group(&self, area: &Area) -> &Group {
         static EMPTY: LazyLock<Group> = LazyLock::new(Group::default);
-        self.groups.get(area).unwrap_or_else(|| &EMPTY)
+        let index = match area {
+            Area::Chats => &self.chats,
+            Area::Sessions(_) => &self.sessions,
+        };
+        index.groups.get(area).unwrap_or_else(|| &EMPTY)
     }
 
     pub fn areas(&self, saved: &[Saved]) -> Areas {
         let mut groups: BTreeMap<_, _> = self
+            .sessions
             .groups
             .keys()
             .cloned()
             .map(|area| (area, None))
             .collect();
+        groups.insert(Area::Chats, None);
         for item in saved {
             groups.insert(Area::from(item), item.title.clone());
         }
         Areas { groups }
     }
 
-    pub fn find(&self, id: SessionId) -> Option<&(Area, usize)> {
-        self.positions.get(&id)
+    pub fn find(&self, id: SessionId) -> Option<(&Area, usize)> {
+        self.chats.find(id).or_else(|| self.sessions.find(id))
     }
 
     /// A remembered row can have disappeared or lost its host since the last visit.
     pub fn back(&self, area: &Area, last: Option<SessionId>) -> Option<Detail> {
         let id = last
             .filter(|id| self.find(*id).is_some_and(|(here, _)| here == area))
-            .or_else(|| self.groups.get(area)?.latest)?;
+            .or_else(|| self.group(area).latest)?;
         let presentation = match area {
             Area::Chats => Presentation::Chat,
             Area::Sessions(_) => Presentation::Workbench,
@@ -445,6 +555,84 @@ mod tests {
         Chats, PeerStatus, PlaceKind, Site, Uprooted,
         session::{Asking, RootTurn},
     };
+
+    #[test]
+    fn pushed_groups_match_fresh_indexes_of_both_inventories() {
+        use Presentation::{Chat, Workbench};
+        use skyhook_display::{List, ListDelta, ListPage, ListPush, RowDelta, SessionList};
+
+        let sample = |id, last, asking| {
+            let mut item = row(
+                id,
+                Site::Client {
+                    client: ClientId(1),
+                    name: "host".into(),
+                    workspace: format!("dir-{}", id % 2),
+                },
+                RootTurn::Idle,
+                Asking::default(),
+            );
+            item.summary.last_millis = last;
+            item.summary.asking.questions = asking;
+            item
+        };
+        let page = |rows| ListPage {
+            rows,
+            counts: None,
+            next: None,
+        };
+        let change = |rows| ListPush::Changed(ListDelta { rows, counts: None });
+        let upsert = |row| RowDelta::Upsert(Box::new(row));
+        let update = |row| change(vec![upsert(row)]);
+        let mut moved = sample(2, 10, 1);
+        moved.site = Site::Deleted(Uprooted::Client);
+        let list = |ids: std::ops::RangeInclusive<u8>| {
+            let rows = ids.rev().map(|id| sample(id, i64::from(id), 0)).collect();
+            SessionList::of(&List::newest().query, page(rows))
+        };
+        let mut sessions = list(1..=6);
+        let mut chats = list(7..=8);
+        assert!(Dock::default().counts().is_none());
+        let mut dock = Dock::of(sessions.rows(), chats.rows());
+        let removed = RowDelta::Removed(SessionId::from_bytes([7; 16]));
+        let batch = vec![upsert(sample(4, 5, 0)), upsert(sample(3, 4, 1))];
+        let snapshot = ListPush::Lagged(page(vec![sample(4, 2, 0)]));
+        for (presentation, push, notify) in [
+            (Workbench, update(sample(6, 9, 0)), false),
+            (Workbench, update(sample(6, 9, 1)), true),
+            (Chat, update(sample(7, 9, 1)), true),
+            (Workbench, update(sample(1, 10, 1)), true),
+            (Workbench, update(sample(1, 3, 0)), true),
+            (Workbench, update(moved), true),
+            (Chat, change(vec![removed]), true),
+            (Workbench, update(sample(9, 12, 1)), true),
+            (Workbench, change(batch), true),
+            (Chat, ListPush::Lagged(page(vec![])), true),
+            (Workbench, snapshot, true),
+        ] {
+            let list = match presentation {
+                Chat => &mut chats,
+                Workbench => &mut sessions,
+            };
+            let edit = list.apply(push);
+            assert_eq!(dock.apply(presentation, list.rows(), edit), notify);
+            let mut counts = FilterCounts::default();
+            for row in sessions.rows() {
+                counts.count(row, true);
+            }
+            assert_eq!(dock.counts(), Some(&counts));
+            let fresh = Dock::of(sessions.rows(), chats.rows());
+            let areas = fresh.areas(&[]);
+            assert!(dock.areas(&[]) == areas);
+            for area in areas.groups.keys() {
+                assert!(dock.group(area) == fresh.group(area));
+            }
+            for id in 1..=9 {
+                let id = SessionId::from_bytes([id; 16]);
+                assert_eq!(dock.find(id), fresh.find(id));
+            }
+        }
+    }
 
     #[test]
     fn visits_and_requests_belong_to_one_directory_on_one_host() {

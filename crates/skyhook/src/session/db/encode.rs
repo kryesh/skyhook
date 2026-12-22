@@ -1,7 +1,7 @@
 //! Decompose session events into normalized rows inside the caller's transaction.
 //! Each schema section's module writes the rows of its own events.
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde::Serialize;
 
@@ -24,6 +24,23 @@ pub(super) struct Entry {
     pub todos: Option<RecordSeq>,
 }
 
+/// A shared definition by its allocation. Holding it keeps the key valid.
+pub(super) struct Shared<T>(pub(super) Arc<T>);
+
+impl<T> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> Eq for Shared<T> {}
+
+impl<T> std::hash::Hash for Shared<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
 /// Encodes records into one open transaction. Surrogate-key caches are only
 /// valid for committed rows; the writer resets them after a rollback.
 #[derive(Default)]
@@ -31,7 +48,9 @@ pub(in crate::session) struct Encoder {
     agents: HashMap<Vec<u32>, i64>,
     targets: HashMap<TargetRef, i64>,
     /// Tool definitions by the allocation contexts share them in.
-    pub(super) tools: HashMap<super::contract::Shared, i64>,
+    pub(super) tools: HashMap<Shared<skyhook_display::tool::ToolDefinition>, i64>,
+    /// A weak reference keeps the address unique without keeping a call's schema alive.
+    pub(super) schemas: HashMap<usize, (Weak<serde_json::Value>, skyhook_media::BlobDigest)>,
     /// Each agent's next entry ordinal, seeded from the journal on its first entry.
     ordinals: HashMap<i64, i64>,
 }
@@ -41,6 +60,7 @@ impl Encoder {
         self.agents.clear();
         self.targets.clear();
         self.tools.clear();
+        self.schemas.clear();
         self.ordinals.clear();
     }
 
@@ -504,10 +524,7 @@ mod tests {
                 ..crate::tests::job_spec("read")
             };
             let job = JobId::new(id).unwrap();
-            SessionEvent::JobCreated {
-                job,
-                spec: std::sync::Arc::new(spec),
-            }
+            SessionEvent::job_created(job, std::sync::Arc::new(spec))
         };
         one!(read(1, None, Some("b"), json!({"path": "b"})));
         one!(read(3, None, Some("a"), json!({"path": "a/"})));
@@ -734,7 +751,7 @@ mod tests {
             ..crate::tests::job_spec("agent")
         };
         let spec = std::sync::Arc::new(spec);
-        one!(SessionEvent::JobCreated { job: owner, spec });
+        one!(SessionEvent::job_created(owner, spec));
         // Runtime content names journaled jobs, targets and message sources.
         let progress = skyhook_display::job::AgentProgress {
             turns: 2,
@@ -843,6 +860,36 @@ mod tests {
             one!(event);
         }
         fixture.assert_round_trip();
+        // Walk back across the same entries as the live viewer, including the
+        // child's own ordinals. Only the saved replies shed replay and job calls.
+        use skyhook_display::session::{ConversationRecord, Page, Presented};
+        for agent in [&root, &child] {
+            let mut live = fixture.records.iter().filter(|r| &r.agent == agent).rev();
+            let mut page = Page::Last;
+            loop {
+                let saved = super::super::conversation(&fixture.db, agent, page, 5).unwrap();
+                for record in saved.records.iter().rev() {
+                    let update = ConversationRecord::project(live.next().unwrap());
+                    assert_eq!(record.sequence(), update.sequence());
+                    match (record.presented(), update.presented()) {
+                        (Presented::Assistant(read), Presented::Assistant(sent)) => {
+                            assert_eq!(read.answers(), sent.answers());
+                            let mut items = sent.items.to_vec();
+                            items.retain(|item| item.call().is_none());
+                            items.iter_mut().for_each(AssistantItem::unbind);
+                            assert_eq!(read.items, items);
+                            assert_eq!(read.first(), items.first());
+                        }
+                        (read, sent) => assert_eq!(read, sent),
+                    }
+                }
+                if saved.first == 0 {
+                    break;
+                }
+                page = Page::Before(saved.first);
+            }
+            assert!(live.next().is_none());
+        }
         // Per-message decode reads what the whole journal's decode does.
         let committed: Vec<_> = (fixture.records.iter())
             .filter(|record| record.agent == root)

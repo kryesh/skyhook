@@ -27,11 +27,12 @@ use skyhook_display::tool::policy::HostCapabilityDeclaration;
 pub type Configuring<'a> =
     Pin<Box<dyn Future<Output = Result<ConfiguredHost, LaunchError>> + Send + 'a>>;
 
+/// The product and its decoded settings, ready to configure one launch with
+/// the product's default launch choices.
+pub type Admitted<'a> = Box<dyn FnOnce(Launching<'a>) -> Configuring<'a> + Send + 'a>;
+
 pub struct Launching<'a> {
     pub config: Config,
-    /// The product's settings, as the host layers them, decoded consulting nothing
-    /// beyond what they write.
-    pub settings: &'a Merged,
     pub sessions: PathBuf,
     pub request: &'a ExecutionRequest,
 }
@@ -50,10 +51,9 @@ pub trait Hosted: Send + Sync + 'static {
     /// what `reach` allows.
     fn describe(&self, reach: Reach) -> Shape;
 
-    /// Whether `settings` decode as the product's settings, consulting nothing beyond
-    /// what they write, with nothing their parts refuse of each other; else every
-    /// refusal, where it is written.
-    fn admit(&self, settings: &Merged) -> Result<(), Diagnostics>;
+    /// Decode and check `settings`, consulting nothing beyond what they write. Return
+    /// the product with those settings or every refusal where it is written.
+    fn admit(&self, settings: &Merged) -> Result<Admitted<'_>, Diagnostics>;
 
     /// What an account reads of `row`, the system's entry `settings` hold alone, as
     /// [`Settings::shared`] says; by its name alone where it does not decode by itself.
@@ -62,10 +62,6 @@ pub trait Hosted: Send + Sync + 'static {
     /// The delegation `settings` make for sessions launched from `config`, as
     /// [`Settings::delegation`] says; none where they do not decode.
     fn delegation(&self, settings: &Merged, config: &Config) -> Option<Delegated>;
-
-    /// Configure the product for one launch, as [`configure`](crate::launch::configure)
-    /// does a product of a known type, with what a launch chooses left at its default.
-    fn configure<'a>(&'a self, launching: Launching<'a>) -> Configuring<'a>;
 
     /// [`Product::survey`].
     fn survey<'a>(
@@ -109,10 +105,19 @@ where
         P::Settings::describe(reach)
     }
 
-    fn admit(&self, settings: &Merged) -> Result<(), Diagnostics> {
-        settings
-            .decode(Reach::Document, P::Settings::check)
-            .map(drop)
+    fn admit(&self, settings: &Merged) -> Result<Admitted<'_>, Diagnostics> {
+        let settings = settings.decode(Reach::Document, P::Settings::check)?;
+        Ok(Box::new(move |launching| {
+            let Launching {
+                config,
+                sessions,
+                request,
+            } = launching;
+            let launch = P::Launch::default();
+            Box::pin(crate::launch::configure(
+                self, settings, launch, config, sessions, request,
+            ))
+        }))
     }
 
     fn shared(&self, settings: &Merged, row: &Row) -> Shared {
@@ -123,21 +128,6 @@ where
     fn delegation(&self, settings: &Merged, config: &Config) -> Option<Delegated> {
         let decoded = settings.decode(Reach::Document, |_: &P::Settings| Vec::new());
         decoded.ok()?.delegation(config)
-    }
-
-    fn configure<'a>(&'a self, launching: Launching<'a>) -> Configuring<'a> {
-        let Launching {
-            config,
-            settings,
-            sessions,
-            request,
-        } = launching;
-        Box::pin(async move {
-            let settings = settings.decode(Reach::Document, P::Settings::check);
-            let settings = settings.map_err(|refused| LaunchError::Product(refused.into()))?;
-            let launch = P::Launch::default();
-            crate::launch::configure(self, settings, launch, config, sessions, request).await
-        })
     }
 
     fn survey<'a>(
@@ -278,7 +268,7 @@ mod tests {
                 },
                 &[],
             );
-            KeyedProduct.admit(&merged)
+            KeyedProduct.admit(&merged).map(drop)
         };
         assert!(admitted(Layer::User, "{env: HOME}").is_err());
         admitted(Layer::System, "{env: HOME}").unwrap();

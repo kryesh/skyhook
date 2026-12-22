@@ -9,7 +9,8 @@ use tokio::fs;
 use crate::fs::{CommitMode, Contents, FileKind, PermissionPolicy, StagedFile, spill::SpillName};
 use crate::op::{
     Content, CreateDir, CreateDirs, Events, Extent, FsError, Input, Never, Read, ReadEnd,
-    ReadEvent, ReadMode, Remove, RemoveKind, Rename, SpilledStream, Subdirectories, Write, Written,
+    ReadEvent, ReadMode, ReadRange, Remove, RemoveKind, Rename, SpilledStream, Subdirectories,
+    Write, Written,
 };
 use skyhook_base::{
     failure::{Effects, Failure, Fault, IoKind, Operation, OsError, Subject},
@@ -34,51 +35,35 @@ impl crate::op::Operation for Read {
         local: &super::Local,
         events: Events<ReadEvent>,
     ) -> Result<ReadEnd, Failure> {
-        let read = self;
-        let path = read.path.native();
-        let failed = |operation| {
-            let subject = Subject::path(&read.path);
-            move |error: FsError| Failure::at(operation, subject, error)
-        };
-        if !matches!(read.mode, ReadMode::File) {
-            if fs::metadata(path)
-                .await
-                .map_err(|error| failed(Operation::Inspect)(error.into()))?
-                .is_dir()
-            {
-                list(&read.path, &events).await?;
-                return Ok(ReadEnd::Directory);
-            }
-            if matches!(read.mode, ReadMode::Directory) {
-                return Err(Failure::at(
-                    Operation::ReadDirectory,
-                    Subject::path(&read.path),
-                    Fault::NotDirectory,
-                ));
-            }
-        }
-        let file = crate::fs::open_regular(path, u64::MAX)
-            .await
-            .map_err(failed(Operation::Read))?;
-        let shown = super::search::relative_path(read.workspace.native(), path);
         let local = local.clone();
-        skyhook_base::blocking(move || {
-            let reading =
-                |error: io::Error| Failure::at(Operation::Read, Subject::path(&read.path), error);
-            if let ReadMode::Capture { inline, spill } = read.mode {
-                let length = file.metadata().map_err(reading)?.len();
-                return capture(
-                    (file, length),
-                    &local,
-                    spill,
-                    inline,
-                    shown,
-                    &events,
-                    reading,
-                );
+        super::produce(move || {
+            let path = self.path.native();
+            let failed = |step, fault| Failure::at(step, Subject::path(&self.path), fault);
+            if !matches!(self.mode, ReadMode::File(_)) {
+                let metadata = std::fs::metadata(path)
+                    .map_err(|error| failed(Operation::Inspect, Fault::from(error)))?;
+                if metadata.is_dir() {
+                    list(&self.path, &events)?;
+                    return Ok(ReadEnd::Directory);
+                }
+                if matches!(self.mode, ReadMode::Directory) {
+                    return Err(failed(Operation::ReadDirectory, Fault::NotDirectory));
+                }
             }
-            stream(file, read.from, &events).map_err(reading)?;
-            Ok(ReadEnd::File { shown })
+            let reading = |error: io::Error| failed(Operation::Read, error.into());
+            let file = crate::fs::open_regular_blocking(path, u64::MAX)
+                .map_err(|error| failed(Operation::Read, error.into()))?;
+            let shown = super::search::relative_path(self.workspace.native(), path);
+            match self.mode {
+                ReadMode::File(range) => {
+                    stream(file, range, &events).map_err(reading)?;
+                    Ok(ReadEnd::File { shown })
+                }
+                ReadMode::Directory => unreachable!("directory reads end before opening a file"),
+                ReadMode::Capture { inline, spill } => {
+                    capture(file, &local, spill, inline, shown, &events, reading)
+                }
+            }
         })
         .await
     }
@@ -108,6 +93,9 @@ fn seek(
             return std::io::Seek::seek(file, std::io::SeekFrom::Start(at));
         }
     };
+    if ahead == 0 {
+        return std::io::Seek::seek(file, std::io::SeekFrom::Start(0));
+    }
     let (mut offset, mut chunk) = (0, vec![0; 2 * CHUNK_BYTES]);
     while ahead > 0 {
         if events.is_closed() {
@@ -117,24 +105,31 @@ fn seek(
         if read == 0 {
             break;
         }
-        let mut passed = read;
-        let ends = (chunk[..read].iter().enumerate()).filter(|(_, byte)| **byte == b'\n');
-        for (end, _) in ends {
-            ahead -= 1;
-            if ahead == 0 {
-                passed = end + 1;
-                break;
-            }
-        }
+        let passed = through_lines(&chunk[..read], &mut ahead).unwrap_or(read);
         offset += passed as u64;
     }
     std::io::Seek::seek(file, std::io::SeekFrom::Start(offset))
 }
 
+/// Count down the remaining line ends and report where the last one ends, if here.
+fn through_lines(chunk: &[u8], remaining: &mut u64) -> Option<usize> {
+    if *remaining == 0 {
+        return Some(0);
+    }
+    let ends = memchr::memchr_iter(b'\n', chunk);
+    let count = ends.clone().count() as u64;
+    if count < *remaining {
+        *remaining -= count;
+        return None;
+    }
+    let lines = std::mem::take(remaining) as usize;
+    ends.take(lines).last().map(|end| end + 1)
+}
+
 /// The length at open need not be the length we read. Hold the prefix here
 /// until we know whether to send it whole or keep a snapshot on this target.
 fn capture(
-    (mut file, length): (crate::fs::OpenFile, u64),
+    mut file: crate::fs::OpenFile,
     local: &super::Local,
     name: SpillName,
     inline: u64,
@@ -142,6 +137,7 @@ fn capture(
     events: &Events<ReadEvent>,
     reading: impl Fn(io::Error) -> Failure + Copy,
 ) -> Result<ReadEnd, Failure> {
+    let length = file.opening_length();
     events
         .send_blocking(ReadEvent::Opened { length, offset: 0 })
         .map_err(reading)?;
@@ -166,7 +162,7 @@ fn capture(
                 }
             }
             if read == CHUNK_BYTES {
-                bytes(file, events).map_err(reading)?;
+                bytes(file, u64::MAX, None, events).map_err(reading)?;
             }
             return Ok(ReadEnd::File { shown });
         }
@@ -275,60 +271,86 @@ fn spill(
     }))
 }
 
-/// Send `file`'s bytes from `from` on as events, after where they start.
+/// Send `range` of `file` as events, after where it starts.
 pub fn stream(
     mut file: crate::fs::OpenFile,
-    from: ReadFrom,
+    range: ReadRange,
     events: &Events<ReadEvent>,
 ) -> io::Result<()> {
-    let length = file.metadata()?.len();
-    let offset = seek(&mut file, from, length, events)?;
+    let length = file.opening_length();
+    let offset = seek(&mut file, range.from, length, events)?;
     events.send_blocking(ReadEvent::Opened { length, offset })?;
-    bytes(file, events)
+    let remaining = range.end.map_or(u64::MAX, |end| end.saturating_sub(offset));
+    let limit = range
+        .page
+        .map_or(remaining, |page| remaining.min(page.bytes));
+    bytes(file, limit, range.page.map(|page| page.lines), events)
 }
 
-fn bytes(mut file: impl io::Read, events: &Events<ReadEvent>) -> io::Result<()> {
-    loop {
-        let mut chunk = vec![0; CHUNK_BYTES];
+fn bytes(
+    mut file: impl io::Read,
+    mut remaining: u64,
+    mut lines: Option<u64>,
+    events: &Events<ReadEvent>,
+) -> io::Result<()> {
+    while remaining > 0 {
+        let mut chunk = vec![0; remaining.min(CHUNK_BYTES as u64) as usize];
         let read = file.read(&mut chunk)?;
-        chunk.truncate(read);
-        // Nobody waits for the rest once the read is being dropped.
-        if read == 0 || events.send_blocking(ReadEvent::Bytes(chunk)).is_err() {
-            return Ok(());
+        if read == 0 {
+            break;
         }
-    }
-}
-
-/// Send a directory's entries, each classified by its own metadata.
-async fn list(path: &TargetPath, events: &Events<ReadEvent>) -> Result<(), Failure> {
-    let listing = |error| Failure::at(Operation::ReadDirectory, Subject::path(path), error);
-    let mut directory = fs::read_dir(path.native()).await.map_err(listing)?;
-    let mut entries = super::Batch::default();
-    while let Some(entry) = directory.next_entry().await.map_err(listing)? {
-        let found = fs::symlink_metadata(entry.path()).await;
-        let Some(kind) = looked(found, &entry.path())? else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let text = name.len();
-        if let Some(full) = entries.push(Entry { name, kind }, text) {
-            let _ = events.send(ReadEvent::Entries(full)).await;
+        if let Some(left) = &mut lines
+            && let Some(end) = through_lines(&chunk[..read], left)
+        {
+            // If the LF ends this chunk, read just the lookahead byte next.
+            remaining = remaining.min(end as u64 + 1);
+            lines = None;
         }
-    }
-    let rest = entries.take();
-    if !rest.is_empty() {
-        let _ = events.send(ReadEvent::Entries(rest)).await;
+        chunk.truncate(remaining.min(read as u64) as usize);
+        remaining -= chunk.len() as u64;
+        if events.send_blocking(ReadEvent::Bytes(chunk)).is_err() {
+            break;
+        }
     }
     Ok(())
 }
 
-/// The kind of the entry at `path`, a directory's, as looking at it `found` it: none where
-/// it is no longer there, as an entry removed since its directory was read is not.
-fn looked(
-    found: std::io::Result<std::fs::Metadata>,
-    path: &Path,
-) -> Result<Option<EntryKind>, Failure> {
-    let metadata = match found {
+/// Send a directory's entries, each classified by its own metadata.
+fn list(path: &TargetPath, events: &Events<ReadEvent>) -> Result<(), Failure> {
+    let listing = |error| Failure::at(Operation::ReadDirectory, Subject::path(path), error);
+    let send = |batch| {
+        events
+            .send_blocking(ReadEvent::Entries(batch))
+            .map_err(listing)
+    };
+    let directory = path.native();
+    let mut entries = super::Batch::default();
+    for entry in std::fs::read_dir(directory).map_err(listing)? {
+        if events.is_closed() {
+            return Err(listing(io::ErrorKind::BrokenPipe.into()));
+        }
+        let name = entry.map_err(listing)?.file_name();
+        let Some(kind) = entry_kind(&directory.join(&name))? else {
+            continue;
+        };
+        let name = name
+            .into_string()
+            .unwrap_or_else(|name| name.to_string_lossy().into_owned());
+        let text = name.len();
+        if let Some(full) = entries.push(Entry { name, kind }, text) {
+            send(full)?;
+        }
+    }
+    let rest = entries.take();
+    if !rest.is_empty() {
+        send(rest)?;
+    }
+    Ok(())
+}
+
+/// The entry's own kind, or none if it disappeared since its directory was read.
+fn entry_kind(path: &Path) -> Result<Option<EntryKind>, Failure> {
+    let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -389,7 +411,7 @@ fn subdirectories(
             continue;
         }
         let path = entry.path();
-        let directory = match looked(std::fs::symlink_metadata(&path), &path)? {
+        let directory = match entry_kind(&path)? {
             Some(EntryKind::Directory) => true,
             Some(EntryKind::Symlink) if !held.precedes(&name) => {
                 held.more = true;
@@ -658,6 +680,45 @@ mod tests {
         assert_eq!(dropped.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
+    /// A prefix, a byte budget or a line limit stops the stream itself. The
+    /// opening still describes the entire file. A continuation needs the byte
+    /// after a line even when its LF landed exactly on a chunk boundary.
+    #[test]
+    fn a_file_range_sends_only_the_requested_bytes() {
+        use crate::op::ReadPage;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lines");
+        let text = format!("one\n{}\r\ntwo\nthree\n", "x".repeat(CHUNK_BYTES - 2));
+        std::fs::write(&path, &text).unwrap();
+        let read = |from, end, page| {
+            let file = crate::fs::open_regular_blocking(&path, u64::MAX).unwrap();
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+            stream(file, ReadRange { from, end, page }, &Events::new(sender)).unwrap();
+            let ReadEvent::Opened { length, offset } = receiver.try_recv().unwrap() else {
+                panic!("expected opening")
+            };
+            assert_eq!(length, text.len() as u64);
+            let mut sent = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                let ReadEvent::Bytes(bytes) = event else {
+                    panic!("expected bytes")
+                };
+                sent.extend(bytes);
+            }
+            (offset, sent)
+        };
+        let page = |bytes| Some(ReadPage { lines: 1, bytes });
+        assert_eq!(read(ReadFrom::Start, Some(3), None), (0, b"one".to_vec()));
+        let (offset, bytes) = read(ReadFrom::Line(2), None, page(u64::MAX));
+        assert_eq!(offset, 4);
+        assert_eq!(bytes, &text.as_bytes()[4..4 + CHUNK_BYTES + 1]);
+        let at = (CHUNK_BYTES + 4) as u64;
+        let from = ReadFrom::Byte(at);
+        assert_eq!(read(from, None, page(2)), (at, b"tw".to_vec()));
+        assert_eq!(read(from, Some(at + 4), page(12)), (at, b"two\n".to_vec()));
+        assert_eq!(read(from, None, page(12)), (at, b"two\nt".to_vec()));
+    }
+
     /// Change the file between measuring it and consuming it. Even when it
     /// outgrows the inline budget, only the preview crosses the connection.
     #[test]
@@ -676,12 +737,11 @@ mod tests {
         ] {
             std::fs::write(&path, &log.as_bytes()[..opened]).unwrap();
             let file = crate::fs::open_regular_blocking(&path, u64::MAX).unwrap();
-            let length = file.metadata().unwrap().len();
             let text = &log[..actual];
             std::fs::write(&path, text).unwrap();
             let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
             let end = capture(
-                (file, length),
+                file,
                 &local,
                 SpillName::unique(&"session", "content"),
                 inline as u64,
@@ -740,7 +800,6 @@ mod tests {
                 inline: 2 * CHUNK_BYTES as u64,
                 spill: SpillName::unique(&"session", "content"),
             },
-            from: ReadFrom::Start,
         };
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let task = tokio::spawn(async move { read.perform(&local, Events::new(sender)).await });
@@ -760,6 +819,37 @@ mod tests {
         assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
     }
 
+    /// A listing with more batches than fit in the channel stops when its reader leaves.
+    #[tokio::test]
+    async fn dropping_a_listing_after_one_batch_stops_the_read() {
+        use crate::op::Operation as _;
+        use crate::tests::bounded;
+        let root = tempfile::tempdir().unwrap();
+        // More than two chunks: one taken, one queued, and more still to send.
+        for index in 0..=2 * CHUNK_BYTES / 128 {
+            std::fs::write(root.path().join(format!("{index:0128}")), "").unwrap();
+        }
+        let local = crate::local::Local::new(root.path().into());
+        let path = TargetPath::new(root.path().to_string_lossy());
+        let read = Read {
+            workspace: path.clone(),
+            path,
+            mode: ReadMode::Directory,
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(async move { read.perform(&local, Events::new(sender)).await });
+        assert!(matches!(
+            bounded(receiver.recv()).await,
+            Some(ReadEvent::Entries(entries)) if !entries.is_empty()
+        ));
+        drop(receiver);
+        let failed = bounded(task).await.unwrap().unwrap_err();
+        assert_eq!(
+            failed.fault,
+            io::Error::from(io::ErrorKind::BrokenPipe).into()
+        );
+    }
+
     /// An entry removed between its directory's being read and its being looked at is not
     /// listed, where any other failure to look at one fails the listing.
     #[test]
@@ -769,13 +859,12 @@ mod tests {
         std::fs::write(&file, "four").unwrap();
         std::fs::write(&gone, "").unwrap();
         std::fs::remove_file(&gone).unwrap();
-        let look = |path: &Path| looked(std::fs::symlink_metadata(path), path);
         assert!(matches!(
-            look(&file),
+            entry_kind(&file),
             Ok(Some(EntryKind::File { bytes: 4 }))
         ));
-        assert!(matches!(look(&gone), Ok(None)));
-        assert!(look(&file.join("below")).is_err());
+        assert!(matches!(entry_kind(&gone), Ok(None)));
+        assert!(entry_kind(&file.join("below")).is_err());
     }
 
     /// A directory's directories that a beginning matches are answered by name in name

@@ -575,11 +575,21 @@ mod tests {
     ) -> (ToolExecutor, Arc<std::sync::OnceLock<ToolExecutor>>) {
         let mut builder = ToolRegistryBuilder::default();
         crate::tool::target_tools::filesystem(&mut builder).unwrap();
+        let router = crate::target::TargetRouter::over(&jobs, root, Arc::new(AllowAll));
+        let facts = router.root().known_facts().unwrap();
+        script_executor(jobs, builder, router, facts)
+    }
+
+    pub(crate) fn script_executor(
+        jobs: JobManager,
+        mut builder: ToolRegistryBuilder,
+        router: crate::target::TargetRouter,
+        facts: skyhook_worker::target::Facts,
+    ) -> (ToolExecutor, Arc<std::sync::OnceLock<ToolExecutor>>) {
         crate::tool::builtins::jobs::register(&mut builder, jobs.clone()).unwrap();
         let slot = Arc::new(std::sync::OnceLock::new());
         crate::tool::builtins::install_script_tool(&mut builder, Arc::downgrade(&slot)).unwrap();
-        let router = crate::target::TargetRouter::over(&jobs, root, Arc::new(AllowAll));
-        let executor = ToolExecutor::here(builder.build(), jobs, router);
+        let executor = ToolExecutor::new(builder.build(), jobs, router, facts);
         assert!(slot.set(executor.clone()).is_ok());
         (executor, slot)
     }

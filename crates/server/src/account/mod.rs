@@ -13,7 +13,7 @@ use skyhook_display::accounts::{AccountDelta, AccountRecord};
 use crate::{
     Error,
     layer::Layer,
-    link::{self, Online, PeerId},
+    link::{self, Online},
     notices::Notices,
     settings::{FirstAdmin, SignInMethods},
     store::Database,
@@ -182,19 +182,6 @@ impl Account {
             " FROM account a WHERE a.name = ?1"
         );
         db.query_row(sql, params![name.as_str()], |row| Self::read(row, 0))
-    }
-
-    /// The account `peer` stands for while it is enrolled: a client's, or an account's own
-    /// machine's; a system machine stands for none.
-    pub(crate) fn of_peer(db: &Db, peer: PeerId) -> DbResult<Option<Self>> {
-        let sql = concat!(
-            "SELECT ",
-            account_columns!(),
-            " FROM peer p JOIN account a ON a.id = p.account \
-             WHERE p.id = ?1 AND p.status = ?2"
-        );
-        let values = params![peer.0, link::PeerStatus::Enrolled];
-        db.query_row(sql, values, |row| Self::read(row, 0))
     }
 
     fn named(db: &Db, name: &AccountName) -> Result<Self, Error> {
@@ -733,11 +720,15 @@ pub(crate) mod tests {
                 .db
                 .write(move |db| delete(db, leave, &name(account)))
         };
+        let admitted = |leave| accounts.db.read(move |db| Asker::Signed(leave).admit(db));
+        assert_eq!(admitted(mallory).await.unwrap(), Ok(()));
         delete(root, "mallory").await.unwrap();
+        assert_eq!(admitted(mallory).await.unwrap(), Err(Denied::SignedOut));
         let back = delete(mallory, "root").await;
         assert!(matches!(back, Err(Error::Denied(Denied::SignedOut))));
         let demoted = accounts.set_role(root, name("bob"), Role::User);
         demoted.await.unwrap();
+        assert_eq!(admitted(bob).await.unwrap(), Err(Denied::NotAdmin));
         let created = accounts.create(bob, name("backdoor"), Role::Admin, None);
         let created = created.await;
         assert!(matches!(created, Err(Error::Denied(Denied::NotAdmin))));

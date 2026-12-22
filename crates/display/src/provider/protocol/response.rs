@@ -192,31 +192,35 @@ impl Completion {
         self.items.iter().filter_map(AssistantItem::call)
     }
 
-    /// The readable blocks in position order, keyed like their deltas, each begun when
-    /// `began` says.
-    fn blocks(&self, began: impl Fn(&BlockRef) -> i64) -> Vec<LiveBlock> {
-        let began = &began;
-        self.items
-            .iter()
-            .flat_map(|item| {
-                let (blocks, kind) = match item {
-                    AssistantItem::Text { blocks, .. } => (blocks.as_slice(), ItemKind::Text),
-                    AssistantItem::Reasoning { blocks, .. } => {
-                        (blocks.as_slice(), ItemKind::Reasoning)
+    /// The readable blocks in position order, reusing streamed text where the
+    /// completion confirms it. The first delta sets the start even for replaced text.
+    fn blocks(&self, streamed: &mut [LiveBlock], now: i64) -> Vec<LiveBlock> {
+        let mut result = Vec::new();
+        for item in &self.items {
+            let (blocks, kind) = match item {
+                AssistantItem::Text { blocks, .. } => (blocks, ItemKind::Text),
+                AssistantItem::Reasoning { blocks, .. } => (blocks, ItemKind::Reasoning),
+                AssistantItem::ToolCall { .. } => continue,
+            };
+            for text in blocks {
+                let block = text.reference(item.id());
+                let live = streamed.iter_mut().find(|live| live.block == block);
+                let (began, text) = match live {
+                    Some(live) if live.text == text.text => {
+                        (live.began, std::mem::take(&mut live.text))
                     }
-                    AssistantItem::ToolCall { .. } => (&[][..], ItemKind::ToolCall),
+                    Some(live) => (live.began, text.text.clone()),
+                    None => (now, text.text.clone()),
                 };
-                blocks.iter().map(move |text| {
-                    let block = text.reference(item.id());
-                    LiveBlock {
-                        began: began(&block),
-                        block,
-                        kind,
-                        text: text.text.clone(),
-                    }
-                })
-            })
-            .collect()
+                result.push(LiveBlock {
+                    block,
+                    kind,
+                    text,
+                    began,
+                });
+            }
+        }
+        result
     }
 }
 
@@ -415,33 +419,29 @@ impl LiveResponse {
                     .filter(|&index| self.blocks[index].block == block)
                     .or_else(|| self.blocks.iter().position(|live| live.block == block));
                 let index = match index {
-                    Some(index) => index,
+                    Some(index) => {
+                        self.blocks[index].text.push_str(&text);
+                        index
+                    }
                     None => {
                         self.blocks.push(LiveBlock {
                             block,
                             kind,
-                            text: String::new(),
+                            text,
                             began: now,
                         });
                         self.blocks.len() - 1
                     }
                 };
-                self.blocks[index].text.push_str(&text);
                 self.current = Some(index);
                 Step::Open(self)
             }
             ResponseEvent::Usage(_) => Step::Open(self),
-            ResponseEvent::End(completion) => {
-                let began = |block: &BlockRef| {
-                    let streamed = self.blocks.iter().find(|live| live.block == *block);
-                    streamed.map_or(now, |live| live.began)
-                };
-                Step::Ended {
-                    blocks: completion.blocks(began),
-                    reasoning: self.reasoning(&completion, now),
-                    completion,
-                }
-            }
+            ResponseEvent::End(completion) => Step::Ended {
+                reasoning: self.reasoning(&completion, now),
+                blocks: completion.blocks(&mut self.blocks, now),
+                completion,
+            },
         }
     }
 
@@ -499,10 +499,18 @@ impl LiveResponse {
         self.current
     }
 
-    /// Fold `growth`; none where it was not cut from this copy.
-    pub(crate) fn grow(&mut self, growth: crate::updates::Growth) -> Option<()> {
-        self.current = Some(growth.extend(&mut self.blocks)?);
-        Some(())
+    /// Fold `growth`, reporting visible changes; none where it was not cut from this copy.
+    pub(crate) fn grow(&mut self, growth: crate::updates::Growth) -> Option<Vec<usize>> {
+        let current = growth.current;
+        let mut changed = growth.extend(&mut self.blocks)?;
+        let previous = self.current.replace(current);
+        // Only reasoning shows which block is still streaming, even with no new text.
+        let reasoning = |&index: &usize| self.blocks[index].kind == ItemKind::Reasoning;
+        if previous != self.current {
+            changed.extend(previous.filter(reasoning));
+            changed.extend(self.current.filter(reasoning));
+        }
+        Some(changed)
     }
 }
 

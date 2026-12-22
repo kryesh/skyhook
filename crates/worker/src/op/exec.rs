@@ -59,9 +59,17 @@ pub enum ExecEvent {
     /// before, and one is sent only when the one before was taken.
     Latest {
         pipe: Pipe,
-        extent: Extent,
-        text: String,
+        tail: LiveTail,
     },
+}
+
+/// A stream's latest bytes, which may start partway through a line.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LiveTail {
+    pub extent: Extent,
+    /// UTF-8 bytes before `text` in the line it starts in.
+    pub offset: u64,
+    pub text: String,
 }
 
 /// How much text was counted: its length, its newlines, and whether it ends a line.
@@ -82,7 +90,7 @@ impl Extent {
     /// The extent once `data` follows.
     #[must_use]
     pub fn after(self, data: &[u8]) -> Self {
-        let newlines = data.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        let newlines = memchr::memchr_iter(b'\n', data).count() as u64;
         Self {
             bytes: self.bytes + data.len() as u64,
             newlines: self.newlines + newlines,

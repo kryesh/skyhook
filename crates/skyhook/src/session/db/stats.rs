@@ -11,10 +11,99 @@ use super::{
     requests::usage_at,
     *,
 };
-use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::identity::{AgentId, HostName, SessionId};
 use skyhook_display::job::JobRole;
-use skyhook_display::provider::model::ModelRef;
-use skyhook_display::session::{EntryKind, ModelPurpose, stats::*};
+use skyhook_display::provider::{model::ModelRef, protocol::UsageTotals};
+use skyhook_display::session::{EntryKind, ModelPurpose, requests::PhaseKind, stats::*};
+
+// Start at the calls: scanning the journal for commits visits every other event too.
+// A call in a request tail is not a committed call.
+const CALLS: &str = "FROM tool_call c CROSS JOIN assistant_item i ON i.id = c.item \
+    CROSS JOIN message_commit mc ON mc.message = i.message \
+    CROSS JOIN entry e ON e.seq = mc.entry AND e.kind = ?1";
+
+const REQUESTS: &str = "FROM request_state s JOIN model_request r ON r.entry = s.request \
+    JOIN model_context c ON c.entry = r.context";
+
+fn times(db: &Db) -> DbResult<(i64, i64)> {
+    // Activation and closing date what they settle at the last activity.
+    let times = db.query_row(
+        "SELECT coalesce((SELECT created_millis FROM entry ORDER BY seq LIMIT 1), 0), \
+             coalesce(max(created_millis), 0) FROM entry",
+        Vec::new(),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(times.unwrap_or_default())
+}
+
+pub(in crate::session) fn listing(
+    db: &Db,
+    session: SessionId,
+    host: HostName,
+) -> DbResult<StatsRow> {
+    let (started, finished) = times(db)?;
+    let (requested, completed, tool_calls) = db
+        .query_row(
+            format!(
+                "SELECT count(*), count(*) FILTER (WHERE s.phase = ?2), \
+                     (SELECT count(*) {CALLS}) \
+                 {REQUESTS} WHERE c.purpose = ?3"
+            ),
+            params![
+                EntryKind::MessageCommitted,
+                PhaseKind::Completed,
+                ModelPurpose::Agent
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
+        .unwrap_or_default();
+    let mut usage = UsageTotals::default();
+    let mut agents = 0;
+    db.scan(
+        "SELECT input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens, agent \
+         FROM agent_state",
+        Vec::new(),
+        |row| {
+            agents += 1;
+            let counts = usage_at(row, 0)?;
+            // Agent usage includes compactions and retries. A stored count at the
+            // signed limit may have lost tokens: sum that agent's requests as the
+            // full report does, saturating at u64::MAX instead.
+            let tokens = [
+                counts.input_tokens,
+                counts.cached_input_tokens,
+                counts.cache_write_input_tokens,
+                counts.output_tokens,
+            ];
+            if tokens.contains(&Some(i64::MAX as u64)) {
+                db.scan(
+                    "SELECT input_tokens, cached_input_tokens, cache_write_input_tokens, \
+                         output_tokens FROM request_state WHERE agent = ?1",
+                    params![row.get::<i64>(4)?],
+                    |request| {
+                        usage.add(usage_at(request, 0)?);
+                        DbResult::Ok(Continue(()))
+                    },
+                )?;
+            } else {
+                usage.add(counts);
+            }
+            DbResult::Ok(Continue(()))
+        },
+    )?;
+    Ok(StatsRow {
+        session,
+        host,
+        prompt: root_prompt(db)?.map(|p| skyhook_display::words::brief(&p, 60)),
+        started: time(started),
+        finished: time(finished),
+        agents,
+        requested,
+        completed,
+        tool_calls,
+        usage,
+    })
+}
 
 pub(in crate::session) fn read(db: &Db, session: SessionId) -> DbResult<SessionStats> {
     let ids = agent_paths(db, session, Scope::All)?;
@@ -53,15 +142,7 @@ pub(in crate::session) fn read(db: &Db, session: SessionId) -> DbResult<SessionS
         }
         agents.insert(id, stats);
     }
-    // Activation and closing date what they settle at the last activity.
-    let (started, finished) = db
-        .query_row(
-            "SELECT coalesce((SELECT created_millis FROM entry ORDER BY seq LIMIT 1), 0), \
-           coalesce(max(created_millis), 0) FROM entry",
-            Vec::new(),
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?
-        .unwrap_or_default();
+    let (started, finished) = times(db)?;
     Ok(SessionStats {
         session,
         host: host(db, session)?,
@@ -124,14 +205,11 @@ fn agents(db: &Db, ids: &HashMap<i64, AgentId>) -> DbResult<HashMap<i64, AgentSt
             DbResult::Ok(Continue(()))
         },
     )?;
-    // Start at the calls: scanning the journal for commits visits every other event too.
     db.scan(
-        "SELECT e.agent, c.name, count(*), coalesce(sum(r.is_error), 0), count(*) - count(r.message) \
-         FROM tool_call c CROSS JOIN assistant_item i ON i.id = c.item \
-         CROSS JOIN message_commit mc ON mc.message = i.message \
-         CROSS JOIN entry e ON e.seq = mc.entry \
-         LEFT JOIN tool_result r ON r.call = c.item \
-         WHERE e.kind = ?1 GROUP BY e.agent, c.name",
+        format!(
+            "SELECT e.agent, c.name, count(*), coalesce(sum(r.is_error), 0), count(*) - count(r.message) \
+             {CALLS} LEFT JOIN tool_result r ON r.call = c.item GROUP BY e.agent, c.name"
+        ),
         params![EntryKind::MessageCommitted],
         |row| {
             if let Some(agent) = agents.get_mut(&row.get::<i64>(0)?) {
@@ -171,10 +249,11 @@ fn requests(
 ) -> DbResult<BTreeMap<ModelRef, ModelStats>> {
     let mut models = HashMap::new();
     db.scan(
-        "SELECT s.agent, c.purpose, s.phase, s.attempts, s.input_tokens, s.cached_input_tokens, \
-             s.cache_write_input_tokens, s.output_tokens, p.model \
-         FROM request_state s JOIN model_request r ON r.entry = s.request \
-         JOIN model_context c ON c.entry = r.context JOIN model_profile p ON p.id = c.profile",
+        format!(
+            "SELECT s.agent, c.purpose, s.phase, s.attempts, s.input_tokens, s.cached_input_tokens, \
+                 s.cache_write_input_tokens, s.output_tokens, p.model \
+             {REQUESTS} JOIN model_profile p ON p.id = c.profile"
+        ),
         Vec::new(),
         |row| {
             let Some(agent) = agents.get_mut(&row.get::<i64>(0)?) else {
@@ -234,7 +313,16 @@ mod tests {
 
     impl Fixture {
         fn stats(&self) -> SessionStats {
-            read(&self.db, self.records[0].agent.session()).unwrap()
+            let stats = read(&self.db, self.records[0].agent.session()).unwrap();
+            let row = listing(&self.db, stats.session, stats.host.clone()).unwrap();
+            assert_eq!(row.started, stats.started);
+            assert_eq!(row.finished, stats.finished);
+            assert_eq!(row.agents, stats.totals.agents);
+            assert_eq!(row.completed, stats.totals.requests.completed);
+            assert_eq!(row.requested, stats.totals.requests.requested);
+            assert_eq!(row.tool_calls, stats.totals.tool_calls.calls);
+            assert_eq!(row.usage, stats.totals.usage);
+            stats
         }
 
         fn worker(&mut self, root: &AgentId, index: u32) -> AgentId {
@@ -247,13 +335,7 @@ mod tests {
                 location: location.clone(),
                 ..crate::tests::job_spec("agent")
             };
-            self.one(
-                root.clone(),
-                SessionEvent::JobCreated {
-                    job,
-                    spec: spec.into(),
-                },
-            );
+            self.one(root.clone(), SessionEvent::job_created(job, spec.into()));
             let child = root.child(index);
             self.one(child.clone(), child_started(Some(job), location));
             child
@@ -312,10 +394,44 @@ mod tests {
         committed(Message::Tool(ToolResult {
             call_id: name.into(),
             name: name.into(),
-            result: json!({}),
+            result: json!({}).into(),
             images: Vec::new(),
             is_error,
         }))
+    }
+
+    #[test]
+    fn listing_previews_the_prompt_and_counts_compaction_usage_but_not_calls() {
+        let mut f = Fixture::new();
+        let root = f.start("/w");
+        let prefix = "é".repeat(58);
+        let text = format!("  {prefix}\n   \0more");
+        f.one(root.clone(), committed(text_message(&text)));
+        let compact = f.one(
+            root.clone(),
+            SessionEvent::ModelContext {
+                context: crate::tests::model_context(ModelPurpose::Compaction, profile()),
+            },
+        );
+        let request = f.begin(&root, compact);
+        f.one(
+            root.clone(),
+            SessionEvent::usage(request.request, Usage::prompted(i64::MAX as u64, 3, 2, 1))
+                .unwrap(),
+        );
+        f.one(root.clone(), SessionEvent::ModelAttemptInterrupted(request));
+        let ctx = f.one(root.clone(), context("test/small"));
+        let agent = f.begin(&root, ctx);
+        f.one(
+            root.clone(),
+            SessionEvent::usage(agent.request, usage(1, 0, 0)).unwrap(),
+        );
+
+        let row = listing(&f.db, root.session(), crate::session::tests::host()).unwrap();
+        assert_eq!(row.prompt.unwrap(), format!("{prefix} \0…"));
+        assert_eq!((row.completed, row.requested), (0, 1));
+        assert_eq!(row.usage.input_tokens, (i64::MAX as u64) + 1);
+        assert_eq!(row.usage.cache_write_input_tokens, 2);
     }
 
     #[test]

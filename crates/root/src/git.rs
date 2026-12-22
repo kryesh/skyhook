@@ -11,10 +11,9 @@ use std::path::{Path, PathBuf};
 
 use gix_hash::ObjectId;
 use gix_index::entry::Mode;
-use gix_object::bstr::{BStr, BString, ByteSlice as _, ByteVec as _};
-use skyhook_worker::fs::open_regular_blocking;
-
-use crate::answer::{Part, Unreadable};
+use gix_object::bstr::{BStr, BString, ByteSlice as _};
+use skyhook_base::workspace::{Part, Unreadable};
+use skyhook_worker::fs::{open_regular_blocking, open_regular_with_metadata};
 
 /// The most bytes one read of a repository or its workspace allocates: an object with
 /// its delta chain, the index's extensions, the configuration, and a workspace file read
@@ -30,15 +29,6 @@ const INDEX_BYTES: u64 = 256 << 20;
 
 /// How many references Git reads to resolve `HEAD`, `HEAD` among them.
 const REFERENCE_READS: usize = 5;
-
-impl Unreadable {
-    pub(crate) fn at(part: Part) -> impl FnOnce(&dyn std::fmt::Display) -> Self {
-        move |reason| Self {
-            part,
-            reason: reason.to_string(),
-        }
-    }
-}
 
 /// A repository's worktree as a comparison reads it: its top, and the layout keys that
 /// decide what a file there holds.
@@ -117,6 +107,13 @@ pub(crate) struct Blob {
     pub(crate) mode: Mode,
 }
 
+/// The tree below a workspace or listing, still in gitoxide's path storage. `prefix`
+/// restores the repository name of an entry, including the separating slash.
+pub(crate) struct Head {
+    pub(crate) prefix: BString,
+    pub(crate) state: gix_index::State,
+}
+
 impl Worktree {
     pub(crate) fn new(top: PathBuf, hash: gix_hash::Kind, filemode: bool, symlinks: bool) -> Self {
         let checked = Default::default();
@@ -132,10 +129,10 @@ impl Worktree {
     /// `path`, inside the worktree, as the repository names it: relative to its top,
     /// separated by `/`. None outside it, or when it is not text the repository can
     /// name.
-    pub(crate) fn relative(&self, path: &Path) -> Option<BString> {
+    pub(crate) fn relative<'a>(&self, path: &'a Path) -> Option<std::borrow::Cow<'a, BStr>> {
         let below = path.strip_prefix(&self.top).ok()?;
-        let named = gix_path::into_bstr(below).ok()?.into_owned();
-        Some(gix_path::to_unix_separators_on_windows(named).into_owned())
+        let named = gix_path::into_bstr(below).ok()?;
+        Some(gix_path::to_unix_separators_on_windows(named))
     }
 
     /// The worktree's file that `name`, as the repository names a path, names: none for a
@@ -144,17 +141,26 @@ impl Worktree {
     /// never reaches outside the worktree nor into the repository itself; the empty name is
     /// the worktree's top.
     pub(crate) fn file(&self, name: &BStr) -> Option<PathBuf> {
+        let mut full = PathBuf::new();
+        self.file_in(name, &mut full)?;
+        Some(full)
+    }
+
+    /// As [`file`](Self::file), reusing `full` across entries.
+    pub(crate) fn file_in<'a>(&self, name: &BStr, full: &'a mut PathBuf) -> Option<&'a Path> {
+        full.clone_from(&self.top);
         if name.is_empty() {
-            return Some(self.top.clone());
+            return Some(full);
         }
         let options = gix_validate::path::component::Options {
             protect_windows: cfg!(windows),
             ..Default::default()
         };
-        let plain = (name.split_str("/"))
+        let plain = (name.split(|byte| *byte == b'/'))
             .all(|part| gix_validate::path::component(part.as_bstr(), None, options).is_ok());
         let path = gix_path::from_bstr(name).ok().filter(|_| plain)?;
-        Some(self.top.join(path))
+        full.push(path);
+        Some(full)
     }
 
     /// Where the worktree holds `name`, a path the repository names, to look it up there:
@@ -166,23 +172,34 @@ impl Worktree {
     /// in order.
     pub(crate) fn lookup(&self, name: &BStr) -> Option<PathBuf> {
         let full = self.file(name)?;
-        let Some(parent) = full.parent().filter(|_| !name.is_empty()) else {
-            return Some(full);
+        self.reachable(&full).then_some(full)
+    }
+
+    /// Whether a path from [`file`](Self::file) has only unlinked directories on its way.
+    pub(crate) fn reachable(&self, full: &Path) -> bool {
+        let Some(parent) = full.parent().filter(|_| full != self.top) else {
+            return true;
         };
         let mut checked = self.checked.borrow_mut();
-        let from = match checked.as_deref() {
-            Some(checked) if parent.starts_with(checked) => checked.to_owned(),
-            _ => self.top.clone(),
+        if checked.as_deref() == Some(parent) {
+            return true;
+        }
+        let from = checked
+            .as_deref()
+            .filter(|dir| parent.starts_with(dir))
+            .unwrap_or(&self.top);
+        let Ok(rest) = parent.strip_prefix(from) else {
+            return false;
         };
-        let mut at = from.clone();
-        for part in parent.strip_prefix(&from).ok()?.components() {
+        let mut at = from.to_owned();
+        for part in rest.components() {
             at.push(part);
             if !skyhook_worker::fs::unlinked_directory(&at) {
-                return None;
+                return false;
             }
         }
         *checked = Some(at);
-        Some(full)
+        true
     }
 
     /// The id `bytes` have as a blob of this repository.
@@ -286,10 +303,14 @@ impl Repository {
     /// its tree when the scope is empty, the entry of a file, or nothing while `HEAD` is
     /// unborn or holds nothing there. Only the trees on the way to the scope and below it
     /// are read.
-    pub(crate) fn head(&self, scope: &BStr) -> Result<Vec<(BString, Blob)>, Unreadable> {
+    pub(crate) fn head(&self, scope: &BStr) -> Result<Head, Unreadable> {
         use gix_object::FindExt as _;
         use gix_ref::file::ReferenceExt as _;
         let failed = |e: &dyn std::fmt::Display| Unreadable::at(Part::Head)(e);
+        let empty = || Head {
+            prefix: BString::default(),
+            state: gix_index::State::new(self.worktree.hash),
+        };
         let mut name = BString::from("HEAD");
         let mut head = None;
         for _ in 0..REFERENCE_READS {
@@ -307,7 +328,7 @@ impl Repository {
         // As Git does, `HEAD` is unborn where it names a branch that holds no commit yet, or
         // reaches none within its reads.
         let Some(mut head) = head else {
-            return Ok(Vec::new());
+            return Ok(empty());
         };
         let commit = head.peel_to_id(&self.refs, &self.objects);
         let commit = commit.map_err(|e| failed(&e))?;
@@ -315,7 +336,7 @@ impl Repository {
         let commit = self.objects.find_commit_iter(&commit, &mut buffer);
         let root = commit.and_then(|mut commit| commit.tree_id());
         let root = root.map_err(|e| failed(&e))?;
-        let (top, scoped) = match scope.is_empty() {
+        let (top, prefix) = match scope.is_empty() {
             true => (root, BString::default()),
             false => {
                 let tree = self.objects.find_tree_iter(&root, &mut buffer);
@@ -323,17 +344,23 @@ impl Repository {
                 let mut lookup = Vec::new();
                 let found = tree.lookup_entry(&self.objects, &mut lookup, scope.split_str("/"));
                 let Some(found) = found.map_err(|e| failed(&e))? else {
-                    return Ok(Vec::new());
+                    return Ok(empty());
                 };
                 if !found.mode.is_tree() {
                     let mode = Mode::from_bits_truncate(found.mode.value() as u32);
-                    let blob = Blob {
-                        id: found.oid,
+                    let mut file = empty();
+                    file.state.dangerously_push_entry(
+                        Default::default(),
+                        found.oid,
+                        gix_index::entry::Flags::empty(),
                         mode,
-                    };
-                    return Ok(vec![(scope.to_owned(), blob)]);
+                        scope,
+                    );
+                    return Ok(file);
                 }
-                (found.oid, scope.to_owned())
+                let mut prefix = scope.to_owned();
+                prefix.push(b'/');
+                (found.oid, prefix)
             }
         };
         let validate = gix_validate::path::component::Options {
@@ -341,27 +368,22 @@ impl Repository {
             ..Default::default()
         };
         let state = gix_index::State::from_tree(&top, &self.objects, validate);
-        let state = state.map_err(|e| failed(&e))?;
-        let entries = state.entries().iter().map(|entry| {
-            let mut path = scoped.clone();
-            if !path.is_empty() {
-                path.push_byte(b'/');
-            }
-            path.push_str(entry.path(&state));
-            let blob = Blob {
-                id: entry.id,
-                mode: entry.mode,
-            };
-            (path, blob)
-        });
-        Ok(entries.collect())
+        let mut state = state.map_err(|e| failed(&e))?;
+        // Traversal takes tree entries in storage order, even for a malformed tree.
+        if !state
+            .entries()
+            .is_sorted_by(|a, b| a.path(&state) <= b.path(&state))
+        {
+            state.sort_entries();
+        }
+        Ok(Head { prefix, state })
     }
 
     /// The index, or an empty one where there is none yet.
     pub(crate) fn index(&self) -> Result<gix_index::State, Unreadable> {
         let failed = |e: &dyn std::fmt::Display| Unreadable::at(Part::Index)(e);
         let path = self.git_dir.join("index");
-        let file = match open_regular_blocking(&path, INDEX_BYTES) {
+        let (file, metadata) = match open_regular_with_metadata(&path, INDEX_BYTES) {
             Ok(file) => file,
             Err(skyhook_worker::op::FsError::Os(error))
                 if error.kind == skyhook_base::failure::IoKind::NotFound =>
@@ -370,9 +392,9 @@ impl Repository {
             }
             Err(error) => return Err(failed(&error)),
         };
-        let written = file.metadata().and_then(|written| written.modified());
-        let written = filetime::FileTime::from_system_time(written.map_err(|e| failed(&e))?);
-        let mut bytes = Vec::new();
+        let written = metadata.modified().map_err(|e| failed(&e))?;
+        let written = filetime::FileTime::from_system_time(written);
+        let mut bytes = Vec::with_capacity(metadata.len().min(INDEX_BYTES) as usize);
         let read = (&*file).take(INDEX_BYTES).read_to_end(&mut bytes);
         read.map_err(|e| failed(&e))?;
         decoded(&bytes, written, self.worktree.hash)
@@ -409,6 +431,7 @@ fn decoded(
     if state.link().is_some() {
         return Err(failed(&"a split index, whose shared index is not read"));
     }
+    state.verify_entries().map_err(|e| failed(&e))?;
     Ok(state)
 }
 
@@ -708,6 +731,11 @@ mod tests {
             decoded(&large, written, hash).unwrap().entries().len(),
             entries
         );
+        let reversed = index(["b".to_owned(), "a".to_owned()], &[]);
+        assert_eq!(
+            decoded(&reversed, written, hash).unwrap_err().part,
+            Part::Index
+        );
         let split = index([], &[(b"link", &[0xab; 20])]);
         let error = decoded(&split, written, hash).unwrap_err();
         assert_eq!(error.part, Part::Index);
@@ -818,7 +846,7 @@ mod tests {
     fn a_head_reaching_no_commit_is_unborn() {
         let top = tempfile::tempdir().unwrap();
         let repo = repository(top.path());
-        let unborn = || assert_eq!(repo.head("".into()).unwrap(), []);
+        let unborn = || assert!(repo.head("".into()).unwrap().state.entries().is_empty());
         unborn();
         let heads = top.path().join(".git/refs/heads");
         std::fs::create_dir_all(&heads).unwrap();

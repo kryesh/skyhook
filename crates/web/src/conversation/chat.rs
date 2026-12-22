@@ -14,7 +14,7 @@ use crate::workbench::jobs::Running;
 
 use super::asking::Questions;
 use super::tools::ToolRow;
-use super::{Item, Key, Kind, Reasoning, ReasoningShown};
+use super::{Item, Key, Kind, ReasoningShown};
 
 /// Approvals name their job directly, so only a prompted job says it waits for
 /// approval. Questions name their agent and header instead. A child asking its
@@ -42,8 +42,8 @@ impl Cards {
 /// A line still streaming may yet gain a body and fold, so it is a step until it ends.
 pub(super) fn step(item: &Item) -> bool {
     match &item.kind {
-        Kind::Reasoning(Reasoning { shown, live, .. }) => {
-            *live || matches!(shown, ReasoningShown::Folded { .. })
+        Kind::Reasoning(reasoning) => {
+            reasoning.live || matches!(reasoning.shown, ReasoningShown::Folded { .. })
         }
         Kind::Tools(_) => true,
         _ => false,
@@ -118,7 +118,7 @@ pub fn summary(steps: &[Item], count: usize) -> (String, Option<i64>) {
             }
             Kind::Tools(rows) => {
                 for row in rows {
-                    *calls.entry(&row.tool).or_insert(0) += 1;
+                    *calls.entry(row.tool()).or_insert(0) += 1;
                     if let RunTiming::Took { since, until } = row.line.timing {
                         include(since, until);
                     }
@@ -134,7 +134,7 @@ pub fn summary(steps: &[Item], count: usize) -> (String, Option<i64>) {
         parts.push(words::REASONING.to_owned());
     }
     parts.extend(calls.into_iter().map(|(name, times)| match times {
-        1 => name.clone(),
+        1 => name.to_owned(),
         n => format!("{name} ×{n}"),
     }));
     (parts.join(" · "), span.map(|(first, last)| last - first))
@@ -143,6 +143,7 @@ pub fn summary(steps: &[Item], count: usize) -> (String, Option<i64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::Reasoning;
     use crate::conversation::asking::Batch;
     use crate::conversation::tests::{job, root, transition};
     use serde_json::json;
@@ -172,7 +173,7 @@ mod tests {
         let child = ToolRow::job(&waiting, 0, false);
         let run = |rows: Vec<ToolRow>| Item {
             key: Key::Tools(rows[0].key.clone()),
-            kind: Kind::Tools(rows),
+            kind: Kind::Tools(rows.into_iter().map(Arc::new).collect()),
         };
         let mut pending = job(4, 1, "exec");
         pending.state = JobState::Pending;
@@ -187,7 +188,10 @@ mod tests {
         let families = Running::default();
         let cards = Cards::of(&card, &root());
         let shown = fold(vec![item], false, &families, &cards);
-        assert_eq!(shown[0].kind, Kind::Tools(vec![done.clone(), child]));
+        assert_eq!(
+            shown[0].kind,
+            Kind::Tools(vec![Arc::new(done.clone()), Arc::new(child)])
+        );
         // The same question of a child goes to its parent, not the person.
         let child_cards = Cards::of(&card, &root().child(1));
         let item = run(vec![question, done]);
@@ -210,7 +214,10 @@ mod tests {
         let script_row = ToolRow::job(&script, 0, false);
         let run = Item {
             key: Key::Tools(script_row.key.clone()),
-            kind: Kind::Tools(vec![script_row, ToolRow::job(&job(3, 1, "read"), 0, false)]),
+            kind: Kind::Tools(vec![
+                Arc::new(script_row),
+                Arc::new(ToolRow::job(&job(3, 1, "read"), 0, false)),
+            ]),
         };
         live.jobs.insert(script.id, script);
         live.jobs.insert(call.id, call.clone());
@@ -232,12 +239,12 @@ mod tests {
     fn a_chat_folds_finished_steps_but_leaves_live_work_and_single_lines_in_place() {
         let reasoning = |at, shown, live| Item {
             key: Key::Part(RecordSeq::new(at), 0),
-            kind: Kind::Reasoning(Reasoning {
+            kind: Kind::Reasoning(Arc::new(Reasoning {
                 shown,
                 live,
                 began: Some(10),
                 ended: (!live).then_some(30),
-            }),
+            })),
         };
         let folded = ReasoningShown::Folded {
             title: "Inspecting the files".into(),
@@ -259,7 +266,7 @@ mod tests {
             };
             Item {
                 key: Key::Tools(row.key.clone()),
-                kind: Kind::Tools(vec![row.clone(), row]),
+                kind: Kind::Tools(vec![Arc::new(row.clone()), Arc::new(row)]),
             }
         };
         let items = vec![

@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use leptos::prelude::*;
 use skyhook_base::path::TargetPath;
+use skyhook_base::workspace::{self, Difference};
 use skyhook_display::WorkspaceEdit;
 use skyhook_display::code::Language;
-use skyhook_root::Difference;
 
 use crate::components::{
     Bar, Button, Check, CheckKind, CodeEditor, Drawn, Field, FileView, Kept, ListBeside,
@@ -265,7 +265,7 @@ struct RowParts {
     workspace: Workspace,
     selected: Memo<Option<String>>,
     unsaved: Memo<HashSet<String>>,
-    folders: Memo<HashMap<String, skyhook_root::Mark>>,
+    folders: Memo<HashMap<String, workspace::Mark>>,
     edits: Option<TreeEdits<String>>,
     on_open: Callback<String>,
 }
@@ -329,7 +329,7 @@ fn tree_row(parts: RowParts, line: Line) -> AnyView {
             }
             workspace
                 .file(path, |file| file.mark)
-                .filter(|mark| !folder || *mark != skyhook_root::Mark::Deleted)
+                .filter(|mark| !folder || *mark != workspace::Mark::Deleted)
                 .or_else(|| folders.with(|marks| marks.get(path).copied()))
                 .or(line.mark)
                 .map(Mark::from)

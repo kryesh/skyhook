@@ -13,6 +13,7 @@ use crate::{
     error::{AdmissionError, CallError},
     output::ProducedOutput,
     path::{PathAccess, PathArgument},
+    schema::ResultSchema,
     spec::{Call, SOURCE_ARGUMENT, TargetTool, ended},
     target::TargetedPath,
 };
@@ -34,10 +35,7 @@ impl TargetTool for WriteFile {
     type Input = WriteArgs;
     type Admitted = Write;
     type Op = op::Write;
-
-    fn result_schema() -> Option<serde_json::Value> {
-        Some(crate::schema::result_schema::<WriteOutput>())
-    }
+    const RESULT: Option<fn() -> ResultSchema> = Some(ResultSchema::of::<WriteOutput>);
 
     fn admit(input: WriteArgs) -> Result<Write, AdmissionError> {
         let path = input.path;
@@ -103,10 +101,7 @@ impl TargetTool for ReplaceText {
     type Input = op::Replace;
     type Admitted = op::Replace;
     type Op = op::Replace;
-
-    fn result_schema() -> Option<serde_json::Value> {
-        None
-    }
+    const RESULT: Option<fn() -> ResultSchema> = None;
 
     /// Reject input over the content limit.
     fn admit(replace: op::Replace) -> Result<op::Replace, AdmissionError> {
@@ -156,10 +151,7 @@ impl TargetTool for RemoveEntry {
     type Input = op::Remove;
     type Admitted = op::Remove;
     type Op = op::Remove;
-
-    fn result_schema() -> Option<serde_json::Value> {
-        Some(crate::schema::result_schema::<RemoveOutput>())
-    }
+    const RESULT: Option<fn() -> ResultSchema> = Some(ResultSchema::of::<RemoveOutput>);
 
     fn admit(remove: op::Remove) -> Result<op::Remove, AdmissionError> {
         Ok(remove)

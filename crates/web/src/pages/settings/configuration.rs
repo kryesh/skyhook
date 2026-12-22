@@ -1,6 +1,8 @@
 //! The configuration's kinds of entries, each a list beside the pane of the entry picked,
 //! drawn from the schema the server serves; and the defaults new sessions take.
 
+use std::sync::Arc;
+
 use leptos::prelude::*;
 use skyhook_base::decode::Layer;
 use skyhook_display::accounts::AccountName;
@@ -386,12 +388,16 @@ fn Instructions(owner: Owner) -> impl IntoView {
         }
     });
     // What is typed, none while it is as read.
-    let draft = RwSignal::new(None::<String>);
+    let draft = RwSignal::new(None::<Arc<String>>);
     let refused = RwSignal::new(None::<String>);
     let tasks = Tasks::here();
-    let text = Signal::derive(move || draft.get().unwrap_or_else(|| held.get()));
+    let text = Signal::derive(move || draft.get().unwrap_or_else(|| Arc::new(held.get())));
     let dirty = Signal::derive(move || {
-        draft.with(|draft| draft.as_ref().is_some_and(|draft| *draft != held.get()))
+        draft.with(|draft| {
+            draft
+                .as_ref()
+                .is_some_and(|draft| held.with(|read| draft.as_ref() != read))
+        })
     });
     crate::page::protect(move || dirty.get());
     let save = move |()| {
@@ -419,7 +425,7 @@ fn Instructions(owner: Owner) -> impl IntoView {
     };
     let path = format!("{whose} / Instructions");
     let markdown = Some(Language::Named("markdown".to_owned()));
-    let typed = move |next: String| draft.set(Some(next));
+    let typed = move |next: Arc<String>| draft.set(Some(next));
     let editing = move || match writes {
         true => view! {
             <CodeEditor

@@ -30,3 +30,18 @@ impl fmt::Display for JobId {
         self.0.fmt(formatter)
     }
 }
+
+/// One script for the lifetime of the server that admitted it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Hash, PartialEq, Eq)]
+pub struct ScriptId {
+    pub server: [u8; 16],
+    pub number: u64,
+}
+
+/// All scripts the server still owns on one daemon through this admission number.
+/// The session names group writes for deletion; they grant no access.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScriptLeases {
+    pub through: ScriptId,
+    pub sessions: std::collections::HashMap<u64, String>,
+}

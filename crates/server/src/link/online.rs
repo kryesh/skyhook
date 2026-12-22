@@ -11,9 +11,12 @@ use std::{
 
 use skyhook::{
     display::local::OpenSessions,
-    remote::{Closing, Lender},
+    remote::{Closing, Lender, ScriptLease},
 };
-use skyhook_base::host::HostTotals;
+use skyhook_base::{
+    host::HostTotals,
+    job::{ScriptId, ScriptLeases},
+};
 use skyhook_display::{Closure, identity::SessionId};
 use skyhook_link::{Control, Parting, Refusal, Terminal};
 use tokio::sync::watch;
@@ -32,14 +35,18 @@ use crate::account::{AccountId, SignInId};
 /// terminal it names.
 pub(crate) struct Online {
     held: Mutex<Held>,
+    server: [u8; 16],
     /// Told whenever a stream or a rooted session is let go of: a close waits on it.
     released: watch::Sender<()>,
 }
 
 impl Default for Online {
     fn default() -> Self {
+        let mut server = [0; 16];
+        getrandom::fill(&mut server).expect("the system's random source is available");
         Self {
             held: Mutex::default(),
+            server,
             released: watch::Sender::new(()),
         }
     }
@@ -52,6 +59,9 @@ struct Held {
     last: u64,
     peers: HashMap<PeerId, Present>,
     streams: HashMap<u64, Stream>,
+    /// Only machines with live scripts. Admission, release and replacing control
+    /// are ordered here; copying a snapshot needs just the machine's lock.
+    scripts: HashMap<PeerId, Arc<Mutex<ScriptLeases>>>,
     /// The sessions open rooted on a machine or a client's terminal, each with its root,
     /// from when it is opened until it is closed.
     rooted: HashMap<SessionId, Rooted>,
@@ -79,7 +89,7 @@ pub(crate) type Gone = Arc<OnceLock<Closure>>;
 /// listing shows it, kept for as long as it is not.
 struct Displayed {
     gone: Gone,
-    shown: skyhook_display::Terminal,
+    shown: Arc<skyhook_display::Terminal>,
 }
 
 /// What a close takes away: every root, as the server stops; what an account holds on
@@ -244,7 +254,74 @@ fn parting(closure: Closure) -> Option<Parting> {
     }
 }
 
+struct Script {
+    online: Arc<Online>,
+    peer: PeerId,
+    number: u64,
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        let mut held = self.online.held();
+        held.last += 1;
+        let scripts = held.scripts[&self.peer].clone();
+        let mut live = scripts.lock().unwrap();
+        live.through.number = held.last;
+        live.sessions.remove(&self.number);
+        if live.sessions.is_empty() {
+            held.scripts.remove(&self.peer);
+            // Control may keep the last set until the next retirement.
+            live.sessions = HashMap::new();
+        }
+        drop(live);
+        if let Some((_, _, control)) = held.peers.get(&self.peer).and_then(|p| p.controls.last()) {
+            control.scripts(scripts);
+        }
+    }
+}
+
+fn empty_scripts(through: ScriptId) -> Arc<Mutex<ScriptLeases>> {
+    Arc::new(Mutex::new(ScriptLeases {
+        through,
+        sessions: HashMap::new(),
+    }))
+}
+
 impl Online {
+    pub(super) fn script(self: &Arc<Self>, peer: PeerId, session: &str) -> ScriptLease {
+        let mut held = self.held();
+        held.last += 1;
+        let id = ScriptId {
+            server: self.server,
+            number: held.last,
+        };
+        let scripts = held
+            .scripts
+            .entry(peer)
+            .or_insert_with(|| empty_scripts(id));
+        let mut live = scripts.lock().unwrap();
+        live.through = id;
+        live.sessions.insert(id.number, session.to_owned());
+        ScriptLease {
+            id,
+            owner: Box::new(Script {
+                online: self.clone(),
+                peer,
+                number: id.number,
+            }),
+        }
+    }
+
+    pub(super) fn offline_scripts(&self, peer: PeerId) -> Option<ScriptLeases> {
+        let held = self.held();
+        if held.peers.contains_key(&peer) {
+            return None;
+        }
+        let scripts = held.scripts.get(&peer)?.clone();
+        drop(held);
+        Some(scripts.lock().unwrap().clone())
+    }
+
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -299,7 +376,15 @@ impl Online {
         }
         held.last += 1;
         let connection = held.last;
-        control.held();
+        let scripts = (peer.class.kind() == Role::Machine).then(|| {
+            held.scripts.get(&peer.id).cloned().unwrap_or_else(|| {
+                empty_scripts(ScriptId {
+                    server: self.server,
+                    number: connection,
+                })
+            })
+        });
+        control.held(scripts);
         present
             .controls
             .push((connection, terminal, Arc::new(control)));
@@ -354,7 +439,7 @@ impl Online {
         let displayed = held.terminals.entry(client).or_default();
         let displayed = displayed.entry(terminal).or_insert_with(|| Displayed {
             gone: Gone::default(),
-            shown,
+            shown: Arc::new(shown),
         });
         let gone = displayed.gone.clone();
         drop(held);
@@ -586,7 +671,7 @@ impl Online {
 
     /// The terminals of `client` connected now, in the order their display connections
     /// began.
-    pub(crate) fn terminals(&self, client: PeerId) -> Vec<skyhook_display::Terminal> {
+    pub(crate) fn terminals(&self, client: PeerId) -> Vec<Arc<skyhook_display::Terminal>> {
         let held = self.held();
         let displayed = held
             .terminals
@@ -962,6 +1047,7 @@ mod tests {
         };
         let held = || online.terminals(client.id);
         let displaying = online.displaying(client.id, terminal, shown.clone());
+        let shown = Arc::new(shown);
         assert_eq!(held(), std::slice::from_ref(&shown));
         let (_staying, server) = sockets().await;
         let key = Identity::generate().public_key();

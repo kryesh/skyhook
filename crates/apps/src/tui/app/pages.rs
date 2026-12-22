@@ -35,11 +35,11 @@ pub(super) async fn whole(
     let mut following = Some(Page::First);
     while let Some(page) = following {
         let mut shown = viewer
-            .call(load(agent, Want::Transcript(page), budget))
+            .call(load(agent, Want::Conversation(page), budget))
             .await?;
         // A page short of full reads the end.
         let last = match &shown.read {
-            Read::Transcript(_, read) if read.records.len() == budget.page => {
+            Read::Conversation(_, read) if read.records.len() == budget.page => {
                 Some(read.first + budget.page as u64 - 1)
             }
             _ => None,
@@ -374,7 +374,7 @@ mod tests {
             let page = ordinal.checked_sub(1).map_or(Page::First, Page::After);
             let alone = Load {
                 agent: root.clone(),
-                want: Want::Transcript(page),
+                want: Want::Conversation(page),
                 page: 1,
                 list: Budget::DEFAULT.list_page,
             };

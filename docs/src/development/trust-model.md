@@ -6,14 +6,15 @@ be wrongly assumed kept from. The [server guide](../guide/server.md) describes e
 ## The server's data directory
 
 Held by whoever runs the server. Server settings: all, the deployment's environment among
-them. Every hosted session runs in the server process.
+them. The server process hosts every session. A [connected root](#a-connected-root) runs its scripts.
 
 Whoever reads the data directory or a backup of it reads, unencrypted: password and sign-in
 hashes, enrolment tokens, literal credentials, provider logins, every layer's configuration,
 instruction text and skills, saved workspace paths and titles, personal preferences, every
-session's journal and the output its tools spilled, and the files of scratch sessions. Server
-settings: those of what it enrols with each [enrolment token](#an-enrolment-token) it reads,
-until that token is replaced.
+session's journal, output spilled on the server and the files of scratch sessions. The
+server directory does not include snapshots kept on other machines. Server settings: those
+of what it enrols with each [enrolment token](#an-enrolment-token) it reads, until that token
+is replaced.
 
 A separately mounted `skills/` belongs to the same trust boundary as the rest of the data
 directory. On writable layers, `.skyhook+staging/` holds private uploads before publication
@@ -102,8 +103,9 @@ Cannot
 
 Limits
 - On a system machine every granted account runs as the daemon's user: one account's session
-  can read and write another's files there, and read the daemon's key, and can end the daemon,
-  and with it every account's sessions there.
+  can read and write another's files there, including its script snapshots, read the daemon's
+  key and end the daemon, and with it every account's sessions there. Anyone who can act as
+  the machine can also act for [scripts it runs](#a-connected-root) for other accounts.
 - A workspace History link contains the host id and directory path. Sharing the address
   reveals both but grants no access to the workspace or sessions.
 - A disconnected browser tab can still show what it already read and hold unfinished
@@ -135,6 +137,8 @@ It can follow the account's preferences for its product and directory, follow re
 across all products and workspaces without their modes or locations, and change the terminal
 sidebar setting. Selections its interactive sessions accept update those preferences and recents.
 
+As [a connected root](#a-connected-root), the terminal also runs its sessions' scripts.
+
 Cannot: change the account's configuration, delete a session, or reach its other sessions.
 
 Limits: a password change or ending every sign-in ends none of it; revoking the client does.
@@ -165,6 +169,8 @@ Can
   enrolled, even when out of date, through the stable HTTP API without a link connection
 - connect as the machine and be sent what runs on it, for the sessions rooted on it and those
   that use it as a target, with the credentials of the targets and MCP servers reached from it
+- run scripts as [a connected root](#a-connected-root) for any session rooted there, even on
+  a system machine, with the authority of the agent running each script
 - set the modes, targets and root-side MCP servers of the sessions opened on it, as their
   workspace's file would
 - on an account's own machine, read the credential sources of the entries bound to it, and
@@ -192,6 +198,48 @@ Limits
 - On an account's own machine, a session that may run a command can attach through the key.
 - A session opened through the key runs with the account's configuration, and reaches the other
   machines the account may use as targets.
+
+## A connected root
+
+A session rooted on a daemon or a tethered terminal entrusts that peer with **every script**,
+including a workflow supplied by a user and scripts of agents working on other targets. The
+root sees the source, script input and tool results, not just the previews shown to the model.
+This can disclose data from the session, other machines and central services even if the
+script returns nothing. For example, a script counting matches on a private target gives the
+root the matches, not just the count.
+
+While the script runs, the root can ask the server to make tool calls as the originating
+agent. The server applies that agent's tools, capabilities, approvals and policy. It cannot
+tell whether the source actually asked for the call. A dishonest root can initiate other
+allowed work, supply false results or misreport what it ran locally. This is not a sign-in,
+a lasting right to call back, or authority to act as another agent. A machine used only as a
+named target and a shim have no such role.
+
+A daemon can keep computing and performing already delegated local reads while disconnected,
+up to the space available for unacknowledged output. A loop producing no output can use
+CPU indefinitely. Cancellation, closing the session and withdrawing access cannot stop
+work on an unreachable machine. The server stops accepting new requests for an ended
+script. On reconnect the daemon stops runs the server no longer owns. Reattaching a script
+uses the session's normal access to its root. Script and process identifiers help the two
+ends resume the right run; they confer no authority and cannot prove the peer kept that run.
+
+The root also keeps [snapshots](../reference/job-output.md#script-calls-on-a-connected-root)
+of local script reads in its user's cache: text, glob paths and search matches over 512 bytes
+per field. The server keeps smaller fields in full, along with directory listings and skipped files.
+The session trusts the root to preserve and serve the recorded bytes and to preview and
+page its own results faithfully. When paging them the root can receive the selected JSON
+Pointer, search pattern or JSONPath query. For a search result the server can send back
+the list of skipped files the root reported. Anyone with that user's access can
+read, change or remove the snapshots.
+The server keeps the call records, including arguments and some output, and whatever the
+script sent back.
+
+[Deleting the session](../guide/server.md#deleting-a-session) lets the server ask its root
+daemon to discard that session's script snapshots, only while the account may still use the
+machine. The server takes the machine from its own session record and sends a session id,
+not a path from a tool result or the workspace. Cleanup is best effort: even on an online
+machine, snapshots can remain. Ending the script, disconnecting the root and deleting an
+account do not request cleanup. A tethered terminal keeps its own cache.
 
 ## The daemon installation
 
@@ -229,7 +277,8 @@ Limits
   is hidden. Within a session a machine origin stays bound to its id across reopen; a
   `target_add` resolves the name afresh.
 - A workspace's `.skyhook/config.yaml` is read whole by the server process at each draft and
-  opening there, whatever it holds.
+  opening there, whatever it holds. A new session may use the stream its own opening read
+  the file on, never a draft's. The server checks access again before the session uses it.
 - A system route cannot pass through a non-system target. Replacing a dependency can make
   that route and those through it unavailable. Session warnings identify affected targets,
   not the credentials or where they are read.
@@ -246,6 +295,9 @@ Limits
   capabilities. Path permissions are scoped to the machine holding the path.
   Saved output includes snapshots of reads, even outside the workspace. Paging a snapshot
   needs no new grant to the source. The route to its target still needs approval.
+  A session's root receives the position and any search pattern when asked to page
+  text it keeps. A named target receives only a file range, never the search pattern
+  or JSONPath query used to inspect saved output.
   In standard `ask`, reads (even outside the workspace), agent operations and workspace
   writes run unasked. Execution, network access, targets, host permissions and other writes
   need approval. `interactive` and `mcp` are availability gates. Standard unattended sessions
@@ -281,6 +333,9 @@ Limits
 - The server process has no egress filtering: scratch sessions' fetches, central MCP servers and
   providers, an account's own among them, reach whatever its network reaches.
 - Nothing bounds an account's sessions, scripts, disk use or sign-in attempts.
+- Agents in one session are not isolated from each other's job output. An agent with
+  [`jobs`](../reference/tools.md) can list jobs across the session and inspect another agent's
+  saved results. Selecting an owner does not grant that agent's tools or capabilities.
 - Over plain `http` everything crosses in the clear, and peers cannot authenticate the server.
 - Without a configured [public URL](../guide/server.md#running-it), the server accepts a
   cookie from any origin the browser sends it from, including for changes and display

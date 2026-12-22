@@ -8,7 +8,7 @@ use super::menu::draw_menu;
 use super::page;
 use super::painting::{fill, r, text};
 use super::prompt::{PromptLayout, draw_prompt};
-use super::sidebar::{SIDEBAR_MIN_TERMINAL, Sidebar, draw_sidebar, sidebar_width};
+use super::sidebar::{SIDEBAR_MIN_TERMINAL, draw_sidebar, sidebar_width};
 use super::tree::draw_tree;
 use crate::tui::app::{App, Hit, InputTarget, Pane};
 use crate::tui::commands::{self, Command};
@@ -127,38 +127,35 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .values()
         .for_each(|agent| usage.merge(*agent));
     let stats = format::footer(usage, context);
-    let stat_lines = wrap_plain(&stats, width.saturating_sub(2) as usize);
-    let footer_height = if width < 70 {
-        1 + stat_lines.len() as u16
+    let stat_lines = if width < 70 {
+        wrap_plain(&stats, width.saturating_sub(2) as usize)
     } else {
-        1
+        Vec::new()
     };
+    let footer_height = 1 + stat_lines.len() as u16;
     let prompt_shown = app.prompt_shown();
     let target = app.input_target();
-    let editor_width = width.saturating_sub(4).max(1) as usize;
-    app.editor.set_width(editor_width);
-    let editor_layout = app.editor.layout(editor_width);
+    app.editor.set_width(width.saturating_sub(4) as usize);
+    let editor_layout = (!prompt_shown && app.composer_shown()).then(|| app.editor.layout());
     let viewing_child = !app.selected.path().is_empty();
     // A page view keeps only the tab strip, the footer, what asks for an answer and the
     // live agents.
     let page_frame = app.page_frame();
     let notice = notice(app, prompt_shown);
     let notice_height = u16::from(notice.is_some());
-    // The draft grows to at most half the rows between the tab strip and footer.
-    let editor_limit = (height.saturating_sub(1 + footer_height + notice_height) / 2)
-        .max(MIN_COMPOSER_LIMIT)
-        .min(height.saturating_sub(footer_height + 3))
-        .max(EMPTY_COMPOSER_HEIGHT);
-    let editor_height =
-        (editor_layout.rows.len() as u16 + 2 + u16::from(!app.editor.attachments().is_empty()))
-            .clamp(EMPTY_COMPOSER_HEIGHT, editor_limit);
     let prompt_layout = prompt_shown.then(|| PromptLayout::new(app, width));
     let composer_height = if let Some(layout) = &prompt_layout {
         (layout.height()).min(height.saturating_sub(footer_height + 1 + notice_height))
-    } else if !app.composer_shown() {
-        0
+    } else if let Some(layout) = &editor_layout {
+        // The draft grows to at most half the rows between the tab strip and footer.
+        let limit = (height.saturating_sub(1 + footer_height + notice_height) / 2)
+            .max(MIN_COMPOSER_LIMIT)
+            .min(height.saturating_sub(footer_height + 3))
+            .max(EMPTY_COMPOSER_HEIGHT);
+        (layout.rows() as u16 + 2 + u16::from(!app.editor.attachments().is_empty()))
+            .clamp(EMPTY_COMPOSER_HEIGHT, limit)
     } else {
-        editor_height
+        0
     };
     let tree_agents = app.tree_agents();
     let composer_y = height.saturating_sub(footer_height + composer_height);
@@ -218,19 +215,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if (composer_off || page_frame) && app.focus == Pane::Composer {
         app.focus = Pane::Content;
     }
-    let sidebar = if page_frame {
-        None
-    } else {
-        Sidebar::of(app, width)
-    };
-    let content_width = width - column_width - sidebar.as_ref().map_or(0, Sidebar::width);
+    let sidebar = !page_frame && width >= SIDEBAR_MIN_TERMINAL && app.prefs.saved.borrow().sidebar;
+    let content_width = width - column_width - if sidebar { sidebar_width(width) } else { 0 };
     app.render.content_rect = r(
         0,
         1,
         content_width,
         tree_y.saturating_sub(1 + notice_height),
     );
-    if let Some(sidebar) = sidebar {
+    if sidebar {
         // The notice row belongs to the conversation; the sidebar runs beside it.
         let rect = r(
             content_width,
@@ -238,7 +231,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             width - content_width,
             app.render.content_rect.height + notice_height,
         );
-        draw_sidebar(frame, app, sidebar, rect);
+        draw_sidebar(frame, app, rect);
     }
     draw_header(frame, app, width);
     let navigation_active = matches!(target, InputTarget::Pane(_));
@@ -282,8 +275,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     fill(frame, app.render.composer_rect, theme().ui.input);
     if let Some(layout) = &prompt_layout {
         draw_prompt(frame, app, layout);
-    } else if app.composer_shown() {
-        draw_composer(frame, app, &editor_layout);
+    } else if let Some(layout) = &editor_layout {
+        draw_composer(frame, app, layout);
     }
     let footer = r(0, height - footer_height, width, footer_height);
     draw_footer(frame, app, footer, &stats, &stat_lines);
@@ -350,13 +343,16 @@ fn draw_header(frame: &mut Frame, app: &mut App, width: u16) {
 /// The viewed agent's model and mode, the workspace, the session, and usage statistics.
 fn draw_footer(frame: &mut Frame, app: &App, rect: Rect, stats: &str, stat_lines: &[String]) {
     fill(frame, rect, theme().ui.base);
-    let model = footer_model(app);
-    let session = app.session_id();
-    let session = session.map_or_else(|| "new session".to_owned(), |id| id.to_string());
-    let workspace = format!("{}{}", app.workspace.display(), app.rooting());
+    let metadata = |width| {
+        let model = footer_model(app);
+        let session = app.session_id();
+        let session = session.map_or_else(|| "new session".to_owned(), |id| id.to_string());
+        let workspace = format!("{}{}", app.workspace.display(), app.rooting());
+        footer_metadata(&model, &workspace, &session, width)
+    };
     let (width, y) = (rect.width, rect.y);
     if rect.height > 1 {
-        let metadata = footer_metadata(&model, &workspace, &session, width.saturating_sub(2));
+        let metadata = metadata(width.saturating_sub(2));
         text(
             frame,
             r(1, y, width.saturating_sub(2), 1),
@@ -366,13 +362,13 @@ fn draw_footer(frame: &mut Frame, app: &App, rect: Rect, stats: &str, stat_lines
         );
         for (index, line) in stat_lines.iter().enumerate() {
             let rect = r(1, y + 1 + index as u16, width.saturating_sub(2), 1);
-            text(frame, rect, line.clone(), theme().ui.fg, theme().ui.base);
+            text(frame, rect, line.as_str(), theme().ui.fg, theme().ui.base);
         }
     } else {
         let stat_width = stats.width() as u16;
         let model_width = width.saturating_sub(stat_width + 4);
         if model_width > 0 {
-            let metadata = footer_metadata(&model, &workspace, &session, model_width);
+            let metadata = metadata(model_width);
             text(
                 frame,
                 r(1, y, model_width, 1),
@@ -383,13 +379,7 @@ fn draw_footer(frame: &mut Frame, app: &App, rect: Rect, stats: &str, stat_lines
         }
         let x = width.saturating_sub(stat_width + 1);
         let rect = r(x, y, stat_width.min(width), 1);
-        text(
-            frame,
-            rect,
-            stats.to_owned(),
-            theme().ui.fg,
-            theme().ui.base,
-        );
+        text(frame, rect, stats, theme().ui.fg, theme().ui.base);
     }
 }
 

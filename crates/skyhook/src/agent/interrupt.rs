@@ -1666,7 +1666,7 @@ mod tests {
         let notice = skyhook_display::job::Notice::ChildReleased.as_str();
         let view =
             json!({"id": held.id, "state": "interrupted", "presentation": {"notice": notice}});
-        assert_eq!(answered.result, view);
+        assert_eq!(*answered.result, view);
         assert!(!answered.is_error);
         bounded(continue_turn(&resumed)).await.unwrap();
         assert_eq!(terminal(&resumed, held.id).await.state, JobState::Completed);

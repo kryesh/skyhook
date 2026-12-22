@@ -9,8 +9,9 @@ The server opens a stream to the daemon for each [session on the
 machine](server.md#sessions-on-machines), serving the workspace directory the session was
 opened in, and the daemon serves every stream itself: `ps` shows one `skyhook-daemon` however
 many sessions it serves, beside the commands they run. It runs each session's tools there
-(commands, file reads and writes, searches, fetches, MCP servers but the
-[central](server.md#central-mcp-servers) ones the server calls, and connections to further
+([scripts](server.md#scripts-on-a-machine-or-terminal), commands, file reads and writes,
+searches, fetches, MCP servers but the [central](server.md#central-mcp-servers) ones the server
+calls, and connections to further
 [targets](execution-targets.md)) as the user the daemon runs as, with
 that user's access. The server also opens a stream for a session that uses the
 machine as a [target](server.md#machines-as-targets), serving the target's workspace, the user's
@@ -32,17 +33,22 @@ A session's stream stands apart from the daemon's control connection, on which t
 for it. While the control connection is lost the machine is offline: a session whose stream is
 open runs on over it, a session rooted on the machine that needs a new stream waits for the
 daemon and goes on once it connects again, and a call on the machine as a target fails at once.
-A session whose stream is lost, as when the daemon is killed or the network drops, has the
-calls running on it fail, as they do when an SSH connection drops; its next call opens a new
-stream.
+If the stream drops, ordinary calls running on it fail. Scripts in a session rooted here
+[reconnect](server.md#sessions-on-machines) while the same daemon and server are running.
+A disconnected script can keep computing and reading local files it was authorized to read.
+It waits if it needs the server or fills its output buffer, but a loop need not do either.
+If the machine stays disconnected, it can keep using CPU until you stop the daemon.
 
 Sessions keep files in the cache directory of the daemon's user, `~/.cache/skyhook`, or under
 `$XDG_CACHE_HOME` when that is set (on Windows, `%LOCALAPPDATA%\skyhook`): in `spill`, output
-of their tools too large for their journals
-([spill files](../reference/job-output.md#spill-files)), and in `skills`, a copy of each of the
-server's skills a session loaded ([where skills live](instructions-and-skills.md#host-owned-skills)).
-Each session has a directory of its own in each, readable by the daemon's user alone: one that
-others can enter is refused, failing what needed it. That user may clear them.
+from their tools, including
+[script snapshots](../reference/job-output.md#script-calls-on-a-connected-root), and in `skills`,
+a copy of each of the server's skills a session loaded
+([where skills live](instructions-and-skills.md#host-owned-skills)).
+Each session has a directory of its own in each. On Unix a spill directory that others
+can enter is refused; on Windows it inherits access from its parent. All accounts using
+a system machine run as the same user and can read or clear these files. Clearing a
+[spill file](../reference/job-output.md#spill-files) loses the output kept there.
 
 The daemon runs on Linux (x86_64 and aarch64) and Windows (x86_64).
 
@@ -347,7 +353,7 @@ where sessions take longer to stop.
 ## Running it in a container
 
 `just image` builds the daemon as a container image, `skyhook-daemon`, tagged with its version,
-such as `skyhook-daemon:0.8.3`, and `latest`; see
+such as `skyhook-daemon:0.8.4`, and `latest`; see
 [release builds](../development/setup.md#release-builds). The image is built for `linux/amd64`
 or `linux/arm64`. It holds `/bin/skyhook-daemon`, statically linked, and an empty `/state` that
 its user alone can use, and nothing else. It sets `SKYHOOK_STATE_DIR` to `/state` and

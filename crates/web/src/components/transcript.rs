@@ -4,6 +4,7 @@
 //! and a way to copy it. Its holder owns what is open.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use leptos::prelude::*;
 use skyhook_base::job::JobId;
@@ -72,13 +73,13 @@ pub fn Transcript(
                                 }
                                 let working = items.last && working.get();
                                 // Only resident jobs can have active descendants or prompts.
-                                if items.resident {
+                                if items.resident() {
                                     chat::fold(rows, working, &opened.families.read(), &opened.cards.read())
                                 } else {
                                     chat::fold(rows, working, &Default::default(), &Default::default())
                                 }
                             };
-                            let history = Memo::new(move |_| range.with(|items| show(items, items.settled(chat).to_vec())));
+                            let history = Memo::new(move |_| range.with(|items| show(items, items.settled(chat))));
                             let tail = Memo::new(move |_| range.with(|items| show(items, tail(items))));
                             entries(history, tail, chat, opened)
                         }
@@ -146,10 +147,8 @@ fn Entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> impl
 fn entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> AnyView {
     let text = Signal::derive(move || {
         item.with(|item| match item {
-            Some(Kind::User { text, .. } | Kind::Text(text) | Kind::Answered { text, .. }) => {
-                text.clone()
-            }
-            _ => String::new(),
+            Some(Kind::User { text, .. } | Kind::Text(text)) => text.clone(),
+            _ => Arc::default(),
         })
     });
     match &*item.read_untracked() {
@@ -185,7 +184,7 @@ fn entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> AnyV
         Some(Kind::Steps { .. }) => steps_row(key, item, opened),
         Some(Kind::Events(_)) => events_row(key, item, opened),
         Some(Kind::Tools(_)) => {
-            let rows = Signal::derive(move || {
+            let rows = Memo::new(move |_| {
                 item.with(|item| match item {
                     Some(Kind::Tools(rows)) => rows.clone(),
                     _ => Vec::new(),
@@ -215,6 +214,10 @@ fn entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> AnyV
         }
         .into_any(),
         Some(Kind::Answered { .. }) => {
+            let text = Signal::derive(move || item.with(|item| match item {
+                Some(Kind::Answered { text, .. }) => text.joined(),
+                _ => String::new(),
+            }));
             let foot = Signal::derive(move || item.with(|item| match item {
                 Some(Kind::Answered { model, took: Some(took), .. }) => format!("{model} · {}", words::duration(*took)),
                 Some(Kind::Answered { model, .. }) => model.clone(),

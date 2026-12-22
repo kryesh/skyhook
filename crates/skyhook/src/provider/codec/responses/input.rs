@@ -3,16 +3,15 @@ use super::{Dialect, Instructions, ProviderError};
 use crate::provider::codec::{
     Cache,
     common::{
-        PreparedImages, StateWire, image_url, is_sealed, own_replay, push_state, signed_context,
-        system_text, user_parts,
+        EncodedImage, PreparedImages, StateWire, is_sealed, own_replay, push_state, signed_context,
+        system_text, text_part, user_parts,
     },
     placement::{explicit_breakpoint, push_history},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use skyhook_display::provider::protocol::{
     AssistantItem, Entry, Message, ModelRequest, Replay, ReplayFormat,
 };
-use skyhook_media::Image;
 
 pub(super) fn encode(
     request: &ModelRequest,
@@ -23,8 +22,8 @@ pub(super) fn encode(
     if dialect.instructions == Instructions::Developer
         && let Some(system) = system_text(request)
     {
-        let content = json!([{"type":"input_text", "text":system}]);
-        input.push((STATE.message)("developer", content), None);
+        let content = vec![text_part("input_text", system)];
+        input.push(message("developer", Value::Array(content)), None);
     }
     let unsigned =
         dialect.unsigned.replayed().is_some() && !signed_context(request, ReplayFormat::Responses);
@@ -44,8 +43,16 @@ pub(super) fn encode(
 const STATE: StateWire = StateWire {
     system: "developer",
     text: "input_text",
-    message: |role, content| json!({"type":"message", "role":role, "content":content}),
+    message,
 };
+
+fn message(role: &str, content: Value) -> Value {
+    Value::from_iter([
+        ("type", "message".into()),
+        ("role", role.into()),
+        ("content", content),
+    ])
+}
 
 /// Input items, and the last nonempty text part among them: where an explicit cache
 /// checkpoint goes.
@@ -80,9 +87,13 @@ impl Input {
         unsigned: bool,
         entry: &Entry,
     ) -> Result<(), ProviderError> {
-        let image_part =
-            |image: &Image| json!({"type":"input_image", "image_url":image_url(image)});
-        let message = match entry {
+        let image_part = |image: &EncodedImage| {
+            Value::from_iter([
+                ("type", "input_image".into()),
+                ("image_url", Value::String(image.url())),
+            ])
+        };
+        let sent = match entry {
             Entry::Message(message) => message,
             Entry::State(state) => {
                 let pushed = push_state(dialect.state_role, &STATE, &mut self.items, state);
@@ -94,7 +105,7 @@ impl Input {
                 return Ok(());
             }
         };
-        match message {
+        match sent {
             Message::User(parts) => {
                 let content = user_parts(request, images, parts, "input_text", image_part)?;
                 let text = content.iter().rposition(|part| {
@@ -103,7 +114,7 @@ impl Input {
                         .is_some_and(|text| !text.is_empty())
                 });
                 self.push(
-                    json!({"type":"message", "role":"user", "content":content}),
+                    message("user", Value::Array(content)),
                     text.map(|part| ("content", part)),
                 );
             }
@@ -128,48 +139,49 @@ impl Input {
                         // cannot identify an assistant item without it.
                         AssistantItem::Text { blocks, .. } => {
                             for block in blocks {
-                                self.push(
-                                    json!({
-                                        "type":"message", "role":"assistant",
-                                        "content":[{"type":"output_text", "text":block.text}]
-                                    }),
-                                    None,
-                                );
+                                let content = vec![text_part("output_text", &block.text)];
+                                self.push(message("assistant", Value::Array(content)), None);
                             }
                         }
                         AssistantItem::ToolCall { call, .. } => {
-                            self.push(json!({"type":"function_call", "call_id":call.id(),
-                                    "name":call.name(), "arguments":serde_json::to_string(call.arguments()).expect("JSON object serialization cannot fail")}), None);
+                            let item = Value::from_iter([
+                                ("type", "function_call"),
+                                ("call_id", call.id()),
+                                ("name", call.name()),
+                                ("arguments", call.arguments_json()),
+                            ]);
+                            self.push(item, None);
                         }
                     }
                 }
             }
             Message::Tool(results) => {
                 for result in results {
+                    let result_text = result.result.json();
                     let (output, text) = match dialect.cache {
-                        Cache::Automatic | Cache::Server => {
-                            (json!(result.result.to_string()), None)
-                        }
+                        Cache::Automatic | Cache::Server => (Value::from(result_text), None),
                         Cache::Explicit => (
-                            json!([{"type":"input_text", "text":result.result.to_string()}]),
+                            Value::Array(vec![text_part("input_text", result_text)]),
                             Some(("output", 0)),
                         ),
                     };
-                    self.push(
-                        json!({"type":"function_call_output",
-                            "call_id":result.call_id, "output":output}),
-                        text,
-                    );
+                    let item = Value::from_iter([
+                        ("type", "function_call_output".into()),
+                        ("call_id", result.call_id.clone().into()),
+                        ("output", output),
+                    ]);
+                    self.push(item, text);
                     if !result.images.is_empty() {
-                        let mut content = vec![json!({"type":"input_text", "text":format!(
-                                "Images from tool {} (call_id: {}):", result.name, result.call_id)})];
+                        let mut content = Vec::with_capacity(1 + result.images.len());
+                        let label = format!(
+                            "Images from tool {} (call_id: {}):",
+                            result.name, result.call_id
+                        );
+                        content.push(text_part("input_text", label));
                         for image in &result.images {
                             content.push(images.part(image, "input_text", image_part)?);
                         }
-                        self.push(
-                            json!({"type":"message", "role":"user", "content":content}),
-                            Some(("content", 0)),
-                        );
+                        self.push(message("user", Value::Array(content)), Some(("content", 0)));
                     }
                 }
             }
@@ -189,6 +201,7 @@ mod tests {
         envelope, image, image_data, loaded, notes, request, tool_result, user,
     };
     use crate::tests::entries;
+    use serde_json::json;
     use skyhook_display::provider::protocol::{Binding, HistoryLifetime, Outcome, UserContent};
     use skyhook_media::AttachmentRef;
 
@@ -230,8 +243,7 @@ mod tests {
             json!({"type":"input_text", "text":"File: notes.txt\nnotes"})
         );
         assert_eq!(input[1]["call_id"], "call_1");
-        let result: Value = serde_json::from_str(input[1]["output"].as_str().unwrap()).unwrap();
-        assert_eq!(result, json!({"answer":42,"error":null}));
+        assert_eq!(input[1]["output"], r#"{"answer":42,"error":null}"#);
         assert_eq!(input[2]["content"][1]["image_url"], image_url);
     }
 

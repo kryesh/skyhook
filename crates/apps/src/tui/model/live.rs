@@ -1,14 +1,19 @@
 //! Live response cards, reasoning expansion, and stable native block identities.
 
 use super::entries::{Inputs, status_entry};
-use super::{AgentDisplayState, Entry, EntryKey, EntryView, ResponseRef, Surface, Title, View};
+use super::{
+    AgentDisplayState, Changes, Entry, EntryBody, EntryKey, EntryView, ResponseRef, Surface, Title,
+    View,
+};
 use crate::tui::format::Timing;
+use skyhook_display::Refresh;
 use skyhook_display::identity::AgentId;
-use skyhook_display::markdown::Section;
-use skyhook_display::provider::protocol::{BlockRef, ItemKind};
+use skyhook_display::provider::protocol::{BlockRef, ItemKind, LiveBlock};
 use skyhook_display::reasoning::{self, Part, ReasoningStatus, Shown};
 use skyhook_display::session::ObservedResponse;
 use skyhook_display::session::{RequestPhase, RequestRecord, RequestSeq};
+use skyhook_markdown::Section;
+use std::collections::HashMap;
 
 fn working_entry(inputs: Inputs<'_>, agent: &AgentId, streaming: bool) -> Option<Entry> {
     if streaming {
@@ -110,22 +115,125 @@ pub(super) fn block_key(response: ResponseRef, block: &BlockRef) -> EntryKey {
     }
 }
 
+/// Each block occupies a consecutive run in the tail, possibly empty.
+pub(super) struct Live {
+    pub request: RequestSeq,
+    blocks: Vec<Run>,
+}
+
+#[derive(Default)]
+struct Run {
+    entries: usize,
+    /// Source bytes consumed, before removing terminal controls.
+    bytes: usize,
+}
+
+/// Patch growth between frames. A different set of requests or any replacement
+/// must instead rebuild the tail. Check all of them before touching the entries.
+pub(super) fn grow_tail(
+    inputs: Inputs<'_>,
+    live: &mut [Live],
+    dirty: &HashMap<RequestSeq, Refresh>,
+    entries: &mut Vec<Entry>,
+    start: usize,
+    changes: &mut Changes,
+) -> bool {
+    let EntryView { agent, view, .. } = inputs.presentation;
+    if dirty.is_empty()
+        || !inputs.live.phase.runs()
+        || dirty.len() != live.len()
+        || live.iter().any(|shown| {
+            !matches!(dirty.get(&shown.request), Some(Refresh::Blocks(_)))
+                || !matches!(
+                    live_tail_response(inputs, agent, shown.request),
+                    Some((_, ObservedResponse::Streaming(_)))
+                )
+        })
+    {
+        return false;
+    }
+    let mut at = start;
+    for shown in live {
+        let request = shown.request;
+        let (record, response) = live_tail_response(inputs, agent, request).unwrap();
+        let Refresh::Blocks(indices) = &dirty[&request] else {
+            unreachable!()
+        };
+        shown
+            .blocks
+            .resize_with(response.blocks().len(), Run::default);
+        let mut indices = indices.iter().copied().peekable();
+        for (index, run) in shown.blocks.iter_mut().enumerate() {
+            if indices.next_if_eq(&index).is_some() {
+                let block = &response.blocks()[index];
+                if block.kind == ItemKind::Text
+                    && run.entries == 1
+                    && let EntryBody::Text { body, .. } = &mut entries[at].body
+                {
+                    if body.append(&block.text[run.bytes..]) {
+                        changes.appended(at);
+                    }
+                } else {
+                    let new = block_entries(
+                        request,
+                        response,
+                        block,
+                        view,
+                        inputs.projection.agent_name(agent),
+                        record.requested_millis,
+                    );
+                    let range = at..at + run.entries;
+                    changes.replace(&entries[range.clone()], &new, at);
+                    run.entries = new.len();
+                    entries.splice(range, new);
+                }
+                run.bytes = block.text.len();
+            }
+            at += run.entries;
+        }
+    }
+    let streaming = entries[start..at].iter().any(|entry| entry.timing.live());
+    let working = working_entry(inputs, agent, streaming);
+    changes.replace(&entries[at..], working.as_slice(), at);
+    entries.truncate(at);
+    entries.extend(working);
+    true
+}
+
 /// The live tail after history: the responses of `requests` still streaming there,
 /// then the working indicator unless reasoning streams. Returns the requests shown.
 pub(super) fn live_tail(
     inputs: Inputs<'_>,
     requests: impl IntoIterator<Item = RequestSeq>,
     entries: &mut Vec<Entry>,
-) -> Vec<RequestSeq> {
+) -> Vec<Live> {
     let EntryView { agent, view, .. } = inputs.presentation;
     let agent_name = inputs.projection.agent_name(agent);
     let start = entries.len();
     let mut shown = Vec::new();
     for request in requests {
         if let Some((record, response)) = live_tail_response(inputs, agent, request) {
-            shown.push(request);
-            let since = record.requested_millis;
-            entries.extend(response_entries(request, response, view, agent_name, since));
+            let blocks = response
+                .blocks()
+                .iter()
+                .map(|block| {
+                    let new = block_entries(
+                        request,
+                        response,
+                        block,
+                        view,
+                        agent_name,
+                        record.requested_millis,
+                    );
+                    let count = new.len();
+                    entries.extend(new);
+                    Run {
+                        entries: count,
+                        bytes: block.text.len(),
+                    }
+                })
+                .collect();
+            shown.push(Live { request, blocks });
         }
     }
     let streaming = entries[start..].iter().any(|entry| entry.timing.live());
@@ -200,55 +308,66 @@ pub(super) fn response_entries(
     agent_name: &str,
     since: i64,
 ) -> Vec<Entry> {
-    let mut entries = Vec::new();
+    response
+        .blocks()
+        .iter()
+        .flat_map(|block| block_entries(request, response, block, view, agent_name, since))
+        .collect()
+}
+
+fn block_entries(
+    request: RequestSeq,
+    response: &ObservedResponse,
+    block: &LiveBlock,
+    view: &View,
+    agent_name: &str,
+    since: i64,
+) -> Vec<Entry> {
     let response_ref = ResponseRef::Request(request);
-    for block in response.blocks() {
-        match block.kind {
-            ItemKind::Reasoning => {
-                // Reasoning keeps streaming until a later block takes over or the
-                // response ends.
-                entries.extend(reasoning_entries(
-                    response_ref,
-                    &block.block,
-                    &block.text,
-                    view,
-                    if response.streaming(block) {
-                        ReasoningStatus::Running { since }
-                    } else if response.incomplete() {
-                        ReasoningStatus::Incomplete
-                    } else {
-                        ReasoningStatus::Complete
-                    },
-                ));
-            }
-            ItemKind::Text if !block.text.trim().is_empty() => {
-                let (title, surface) = if response.incomplete() {
-                    ("Incomplete response", Surface::Error)
+    match block.kind {
+        ItemKind::Reasoning => {
+            // Reasoning keeps streaming until a later block takes over or the
+            // response ends.
+            reasoning_entries(
+                response_ref,
+                &block.block,
+                &block.text,
+                view,
+                if response.streaming(block) {
+                    ReasoningStatus::Running { since }
+                } else if response.incomplete() {
+                    ReasoningStatus::Incomplete
                 } else {
-                    (agent_name, Surface::Agent)
-                };
-                entries.push(Entry::titled(
-                    block_key(response_ref, &block.block),
-                    Title::plain(title),
-                    block.text.clone(),
-                    surface,
-                ));
-            }
-            _ => {}
+                    ReasoningStatus::Complete
+                },
+            )
         }
+        ItemKind::Text if !block.text.trim().is_empty() => {
+            let (title, surface) = if response.incomplete() {
+                ("Incomplete response", Surface::Error)
+            } else {
+                (agent_name, Surface::Agent)
+            };
+            vec![Entry::titled(
+                block_key(response_ref, &block.block),
+                Title::plain(title),
+                block.text.clone(),
+                surface,
+            )]
+        }
+        _ => Vec::new(),
     }
-    entries
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook_display::markdown::sections;
     use skyhook_display::provider::protocol::{
         AssistantItem, BlockId, Completion, ItemId, LiveResponse, ResponseEvent, Step,
     };
     use skyhook_display::session::{Failure, Settlement, TurnFailure};
     use skyhook_display::session::{MessageSeq, RequestSeq};
+    use skyhook_markdown::sections;
 
     /// A settled answer of `text`, observed for a request that is never journaled.
     fn response(text: &str) -> ObservedResponse {

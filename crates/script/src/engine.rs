@@ -10,6 +10,8 @@ use std::{
     },
 };
 
+use serde::{Deserialize, Serialize};
+
 /// Each module follows those it imports; the last is the entry point.
 const MODULES: &[(&str, &str)] = &[
     ("skyhook:errors", include_str!("js/errors.js")),
@@ -29,15 +31,15 @@ const HEADROOM: usize = 2048 * MIB;
 
 /// The memory one script's isolate may use: its JavaScript heap, and its ArrayBuffer
 /// storage outside the heap.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MemoryLimits {
-    pub(crate) heap: usize,
-    pub(crate) buffers: usize,
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct MemoryLimits {
+    pub heap: usize,
+    pub buffers: usize,
 }
 
 impl MemoryLimits {
     /// What every script call gets.
-    pub(crate) const SCRIPT: Self = Self {
+    pub const SCRIPT: Self = Self {
         heap: 512 * MIB,
         buffers: 512 * MIB,
     };
@@ -370,86 +372,3 @@ static VTABLE: v8::RustAllocatorVtable<Buffers> = v8::RustAllocatorVtable {
     // Let Buffers record refusals rather than have V8 reject a size before calling it.
     max_allocation_size: None,
 };
-
-#[cfg(test)]
-mod tests {
-    use std::assert_matches;
-
-    use serde_json::{Value, json};
-
-    use crate::tests::bounded;
-    use crate::tool::javascript::tests::{LIMITS, TestScope};
-    use skyhook_base::failure::Effects;
-    use skyhook_tools::diagnostic::Cause;
-
-    #[tokio::test]
-    async fn memory_limits_reject_buffers_and_end_scripts_that_exhaust_the_heap() {
-        let scope = TestScope::plain().await;
-        // ArrayBuffer storage counts together against its limit, before
-        // allocating; storage that is freed restores capacity.
-        let source = &format!(
-            "const half = {}; const kept = [new ArrayBuffer(half), new ArrayBuffer(half)]; \
-             new ArrayBuffer(1);",
-            LIMITS.buffers / 2
-        );
-        let (diagnostic, output) = bounded(scope.evaluate(source))
-            .await
-            .unwrap_err()
-            .into_parts();
-        assert_matches!(&diagnostic.cause, Cause::Message(message)
-                if message.starts_with("RangeError: Array buffer allocation failed"),
-            "{diagnostic:?}"
-        );
-        assert_eq!(output.unwrap().value["value"], Value::Null);
-
-        let output = bounded(scope.evaluate(&format!(
-            "const exceed = () => {{ {source} }}; let caught = false; \
-             try {{ exceed(); }} catch (_) {{ caught = true; }} \
-             return {{caught, bytes: new Uint8Array(1024).length}};"
-        )))
-        .await
-        .unwrap();
-        assert_eq!(
-            output.value["value"],
-            json!({"caught": true, "bytes": 1024})
-        );
-        // A refused buffer stays a catchable RangeError with the heap well past half full.
-        let output = bounded(scope.evaluate(&format!(
-            "const kept = new Array({}).fill(1.5); \
-             try {{ new ArrayBuffer({}); }} catch (error) {{ return [error.name, kept.length]; }}",
-            LIMITS.heap * 3 / 4 / 8,
-            LIMITS.buffers + 1
-        )))
-        .await
-        .unwrap();
-        assert_eq!(
-            output.value["value"],
-            json!(["RangeError", LIMITS.heap * 3 / 4 / 8])
-        );
-
-        // Exhausting the heap ends the script, which cannot catch it, and fails it
-        // even when a builtin that ignores termination lets it return.
-        for source in [
-            "const kept = []; \
-             try { for (;;) kept.push(new Array(1e5).fill(1)); } catch { return 'caught'; }"
-                .to_owned(),
-            // Two arrays of doubles, each as large as the whole heap.
-            format!(
-                "const a = new Array({0}).fill(1.5), b = new Array({0}).fill(1.5); \
-                 return a.length + b.length;",
-                LIMITS.heap / 8
-            ),
-        ] {
-            let diagnostic = bounded(scope.evaluate(&source))
-                .await
-                .unwrap_err()
-                .diagnostic();
-            assert_eq!(diagnostic.context.effects, Effects::Unknown);
-            assert_eq!(
-                diagnostic.cause,
-                Cause::Message("JavaScript heap limit (32 MiB) exceeded".into()),
-                "{source}"
-            );
-        }
-    }
-}

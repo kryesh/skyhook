@@ -3,8 +3,8 @@ use super::dialect::{Dialect, EmptyContent, ReasoningReplay, SystemRole, UsageRe
 use crate::provider::codec::{
     Cache, CacheControl, ToolNames,
     common::{
-        PreparedImages, StateWire, image_url, is_sealed, own_replay, push_state, signed_context,
-        system_text, user_parts,
+        EncodedImage, PreparedImages, StateWire, is_sealed, own_replay, push_state, role_message,
+        signed_context, system_text, text_part, user_parts,
     },
     placement::{breakpoint, explicit_breakpoint, push_history},
     set_each,
@@ -15,7 +15,6 @@ use skyhook_display::provider::{
     ProviderError,
     protocol::{AssistantItem, Entry, Message, ModelRequest, ReplayFormat},
 };
-use skyhook_media::Image;
 
 /// The body fields this codec writes.
 pub(crate) const BODY_FIELDS: &[&str] = &[
@@ -45,28 +44,26 @@ pub(crate) fn encode(
         .count();
     // One leading system message: many open-model chat templates reject
     // repeated or non-leading system turns.
-    if let Some(text) = system_text(request) {
-        let role = system_role(dialect);
-        let content = match &marker {
-            Some((key, marker)) if cached > 0 => {
-                let parts = request.system.iter().map(|segment| {
-                    let mut part = json!({"type": "text", "text": segment.text});
-                    if segment.cache {
-                        part[*key] = marker.clone();
-                    }
-                    part
-                });
-                Value::Array(parts.collect())
+    let role = system_role(dialect);
+    if let Some((key, marker)) = &marker
+        && cached > 0
+    {
+        let parts = request.system.iter().map(|segment| {
+            let mut part = text_part("text", &segment.text);
+            if segment.cache {
+                part[*key] = marker.clone();
             }
-            _ => Value::String(text),
-        };
-        messages.push(json!({"role": role, "content": content}));
+            part
+        });
+        messages.push(role_message(role, Value::Array(parts.collect())));
+    } else if let Some(text) = system_text(request) {
+        messages.push(role_message(role, Value::String(text)));
     }
     let signed_only = signed_context(request, dialect.reasoning_replay.format().replay());
     let state_wire = StateWire {
-        system: system_role(dialect),
+        system: role,
         text: "text",
-        message: |role, content| json!({"role": role, "content": content}),
+        message: role_message,
     };
     let send = |messages: &mut Vec<Value>, entry: &Entry| match entry {
         Entry::Message(message) => {
@@ -112,13 +109,19 @@ pub(crate) fn encode(
     set_each(dialect.output_limit.iter(), &mut root, limit)?;
     set_each(dialect.tool_stream.iter(), &mut root, json!(true))?;
     if !request.tools.is_empty() {
-        let mut tools = Vec::new();
+        let mut tools = Vec::with_capacity(request.tools.len());
         for tool in &request.tools {
-            let mut function = json!({"name": tool.name, "parameters": tool.input_schema});
+            let mut function = Value::from_iter([
+                ("name", tool.name.clone().into()),
+                ("parameters", tool.input_schema.clone()),
+            ]);
             if !tool.description.is_empty() {
-                function["description"] = json!(tool.description);
+                function["description"] = Value::String(tool.description.clone());
             }
-            tools.push(json!({"type": "function", "function": function}));
+            tools.push(Value::from_iter([
+                ("type", "function".into()),
+                ("function", function),
+            ]));
         }
         root.insert("tools".into(), Value::Array(tools));
     }
@@ -126,7 +129,10 @@ pub(crate) fn encode(
         let format = dialect.schema.format(schema);
         root.insert(
             "response_format".into(),
-            json!({"type": "json_schema", "json_schema": format}),
+            Value::from_iter([
+                ("type", "json_schema".into()),
+                ("json_schema", Value::Object(format)),
+            ]),
         );
     }
     Ok(root)
@@ -160,12 +166,14 @@ fn push_message(
     messages: &mut Vec<Value>,
     message: &Message,
 ) -> Result<(), ProviderError> {
-    let image_part =
-        |image: &Image| json!({"type": "image_url", "image_url": {"url": image_url(image)}});
+    let image_part = |image: &EncodedImage| {
+        let url = Value::from_iter([("url", image.url())]);
+        Value::from_iter([("type", "image_url".into()), ("image_url", url)])
+    };
     match message {
         Message::User(parts) => {
             let content = user_parts(request, images, parts, "text", image_part)?;
-            messages.push(json!({"role": "user", "content": content}));
+            messages.push(role_message("user", Value::Array(content)));
         }
         Message::Assistant(parts) => {
             let mut text = String::new();
@@ -191,10 +199,15 @@ fn push_message(
                     }
                     AssistantItem::ToolCall { call, .. } => {
                         // Results pair by call ID, so sanitizing an invalid name is safe.
-                        calls.push(json!({
-                            "id": call.id(), "type": "function",
-                            "function": {"name": wire_name(call.name(), dialect.tool_names), "arguments": serde_json::to_string(call.arguments()).expect("JSON object serialization cannot fail")}
-                        }));
+                        let function = Value::from_iter([
+                            ("name", wire_name(call.name(), dialect.tool_names)),
+                            ("arguments", call.arguments_json().to_owned()),
+                        ]);
+                        calls.push(Value::from_iter([
+                            ("id", call.id().into()),
+                            ("type", "function".into()),
+                            ("function", function),
+                        ]));
                     }
                 }
             }
@@ -240,16 +253,21 @@ fn push_message(
             // All tool replies must precede the synthetic user image message.
             let mut parts = Vec::new();
             for result in results {
-                messages.push(json!({"role": "tool", "tool_call_id": result.call_id, "content": result.result.to_string()}));
+                messages.push(Value::from_iter([
+                    ("role", "tool"),
+                    ("tool_call_id", result.call_id.as_str()),
+                    ("content", result.result.json()),
+                ]));
                 if !result.images.is_empty() {
-                    parts.push(json!({"type": "text", "text": format!("Images returned by tool call {}:", result.call_id)}));
+                    let label = format!("Images returned by tool call {}:", result.call_id);
+                    parts.push(text_part("text", label));
                     for image in &result.images {
                         parts.push(images.part(image, "text", image_part)?);
                     }
                 }
             }
             if !parts.is_empty() {
-                messages.push(json!({"role": "user", "content": parts}));
+                messages.push(role_message("user", Value::Array(parts)));
             }
         }
     }
@@ -289,7 +307,14 @@ fn mark_cacheable(
     let content = &mut messages[index]["content"];
     match part {
         Some(part) => content[part][key] = marker.clone(),
-        None => *content = json!([{"type": "text", "text": content.take(), key: marker}]),
+        None => {
+            let part = Value::from_iter([
+                ("type", "text".into()),
+                ("text", content.take()),
+                (key, marker.clone()),
+            ]);
+            *content = Value::Array(vec![part]);
+        }
     }
 }
 
@@ -315,19 +340,23 @@ fn wire_name(name: &str, names: ToolNames) -> String {
 /// and chat template accepts; image turns and cache breakpoints keep the parts array.
 fn flatten_text_content(messages: &mut [Value], marker: Option<&str>) {
     for message in messages {
-        let Some(parts) = message["content"].as_array() else {
+        let Some(parts) = message["content"].as_array_mut() else {
             continue;
         };
         if parts
             .iter()
             .all(|part| part["type"] == "text" && marker.is_none_or(|key| part.get(key).is_none()))
         {
-            let text = parts
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            message["content"] = Value::String(text);
+            message["content"] = match parts.as_mut_slice() {
+                [only] => only["text"].take(),
+                _ => Value::String(
+                    parts
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                ),
+            };
         }
     }
 }
@@ -841,8 +870,7 @@ pub(super) mod tests {
         assert_eq!(messages[2]["content"], "Checking");
         assert_eq!(messages[2]["tool_calls"][0]["id"], "call-a");
         assert_eq!(messages[3]["tool_call_id"], "call-a");
-        let result: Value = serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(result, json!({"ok":false,"error":null}));
+        assert_eq!(messages[3]["content"], r#"{"ok":false,"error":null}"#);
         assert_eq!(messages[4]["content"][1]["image_url"]["url"], image_url);
         assert!(messages[4]["content"].is_array());
         // Tool schemas are preserved without strict response-schema restrictions.

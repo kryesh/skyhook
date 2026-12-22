@@ -133,11 +133,7 @@ impl OutputChanges {
 /// The latest of a stream its target keeps in a file while its command runs: what
 /// the target counted of it so far, and its last bytes. The capture's rows hold its
 /// first bytes, and what lies between is on the target until the command ends.
-#[derive(Clone)]
-pub(crate) struct LiveTail {
-    pub extent: db::CaptureExtent,
-    pub text: Arc<str>,
-}
+pub(crate) type LiveTail = Arc<skyhook_worker::op::LiveTail>;
 
 /// The files the session's runs had their targets create in their spill directories,
 /// each with the route its run reached that target along. They are the session's own
@@ -412,7 +408,7 @@ impl SessionStore {
         .await
     }
 
-    async fn probe<T: Send + 'static>(
+    pub(super) async fn probe<T: Send + 'static>(
         root: &Path,
         id: SessionId,
         host: &HostName,
@@ -613,14 +609,14 @@ impl SessionStore {
     /// Fold `event`, streamed for `agent`'s `request`, as [`post`](Self::post) does.
     /// Observers are told the response changed once until one of them
     /// [reads it](Responses::read), however much streams meanwhile. Where the event ends
-    /// the response, returns how long each of its reasoning items streamed as observers
-    /// saw it, which its completion journals.
+    /// the response, returns its completion and how long each of its reasoning items
+    /// streamed as observers saw it.
     pub(crate) fn stream(
         &self,
         agent: &AgentId,
         request: RequestSeq,
         event: skyhook_display::provider::protocol::ResponseEvent,
-    ) -> Option<Vec<skyhook_display::provider::protocol::ReasoningSpan>> {
+    ) -> Option<core::StreamEnd> {
         self.inner.shared.stream((agent.clone(), request), event)
     }
 

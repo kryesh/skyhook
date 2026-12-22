@@ -10,7 +10,9 @@ use skyhook_base::path::TargetPath;
 use skyhook_display::Edit;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::RequestRow;
-use skyhook_display::session::{AgentsPage, Page, RecordSeq, SortedPage, TranscriptPage};
+use skyhook_display::session::{
+    AgentsPage, ConversationPage, Page, PageFacts, RecordSeq, SortedPage, TranscriptPage,
+};
 use skyhook_display::{JobAt, JobColumn, RequestAt, RequestColumn};
 
 impl SessionStore {
@@ -25,7 +27,7 @@ impl SessionStore {
         let mut page = self
             .snapshot(move |db| Ok(db::transcript(db, session, &agent, page, limit)?))
             .await?;
-        self.settle_transcript(&mut page);
+        self.settle_transcript(&mut page.facts);
         Ok(page)
     }
 
@@ -42,13 +44,27 @@ impl SessionStore {
         let (page, mut read) = self
             .snapshot(move |db| Ok(db::transcript_at(db, session, &agent, record, limit)?))
             .await?;
-        self.settle_transcript(&mut read);
+        self.settle_transcript(&mut read.facts);
         Ok((page, read))
     }
 
-    fn settle_transcript(&self, page: &mut TranscriptPage) {
+    /// The same ordinals as `transcript`, projected for the viewer.
+    pub(crate) async fn conversation(
+        &self,
+        agent: AgentId,
+        page: Page<u64>,
+        limit: usize,
+    ) -> Result<ConversationPage, SessionError> {
+        let mut read = self
+            .snapshot(move |db| Ok(db::conversation(db, &agent, page, limit)?))
+            .await?;
+        self.settle_transcript(&mut read.facts);
+        Ok(read)
+    }
+
+    fn settle_transcript(&self, facts: &mut PageFacts) {
         // Requests are sequential within one agent's transcript.
-        if let Some(request) = page.facts.requests.values_mut().next_back()
+        if let Some(request) = facts.requests.values_mut().next_back()
             && let Some(at) = self.read(CoreState::stopped_at)
         {
             request.stop(at);
@@ -141,17 +157,33 @@ impl super::Journal {
             .read(|db| db::child_jobs(db, parent, page, limit))?)
     }
 
-    /// The newest `limit` jobs `owner` created but those `except` names, in id
-    /// order, and how many older ones there are.
+    /// One indexed seek per parent in a single snapshot. Keep the lengths so
+    /// even overlapping or empty pages can be split out after reading the jobs.
+    pub(crate) fn child_pages(
+        &self,
+        parents: &[(JobId, Option<JobId>)],
+        limit: usize,
+    ) -> Result<(Vec<JobId>, Vec<usize>), SessionError> {
+        self.reads.read(|db| {
+            let mut ids = Vec::new();
+            let mut lengths = Vec::with_capacity(parents.len());
+            for &(parent, after) in parents {
+                let page = after.map_or(Page::First, Page::After);
+                let children = db::child_jobs(db, parent, page, limit)?;
+                lengths.push(children.len());
+                ids.extend(children);
+            }
+            Ok((ids, lengths))
+        })
+    }
+
+    /// The newest matching jobs in id order, and how many older matches remain.
     pub(crate) fn newest_jobs(
         &self,
-        owner: &AgentId,
-        except: &[JobId],
+        filter: &crate::job::JobFilter,
         limit: usize,
     ) -> Result<(Vec<JobId>, usize), SessionError> {
-        Ok(self
-            .reads
-            .read(|db| db::newest_jobs(db, owner, except, limit))?)
+        Ok(self.reads.read(|db| db::newest_jobs(db, filter, limit))?)
     }
 }
 

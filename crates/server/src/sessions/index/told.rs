@@ -2,18 +2,18 @@
 //! as it leaves them, for the accounts whose rows a subscription follows alone.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use libsql::Row;
 use skyhook::db::{Db, DbResult, corrupt, params};
 use skyhook_display::{RowChange, Told, identity::SessionId, session::FirstPrompt};
 
-use super::row::{STOPPED, SUMMARY, row_at};
+use super::row::{PROMPT, STOPPED, SUMMARY, row_at};
 use super::{Bound, deleted};
 use crate::{
     account::AccountId,
     link::{PeerId, Role},
-    notices::Notices,
+    notices::{Listing, Notices},
 };
 
 /// Which sessions' rows a turn changes.
@@ -33,7 +33,7 @@ pub(crate) enum Which {
 pub(crate) struct Watching {
     which: Which,
     /// Those accounts: none where no subscription follows any whose row it changes.
-    accounts: Vec<AccountId>,
+    accounts: Vec<(AccountId, Listing)>,
     was: Vec<(AccountId, Told)>,
 }
 
@@ -45,7 +45,7 @@ impl Watching {
             | Which::Rooted {
                 account: Some(account),
                 ..
-            } => Vec::from_iter(notices.listing(*account).then_some(*account)),
+            } => Vec::from_iter(notices.listing(*account).map(|listing| (*account, listing))),
             Which::Rooted { account: None, .. } => notices.listened(),
         };
         let was = told(db, &which, &accounts)?;
@@ -138,53 +138,87 @@ fn changes(
     changes
 }
 
-/// The rows `which` names of `accounts`, each with its account and the opening of its
-/// first prompt: none being deleted, and none at all for no account.
-fn told(db: &Db, which: &Which, accounts: &[AccountId]) -> DbResult<Vec<(AccountId, Told)>> {
+/// A single session, visible to its owner while kept and not marked for deletion.
+pub(in crate::sessions) fn watched(
+    db: &Db,
+    (account, session): (AccountId, SessionId),
+    listing: Option<Listing>,
+) -> DbResult<Option<Told>> {
+    let Some(listing) = listing else {
+        return Ok(None);
+    };
+    const FOUND: &str = "s.id = ?1 AND s.account = ?2";
+    static ROW: LazyLock<String> = LazyLock::new(|| select(sited!("session s"), FOUND, "NULL"));
+    static SEARCH: LazyLock<String> = LazyLock::new(|| select(sited!("session s"), FOUND, PROMPT));
+    let sql = match listing {
+        Listing::Rows => &ROW,
+        Listing::Search => &SEARCH,
+    };
+    db.query_row(
+        sql.as_str(),
+        params![session.to_string(), account.0],
+        told_at,
+    )
+}
+
+/// The rows of a peer, for subscribed accounts alone.
+fn told(
+    db: &Db,
+    which: &Which,
+    accounts: &[(AccountId, Listing)],
+) -> DbResult<Vec<(AccountId, Told)>> {
     if accounts.is_empty() {
         return Ok(Vec::new());
     }
-    // The before and after reads of a watched session share the writer's prepared statement.
-    if let Which::Session(account, session) = which {
-        static ONE: LazyLock<String> =
-            LazyLock::new(|| select(sited!("session s"), "s.id = ?1 AND s.account = ?2"));
-        return db.query(
-            ONE.as_str(),
-            params![session.to_string(), account.0],
-            told_at,
-        );
-    }
     let mut bound = Bound::default();
     let (from, mut found) = which.sited(&mut bound);
+    let mut watched = Vec::new();
+    let mut searched = Vec::new();
     if let Which::Rooted { account: None, .. } = which {
-        let accounts: Vec<_> = accounts
-            .iter()
-            .map(|account| bound.bind(account.0))
-            .collect();
-        found += &format!(" AND s.account IN ({})", accounts.join(", "));
+        for (account, listing) in accounts {
+            let key = bound.bind(account.0);
+            if *listing == Listing::Search {
+                searched.push(key.clone());
+            }
+            watched.push(key);
+        }
+        found += &format!(" AND s.account IN ({})", watched.join(", "));
     }
-    db.query(select(from, &found), bound.0, told_at)
+    let prompt = if accounts
+        .iter()
+        .all(|(_, listing)| *listing == Listing::Search)
+    {
+        PROMPT
+    } else if searched.is_empty() {
+        "NULL"
+    } else {
+        &format!(
+            "CASE WHEN s.account IN ({}) THEN {PROMPT} END",
+            searched.join(", ")
+        )
+    };
+    db.query(select(from, &found, prompt), bound.0, |row| {
+        Ok((AccountId(row.get(0)?), told_at(row)?))
+    })
 }
 
-fn select(from: &str, found: &str) -> String {
+fn select(from: &str, found: &str, prompt: &str) -> String {
     format!(
-        "SELECT s.account, s.first_prompt, {SUMMARY}, s.open, {from} {STOPPED} WHERE {found} \
+        "SELECT s.account, {prompt}, {SUMMARY}, s.open, {from} {STOPPED} WHERE {found} \
          AND NOT EXISTS (SELECT 1 FROM session_deleting x WHERE x.session = s.id)"
     )
 }
 
-fn told_at(row: &Row) -> DbResult<(AccountId, Told)> {
+fn told_at(row: &Row) -> DbResult<Told> {
     let prompt = row.get::<Option<String>>(1)?;
-    let prompt = prompt.map(|prompt| prompt.parse::<FirstPrompt>());
-    let prompt = prompt.transpose().map_err(|_| corrupt("a first prompt"))?;
-    let row_of = row_at(row, 2)?;
-    Ok((
-        AccountId(row.get(0)?),
-        Told {
-            row: row_of,
-            prompt,
-        },
-    ))
+    let prompt = prompt
+        .map(FirstPrompt::try_from)
+        .transpose()
+        .map_err(|_| corrupt("a first prompt"))?;
+    Ok(Told {
+        row: row_at(row, 2)?,
+        prompt: prompt.map(Arc::new),
+    })
 }
 
 #[cfg(test)]

@@ -72,7 +72,7 @@ impl Activity {
                     .map(|row| {
                         row.summary.title.as_ref().map_or_else(
                             || listing::SESSIONS.untitled(),
-                            |title| title.text.clone(),
+                            |title| title.text.to_string(),
                         )
                     })
                     .collect()

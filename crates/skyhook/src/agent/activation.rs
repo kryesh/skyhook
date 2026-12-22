@@ -354,10 +354,7 @@ mod tests {
             location: skyhook_tools::target::ExecutionLocation::root(crate::tests::text(location)),
             ..crate::tests::job_spec(role.as_str())
         };
-        let created = SessionEvent::JobCreated {
-            job,
-            spec: Arc::new(spec),
-        };
+        let created = SessionEvent::job_created(job, Arc::new(spec));
         let started = [Pending, Running].map(|state| SessionEvent::JobStateChanged { job, state });
         let events = std::iter::once(created).chain(started);
         events.map(|event| (agent.clone(), event)).collect()
@@ -463,7 +460,7 @@ mod tests {
         journaled.extend(left(claimed, call("claimed")));
         store.append_all(journaled).await.unwrap();
         let png = crate::tests::png(b"saved image").await;
-        let image = store.store_image(None, &png).await.unwrap();
+        let image = store.store_image(None, png).await.unwrap();
         let value = json!({"content": "saved", "nullable": null});
         let output = crate::tool::ToolOutput::new(value.clone()).with_images(vec![image.clone()]);
         let finished = crate::job::JobOutcome::Completed(output.into());
@@ -512,10 +509,10 @@ mod tests {
             };
             assert_eq!((orphan.call_id.as_str(), orphan.is_error), ("orphan", true));
             assert_eq!((saved.call_id.as_str(), saved.is_error), ("done", false));
-            assert_eq!(saved.result, json!({"result": value}));
+            assert_eq!(*saved.result, json!({"result": value}));
             assert_eq!(saved.images.as_slice(), std::slice::from_ref(&image));
             assert_eq!((read.call_id.as_str(), read.is_error), ("claimed", false));
-            assert_eq!(read.result, json!({}));
+            assert_eq!(*read.result, json!({}));
             assert_eq!(
                 count!(&records, SessionEvent::JobClaimed { job } if *job == claimed),
                 1
@@ -577,7 +574,7 @@ mod tests {
         let result = skyhook_display::provider::protocol::ToolResult {
             call_id: "s".into(),
             name: "script".into(),
-            result: json!({"result": {"value": 42}}),
+            result: json!({"result": {"value": 42}}).into(),
             images: Vec::new(),
             is_error: false,
         };
@@ -2020,7 +2017,7 @@ mod tests {
             let result = skyhook_display::provider::protocol::ToolResult {
                 call_id: "delegate".into(),
                 name: "agent".into(),
-                result: json!({"error": "interrupted"}),
+                result: json!({"error": "interrupted"}).into(),
                 images: Vec::new(),
                 is_error: true,
             };

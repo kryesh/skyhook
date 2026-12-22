@@ -1,7 +1,7 @@
 //! A tool call as a row of the conversation: a job's, or a call no job ran, with its state,
 //! what it ran on, its summary, a note of how it went and how long it took; and what an
 //! opened row shows of its output.
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde_json::Value;
 use skyhook_base::job::JobId;
@@ -9,10 +9,9 @@ use skyhook_config::target::TargetRef;
 use skyhook_display::Inspected;
 use skyhook_display::code::Language;
 use skyhook_display::job::shown::{Part, Text, Whole, Written, parts};
-use skyhook_display::job::{JobEnvelope, JobState, JobStatus, RunTiming};
+use skyhook_display::job::{JobEnvelope, JobSpec, JobState, JobStatus, RunTiming};
 use skyhook_display::job::{JobView, output::OutputTruncation};
-use skyhook_display::provider::protocol::ToolCall;
-use skyhook_display::provider::protocol::ToolResult;
+use skyhook_display::provider::protocol::{ToolCall, ToolJson, ToolResult};
 use skyhook_display::session::MessageSeq;
 use skyhook_display::tool::hints::{Hints, Syntax, ToolSummary};
 use skyhook_tools::output::FieldPointer;
@@ -59,28 +58,29 @@ pub struct ToolRow {
     pub key: RowKey,
     /// How many levels it shows under the row of the job whose script issued it.
     pub depth: usize,
-    pub tool: String,
     pub line: JobLine,
-    /// The workspace in which the job ran.
-    pub workspace: Option<String>,
-    /// What it was called with, which its output is read by.
-    pub arguments: Value,
+    input: Input,
     /// The images its finished run returned.
     pub images: Vec<skyhook_media::ImageRef>,
     /// What a call no job ran returned, once it has.
-    pub returned: Option<Value>,
+    pub returned: Option<ToolJson>,
+}
+
+/// The job already holds the immutable input, including potentially large
+/// script bodies. Only a call without a job needs its own copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Input {
+    Job(Arc<JobSpec>),
+    Call { tool: String, arguments: Value },
 }
 
 impl ToolRow {
     pub fn job(job: &JobEnvelope, depth: usize, approving: bool) -> Self {
-        let spec = &job.spec;
         Self {
             key: RowKey::Job(job.id),
             depth,
-            tool: spec.tool.clone(),
+            input: Input::Job(job.spec.clone()),
             line: JobLine::new(job, approving),
-            workspace: Some(spec.location.workspace.as_str().to_owned()),
-            arguments: spec.arguments.clone(),
             images: job.images.clone(),
             returned: None,
         }
@@ -94,22 +94,43 @@ impl ToolRow {
         result: Option<&ToolResult>,
         caller: Option<&TargetRef>,
     ) -> Self {
-        let arguments = Value::Object(call.arguments().clone());
         Self {
             key: RowKey::Call(message, call.id().to_owned()),
             depth: 0,
-            tool: call.name().to_owned(),
+            input: Input::Call {
+                tool: call.name().to_owned(),
+                arguments: Value::Object(call.arguments().clone()),
+            },
             line: JobLine {
                 status: JobStatus::call(result),
                 summary: call.summary(caller),
                 timing: RunTiming::Unstarted,
             },
-            workspace: None,
             images: result
                 .map(|result| result.images.clone())
                 .unwrap_or_default(),
             returned: result.map(|result| result.result.clone()),
-            arguments,
+        }
+    }
+
+    pub fn tool(&self) -> &str {
+        match &self.input {
+            Input::Job(spec) => &spec.tool,
+            Input::Call { tool, .. } => tool,
+        }
+    }
+
+    pub fn arguments(&self) -> &Value {
+        match &self.input {
+            Input::Job(spec) => &spec.arguments,
+            Input::Call { arguments, .. } => arguments,
+        }
+    }
+
+    pub fn spec(&self) -> Option<&Arc<JobSpec>> {
+        match &self.input {
+            Input::Job(spec) => Some(spec),
+            Input::Call { .. } => None,
         }
     }
 
@@ -416,15 +437,19 @@ mod tests {
         job.state = JobState::Pending;
         job.timing = RunTiming::Unstarted;
         let row = ToolRow::job(&job, 0, true);
+        assert_eq!(row.tool(), job.spec.tool);
+        assert_eq!(row.arguments(), &job.spec.arguments);
         assert_eq!(row.cancellable(), Some(job.id));
         assert_eq!(row.note(), Some("Waiting for approval"));
         job.state = JobState::Cancelled;
         let row = ToolRow::job(&job, 0, false);
         assert_eq!(row.cancellable(), None);
         assert_eq!(row.note(), Some("Cancelled"));
-        let call = ToolCall::new("c", "exec", json!({})).unwrap();
+        let call = ToolCall::new("c", "exec", json!({"command": "make"})).unwrap();
         let message = skyhook_display::session::RecordSeq::new(1).message();
         let queued = ToolRow::call(message, &call, None, None);
+        assert_eq!(queued.tool(), call.name());
+        assert_eq!(queued.arguments().as_object(), Some(call.arguments()));
         assert_eq!(queued.cancellable(), None);
     }
 

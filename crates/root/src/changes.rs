@@ -6,17 +6,16 @@
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gix_hash::ObjectId;
 use gix_index::entry::{Flags, Mode, Stat};
 use gix_object::bstr::{BStr, BString, ByteSlice as _};
-use skyhook_base::failure::Failure;
-use skyhook_base::failure::{Operation, Subject};
+use skyhook_base::failure::{Failure, Operation, Subject};
+use skyhook_base::workspace::{Mark, Part, Unread, Unreadable};
 use skyhook_worker::fs::{OpenFile, open_as_looked};
 
-use crate::answer::{Mark, Part, Unread, Unreadable};
-use crate::git::{Blob, LIMIT, Repository, Walked, Worktree, gone, walk};
+use crate::git::{Blob, Head, LIMIT, Repository, Walked, Worktree, gone, walk};
 
 /// A path the comparison found changed, with what each side holds there.
 pub(crate) struct Change {
@@ -35,7 +34,22 @@ pub(crate) enum Side {
     Blob(ObjectId),
     /// A worktree file or link, not read yet.
     File,
-    Read(Result<Vec<u8>, Unread>),
+    Read(Result<Data, Unread>),
+}
+
+/// Only a regular file's bytes can be compared with an editor read. A link
+/// names its destination and Git can normalize the bytes of an indexed blob.
+pub(crate) enum Data {
+    File(Vec<u8>),
+    Git(Vec<u8>),
+}
+
+impl Data {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::File(bytes) | Self::Git(bytes) => bytes,
+        }
+    }
 }
 
 impl Side {
@@ -45,44 +59,49 @@ impl Side {
         repo: &Repository,
         path: &BStr,
         stopped: &dyn Fn() -> bool,
-    ) -> Result<Vec<u8>, Unread> {
+    ) -> Result<Data, Unread> {
         match self {
-            Self::Blob(id) => repo.blob(&id).map_err(Unread::Repository),
+            Self::Blob(id) => repo.blob(&id).map(Data::Git).map_err(Unread::Repository),
             Self::File => match checked_out(&repo.worktree, path, None, stopped)? {
-                Some((_, Content::Bytes(bytes))) => Ok(bytes),
+                Some((_, Content::Bytes(data))) => Ok(data),
                 Some((_, Content::Large { unread, .. })) => Err(unread),
-                None => Ok(Vec::new()),
+                None => Ok(Data::Git(Vec::new())),
             },
-            Self::Absent | Self::Commit => Ok(Vec::new()),
+            Self::Absent | Self::Commit => Ok(Data::Git(Vec::new())),
             Self::Read(read) => read,
         }
     }
 }
 
-/// Hand `each` the changes under each of `scopes`, paths the repository names, in path
-/// order, until it breaks: each path once, however many scopes hold it, and each change
-/// before the next is read, so only one file's content is held at a time. `index` is the
-/// repository's, and `head` what `HEAD` holds under every scope, in path order. `stopped`
-/// is asked between paths and as files are read. Whether `each` broke.
-pub(crate) fn compare(
-    repo: &Repository,
-    index: &gix_index::State,
-    head: &[(BString, Blob)],
-    scopes: &[BString],
-    stopped: &dyn Fn() -> bool,
-    each: &mut dyn FnMut(Change) -> ControlFlow<()>,
-) -> Result<ControlFlow<()>, Stopped> {
-    for (path, candidate) in candidates(repo, index, head, scopes, stopped)? {
-        if stopped() {
-            return Err(Stopped);
-        }
-        if let Some(change) = candidate.settle(repo, path, stopped)
-            && each(change).is_break()
-        {
-            return Ok(ControlFlow::Break(()));
-        }
+/// Paths still to compare after checking the index, in repository path order.
+pub(crate) struct Candidates(BTreeMap<BString, Candidate>);
+
+impl Candidates {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &BStr> {
+        self.0.keys().map(|path| path.as_bstr())
     }
-    Ok(ControlFlow::Continue(()))
+
+    /// Hand `each` the changes until it breaks, one before the next is read, so only
+    /// one file's content is held at a time. `stopped` is asked between paths and as
+    /// files are read. Whether `each` broke.
+    pub(crate) fn compare(
+        self,
+        repo: &Repository,
+        stopped: &dyn Fn() -> bool,
+        each: &mut dyn FnMut(Change) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Stopped> {
+        for (path, candidate) in self.0 {
+            if stopped() {
+                return Err(Stopped);
+            }
+            if let Some(change) = candidate.settle(repo, path, stopped)
+                && each(change).is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
 }
 
 /// A comparison nobody waits for any more.
@@ -121,78 +140,118 @@ fn within(path: &BStr, scope: &BStr) -> bool {
 /// What may differ under any of `scopes`, by path, each path once. A name the index or
 /// `HEAD` holds that is no worktree path is no candidate: nothing at the path it would reach
 /// is looked at.
-fn candidates(
+pub(crate) fn candidates(
     repo: &Repository,
     index: &gix_index::State,
-    head: &[(BString, Blob)],
+    head: &Head,
     scopes: &[BString],
     stopped: &dyn Fn() -> bool,
-) -> Result<BTreeMap<BString, Candidate>, Stopped> {
+) -> Result<Candidates, Stopped> {
     let worktree = &repo.worktree;
     let mut found = BTreeMap::new();
-    for scope in scopes {
-        let scope = scope.as_bstr();
-        let start = head.partition_point(|(path, _)| path.as_bstr() < scope);
-        let head: BTreeMap<&BStr, Blob> = (head[start..].iter())
-            .take_while(|(path, _)| path.starts_with(scope))
-            .filter(|(path, _)| within(path.as_ref(), scope))
-            .map(|(path, blob)| (path.as_bstr(), *blob))
-            .collect();
-        let entries = index.prefixed_entries(scope).unwrap_or_default();
-        for (at, entry) in entries.iter().enumerate() {
-            let path = entry.path(index);
-            if !within(path, scope) || entry.flags.contains(Flags::SKIP_WORKTREE) {
-                continue;
-            }
-            // A sparse index's directory holds what `HEAD` holds there, unchecked out.
-            if entry.mode == Mode::DIR {
-                continue;
-            }
-            if worktree.file(path).is_none() {
-                continue;
-            }
-            // A conflicted path has entries at several stages: it is compared once, as the
-            // worktree holds it.
-            let conflicted = entry.stage_raw() != 0;
-            if conflicted && at > 0 && entries[at - 1].path(index) == path {
-                continue;
-            }
-            if stopped() {
-                return Err(Stopped);
-            }
-            let now = match (worktree.lookup(path), conflicted) {
-                (Some(full), true) => probe(&full, None),
-                (Some(full), false) => tracked(worktree, index, entry, &full),
-                (None, _) => Now::Absent,
-            };
-            let head = head.get(path).copied();
+    let mut full = PathBuf::new();
+    let mut consider = |path: &BStr, head: Option<Blob>, entry: Option<&gix_index::Entry>| {
+        if entry.is_some_and(|e| e.flags.contains(Flags::SKIP_WORKTREE) || e.mode == Mode::DIR) {
+            return Ok(());
+        }
+        let Some(full) = worktree.file_in(path, &mut full) else {
+            return Ok(());
+        };
+        if stopped() {
+            return Err(Stopped);
+        }
+        let now = match entry {
+            _ if !worktree.reachable(full) => Now::Absent,
+            Some(entry) if entry.stage_raw() == 0 => tracked(worktree, index, entry, full),
+            None if head.is_some_and(|blob| blob.mode == Mode::COMMIT) => Now::Absent,
+            _ => probe(full, None),
+        };
+        // A conflict can lack an ours stage, so the walk cannot rely on
+        // entry_by_path to suppress it, even if no file is checked out there.
+        let unchanged = match (&head, &now) {
+            (None, Now::Absent) => entry.is_none_or(|e| e.stage_raw() == 0),
+            (Some(head), Now::Indexed(now)) => head.matches(*now, worktree.filemode),
+            _ => false,
+        };
+        if !unchanged {
             found.insert(path.to_owned(), Candidate::Tracked { head, now });
         }
-        for (path, blob) in &head {
-            if found.contains_key(*path) || index.entry_by_path(path).is_some() {
-                continue;
-            }
-            if worktree.file(path).is_none() {
-                continue;
-            }
-            if stopped() {
-                return Err(Stopped);
-            }
-            let now = match (blob.mode == Mode::COMMIT, worktree.lookup(path)) {
-                (true, _) | (false, None) => Now::Absent,
-                (false, Some(full)) => probe(&full, None),
-            };
-            let head = Some(*blob);
-            found.insert((*path).to_owned(), Candidate::Tracked { head, now });
+        Ok(())
+    };
+    for scope in scopes {
+        tracked_paths(index, head, scope.as_ref(), &mut consider)?;
+    }
+    let full: Vec<_> = (scopes.iter())
+        .filter_map(|scope| worktree.lookup(scope.as_ref()))
+        .collect();
+    if full.is_empty() {
+        return Ok(Candidates(found));
+    }
+    for walked in walk(full, Some(repo)) {
+        if stopped() {
+            return Err(Stopped);
+        }
+        let (path, repository) = match walked {
+            Walked::File(path) => (path, false),
+            Walked::Repository(path) => (path, true),
+        };
+        if let Some(path) = worktree.relative(&path)
+            && index.entry_by_path(&path).is_none()
+            && !found.contains_key(path.as_ref())
+        {
+            found.insert(path.into_owned(), Candidate::Untracked { repository });
         }
     }
-    for (path, repository) in untracked(repo, scopes, stopped)? {
-        if !found.contains_key(&path) && index.entry_by_path(path.as_ref()).is_none() {
-            found.insert(path, Candidate::Untracked { repository });
+    Ok(Candidates(found))
+}
+
+/// Merge the ordered paths in `scope`, matching the index to HEAD before checking
+/// the worktree. Only a subtree needs its prefix restored, in one shared buffer.
+fn tracked_paths(
+    index: &gix_index::State,
+    head: &Head,
+    scope: &BStr,
+    consider: &mut impl FnMut(&BStr, Option<Blob>, Option<&gix_index::Entry>) -> Result<(), Stopped>,
+) -> Result<(), Stopped> {
+    let mut named = head.prefix.clone();
+    // Compare a conflict once, trusting none of its adjacent stages.
+    let entries = index.prefixed_entries(scope).unwrap_or_default();
+    let mut entries = entries
+        .chunk_by(|a, b| a.path(index) == b.path(index))
+        .map(|stages| &stages[0])
+        .filter(|entry| within(entry.path(index), scope))
+        .peekable();
+    let relative = scope
+        .strip_prefix(head.prefix.as_slice())
+        .unwrap_or_default()
+        .as_bstr();
+    let tree = &head.state;
+    let held = tree.prefixed_entries(relative).unwrap_or_default();
+    for same in held.chunk_by(|a, b| a.path(tree) == b.path(tree)) {
+        let blob = same.last().unwrap();
+        let mut path = blob.path(tree);
+        if !head.prefix.is_empty() {
+            named.truncate(head.prefix.len());
+            named.extend_from_slice(path);
+            path = named.as_bstr();
         }
+        if !within(path, scope) {
+            continue;
+        }
+        while let Some(entry) = entries.next_if(|e| e.path(index) < path) {
+            consider(entry.path(index), None, Some(entry))?;
+        }
+        let entry = entries.next_if(|e| e.path(index) == path);
+        let blob = Blob {
+            id: blob.id,
+            mode: blob.mode,
+        };
+        consider(path, Some(blob), entry)?;
     }
-    found.retain(|_, candidate| !candidate.unchanged(worktree.filemode));
-    Ok(found)
+    for entry in entries {
+        consider(entry.path(index), None, Some(entry))?;
+    }
+    Ok(())
 }
 
 /// What the worktree holds at `full`, the file of the index's `entry`: the index's own
@@ -244,21 +303,6 @@ fn probe(full: &Path, mode: Option<Mode>) -> Now {
 }
 
 impl Candidate {
-    /// Whether the index's stat data alone shows the worktree holding what `HEAD` does.
-    fn unchanged(&self, filemode: bool) -> bool {
-        match self {
-            Self::Tracked {
-                head: None,
-                now: Now::Absent,
-            } => true,
-            Self::Tracked {
-                head: Some(head),
-                now: Now::Indexed(now),
-            } => head.matches(*now, filemode),
-            _ => false,
-        }
-    }
-
     /// The change this is, reading what deciding it needs: none when the worktree holds
     /// what `HEAD` does.
     fn settle(
@@ -267,8 +311,7 @@ impl Candidate {
         path: BString,
         stopped: &dyn Fn() -> bool,
     ) -> Option<Change> {
-        let change = |mark, before, after| {
-            let path = path.clone();
+        let change = |path, mark, before, after| {
             Some(Change {
                 path,
                 mark,
@@ -282,35 +325,35 @@ impl Candidate {
         };
         let (head, now) = match self {
             Self::Untracked { repository: true } => {
-                return change(Mark::Untracked, Side::Absent, Side::Commit);
+                return change(path, Mark::Untracked, Side::Absent, Side::Commit);
             }
             Self::Untracked { repository: false } => {
-                return change(Mark::Untracked, Side::Absent, Side::File);
+                return change(path, Mark::Untracked, Side::Absent, Side::File);
             }
             Self::Tracked { head, now } => (head, now),
         };
         let Some(head) = head else {
             return match now {
                 Now::Absent => None,
-                Now::Indexed(now) => change(Mark::Added, Side::Absent, held(now)),
-                Now::Present(_) => change(Mark::Added, Side::Absent, Side::File),
+                Now::Indexed(now) => change(path, Mark::Added, Side::Absent, held(now)),
+                Now::Present(_) => change(path, Mark::Added, Side::Absent, Side::File),
             };
         };
         let (now, after) = match now {
-            Now::Absent => return change(Mark::Deleted, held(head), Side::Absent),
+            Now::Absent => return change(path, Mark::Deleted, held(head), Side::Absent),
             Now::Indexed(now) => (now, held(now)),
             Now::Present(mode) => match compared(&repo.worktree, path.as_ref(), mode, stopped) {
                 Ok(Some(found)) => found,
-                Ok(None) => return change(Mark::Deleted, held(head), Side::Absent),
+                Ok(None) => return change(path, Mark::Deleted, held(head), Side::Absent),
                 Err(unread) => {
-                    return change(Mark::Modified, held(head), Side::Read(Err(unread)));
+                    return change(path, Mark::Modified, held(head), Side::Read(Err(unread)));
                 }
             },
         };
         if head.matches(now, repo.worktree.filemode) {
             return None;
         }
-        change(Mark::Modified, held(head), after)
+        change(path, Mark::Modified, held(head), after)
     }
 }
 
@@ -325,7 +368,7 @@ impl Blob {
 
 /// The bytes to diff, or an oversized file still open for comparison to `HEAD`.
 enum Content {
-    Bytes(Vec<u8>),
+    Bytes(Data),
     Large {
         file: OpenFile,
         length: u64,
@@ -344,8 +387,8 @@ fn compared(
     let Some((mode, content)) = checked_out(worktree, path, mode, stopped)? else {
         return Ok(None);
     };
-    let (id, bytes) = match content {
-        Content::Bytes(bytes) => (worktree.id_of(&bytes), Ok(bytes)),
+    let (id, data) = match content {
+        Content::Bytes(data) => (worktree.id_of(data.bytes()), Ok(data)),
         Content::Large {
             file,
             length,
@@ -359,7 +402,7 @@ fn compared(
         }
     };
     let id = id.map_err(Unread::Repository)?;
-    Ok(Some((Blob { id, mode }, Side::Read(bytes))))
+    Ok(Some((Blob { id, mode }, Side::Read(data))))
 }
 
 /// A reader that fails once its request stops, as a read nobody waits for does.
@@ -405,7 +448,7 @@ fn checked_out(
         let target = gix_path::into_bstr(target);
         let target = target.map_err(|e| Unread::Repository(Unreadable::at(Part::Index)(&e)));
         let target: Vec<u8> = target?.into_owned().into();
-        return Ok(Some((Mode::SYMLINK, Content::Bytes(target))));
+        return Ok(Some((Mode::SYMLINK, Content::Bytes(Data::Git(target)))));
     }
     let mode = match mode {
         Some(Mode::SYMLINK) if !worktree.symlinks => Mode::SYMLINK,
@@ -419,7 +462,7 @@ fn checked_out(
     let Some(file) = open_as_looked(&full, &found, u64::MAX).map_err(unopened)? else {
         return Ok(None);
     };
-    let length = file.metadata().map_err(failed)?.len();
+    let length = file.opening_length();
     if length > LIMIT {
         let unread = unopened(skyhook_worker::op::FsError::TooLarge { limit: LIMIT });
         return Ok(Some((
@@ -437,7 +480,7 @@ fn checked_out(
     };
     let mut bytes = Vec::new();
     read.take(LIMIT).read_to_end(&mut bytes).map_err(failed)?;
-    Ok(Some((mode, Content::Bytes(bytes))))
+    Ok(Some((mode, Content::Bytes(Data::File(bytes)))))
 }
 
 #[cfg(unix)]
@@ -449,33 +492,6 @@ fn executable(metadata: &std::fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn executable(_: &std::fs::Metadata) -> bool {
     false
-}
-
-/// What under any of `scopes` no ignore rule excludes, as one [`walk`] finds it, as the
-/// repository names it, each nested repository marked.
-fn untracked(
-    repo: &Repository,
-    scopes: &[BString],
-    stopped: &dyn Fn() -> bool,
-) -> Result<Vec<(BString, bool)>, Stopped> {
-    let (worktree, mut found) = (&repo.worktree, Vec::new());
-    let full: Vec<_> = (scopes.iter())
-        .filter_map(|scope| worktree.lookup(scope.as_ref()))
-        .collect();
-    if full.is_empty() {
-        return Ok(found);
-    }
-    for walked in walk(full, Some(repo)) {
-        if stopped() {
-            return Err(Stopped);
-        }
-        let (path, repository) = match walked {
-            Walked::File(path) => (path, false),
-            Walked::Repository(path) => (path, true),
-        };
-        found.extend(worktree.relative(&path).map(|named| (named, repository)));
-    }
-    Ok(found)
 }
 
 #[cfg(test)]
@@ -514,20 +530,22 @@ mod tests {
         for (was, is, mode, changed) in cases {
             std::fs::write(top.path().join("file"), is).unwrap();
             let id = objects.write_buf(gix_object::Kind::Blob, was).unwrap();
-            let head = [("file".into(), Blob { id, mode })];
+            let mut head = repo.head("".into()).unwrap();
+            head.state.dangerously_push_entry(
+                Stat::default(),
+                id,
+                Flags::empty(),
+                mode,
+                "file".into(),
+            );
             let mut marks = Vec::new();
-            let _ = compare(
-                &repo,
-                &index,
-                &head,
-                &["".into()],
-                &|| false,
-                &mut |change| {
+            let found = candidates(&repo, &index, &head, &["".into()], &|| false).unwrap();
+            let _ = found
+                .compare(&repo, &|| false, &mut |change| {
                     marks.push(change.mark);
                     ControlFlow::Continue(())
-                },
-            )
-            .unwrap();
+                })
+                .unwrap();
             let expected = if changed {
                 vec![Mark::Modified]
             } else {
@@ -535,6 +553,94 @@ mod tests {
             };
             assert_eq!(marks, expected, "{was:?} against {is:?} as {mode:?}");
         }
+    }
+
+    /// A conflict uses the worktree, even with no stage two and even where the index
+    /// would vouch for the file. Sparse and skipped entries are not untracked. A file
+    /// named only by HEAD is still tracked, even where a walk finds it too.
+    #[test]
+    fn overlapping_scopes_compare_each_path_once_in_byte_order() {
+        use gix_index::entry::Stage;
+        use gix_object::{Kind, Write as _};
+        let (repo, top) = fixture();
+        let objects = gix_odb::at(top.path().join(".git/objects"), repo.worktree.hash).unwrap();
+        let id = objects.write_buf(Kind::Blob, b"original\n").unwrap();
+        let mut tree = Vec::new();
+        for name in [
+            "conflict", "gone", "held", "held.txt", "kept", "skip", "sparse",
+        ] {
+            tree.extend_from_slice(format!("100644 {name}\0").as_bytes());
+            tree.extend_from_slice(id.as_slice());
+        }
+        let inner = objects.write_buf(Kind::Tree, &tree).unwrap();
+        let mut tree = [b"40000 dir\0".as_slice(), inner.as_slice()].concat();
+        let commit = |tree: &[u8]| {
+            let root = objects.write_buf(Kind::Tree, tree).unwrap();
+            let commit = objects
+                .write_buf(Kind::Commit, format!("tree {root}\n\nmsg\n").as_bytes())
+                .unwrap();
+            std::fs::write(top.path().join(".git/HEAD"), format!("{commit}\n")).unwrap();
+        };
+        commit(&tree);
+        let dir = top.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("nested/.git")).unwrap();
+        let files = ["added", "conflict", "held", "kept", "skip", "sparse", "new"];
+        for name in files {
+            std::fs::write(dir.join(name), b"changed\n").unwrap();
+        }
+        let mut index = gix_index::State::new(repo.worktree.hash);
+        for (path, flags, mode) in [
+            ("dir/added", Flags::empty(), Mode::FILE),
+            (
+                "dir/conflict",
+                Flags::from_stage(Stage::Base) | Flags::ASSUME_VALID,
+                Mode::FILE,
+            ),
+            ("dir/conflict", Flags::from_stage(Stage::Theirs), Mode::FILE),
+            ("dir/kept", Flags::ASSUME_VALID, Mode::FILE),
+            ("dir/nested", Flags::from_stage(Stage::Theirs), Mode::COMMIT),
+            ("dir/skip", Flags::SKIP_WORKTREE, Mode::FILE),
+            ("dir/sparse", Flags::empty(), Mode::DIR),
+        ] {
+            index.dangerously_push_entry(Stat::default(), id, flags, mode, path.into());
+        }
+        let changes = |base: &str, scopes: &[&str]| {
+            let head = repo.head(base.into()).unwrap();
+            let scopes: Vec<_> = scopes.iter().copied().map(BString::from).collect();
+            let found = candidates(&repo, &index, &head, &scopes, &|| false).unwrap();
+            let mut changes = Vec::new();
+            let _ = found
+                .compare(&repo, &|| false, &mut |change| {
+                    changes.push((change.path, change.mark));
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            changes
+        };
+        let expected = [
+            ("dir/added".into(), Mark::Added),
+            ("dir/conflict".into(), Mark::Modified),
+            ("dir/gone".into(), Mark::Deleted),
+            ("dir/held".into(), Mark::Modified),
+            ("dir/held.txt".into(), Mark::Deleted),
+            ("dir/new".into(), Mark::Untracked),
+        ];
+        assert_eq!(
+            changes("", &["dir/held", "dir", "dir/conflict", "dir"]),
+            expected
+        );
+        assert_eq!(changes("dir", &["dir"]), expected);
+        for base in ["", "dir", "dir/held"] {
+            assert_eq!(changes(base, &["dir/held"]), expected[3..4]);
+        }
+        // A listing of dir need not read its sibling. A workspace HEAD must,
+        // even if the diff will be limited to a file in dir.
+        tree.extend_from_slice(b"40000 missing\0");
+        tree.extend_from_slice(&[0x11; 20]);
+        commit(&tree);
+        assert_eq!(changes("dir", &["dir"]), expected);
+        assert_eq!(repo.head("".into()).err().unwrap().part, Part::Head);
     }
 
     /// The index vouches for a file only while its stat data matches the file's and the
@@ -613,7 +719,8 @@ mod tests {
         }
         index.sort_entries();
         std::fs::write(top.path().join("kept"), "kept\n").unwrap();
-        let found = candidates(&repo, &index, &[], &["".into()], &|| false).unwrap();
+        let head = repo.head("".into()).unwrap();
+        let Candidates(found) = candidates(&repo, &index, &head, &["".into()], &|| false).unwrap();
         let now = Now::Present(Some(Mode::FILE));
         let kept = Candidate::Tracked { head: None, now };
         let spelled = Candidate::Untracked { repository: false };
@@ -646,7 +753,8 @@ mod tests {
             index.dangerously_push_entry(stat, id, flags, Mode::FILE, name.into());
         }
         index.sort_entries();
-        let found = candidates(&repo, &index, &[], &["".into()], &|| false).unwrap();
+        let head = repo.head("".into()).unwrap();
+        let Candidates(found) = candidates(&repo, &index, &head, &["".into()], &|| false).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         let untracked = |name: &str| (name.into(), Candidate::Untracked { repository: false });
         let expected = [untracked("closed"), untracked("ln"), untracked("round")];
@@ -667,11 +775,11 @@ mod tests {
             .unwrap();
         let read = |name: &str| checked_out(worktree, name.into(), None, &|| false).unwrap();
         assert!(read("dir/secret").is_none());
-        let (mode, Content::Bytes(bytes)) = read("link").unwrap() else {
+        let (mode, Content::Bytes(data)) = read("link").unwrap() else {
             panic!("a link holds its target");
         };
         let target = outside.path().join("secret");
-        assert_eq!(bytes, target.to_str().unwrap().as_bytes());
+        assert_eq!(data.bytes(), target.to_str().unwrap().as_bytes());
         assert_eq!(mode, Mode::SYMLINK);
     }
 }

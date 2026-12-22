@@ -40,18 +40,14 @@ impl Capture {
         move |error| CallError::io(error).or(context).opaque_io()
     }
 
-    pub(super) async fn write(&mut self, text: &str) -> Result<(), CallError> {
+    pub(super) async fn write(&mut self, text: String) -> Result<(), CallError> {
         let written = self.writer.write_text(text).await;
         written.map_err(self.failed(Operation::WriteCapture))
     }
 
     /// The latest of the stream, which its target is keeping in a file.
-    pub(super) async fn latest(
-        &mut self,
-        extent: op::Extent,
-        text: String,
-    ) -> Result<(), CallError> {
-        let told = self.writer.latest(extent, text).await;
+    pub(super) async fn latest(&mut self, tail: op::LiveTail) -> Result<(), CallError> {
+        let told = self.writer.latest(tail).await;
         told.map_err(self.failed(Operation::WriteCapture))
     }
 

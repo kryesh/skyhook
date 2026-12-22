@@ -1,18 +1,16 @@
 //! Pages of a JSON field's elements or members: whole consecutive values within
 //! the page budget. A first value that is not whole within it is sampled; any
 //! later one starts the next page.
-use std::collections::BTreeSet;
-
 use serde_json::{Map, Value};
 use struson::reader::JsonReader;
 
 use super::{
-    FieldPointer, Presented, ToolError, check_cancelled,
-    json::saved_json,
+    AdmissionError, FieldPointer, JsonField, Presented, check_cancelled,
+    preview::saved_json,
     preview::{self, Accounting, Pooled},
-    stream::JsonField,
 };
-use skyhook_display::job::output::{ElementPage, MemberPage, OutputPreview, OutputTruncation};
+use crate::output::OutputTruncation;
+use crate::output::products::{ElementPage, MemberPage, OutputPreview};
 
 /// Up to `limit` values of the container `json` is positioned at, from `index`.
 pub(super) fn page(
@@ -21,8 +19,8 @@ pub(super) fn page(
     field: &FieldPointer,
     index: usize,
     limit: usize,
-    cancellation: &crate::job::CancellationToken,
-) -> Result<OutputPreview, ToolError> {
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<OutputPreview, AdmissionError> {
     let JsonField {
         reader, clipped, ..
     } = json;
@@ -127,24 +125,10 @@ impl Budget {
         extra: usize,
     ) -> Option<Value> {
         let budget = Accounting::Page.budget();
-        let extra = extra + usize::from(self.shown > 0);
-        // A page counts everything it holds, text fields and separators included.
-        let whole = (pooled.whole(field))
-            .filter(|whole| whole.truncated.is_empty())
-            .map(|whole| (preview::json_bytes(&whole.value) + extra, whole))
-            .filter(|(bytes, _)| self.used + bytes <= budget);
-        let shown = match whole {
-            Some((bytes, whole)) => {
-                self.used += bytes;
-                whole
-            }
-            None if self.shown > 0 => return None,
-            None => {
-                let room = budget.saturating_sub(self.used + extra);
-                self.used = budget;
-                pooled.fitted(field, &BTreeSet::new(), room)
-            }
-        };
+        let framing = self.used + extra + usize::from(self.shown > 0);
+        let room = budget.saturating_sub(framing);
+        let (shown, bytes) = pooled.page(field, room, self.shown == 0)?;
+        self.used = framing + bytes;
         self.shape = self.shape.take().or(shown.shape);
         self.truncated.extend(shown.truncated);
         self.shown += 1;
@@ -175,10 +159,10 @@ impl Container {
         }
     }
 
-    pub(super) fn unit(self) -> skyhook_display::job::output::PageUnit {
+    pub(super) fn unit(self) -> crate::output::products::PageUnit {
         match self {
-            Self::Object => skyhook_display::job::output::PageUnit::Members,
-            Self::Array => skyhook_display::job::output::PageUnit::Elements,
+            Self::Object => crate::output::products::PageUnit::Members,
+            Self::Array => crate::output::products::PageUnit::Elements,
         }
     }
 }
@@ -288,6 +272,17 @@ mod tests {
 
     #[test]
     fn pages_hold_whole_values_within_the_budget_and_sample_only_an_oversized_first() {
+        // A whole value pays no charge for absent truncation records. The
+        // second fits exactly with its comma, but not one escaped byte over.
+        let room = Accounting::Page.budget() - preview::json_bytes(&json!([1, "\\"]));
+        let exact = format!("{}\\", "x".repeat(room));
+        let page = read(&json!([1, exact, 2]), 0, 100);
+        assert_eq!(elements(&page).elements, [json!(1), json!(exact)]);
+        assert_eq!(elements(&page).next_start, Some(3));
+        let page = read(&json!([1, format!("{exact}x"), 2]), 0, 100);
+        assert_eq!(elements(&page).elements, [json!(1)]);
+        assert_eq!(elements(&page).next_start, Some(2));
+
         let medium: Vec<_> = (0..10)
             .map(|_| json!("m".repeat(Accounting::Page.budget() / 4)))
             .collect();

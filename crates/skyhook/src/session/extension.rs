@@ -154,13 +154,6 @@ impl ExtensionDb {
         }
     }
 
-    /// The brief `job` launched a child agent with; none for another job.
-    pub fn agent_job_brief(&self, job: JobId) -> Result<Option<String>, DbError> {
-        Ok(self
-            .read(|db| db::agent_job(db, job))?
-            .map(|(prompt, _)| prompt))
-    }
-
     /// `job`'s brief and its child's latest reply, read whole, when it launched a child
     /// agent; none for another job. The brief and reply share a snapshot inside a pooled
     /// [`read`](Self::read); otherwise each is read in its own snapshot.

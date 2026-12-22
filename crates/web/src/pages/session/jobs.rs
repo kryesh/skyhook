@@ -1,5 +1,5 @@
 //! The watched agent's jobs: running families from the observation or a paged list of
-//! roots, both showing each script's calls below it in issue order. Opening a row follows
+//! roots, both showing each script's calls below it in job id order. Opening a row follows
 //! that job's output and leaves its calls in place.
 
 use std::collections::{HashMap, HashSet};

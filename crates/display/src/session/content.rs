@@ -208,10 +208,17 @@ pub struct RuntimeState {
 impl RuntimeState {
     /// Whether `other` holds what this does, whenever each was taken.
     pub fn same_as(&self, other: &Self) -> bool {
-        Self {
-            time: other.time,
-            ..self.clone()
-        } == *other
+        let Self {
+            time: _,
+            jobs,
+            todos,
+            location,
+            host,
+        } = self;
+        *jobs == other.jobs
+            && *todos == other.todos
+            && *location == other.location
+            && *host == other.host
     }
 }
 

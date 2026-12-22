@@ -408,7 +408,7 @@ mod tests {
         next_title_change(&mut app).await;
         assert!(app.queue.is_empty() && app.prompts.is_empty());
         bounded(async {
-            while app.title.as_ref().map(|title| title.text.as_str()) != Some("Renamed") {
+            while app.title.as_ref().map(|title| title.text.as_ref()) != Some("Renamed") {
                 let work = recv(&mut work).await;
                 app.work(work);
             }

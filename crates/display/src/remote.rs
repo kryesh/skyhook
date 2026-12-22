@@ -6,9 +6,10 @@ use super::wire::{
     write,
 };
 use super::{
-    Diff, Draft, DraftCatalog, Entry, FilesPush, Hosts, HostsPush, ListPage, ListPush, ListQuery,
-    Missed, Offered, Opening, Operation, Output, OutputPush, PageRows, Refusal, SavedWorkspace,
-    SessionActivity, SessionList, Supplied, Update, ViewerFacts, WorkspacePush, codec, wire,
+    Begin, Diff, Draft, DraftCatalog, Entry, FilesPush, Hosts, HostsPush, ListEdit, ListPage,
+    ListPush, ListQuery, Load, Loaded, Missed, Offered, Opening, Operation, Outlined, Output,
+    OutputPush, PageRows, Refusal, SavedWorkspace, SessionActivity, SessionList, Supplied, Update,
+    ViewerFacts, WorkspacePush, codec, wire,
 };
 use crate::accounts::{AccountRecord, AccountsPush};
 use crate::config::effective::{Configuration, ConfigurationPush};
@@ -498,17 +499,20 @@ impl Connection {
     ) -> Result<Bytes, Refusal> {
         let call = CallId(self.next());
         let message = Message::of(&request(call))?;
-        let replied = self.awaited.expect(call)?;
-        let mut waiting = Waiting {
+        let mut waiting = self.waiting(call, Cancel::None)?;
+        let posted = self.outbox.post(message, None, None);
+        let posted = posted.map_err(|Oversized { ceiling }| Refusal::Unsent(ceiling))?;
+        waiting.cancel = Cancel::Withdraw(posted);
+        waiting.reply().await
+    }
+
+    fn waiting(&self, call: CallId, cancel: Cancel) -> Result<Waiting<'_>, Refusal> {
+        Ok(Waiting {
             connection: self,
             call,
-            posted: None,
-        };
-        let posted = self.outbox.post(message, None, None);
-        waiting.posted = Some(posted.map_err(|Oversized { ceiling }| Refusal::Unsent(ceiling))?);
-        let reply = replied.await;
-        waiting.posted = None;
-        reply.unwrap_or_else(|_| Err(Refusal::Disconnected))
+            replied: self.awaited.expect(call)?,
+            cancel,
+        })
     }
 }
 
@@ -516,8 +520,28 @@ impl Connection {
 struct Waiting<'a> {
     connection: &'a Connection,
     call: CallId,
-    /// Present from when it is sent until its reply arrives.
-    posted: Option<Posted>,
+    replied: oneshot::Receiver<Result<Bytes, Refusal>>,
+    cancel: Cancel,
+}
+
+/// Only the call that posted a request can withdraw it. A history read is
+/// cancelled independently of its visit and of the other read.
+enum Cancel {
+    None,
+    Withdraw(Posted),
+    Call,
+}
+
+impl Waiting<'_> {
+    async fn reply(mut self) -> Result<Bytes, Refusal> {
+        (&mut self.replied)
+            .await
+            .map_err(|_| Refusal::Disconnected)?
+    }
+
+    async fn decode<T: DeserializeOwned + Send + 'static>(self) -> Result<T, Refusal> {
+        decoded(self.reply().await?).await
+    }
 }
 
 impl Drop for Waiting<'_> {
@@ -525,10 +549,15 @@ impl Drop for Waiting<'_> {
         let Connection {
             awaited, outbox, ..
         } = self.connection;
-        awaited.0.lock().unwrap().calls.remove(&self.call);
-        if let Some(posted) = self.posted.take()
-            && outbox.withdraw(posted)
-        {
+        if awaited.0.lock().unwrap().calls.remove(&self.call).is_none() {
+            return;
+        }
+        let cancel = match std::mem::replace(&mut self.cancel, Cancel::None) {
+            Cancel::None => false,
+            Cancel::Withdraw(posted) => outbox.withdraw(posted),
+            Cancel::Call => true,
+        };
+        if cancel {
             post(outbox, &ClientMessage::Cancel { call: self.call });
         }
     }
@@ -581,21 +610,42 @@ impl Viewer {
 
     pub async fn observe(&self) -> Result<(ObservationSnapshot, Updates), Refusal> {
         let Viewing { connection, id, .. } = &*self.0;
-        let kept = Arc::new(Kept::default());
-        let followed = Followed::open(connection, Inbox::Updates(kept.clone()))?;
-        let stream = followed.stream;
-        let updates = Updates {
-            followed,
-            kept,
-            watched: None,
-        };
+        let updates = Updates::open(connection)?;
         let observed = connection.request(|call| ClientMessage::Observe {
             call,
             viewer: *id,
-            stream,
+            stream: updates.followed.stream,
         });
         let snapshot = decoded(observed.await?).await?;
         Ok((snapshot, updates))
+    }
+
+    /// Begin and start the first observation and history reads in one trip. The scope
+    /// is available as soon as Begin succeeds, even if a later stage fails.
+    pub async fn visit(
+        &self,
+        begin: Begin,
+        load: Load,
+    ) -> Result<(Option<ScopeForm>, Visit<'_>), Refusal> {
+        let Viewing { connection, id, .. } = &*self.0;
+        let request = codec::encode(&(begin, load))?;
+        let awaiting = |cancel| connection.waiting(CallId(connection.next()), cancel);
+        let visit = Visit {
+            updates: Updates::open(connection)?,
+            snapshot: awaiting(Cancel::None)?, // Dropping the stream cancels observation.
+            outline: awaiting(Cancel::Call)?,
+            page: awaiting(Cancel::Call)?,
+        };
+        let begun = connection.request(|begin| ClientMessage::Visit {
+            viewer: *id,
+            stream: visit.updates.followed.stream,
+            begin,
+            observe: visit.snapshot.call,
+            outline: visit.outline.call,
+            load: visit.page.call,
+            request: &request,
+        });
+        Ok((decoded(begun.await?).await?, visit))
     }
 
     fn subject(
@@ -606,6 +656,37 @@ impl Viewer {
         Ok((
             &self.0.connection,
             Subject::Viewer(self.clone(), encoded.into()),
+        ))
+    }
+}
+
+/// A visit after Begin. Take the snapshot before its history; either may already
+/// be waiting, as may updates from after the snapshot.
+pub struct Visit<'a> {
+    updates: Updates,
+    snapshot: Waiting<'a>,
+    outline: Waiting<'a>,
+    page: Waiting<'a>,
+}
+
+impl Visit<'_> {
+    pub async fn observe(
+        self,
+    ) -> Result<
+        (
+            ObservationSnapshot,
+            Updates,
+            impl Future<Output = Result<Outlined, Refusal>>,
+            impl Future<Output = Result<Loaded, Refusal>>,
+        ),
+        Refusal,
+    > {
+        let snapshot = self.snapshot.decode().await?;
+        Ok((
+            snapshot,
+            self.updates,
+            self.outline.decode(),
+            self.page.decode(),
         ))
     }
 }
@@ -651,6 +732,16 @@ impl Drop for Followed {
 }
 
 impl Updates {
+    fn open(connection: &Arc<Connection>) -> Result<Self, Refusal> {
+        let kept = Arc::new(Kept::default());
+        let followed = Followed::open(connection, Inbox::Updates(kept.clone()))?;
+        Ok(Self {
+            followed,
+            kept,
+            watched: None,
+        })
+    }
+
     pub async fn recv(&mut self) -> Result<Update, Missed> {
         self.kept.next().await
     }
@@ -791,10 +882,11 @@ impl ListSubscription {
     /// Apply the push just received to a list kept to its newest page, never extended.
     /// If that page needs a replacement, the next receive takes a fresh subscription:
     /// its first page and the changes after it share the same snapshot boundary.
-    pub fn apply_newest(&mut self, list: &mut SessionList, push: ListPush) {
-        if !list.apply_newest(self.query.rows, push) {
+    pub fn apply_newest(&mut self, list: &mut SessionList, push: ListPush) -> ListEdit {
+        list.apply_newest(self.query.rows, push).unwrap_or_else(|| {
             self.subscribed.taken = Taken::Lagged;
-        }
+            ListEdit::Unchanged
+        })
     }
 
     /// Hold `rows` more of the list: they follow as [`ListPush::Extended`].
@@ -882,8 +974,8 @@ subscription!(
 subscription!(
     /// How the workspace differs from `HEAD` as `diff` asks, then what changes of that
     /// answer, until the session closes.
-    Viewer::subscribe_files(diff: Diff) -> (<Diff as Operation>::Reply, FilesSubscription),
-    ViewerSubscription::Files(diff), FilesPush, FilesPush::Afresh
+    Viewer::subscribe_files(diff: Diff) -> (FilesPush, FilesSubscription),
+    ViewerSubscription::Files(diff), FilesPush, std::convert::identity
 );
 subscription!(
     /// What `output` reads of the job now, then what changes of it.

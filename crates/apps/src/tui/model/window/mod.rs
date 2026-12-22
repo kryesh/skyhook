@@ -254,7 +254,7 @@ impl Window {
                 }
                 let want = match (self.tab, *self.shown.start()) {
                     (Tab::Conversation, Edge::At(Focus::Ordinal(ordinal))) => {
-                        Want::Transcript(following(ordinal.checked_sub(1)))
+                        Want::Conversation(following(ordinal.checked_sub(1)))
                     }
                     (Tab::Requests, Edge::At(Focus::Request(request))) => {
                         Want::Requests(following(request.preceding()).into())
@@ -262,10 +262,10 @@ impl Window {
                     (Tab::Jobs, Edge::At(Focus::Job(job))) => {
                         Want::Roots(following(JobId::new(job.get() - 1).ok()).into())
                     }
-                    (Tab::Conversation, Edge::Start) => Want::Transcript(Page::First),
+                    (Tab::Conversation, Edge::Start) => Want::Conversation(Page::First),
                     (Tab::Requests, Edge::Start) => Want::Requests(Page::First.into()),
                     (Tab::Jobs, Edge::Start) => Want::Roots(Page::First.into()),
-                    (Tab::Conversation, _) => Want::Transcript(Page::Last),
+                    (Tab::Conversation, _) => Want::Conversation(Page::Last),
                     (Tab::Requests, _) => Want::Requests(Page::Last.into()),
                     (Tab::Jobs, _) => Want::Roots(Page::Last.into()),
                 };
@@ -316,7 +316,7 @@ impl Window {
         Some(match (gap, &self.content) {
             (Gap::More(parent), _) => Want::Children(vec![(parent, self.children_after(parent)?)]),
             (gap, Content::Conversation(transcript)) => {
-                Want::Transcript(transcript.run.want(gap, at, page, kept)?)
+                Want::Conversation(transcript.run.want(gap, at, page, kept)?)
             }
             (gap, Content::Requests(list, _)) => {
                 Want::Requests(list.want(gap, at, list_page, kept)?.into())
@@ -434,7 +434,7 @@ impl Window {
             children,
         } = loaded;
         match (&mut self.content, read) {
-            (Content::Conversation(transcript), Read::Transcript(page, read)) => {
+            (Content::Conversation(transcript), Read::Conversation(page, read)) => {
                 transcript.place(page, *read, self.budget.page);
             }
             (Content::Requests(list, rows), Read::Requests(page, read, next)) => {
@@ -528,13 +528,13 @@ impl Window {
             (Content::Requests(list, _), SessionEvent::ModelRequested { .. }) => {
                 list.push(record.sequence.request(), true)
             }
-            (Content::Jobs(list), SessionEvent::JobCreated { job, spec }) if !spec.nests() => {
+            (Content::Jobs(list), SessionEvent::JobCreated { job, spec, .. }) if !spec.nests() => {
                 list.push(*job, true)
             }
             _ => false,
         };
         let mut nested = false;
-        if let SessionEvent::JobCreated { job, spec } = &record.event {
+        if let SessionEvent::JobCreated { job, spec, .. } = &record.event {
             if spec.nests()
                 && let Some(parent) = &spec.parent
             {
@@ -610,7 +610,7 @@ mod tests {
     async fn read_sized(viewer: &Viewer, page: Page<u64>, size: usize) -> Loaded {
         let load = Load {
             agent: viewer.facts().root.clone(),
-            want: Want::Transcript(page),
+            want: Want::Conversation(page),
             page: size,
             list: size,
         };
@@ -631,7 +631,7 @@ mod tests {
             })
             .collect();
         match window.plan(&near, focus..=focus).pop() {
-            Some((direction, Want::Transcript(page))) => (direction, page),
+            Some((direction, Want::Conversation(page))) => (direction, page),
             want => panic!("{want:?}"),
         }
     }
@@ -664,10 +664,14 @@ mod tests {
             bounded(record_status(&viewer, agent.clone(), text))
                 .await
                 .unwrap();
-            let Read::Transcript(_, last) = read_sized(&viewer, Page::Last, 1).await.read else {
+            let Read::Conversation(_, last) = read_sized(&viewer, Page::Last, 1).await.read else {
                 panic!("a transcript page");
             };
-            (last.first, last.records[0].clone())
+            let skyhook_display::session::ConversationRecord::Entry(record) = &last.records[0]
+            else {
+                panic!("a status");
+            };
+            (last.first, record.clone())
         };
         let Budget {
             page: size, kept, ..
@@ -699,7 +703,7 @@ mod tests {
             let (down, later) = want(&mut window, Some(Gap::Later), focus);
             let page = read(&viewer, later).await;
             match &page.read {
-                Read::Transcript(_, read) if read.records.len() < size => break (down, page),
+                Read::Conversation(_, read) if read.records.len() < size => break (down, page),
                 _ => drop(window.loaded(down, page)),
             }
         };

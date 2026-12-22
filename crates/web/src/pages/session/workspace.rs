@@ -13,16 +13,17 @@ use skyhook_base::failure::{Failure, Fault};
 use skyhook_base::files::{Expected, ReadFrom};
 use skyhook_base::hex::Sha256;
 use skyhook_base::path::TargetPath;
+use skyhook_base::workspace::{FileDiff, Listing, MAX_LINES};
 use skyhook_display::remote::Viewer;
 use skyhook_display::{
     Base, Diff, Differences, FileRead, FilesPush, Find, READ_BYTES, ReadFile, Refusal, Rest, Save,
     SavePiece, Saved, Tree, WorkspaceEdit,
 };
-use skyhook_root::{FileDiff, Listing, MAX_LINES};
 
 use super::Live;
 use crate::opens::{Read, Reading, Refused, SaveMode, Sent};
 use crate::page::Tasks;
+use crate::workbench::changes::Comparison;
 use crate::workbench::files::{
     affected, changed_listings, directory, failed, hidden, holds, moved, refused, relative, relist,
 };
@@ -73,10 +74,8 @@ pub struct Workspace {
     /// it at first.
     pub extra: RwSignal<BTreeMap<TargetPath, Bounded<0, MAX_LINES>>>,
     /// How the workspace differs as of the last answer.
-    pub differences: RwSignal<Option<Differences>, LocalStorage>,
-    /// Why what is held is not followed now, in the server's words: the root could not be
-    /// read for the latest change, or the differences could not be asked for again.
-    pub unanswered: RwSignal<Option<String>>,
+    differences: RwSignal<Comparison, LocalStorage>,
+    detailed: Trigger,
     /// The tree's open directories.
     pub open: RwSignal<HashSet<String>>,
     /// The directories outside the workspace a link in a text named, each of which the tree
@@ -123,8 +122,8 @@ impl Workspace {
             live,
             tasks: Tasks::here(),
             extra: RwSignal::new(BTreeMap::new()),
-            differences: RwSignal::new_local(None),
-            unanswered: RwSignal::new(None),
+            differences: RwSignal::new_local(Comparison::default()),
+            detailed: Trigger::new(),
             open: RwSignal::new(HashSet::new()),
             tops: RwSignal::new(Vec::new()),
             listings: RwSignal::new_local(HashMap::new()),
@@ -144,12 +143,19 @@ impl Workspace {
     /// repository or could not be read.
     pub fn diffed<T>(&self, read: impl FnOnce(&[FileDiff]) -> T) -> Option<T> {
         self.differences
-            .with(|held| held.as_ref()?.files().map(read))
+            .with(|held| held.current()?.files().map(read))
+    }
+
+    /// Only a detailed answer redraws Changes; it stays mounted while hidden.
+    pub fn details<T>(&self, read: impl FnOnce(Option<&Differences>) -> T) -> T {
+        self.detailed.track();
+        self.differences
+            .with_untracked(|held| read(held.details.as_ref()))
     }
 
     pub fn file<T>(&self, path: &str, read: impl FnOnce(&FileDiff) -> T) -> Option<T> {
         self.differences
-            .with(|held| held.as_ref()?.file(path).map(read))
+            .with(|held| held.current()?.file(path).map(read))
     }
 
     pub fn differs(&self, path: &str) -> bool {
@@ -164,40 +170,34 @@ impl Workspace {
     /// Follow how the workspace differs from `HEAD` for the life of the calling owner.
     /// Keep the last answer while the root is unreadable. Once it can be read again,
     /// subscribe again and refresh open files and directory listings.
-    pub fn follow(self) {
+    pub fn follow(self, changes: Memo<bool>) {
+        // Editors use the lines for gutter marks and need pushes even if only the
+        // contents of a changed file change. Typing itself never renews the subscription.
+        let details = Memo::new(move |_| {
+            self.opens
+                .with(|opens| Comparison::request(opens, changes.get()))
+        });
         let live = self.live;
         let tasks = Tasks::here();
-        let refreshed = StoredValue::new(None::<u64>);
         Effect::new(move |_| {
             tasks.end();
             let (Some(count), Some(viewer)) = (live.readable.get(), live.viewer()) else {
                 return;
             };
+            let details = details.get();
+            let full = !details.inventory;
             let diff = Diff {
-                base: Base::Head,
+                base: Base::Head(details),
                 extra: self.extra.get(),
             };
             tasks.spawn(async move {
-                // Subscribe before refreshing: a change during a listing then comes as
-                // a push. A superseded subscription hasn't refreshed this generation.
-                let subscribed = viewer.subscribe_files(diff).await;
-                let again = refreshed.get_value() != Some(count);
-                refreshed.set_value(Some(count));
-                if again {
-                    self.again_all();
-                }
-                let (first, mut subscription) = match subscribed {
+                let (first, mut subscription) = match viewer.subscribe_files(diff).await {
                     Ok(followed) => followed,
-                    Err(refusal) => return self.take(FilesPush::Unanswered(refusal)),
+                    Err(refusal) => return self.take(full, FilesPush::Unanswered(refusal), count),
                 };
-                if again || self.differences.with_untracked(Option::is_none) {
-                    self.unanswered.try_set(None);
-                    self.differences.try_set(Some(Differences::of(first)));
-                } else {
-                    self.take(FilesPush::Afresh(first));
-                }
+                self.take(full, first, count);
                 while let Ok(push) = subscription.recv().await {
-                    self.take(push);
+                    self.take(full, push, count);
                 }
             });
         });
@@ -215,25 +215,31 @@ impl Workspace {
 
     /// Read a changed open file again, and the nearest listed ancestor of a file that
     /// came or went. A directory is listed only once for the whole push.
-    fn take(self, push: FilesPush) {
-        if let FilesPush::Unanswered(refusal) = push {
-            self.unanswered.try_set(Some(refusal.to_string()));
-            return;
-        }
-        self.unanswered.try_set(None);
+    fn take(self, full: bool, push: FilesPush, readable: u64) {
         let mut moved = Vec::new();
         let mut changed = HashSet::new();
-        self.differences.update(|held| {
-            let Some(held) = held else { return };
-            held.pushed(push, |path, came_or_went| {
-                let path = path.as_str();
-                changed.insert(path.to_owned());
-                if came_or_went {
-                    moved.push(path.to_owned());
-                }
-            });
+        let again = self.opens.with_untracked(|opens| {
+            self.differences.try_update(|held| {
+                held.take(full, push, readable, opens, |path, came_or_went| {
+                    let path = path.as_str();
+                    if opens.files().iter().any(|file| file.key == path) {
+                        changed.insert(path.to_owned());
+                    }
+                    if came_or_went {
+                        moved.push(path.to_owned());
+                    }
+                })
+            })
         });
-        self.refresh(|path| changed.contains(path));
+        if full {
+            self.detailed.notify();
+        }
+        if again == Some(true) {
+            return self.again_all();
+        }
+        if !changed.is_empty() {
+            self.refresh(|path| changed.contains(path));
+        }
         if !moved.is_empty() {
             let dirs = self.listings.try_update(|held| relist(held, &moved));
             self.relist(dirs.unwrap_or_default());
@@ -277,24 +283,20 @@ impl Workspace {
             };
             let listed = match viewer.call(tree).await {
                 Ok(Ok(listing)) => Ok(listing),
-                Ok(Err(skyhook_root::Refusal::Path(failure)))
+                Ok(Err(skyhook_base::workspace::Refusal::Path(failure)))
                     if failure.fault == Fault::NotDirectory || asked == Asked::Text =>
                 {
                     self.open.try_update(|open| {
                         open.remove(&dir);
                     });
-                    let reading = self.opens.try_update(|opens| opens.tab(dir.clone()));
-                    let Some(Some(reading)) = reading else {
-                        return;
-                    };
-                    match failure.fault {
-                        // A link to a file, opened as a directory, is opened as the file it
-                        // leads to.
-                        Fault::NotDirectory => self.read_file(dir, reading),
-                        _ => {
-                            let failed = Read::Failed(failed(&failure));
-                            self.opens.try_update(|opens| opens.read(reading, failed));
-                        }
+                    if failure.fault == Fault::NotDirectory {
+                        self.open_file(None, dir);
+                    } else {
+                        self.opens.try_update(|opens| {
+                            if let Some(reading) = opens.tab(dir) {
+                                opens.read(reading, Read::Failed(failed(&failure)));
+                            }
+                        });
                     }
                     return;
                 }
@@ -602,7 +604,10 @@ pub fn root(shown: super::Shown) -> Option<String> {
 pub fn Unreadable(workspace: Workspace) -> impl IntoView {
     let live = workspace.live;
     let said = move || {
-        let why = live.unreadable.get().or_else(|| workspace.unanswered.get());
+        let why = live
+            .unreadable
+            .get()
+            .or_else(|| workspace.differences.with(|held| held.unanswered.clone()));
         why.filter(|why| !why.is_empty())
     };
     view! {

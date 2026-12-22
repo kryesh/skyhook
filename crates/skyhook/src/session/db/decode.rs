@@ -371,14 +371,14 @@ mod tests {
         assert_eq!(root_prompt(&journal.db).unwrap().as_deref(), Some(prompt));
         let (read, first) = summary(&journal.db, Presentation::Workbench, true).unwrap();
         assert_eq!(first.as_ref().unwrap().as_str(), "first prompt");
-        assert_eq!(read.title.unwrap().text, "first prompt");
+        assert_eq!(read.title.unwrap().text.as_ref(), "first prompt");
 
         let expected = SessionTitle {
             text: "a\0title".into(),
             source: TitleSource::User,
         };
         let set = SessionEvent::TitleSet {
-            title: expected.text.clone(),
+            title: expected.text.to_string(),
             source: expected.source,
         };
         journal.one(root, set);

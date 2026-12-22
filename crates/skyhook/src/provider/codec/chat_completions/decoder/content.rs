@@ -12,7 +12,7 @@ impl Decoder {
     pub(super) fn output(
         &mut self,
         source: Source,
-        delta: &wire::Delta,
+        mut delta: wire::Delta,
         events: &mut Vec<ResponseEvent>,
     ) -> Result<(), ProviderError> {
         if delta.is_noop(self.format) {
@@ -34,18 +34,15 @@ impl Decoder {
             }
             ReasoningFormat::Text => {}
         }
-        if let Some(text) = self.reasoning.plain(delta) {
-            self.visible_delta(&text, true, events);
+        if let Some(text) = self.reasoning.plain(&mut delta) {
+            self.visible_delta(text, true, events);
         }
-        for text in [delta.content.as_deref(), delta.refusal.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        for text in [delta.content, delta.refusal].into_iter().flatten() {
             if !text.is_empty() {
                 self.visible_delta(text, false, events);
             }
         }
-        if let Some(calls) = &delta.tool_calls {
+        if let Some(calls) = delta.tool_calls {
             self.tool_deltas(calls, events);
         }
         Ok(())
@@ -54,7 +51,7 @@ impl Decoder {
     /// The part of a full message not already streamed. A message that
     /// repeats or extends the stream adds only what is new; one that differs
     /// (trimmed, reformatted) leaves the streamed content as it is.
-    pub(super) fn unstreamed(&self, message: wire::Delta) -> wire::Delta {
+    pub(super) fn unstreamed(&self, mut message: wire::Delta) -> wire::Delta {
         if self.blocks.is_empty() {
             return message;
         }
@@ -77,7 +74,7 @@ impl Decoder {
         let mut missing = wire::Delta {
             reasoning_content: self
                 .reasoning
-                .plain(&message)
+                .plain(&mut message)
                 .and_then(|text| remainder(true, &text)),
             content: remainder(false, &visible),
             ..Default::default()
@@ -88,7 +85,7 @@ impl Decoder {
 
     /// Continue the text or plain reasoning block that received the latest output,
     /// or open one.
-    fn visible_delta(&mut self, text: &str, reasoning: bool, events: &mut Vec<ResponseEvent>) {
+    fn visible_delta(&mut self, text: String, reasoning: bool, events: &mut Vec<ResponseEvent>) {
         let same = self.blocks.len().checked_sub(1).filter(|id| {
             matches!(
                 (&self.blocks[*id], reasoning),
@@ -107,7 +104,7 @@ impl Decoder {
             id
         };
         match &mut self.blocks[id] {
-            Block::Text(full) | Block::Reasoning(full) => full.push_str(text),
+            Block::Text(full) | Block::Reasoning(full) => full.push_str(&text),
             _ => unreachable!(),
         }
         let kind = if reasoning {

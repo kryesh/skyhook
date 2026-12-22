@@ -12,7 +12,7 @@ use skyhook_display::words::{duration, grouped};
 use skyhook_display::{Stats, StatsList};
 use skyhook_display::{
     provider::protocol::UsageTotals,
-    session::stats::{AgentStats, RequestStats, SessionStats},
+    session::stats::{AgentStats, RequestStats, SessionStats, StatsRow},
 };
 use std::{
     fmt::Write as _,
@@ -104,18 +104,13 @@ fn report(
     Ok(())
 }
 
-/// Every session the product `host` made, of its `schema`, in the history. Other
-/// products' sessions and other formats are left out; a session that should be readable
-/// but is not is reported.
-async fn list(
-    sessions: &Path,
-    host: &HostName,
-    schema: Schema,
-) -> Result<Vec<SessionStats>, Error> {
+/// List this product's sessions in every supported format. Report a session that
+/// should be readable but is not.
+async fn list(sessions: &Path, host: &HostName, schema: Schema) -> Result<Vec<StatsRow>, Error> {
     let read = |session: SessionId| async move {
         (
             session,
-            SessionStore::stats(sessions, session, host, schema).await,
+            SessionStore::stats_row(sessions, session, host, schema).await,
         )
     };
     let ids = SessionStore::ids(sessions).await;
@@ -136,10 +131,9 @@ fn timestamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// A prompt on one line: whitespace runs collapsed, other controls escaped, at most
-/// `limit` characters.
-fn one_line(text: &str, limit: usize) -> String {
-    escape_controls(brief(text, limit))
+/// A prompt or host on one line: whitespace runs collapsed, other controls escaped.
+fn one_line(text: &str) -> String {
+    escape_controls(brief(text, usize::MAX))
 }
 
 /// Input, cached, written and output token counts.
@@ -179,17 +173,9 @@ fn tables(stats: &SessionStats, markdown: bool) -> String {
         ("", "", "\n")
     };
     let _ = writeln!(output, "{heading}Session {}\n", stats.session);
-    let _ = writeln!(
-        output,
-        "{bullet}Host: {}",
-        one_line(stats.host.as_str(), usize::MAX)
-    );
+    let _ = writeln!(output, "{bullet}Host: {}", one_line(stats.host.as_str()));
     if let Some(prompt) = &stats.initial_prompt {
-        let _ = writeln!(
-            output,
-            "{bullet}Initial prompt: {}",
-            one_line(prompt, usize::MAX)
-        );
+        let _ = writeln!(output, "{bullet}Initial prompt: {}", one_line(prompt));
     }
     let _ = writeln!(
         output,
@@ -314,7 +300,7 @@ fn describe(agent: &AgentStats) -> String {
 }
 
 /// `sessions` as a table, newest first.
-fn listing(mut sessions: Vec<SessionStats>) -> String {
+fn listing(mut sessions: Vec<StatsRow>) -> String {
     sessions.sort_by_key(|stats| std::cmp::Reverse(stats.started));
     let table = Table {
         header: &[
@@ -323,19 +309,18 @@ fn listing(mut sessions: Vec<SessionStats>) -> String {
         ],
         numeric_from: 4,
         rows: sessions
-            .iter()
+            .into_iter()
             .map(|stats| {
-                let prompt = stats.initial_prompt.as_deref();
                 let mut row = vec![
                     stats.session.to_string(),
-                    one_line(stats.host.as_str(), usize::MAX),
+                    one_line(stats.host.as_str()),
                     timestamp(stats.started),
-                    prompt.map_or_else(|| "—".into(), |prompt| one_line(prompt, 60)),
-                    grouped(stats.totals.agents),
-                    ratio(&stats.totals.requests),
-                    grouped(stats.totals.tool_calls.calls),
+                    stats.prompt.unwrap_or_else(|| "—".into()),
+                    grouped(stats.agents),
+                    format!("{}/{}", stats.completed, stats.requested),
+                    grouped(stats.tool_calls),
                 ];
-                row.extend(usage_cells(&stats.totals.usage));
+                row.extend(usage_cells(&stats.usage));
                 row.push(duration(
                     (stats.finished - stats.started).num_milliseconds(),
                 ));
@@ -351,13 +336,9 @@ fn listing(mut sessions: Vec<SessionStats>) -> String {
 /// Agents come in depth-first order, so an agent is the last of its siblings when
 /// no later agent at its depth precedes one shallower than it.
 fn tree(stats: &SessionStats) -> String {
-    let mut output = format!(
-        "{} · {}",
-        stats.session,
-        one_line(stats.host.as_str(), usize::MAX)
-    );
+    let mut output = format!("{} · {}", stats.session, one_line(stats.host.as_str()));
     if let Some(prompt) = &stats.initial_prompt {
-        let _ = write!(output, "  {}", one_line(prompt, usize::MAX));
+        let _ = write!(output, "  {}", one_line(prompt));
     }
     output.push('\n');
     // Whether the ancestor at each depth was the last of its siblings.
@@ -395,6 +376,46 @@ fn tree(stats: &SessionStats) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_orders_by_start_and_prints_totals() {
+        let first = StatsRow {
+            session: SessionId::from_bytes([1; 16]),
+            host: "skyhook".parse().unwrap(),
+            started: Default::default(),
+            finished: DateTime::from_timestamp(2, 0).unwrap(),
+            prompt: None,
+            agents: 2,
+            completed: 3,
+            requested: 4,
+            tool_calls: 5,
+            usage: UsageTotals {
+                input_tokens: 6_000,
+                cached_input_tokens: 7,
+                cache_write_input_tokens: 8,
+                output_tokens: 9,
+            },
+        };
+        let second = StatsRow {
+            session: SessionId::from_bytes([2; 16]),
+            started: DateTime::from_timestamp(1, 0).unwrap(),
+            prompt: Some("a\0b…".into()),
+            ..first.clone()
+        };
+        let (older, newer) = (first.session, second.session);
+        let table = listing(vec![first, second]);
+        let mut rows = table.lines().skip(2);
+        let latest = rows.next().unwrap();
+        assert!(latest.starts_with(&newer.to_string()));
+        assert!(latest.contains(r"a\u{0}b…"));
+        let earlier = rows.next().unwrap();
+        assert!(earlier.starts_with(&older.to_string()));
+        let cells: Vec<_> = earlier.split_whitespace().skip(3).collect();
+        assert_eq!(
+            cells,
+            ["—", "2", "3/4", "5", "6,000", "7", "8", "9", "2.0s"]
+        );
+    }
 
     #[test]
     fn tree_guides_follow_depth_first_order() {

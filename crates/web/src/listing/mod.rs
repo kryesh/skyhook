@@ -216,7 +216,11 @@ impl Line {
         let profile = (offered.iter())
             .map(|offered| &offered.profile)
             .find(|profile| profile.host == row.product);
-        let title = row.summary.title.as_ref().map(|title| title.text.clone());
+        let title = row
+            .summary
+            .title
+            .as_ref()
+            .map(|title| title.text.to_string());
         let waits = row.site.host().and_then(|host| away.get(&host).copied());
         let presentation = profile.map_or(Presentation::Workbench, |profile| profile.presentation);
         let detail = Detail {
@@ -484,7 +488,7 @@ pub(crate) mod tests {
         let offered = [product()];
         let mut titled = row(1, on(1, Some("a"), "/w"), RootTurn::Idle, Asking::default());
         titled.summary.title = Some(SessionTitle {
-            text: "Fix it".to_owned(),
+            text: "Fix it".into(),
             source: TitleSource::User,
         });
         let offline = BTreeMap::from([(HostId::Machine(MachineId(2)), Away::Offline)]);

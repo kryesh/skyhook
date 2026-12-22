@@ -17,9 +17,15 @@ pub struct OpenFile {
     /// First, so the descriptor closes before the hold ends.
     file: fs::File,
     _hold: crate::fs::live::Hold,
+    opening_length: u64,
 }
 
 impl OpenFile {
+    /// The length observed on the descriptor at admission, not a fresh lookup.
+    pub fn opening_length(&self) -> u64 {
+        self.opening_length
+    }
+
     /// The same descriptor for async readers, still under its registration.
     pub fn into_async(self) -> AsyncFile {
         AsyncFile {
@@ -125,7 +131,7 @@ fn open_guarded(
     probe: &crate::fs::live::Probe,
     open: impl FnOnce() -> io::Result<fs::File>,
 ) -> Result<(OpenFile, fs::Metadata), FsError> {
-    use crate::fs::live::{Probe, Reached, identity, lock};
+    use crate::fs::live::{Descriptor, Probe, Reached, lock};
     let held = {
         let mut registry = lock();
         if registry.holds(probe) {
@@ -134,13 +140,14 @@ fn open_guarded(
         probe.file.as_ref().map(|file| registry.hold(file.identity))
     };
     let file = open()?;
-    let (file, hold) = match (held, identity(&file)) {
-        (Some(hold), Ok(reached)) if hold.file() == reached => (file, hold),
+    // Bind the file after the hold so even a failed metadata lookup closes it first.
+    let (hold, file, reached) = match (held, Descriptor::inspect(&file)) {
+        (Some(hold), Ok(reached)) if hold.file() == reached.identity => (hold, file, reached),
         (stale, reached) => {
             drop(stale);
             let probe = Probe {
-                file: (reached.as_ref().ok()).map(|&identity| Reached {
-                    identity,
+                file: (reached.as_ref().ok()).map(|opened| Reached {
+                    identity: opened.identity,
                     aliased: true,
                 }),
                 directory: probe.directory,
@@ -151,7 +158,7 @@ fn open_guarded(
                 return Err(LiveDatabase.into());
             };
             match reached {
-                Ok(identity) => (file, registry.hold(identity)),
+                Ok(opened) => (registry.hold(opened.identity), file, opened),
                 Err(error) => {
                     // Closed under the lock: its file is unknown, so no database may
                     // become live around it first.
@@ -161,8 +168,12 @@ fn open_guarded(
             }
         }
     };
-    let file = OpenFile { file, _hold: hold };
-    let metadata = file.metadata()?;
+    let metadata = reached.metadata(&file)?;
+    let file = OpenFile {
+        file,
+        _hold: hold,
+        opening_length: metadata.len(),
+    };
     Ok((file, metadata))
 }
 
@@ -171,10 +182,17 @@ fn open_guarded(
 /// early filter; readers still bound what they consume. Whatever the file is, it opens and
 /// its metadata decides: Windows opens a directory only with backup semantics.
 pub fn open_regular_blocking(path: &Path, limit: u64) -> Result<OpenFile, FsError> {
+    Ok(open_regular_with_metadata(path, limit)?.0)
+}
+
+/// [`open_regular_blocking`] with the descriptor metadata used to admit the file.
+pub fn open_regular_with_metadata(
+    path: &Path,
+    limit: u64,
+) -> Result<(OpenFile, fs::Metadata), FsError> {
     let probe = crate::fs::live::Probe::path(path);
     let (file, metadata) = open_guarded(&probe, || reading().open(path))?;
-    admit_regular(metadata, limit)?;
-    Ok(file)
+    Ok((file, admit_regular(metadata, limit)?))
 }
 
 /// Whether `path` is itself a directory, never a link to one or anything else: what a walk
@@ -193,14 +211,13 @@ pub fn open_as_looked(
     looked: &fs::Metadata,
     limit: u64,
 ) -> Result<Option<OpenFile>, FsError> {
-    let file = open_regular_blocking(path, limit)?;
-    Ok(same_file(looked, &file.metadata()?).then_some(file))
+    let (file, opened) = open_regular_with_metadata(path, limit)?;
+    Ok(same_file(looked, &opened).then_some(file))
 }
 
 #[cfg(unix)]
 fn same_file(looked: &fs::Metadata, opened: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    (looked.dev(), looked.ino()) == (opened.dev(), opened.ino())
+    super::live::identity(looked) == super::live::identity(opened)
 }
 
 #[cfg(not(unix))]
@@ -432,8 +449,8 @@ mod tests {
         crate::tests::fifo(&fifo);
         // Holding both ends, a read waits for data and never sees the end.
         let both = || fs::OpenOptions::new().read(true).write(true).open(&fifo);
-        let (opened, _) = open_guarded(&crate::fs::live::Probe::path(&fifo), both).unwrap();
-        let file = crate::fs::live::identity(&opened).unwrap();
+        let (opened, metadata) = open_guarded(&crate::fs::live::Probe::path(&fifo), both).unwrap();
+        let file = crate::fs::live::identity(&metadata);
         let mut reader = opened.into_async();
         let mut buffer = [0; 1];
         let mut read = Box::pin(reader.read(&mut buffer));

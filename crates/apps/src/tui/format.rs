@@ -57,6 +57,11 @@ pub fn refusal(refusal: &skyhook_display::Refusal) -> String {
 /// Remove terminal controls while preserving line boundaries and expanding tabs.
 pub fn clean(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
+    append_clean(&mut output, text);
+    output
+}
+
+fn append_clean(output: &mut String, text: &str) {
     for ch in text.chars() {
         match ch {
             '\t' => output.push_str("    "),
@@ -65,12 +70,19 @@ pub fn clean(text: &str) -> String {
             _ => {}
         }
     }
-    output
 }
 
 /// Text that is safe to paint: `clean` has been applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clean(String);
+
+impl Clean {
+    pub fn append(&mut self, text: &str) -> bool {
+        let old = self.0.len();
+        append_clean(&mut self.0, text);
+        old != self.0.len()
+    }
+}
 
 impl From<String> for Clean {
     fn from(text: String) -> Self {

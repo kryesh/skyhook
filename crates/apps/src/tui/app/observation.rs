@@ -3,7 +3,7 @@ use super::lifecycle::Claim;
 use super::{App, Phase};
 use crate::tui::model;
 use crate::tui::model::{Projection, Tab, Ticket};
-use skyhook::display::{Observation, Sessions, Updates, Viewer};
+use skyhook::display::{Observation, Sessions, Updates, Viewer, Visit};
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::ObservationSnapshot;
@@ -77,26 +77,31 @@ impl PreparedObservation {
         choice: Option<ModelChoice>,
     ) -> Result<Self, Refusal> {
         let viewer = sessions.open(opening).await?;
-        let scope = viewer.call(Begin { choice }).await?;
-        let mut observation = Self::load(viewer, model::Budget::DEFAULT).await?;
-        observation.scope = scope;
-        Ok(observation)
+        Self::load(viewer, model::Budget::DEFAULT, choice).await
     }
 
-    /// Observe `viewer`'s session and read what the app shows of it first, off the
-    /// event loop: every agent's summary, and its root's conversation.
-    pub async fn load(viewer: Viewer, budget: model::Budget) -> Result<Self, Refusal> {
+    /// Read what the app shows first: every agent's summary and the root's conversation.
+    pub(super) async fn load(
+        viewer: Viewer,
+        budget: model::Budget,
+        choice: Option<ModelChoice>,
+    ) -> Result<Self, Refusal> {
         let root = viewer.facts().root.clone();
-        let view = (root, Tab::Conversation, model::Edge::End);
-        let Observation { snapshot, updates } = viewer.observe().await?;
-        let shown = Shown::read(&viewer, snapshot, Some(view), budget).await?;
+        let (window, load) = First::new(root, Tab::Conversation, model::Edge::End, budget);
+        let Visit {
+            scope,
+            observation: Observation { snapshot, updates },
+            outlined,
+            loaded,
+        } = viewer.visit(Begin { choice }, load).await?;
+        let shown = Shown::new(&viewer, snapshot, outlined, Some((window, loaded)));
         let active = ActiveObservation {
             viewer,
             link: Link::Live(Box::new(updates)),
         };
         Ok(Self {
             active,
-            scope: None,
+            scope,
             budget,
             shown,
         })
@@ -104,6 +109,27 @@ impl PreparedObservation {
 
     pub fn viewer(&self) -> &Viewer {
         &self.active.viewer
+    }
+}
+
+/// A newly opened window takes one page, from its focus.
+struct First {
+    window: Box<model::Window>,
+    direction: model::Direction,
+}
+
+impl First {
+    fn new(
+        agent: AgentId,
+        tab: Tab,
+        focus: model::Edge,
+        budget: model::Budget,
+    ) -> (Self, skyhook_display::Load) {
+        let id = super::pages::window_id();
+        let mut window = Box::new(model::Window::new(agent, tab, id, focus, budget));
+        let (direction, want) = window.plan(&[], focus..=focus).pop().expect("first page");
+        let load = super::pages::load(&window.agent, want, budget);
+        (Self { window, direction }, load)
     }
 }
 
@@ -116,36 +142,35 @@ impl Shown {
         view: Option<(AgentId, Tab, model::Edge)>,
         budget: model::Budget,
     ) -> Result<Self, Refusal> {
-        let facts = viewer.facts();
-        let mut window = None;
-        let (mut directions, mut loads) = (Vec::new(), Vec::new());
-        if let Some((agent, tab, focus)) = view {
-            let id = super::pages::window_id();
-            let mut shown = model::Window::new(agent, tab, id, focus, budget);
-            for (direction, want) in shown.plan(&[], focus..=focus) {
-                directions.push(direction);
-                loads.push(viewer.call(super::pages::load(&shown.agent, want, budget)));
-            }
-            window = Some(Box::new(shown));
-        }
-        // Neither reads the other, so they cross together.
-        let (outlined, loaded) = futures_util::join!(
-            viewer.call(Outline),
-            futures_util::future::try_join_all(loads)
-        );
-        let Outlined { agents, owners } = outlined?;
-        let host = &facts.catalog.profile.host;
+        let page = async {
+            let Some((agent, tab, focus)) = view else {
+                return Ok::<_, Refusal>(None);
+            };
+            let (window, load) = First::new(agent, tab, focus, budget);
+            Ok(Some((window, viewer.call(load).await?)))
+        };
+        let (outlined, loaded) = futures_util::join!(viewer.call(Outline), page);
+        Ok(Self::new(viewer, snapshot, outlined?, loaded?))
+    }
+
+    fn new(
+        viewer: &Viewer,
+        snapshot: ObservationSnapshot,
+        outlined: Outlined,
+        page: Option<(First, skyhook_display::Loaded)>,
+    ) -> Self {
+        let Outlined { agents, owners } = outlined;
+        let host = &viewer.facts().catalog.profile.host;
         let mut projection = Projection::new(agents, owners, &snapshot, host);
-        if let Some(shown) = &mut window {
-            for (direction, page) in std::iter::zip(directions, loaded?) {
-                projection.read(shown.loaded(direction, page));
-            }
-        }
-        Ok(Self {
+        let window = page.map(|(mut first, loaded)| {
+            projection.read(first.window.loaded(first.direction, loaded));
+            first.window
+        });
+        Self {
             snapshot: Box::new(snapshot),
             projection: Box::new(projection),
             window,
-        })
+        }
     }
 }
 
@@ -203,15 +228,9 @@ impl App {
         let Some(updates) = observation.link.updates() else {
             return;
         };
-        let streamed = updates.watch(presented);
-        if streamed.is_empty() {
-            return;
-        }
-        for streamed in streamed {
+        for streamed in updates.watch(presented) {
             self.streamed(streamed);
         }
-        self.invalidate_content();
-        self.dirty = true;
     }
 
     pub async fn recv_observation(&mut self) -> Result<Update, Missed> {
@@ -615,9 +634,11 @@ mod tests {
         crate::tests::bounded(async {
             while !snapshot.views.responses.values().any(streamed) {
                 match watching.recv().await.unwrap() {
-                    Update::Response(read) => snapshot
-                        .streamed(read.agent, read.request, read.change)
-                        .unwrap(),
+                    Update::Response(read) => {
+                        snapshot
+                            .streamed(read.agent, read.request, read.change)
+                            .unwrap();
+                    }
                     Update::Event(event) => drop(snapshot.apply(event)),
                 }
             }

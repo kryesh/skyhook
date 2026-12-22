@@ -51,34 +51,30 @@ impl BlobError {
 
 /// The bytes a submission journals once, even where several parts name them.
 #[derive(Default)]
-pub(super) struct Attachments(BTreeMap<BlobDigest, Attachment>);
+pub(super) struct Attachments(BTreeMap<BlobDigest, Vec<u8>>);
 
 impl Attachments {
-    fn bytes(attachment: &Attachment) -> &[u8] {
-        match attachment {
-            Attachment::Text { content, .. } => content.as_bytes(),
-            Attachment::Image { image, .. } => image.bytes(),
-        }
-    }
-
     pub(super) fn prepare(&mut self, attachment: Attachment) -> AttachmentRef {
         let file = attachment.file().map(|file| file.display().to_string());
-        let blob = BlobRef::of(Self::bytes(&attachment));
-        let part = match &attachment {
-            Attachment::Text { .. } => AttachmentRef::Text(TextRef { file, blob }),
-            Attachment::Image { image, .. } => AttachmentRef::Image(ImageRef {
-                file,
-                format: image.format(),
-                blob,
-            }),
+        let (bytes, format) = match attachment {
+            Attachment::Text { content, .. } => (content.into_bytes(), None),
+            Attachment::Image { image, .. } => {
+                let format = image.format();
+                (image.into_bytes(), Some(format))
+            }
         };
-        self.0.entry(blob.sha256).or_insert(attachment);
+        let blob = BlobRef::of(&bytes);
+        let part = match format {
+            None => AttachmentRef::Text(TextRef { file, blob }),
+            Some(format) => AttachmentRef::Image(ImageRef { file, format, blob }),
+        };
+        self.0.entry(blob.sha256).or_insert(bytes);
         part
     }
 
     pub(super) fn insert(self, db: &crate::db::Db) -> crate::db::DbResult<()> {
-        for (digest, attachment) in self.0 {
-            db::insert_blob(db, digest, Self::bytes(&attachment))?;
+        for (digest, bytes) in self.0 {
+            db::insert_blob(db, digest, bytes)?;
         }
         Ok(())
     }
@@ -86,13 +82,16 @@ impl Attachments {
 
 impl SessionStore {
     /// Store bytes in the content-addressed blob store.
-    pub(crate) async fn store_blob(&self, bytes: &[u8]) -> Result<BlobRef, SessionError> {
-        let blob = BlobRef::of(bytes);
-        let bytes = bytes.to_vec();
+    pub(crate) async fn store_blob(
+        &self,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Result<BlobRef, SessionError> {
+        let bytes = bytes.into();
+        let blob = BlobRef::of(&bytes);
         // A blob the journal cannot take stops the session, as an append does.
         let insert = move |writer: &mut core::Writer| {
             writer.shared.read().admits(Command::Journal)?;
-            writer.write(|db, _| Ok(db::insert_blob(db, blob.sha256, &bytes)?))
+            writer.write(|db, _| Ok(db::insert_blob(db, blob.sha256, bytes)?))
         };
         self.inner.core.call(insert).await??;
         Ok(blob)
@@ -108,12 +107,12 @@ impl SessionStore {
     pub(crate) async fn store_image(
         &self,
         file: Option<String>,
-        image: &skyhook_media::Image,
+        image: skyhook_media::Image,
     ) -> Result<ImageRef, SessionError> {
         Ok(ImageRef {
             file,
             format: image.format(),
-            blob: self.store_blob(image.bytes()).await?,
+            blob: self.store_blob(image.into_bytes()).await?,
         })
     }
 
@@ -125,34 +124,16 @@ impl SessionStore {
         cache: &mut skyhook_media::LoadedBlobs,
     ) -> Result<(), SessionError> {
         use skyhook_media::{ImageFormat, MAX_BLOB_BYTES};
-        // Image blobs carry the format they must sniff as; text blobs carry none.
-        let mut blobs = Vec::new();
-        use skyhook_display::provider::protocol::{Message, UserContent};
-        for message in request.messages() {
-            match message {
-                Message::User(content) => {
-                    blobs.extend(content.iter().filter_map(|item| match item {
-                        UserContent::Attachment {
-                            attachment: AttachmentRef::Text(text),
-                        } => Some((text.blob, None)),
-                        UserContent::Attachment {
-                            attachment: AttachmentRef::Image(image),
-                        } => Some((image.blob, Some(image.format))),
-                        _ => None,
-                    }));
-                }
-                Message::Tool(results) => blobs.extend(
-                    results
-                        .iter()
-                        .flat_map(|result| &result.images)
-                        .map(|image| (image.blob, Some(image.format))),
-                ),
-                Message::Assistant(_) => {}
+        // Text exempts the same blob from sniffing, regardless of reference order.
+        // Otherwise, as for fitting, the last image reference supplies the format.
+        let mut blobs = BTreeMap::new();
+        for (blob, image) in request.attachments() {
+            let format = image.map(|image| image.format);
+            let required = blobs.entry(blob).or_insert(format);
+            if required.is_some() {
+                *required = format;
             }
         }
-        // A blob a text also references is exempt from sniffing.
-        blobs.sort_by_key(|(_, format)| format.is_none());
-        let blobs: BTreeMap<_, _> = blobs.into_iter().collect();
         let missing: Vec<_> = blobs
             .keys()
             .filter(|blob| !cache.contains(blob))
@@ -169,16 +150,16 @@ impl SessionStore {
                 cache.insert(blob, bytes);
             }
         }
-        let mut loaded = skyhook_media::LoadedBlobs::default();
-        for (blob, format) in blobs {
-            let bytes = cache.shared(&blob).expect("referenced blobs are loaded");
-            if format.is_some_and(|format| ImageFormat::sniff(&bytes) != Some(format)) {
-                return Err(BlobError::UnsupportedImage.at(blob.sha256));
+        for (blob, format) in &blobs {
+            if let Some(format) = format {
+                let bytes = cache.get(blob).expect("referenced blobs are loaded");
+                if ImageFormat::sniff(bytes) != Some(*format) {
+                    return Err(BlobError::UnsupportedImage.at(blob.sha256));
+                }
             }
-            loaded.insert(blob, bytes);
         }
-        cache.clone_from(&loaded);
-        request.blobs = loaded;
+        cache.retain(|blob| blobs.contains_key(blob));
+        request.blobs = cache.clone();
         Ok(())
     }
 }
@@ -193,7 +174,7 @@ mod tests {
     async fn a_stored_blob_reads_back_and_an_unknown_one_is_missing() {
         let fixture = crate::tests::TestRuntime::new().await;
         let image = crate::tests::png_bytes(b"shown");
-        let stored = fixture.store.store_blob(&image).await.unwrap();
+        let stored = fixture.store.store_blob(image.as_slice()).await.unwrap();
         assert_eq!(fixture.store.blob(stored).await.unwrap(), image);
         let unknown = BlobRef::of(b"never stored");
         let missing = fixture.store.blob(unknown).await.unwrap_err();

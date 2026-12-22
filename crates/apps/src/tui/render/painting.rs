@@ -47,10 +47,10 @@ pub(super) fn fill(frame: &mut Frame, rect: Rect, color: Color) {
 pub(super) fn focus_cursor(frame: &mut Frame, x: u16, y: u16, bg: Color) {
     text(frame, r(x, y, 1, 1), "▌", theme().ui.emphasis, bg);
 }
-pub(super) fn text(
+pub(super) fn text<'a>(
     frame: &mut Frame,
     rect: Rect,
-    text: impl Into<Line<'static>>,
+    text: impl Into<Line<'a>>,
     fg: Color,
     bg: Color,
 ) {
@@ -84,8 +84,9 @@ pub(super) fn scroll_thumb(
     let start = cell(shown.start).min(track.height - 1);
     let end = cell(shown.end).clamp(start + 1, track.height);
     for y in start..end {
-        let cell = r(track.x, track.y + y, 1, 1);
-        text(frame, cell, "▐", theme().ui.muted, bg);
+        if let Some(cell) = frame.buffer_mut().cell_mut((track.x, track.y + y)) {
+            cell.set_symbol("▐").set_fg(theme().ui.muted).set_bg(bg);
+        }
     }
     true
 }

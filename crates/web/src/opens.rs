@@ -11,6 +11,7 @@
 //! is read a page at a time, shown as far as it is read, and edited once it is read whole.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use skyhook_base::{files::ReadFrom, hex::Sha256};
 use skyhook_display::{FileRead, PageEnd};
@@ -21,14 +22,14 @@ pub enum Read<V> {
     Loading,
     /// Its whole text, and the version to save over (none for a new file).
     Text(String, Option<V>),
-    /// Its bytes from its start as far as they are read, each page of them text, and where
-    /// the rest begins.
+    /// Its bytes from its start as far as they are read, each page of them text, and
+    /// the file's stated length.
     Partial {
         bytes: Vec<u8>,
-        next: ReadFrom,
+        length: u64,
     },
-    /// It is no text: its bytes, as many as they are.
-    Bytes(u64),
+    /// It is no text: its length and, for a complete read, its version.
+    Bytes(u64, Option<V>),
     /// Why it could not be read, in the server's words.
     Failed(String),
 }
@@ -85,7 +86,7 @@ pub struct Open<K, V> {
     id: u64,
     pub read: Read<V>,
     /// What is typed, none while it is as read.
-    draft: Option<String>,
+    pub(crate) draft: Option<Arc<String>>,
     refused: Option<Refused>,
     /// A save of it is under way.
     saving: bool,
@@ -137,7 +138,7 @@ impl<K, V: PartialEq> Open<K, V> {
     pub fn dirty(&self) -> bool {
         match (&self.draft, &self.read) {
             (_, Read::Text(_, None)) => true,
-            (Some(draft), Read::Text(read, _)) => draft != read,
+            (Some(draft), Read::Text(read, _)) => draft.as_ref() != read,
             _ => false,
         }
     }
@@ -163,7 +164,7 @@ impl<K, V: PartialEq> Open<K, V> {
             return;
         }
         if let (Some(draft), Read::Text(read, _)) = (&self.draft, &self.read)
-            && draft == read
+            && draft.as_ref() == read
         {
             self.draft = None;
         }
@@ -256,9 +257,9 @@ impl<K: Clone + PartialEq, V: Clone + PartialEq> Opens<K, V> {
 
     /// `text` typed in the file `key` names. As read again, it holds nothing typed, so a
     /// change made elsewhere meanwhile is read now: answers that read, where one is.
-    pub fn typed(&mut self, key: &K, text: String) -> Option<Reading> {
+    pub fn typed(&mut self, key: &K, text: impl Into<Arc<String>>) -> Option<Reading> {
         let open = self.files.iter_mut().find(|open| open.key == *key)?;
-        open.draft = Some(text);
+        open.draft = Some(text.into());
         open.settle_draft();
         open.again(&mut self.begun)
     }
@@ -483,14 +484,14 @@ impl<K: Clone + PartialEq, V: Clone + PartialEq> Opens<K, V> {
     /// one is, or where it is read to its end.
     pub fn more(&mut self, key: &K) -> Option<(Reading, ReadFrom)> {
         let open = self.files.iter_mut().find(|open| open.key == *key)?;
-        let Read::Partial { next, .. } = open.read else {
+        let Read::Partial { bytes, .. } = &open.read else {
             return None;
         };
         if open.reading {
             return None;
         }
         open.reading = true;
-        Some((Reading(open.id), next))
+        Some((Reading(open.id), ReadFrom::Byte(bytes.len() as u64)))
     }
 
     /// Read the file `key` names whole, a page after another, whichever file is shown
@@ -511,26 +512,30 @@ impl<K: Clone + PartialEq> Opens<K, [u8; 32]> {
         if !open.lands() {
             return None;
         }
-        if std::str::from_utf8(&page.bytes).is_err() {
-            open.read = Read::Bytes(match page.end {
-                PageEnd::More { length } => length,
-                PageEnd::File => page.offset + page.bytes.len() as u64,
-            });
+        let end = page.end;
+        if let PageEnd::More { length } = end
+            && std::str::from_utf8(&page.bytes).is_err()
+        {
+            open.read = Read::Bytes(length, None);
             return None;
         }
         let mut held = match std::mem::replace(&mut open.read, Read::Loading) {
             Read::Partial { bytes, .. } => bytes,
             _ => Vec::new(),
         };
-        open.read = match page.onto(&mut held) {
-            Some(next) => Read::Partial { bytes: held, next },
-            None => match String::from_utf8(held) {
-                Ok(text) => {
-                    let digest = *Sha256::of(text.as_bytes()).as_bytes();
-                    Read::Text(text, Some(digest))
-                }
-                Err(cut) => Read::Bytes(cut.into_bytes().len() as u64),
+        page.onto(&mut held);
+        open.read = match end {
+            PageEnd::More { length } => Read::Partial {
+                bytes: held,
+                length,
             },
+            PageEnd::File => {
+                let digest = Some(*Sha256::of(&held).as_bytes());
+                match String::from_utf8(held) {
+                    Ok(text) => Read::Text(text, digest),
+                    Err(cut) => Read::Bytes(cut.as_bytes().len() as u64, digest),
+                }
+            }
         };
         let key = open.key.clone();
         let whole = open.whole;
@@ -663,10 +668,10 @@ mod tests {
 
         // Saving cancels a refresh in flight. A refusal still owes that refresh on undo.
         let cancelled = opens.changed_where(|_| true)[0].1;
-        opens.typed(&"a", "another edit".into());
+        opens.typed(&"a", "another edit".to_owned());
         let sent = opens.save(&"a", false).unwrap();
         assert_eq!(opens.settle(sent, Err(Refused::Said("no".into()))), None);
-        let again = opens.typed(&"a", "updated".into()).unwrap();
+        let again = opens.typed(&"a", "updated".to_owned()).unwrap();
         opens.read(again, text("latest", "8"));
         opens.read(cancelled, text("earlier", "7"));
         assert_eq!(opens.shown().unwrap().text(), "latest");
@@ -776,7 +781,7 @@ mod tests {
             let reading = opens.tab(key).unwrap();
             opens.read(reading, text("original", key));
             if key != "clean" {
-                opens.typed(&key, "edited".into());
+                opens.typed(&key, "edited".to_owned());
                 let sent = opens.save(&key, false).unwrap();
                 if key == "a" {
                     opens.settle(sent, Err(Refused::Changed));
@@ -791,7 +796,7 @@ mod tests {
         assert_eq!((retry.key, retry.mode), ("b", SaveMode::Update("b")));
         opens.tab("a");
         assert_eq!(opens.shown().unwrap().refused, Some(Refused::Changed));
-        let read = opens.typed(&"a", "original".into()).unwrap();
+        let read = opens.typed(&"a", "original".to_owned()).unwrap();
         opens.read(read, text("changed while away", "new"));
         assert_eq!(opens.shown().unwrap().text(), "changed while away");
         assert!(opens.unfinished());
@@ -845,8 +850,12 @@ mod tests {
         assert_eq!(opens.page(first, page(4, b"two\n", Some(14))), None);
         assert_eq!(opens.whole(&"big"), Some((first, ReadFrom::Byte(8))));
         let small = opens.tab("small").unwrap();
-        assert_eq!(opens.page(small, page(0, &[0x89, b'P', 0xff], None)), None);
-        assert_eq!(opens.shown().unwrap().read, Read::Bytes(3));
+        let bytes = [0x89, b'P', 0xff];
+        assert_eq!(opens.page(small, page(0, &bytes, None)), None);
+        assert_eq!(
+            opens.shown().unwrap().read,
+            Read::Bytes(3, Some(*Sha256::of(bytes).as_bytes()))
+        );
         let next = opens.page(first, page(8, b"three\n", Some(14)));
         assert_eq!(
             next,

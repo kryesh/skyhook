@@ -2,7 +2,7 @@
 //! latest checkpoint, each with the state its request sent.
 use skyhook_display::identity::AgentId;
 use skyhook_display::{
-    provider::protocol::{Entry, State, StateLifetime, Usage},
+    provider::protocol::{AssistantItem, Entry, State, StateLifetime, ToolResult, Usage},
     session::{Message, RuntimeState, UserPart},
 };
 use std::sync::Arc;
@@ -17,19 +17,39 @@ use skyhook_display::session::{MessageSeq, RecordSeq, RequestSeq};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Projection {
     pub checkpoint: Option<RecordSeq>,
-    pub messages: Vec<Projected>,
+    /// Only append through the fold. Order is stable for each run of results
+    /// except when a later commit extends that run.
+    pub(super) messages: Vec<Projected>,
 }
 
 /// A message of an agent's projected history.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Projected {
     /// The record that carries it: a commit, or the checkpoint.
     pub sequence: RecordSeq,
     pub message: Message,
-    /// The runtime state the request that produced this response sent. Later requests
+    /// The rendered state the request that produced this response sent. Later requests
     /// send it again before the response while reasoning bound to that conversation is
     /// kept: after the latest checkpoint and mode switch.
-    pub sent: Option<RuntimeState>,
+    pub sent: Option<String>,
+    prepared: Prepared,
+}
+
+/// Only the parts that require rendering or matching. Journal order and typed
+/// job views still govern trimming, retention and the identity of the history.
+#[derive(Clone, Debug)]
+enum Prepared {
+    None,
+    /// Indices relative to this run's first result, in call order.
+    Order(Box<[usize]>),
+    /// Persisted state or a job notification, not ordinary user input.
+    Runtime(Arc<Entry>),
+}
+
+impl PartialEq for Projected {
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence == other.sequence && self.message == other.message && self.sent == other.sent
+    }
 }
 
 impl Projected {
@@ -41,6 +61,7 @@ impl Projected {
             sequence,
             message: message.without_bound_reasoning(),
             sent: None,
+            prepared: Prepared::None,
         }
     }
 }
@@ -55,6 +76,34 @@ impl Projection {
         }
     }
 
+    /// In journal order, including the opening checkpoint if present.
+    pub fn messages(&self) -> &[Projected] {
+        &self.messages
+    }
+
+    /// A summary treats an unanswered assistant turn as evidence, not native
+    /// calls. This only removes the last turn, never part of an exchange.
+    pub(crate) fn take_pending(&mut self) -> Option<Vec<AssistantItem>> {
+        if let Some(last) = self.messages.last_mut()
+            && let Message::Assistant(items) = &mut last.message
+            && items.iter().any(|item| item.call().is_some())
+        {
+            let items = std::mem::take(items);
+            self.messages.pop();
+            Some(items)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_commits(messages: Vec<Projected>) -> Self {
+        Self {
+            checkpoint: None,
+            messages,
+        }
+    }
+
     /// The messages the agent committed: those after the checkpoint's own.
     pub fn commits(&self) -> &[Projected] {
         &self.messages[usize::from(self.checkpoint.is_some())..]
@@ -66,8 +115,8 @@ impl Projection {
     }
 
     /// Each message with the state sent before it.
-    pub fn history(&self) -> impl Iterator<Item = (&Message, Option<&RuntimeState>)> {
-        (self.messages.iter()).map(|projected| (&projected.message, projected.sent.as_ref()))
+    pub fn history(&self) -> impl Iterator<Item = (&Message, Option<&str>)> {
+        (self.messages.iter()).map(|projected| (&projected.message, projected.sent.as_deref()))
     }
 
     /// The latest state committed to the history.
@@ -97,13 +146,12 @@ impl Projection {
     /// Keep the speakers and original order, including visible replies beside calls.
     /// Only an actual omission invalidates the earlier occupancy report.
     fn keep_dialogue(&mut self, range: std::ops::Range<usize>) -> bool {
-        use skyhook_display::provider::protocol::AssistantItem;
-
         let mut shortened = false;
         let removed = self
             .messages
             .extract_if(range, |source| match &mut source.message {
                 Message::User(parts) => {
+                    source.prepared = Prepared::None;
                     let before = parts.len();
                     parts.retain(|part| {
                         matches!(part, UserPart::Text { .. } | UserPart::ParentInput { .. })
@@ -143,7 +191,7 @@ impl Projection {
         match &record.event {
             SessionEvent::ModelRequested { tail, .. } => {
                 let sent = match tail.last() {
-                    Some(Message::State(state)) => Some(state.clone()),
+                    Some(Message::State(state)) => Some(state.to_string()),
                     _ => None,
                 };
                 *requested = Some((record.sequence.request(), sent));
@@ -152,15 +200,17 @@ impl Projection {
                 sequence: record.sequence,
                 message: message.clone(),
                 sent: None,
+                prepared: Prepared::None,
             }),
             SessionEvent::ResponseCompleted {
                 attempt, message, ..
-            } if let Some((request, Some(state))) = requested
+            } if let Some((request, state)) = requested
+                && state.is_some()
                 && *request == attempt.request
                 && let Some(response) = (self.messages.iter_mut().rev())
                     .find(|projected| projected.sequence == RecordSeq::from(*message)) =>
             {
-                response.sent = Some(state.clone());
+                response.sent = state.take();
             }
             SessionEvent::ModeChanged { .. } => self.unbind(),
             _ => {}
@@ -175,67 +225,103 @@ impl Projection {
         }
     }
 
-    /// The request context: the history, then `tail` as the request's own state.
+    /// The request context: superseded state before the response it belongs to,
+    /// then the tail as the request's own state. Results are committed as calls
+    /// finish, but sent as one message per exchange, in call order.
     #[must_use]
-    pub fn context<'a>(&self, tail: impl IntoIterator<Item = &'a Message>) -> Vec<Entry> {
-        let mut context = render_history(self.history());
-        let current = tail
-            .into_iter()
-            .map(|message| message.entry(StateLifetime::Current));
-        context.extend(current);
+    pub fn context<'a>(&mut self, tail: impl IntoIterator<Item = &'a Message>) -> Vec<Entry> {
+        use skyhook_display::provider::protocol::Message as Sent;
+        let mut context = Vec::with_capacity(self.messages.len() + 1);
+        let mut calls: &[_] = &[];
+        let same_exchange = |left: &Projected, right: &Projected| {
+            matches!(left.message, Message::Tool(_))
+                && matches!(right.message, Message::Tool(_))
+                && right.sent.is_none()
+        };
+        for batch in self.messages.chunk_by_mut(same_exchange) {
+            if let Some(text) = &batch[0].sent {
+                context.push(Entry::State(State {
+                    text: text.clone(),
+                    lifetime: StateLifetime::Superseded,
+                }));
+            }
+            if matches!(batch[0].message, Message::Tool(_)) {
+                let results = ordered_results(batch, calls);
+                context.push(Entry::Message(Sent::Tool(results)));
+                continue;
+            }
+            let source = &mut batch[0];
+            let message = &mut source.message;
+            if let Message::Assistant(items) = message {
+                for item in &mut *items {
+                    if let AssistantItem::ToolCall { call, .. } = item {
+                        call.release_arguments();
+                    }
+                }
+                context.push(Entry::Message(Sent::Assistant(items.clone())));
+                calls = items;
+                continue;
+            }
+            if let Prepared::Runtime(entry) = &source.prepared {
+                context.push((**entry).clone());
+                continue;
+            }
+            let entry = message.entry(StateLifetime::Persisted);
+            if matches!(&entry, Entry::State(_))
+                || matches!(&entry, Entry::Message(Sent::User(parts)) if parts.iter().any(|part| part.is_runtime()))
+            {
+                source.prepared = Prepared::Runtime(Arc::new(entry.clone()));
+            }
+            context.push(entry);
+        }
+        context.extend(
+            tail.into_iter()
+                .map(|message| message.entry(StateLifetime::Current)),
+        );
         context
     }
 }
 
-/// History as a provider receives it: each message's sent state superseded before it.
-/// Tool results are committed one message per call as each call finishes; providers
-/// receive one tool message per exchange, ordered like the calls that produced it.
-#[must_use]
-pub fn render_history<'a>(
-    messages: impl IntoIterator<Item = (&'a Message, Option<&'a RuntimeState>)>,
-) -> Vec<Entry> {
-    use skyhook_display::provider::protocol::Message as Sent;
-    let mut messages = messages.into_iter().peekable();
-    let mut merged = Vec::new();
-    let mut calls: &[_] = &[];
-    while let Some((message, sent)) = messages.next() {
-        merged.extend(sent.map(|state| {
-            Entry::State(State {
-                text: state.to_string(),
-                lifetime: StateLifetime::Superseded,
-            })
-        }));
-        if let Message::Assistant(items) = message {
-            calls = items;
+fn ordered_results(batch: &mut [Projected], calls: &[AssistantItem]) -> Vec<ToolResult> {
+    for source in &mut *batch {
+        if let Message::Tool(result) = &mut source.message {
+            result.result.release_tree();
         }
-        let Message::Tool(first) = message else {
-            merged.push(message.entry(StateLifetime::Persisted));
-            continue;
-        };
-        let mut results = vec![first.clone()];
-        while let Some((Message::Tool(result), None)) = messages.peek() {
-            results.push(result.clone());
-            messages.next();
-        }
-        if results.len() > 1 {
-            let order: indexmap::IndexSet<_> = calls
-                .iter()
-                .filter_map(|item| item.call().map(|call| call.id()))
-                .collect();
-            results.sort_by_cached_key(|result| {
-                order
-                    .get_index_of(result.call_id.as_str())
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        merged.push(Entry::Message(Sent::Tool(results)));
     }
-    merged
+    fn result(source: &Projected) -> &ToolResult {
+        let Message::Tool(result) = &source.message else {
+            unreachable!()
+        };
+        result
+    }
+    if batch.len() == 1 {
+        return vec![result(&batch[0]).clone()];
+    }
+    // Only a new or extended exchange needs to match calls to results.
+    let collect = |indices: &[usize]| indices.iter().map(|&i| result(&batch[i]).clone()).collect();
+    if let Prepared::Order(indices) = &batch[0].prepared
+        && indices.len() == batch.len()
+    {
+        return collect(indices);
+    }
+    let order: indexmap::IndexSet<_> = calls
+        .iter()
+        .filter_map(|item| item.call().map(|call| call.id()))
+        .collect();
+    let mut indices: Vec<_> = (0..batch.len()).collect();
+    indices.sort_by_cached_key(|i| {
+        order
+            .get_index_of(result(&batch[*i]).call_id.as_str())
+            .unwrap_or(usize::MAX)
+    });
+    let results = collect(&indices);
+    batch[0].prepared = Prepared::Order(indices.into_boxed_slice());
+    results
 }
 
 /// What a history fold carries between records: the agent's latest request, and the
 /// state ending its tail.
-pub(crate) type Requested = Option<(RequestSeq, Option<RuntimeState>)>;
+pub(crate) type Requested = Option<(RequestSeq, Option<String>)>;
 
 /// What an agent's journal holds as its context opens: its history through `through`,
 /// the newest record applied then, and a feed of every record of the agent its history
@@ -361,10 +447,7 @@ mod tests {
     use serde_json::json;
     use skyhook_display::{identity::SessionId, provider::model::ModelRef};
     use skyhook_display::{
-        provider::protocol::{
-            AssistantItem, Binding, HistoryLifetime, ModelRequest, ReplayFormat, ToolCall,
-            ToolResult,
-        },
+        provider::protocol::{Binding, HistoryLifetime, ModelRequest, ReplayFormat, ToolCall},
         session::{
             AttemptRef, CompactionCheckpoint, CompactionTrigger, ModelPurpose, SessionEvent,
         },
@@ -692,11 +775,11 @@ mod tests {
         );
         let cut = respond(stale, cut).await;
         let three = append(&runtime, requested(cut, 4)).await;
-        let projection = projected(store, agent).await;
+        let mut projection = projected(store, agent).await;
         let sent: Vec<_> = (projection.messages.iter())
-            .map(|projected| projected.sent.as_ref().map(|state| state.time.timestamp()))
+            .map(|projected| projected.sent.clone())
             .collect();
-        assert_eq!(sent, [None, Some(1), None, None]);
+        assert_eq!(sent, [None, Some(state(1).to_string()), None, None]);
         assert_eq!(get(&[hello, answered, more, cut]), sequences(&projection));
         let request = store.reconstruct_model_request(three.request());
         let (_, request) = request.await.unwrap();
@@ -714,7 +797,34 @@ mod tests {
         respond(four, skyhook_display::session::CompletedOutcome::Answer).await;
         let switched = projected(store, agent).await;
         let sent: Vec<_> = switched.history().filter_map(|(_, sent)| sent).collect();
-        assert_eq!(sent, [&state(5)]);
+        assert_eq!(sent, [state(5).to_string()]);
+    }
+
+    #[test]
+    fn reducing_a_previously_sent_message_keeps_only_its_dialogue() {
+        let user = Message::User(vec![
+            UserPart::Text {
+                text: "keep".into(),
+            },
+            UserPart::JobEvents {
+                events: vec![skyhook_display::session::JobEvent::Edited {
+                    paths: vec!["file".into()],
+                }],
+            },
+        ]);
+        let mut history =
+            Projection::from_commits(vec![Projected::unbound(RecordSeq::new(1), user.clone())]);
+        for _ in 0..2 {
+            assert_eq!(
+                history.context(None),
+                [user.entry(StateLifetime::Persisted)]
+            );
+        }
+        assert!(history.keep_dialogue(0..1));
+        assert_eq!(
+            history.context(None),
+            [text_message("keep").entry(StateLifetime::Persisted)]
+        );
     }
 
     /// The trim keeps the opening exchange and resumes at the user or assistant message
@@ -733,7 +843,7 @@ mod tests {
             Message::Tool(ToolResult {
                 call_id: id.into(),
                 name: "read".into(),
-                result: json!("ok"),
+                result: json!("ok").into(),
                 images: vec![],
                 is_error: false,
             })
@@ -762,7 +872,16 @@ mod tests {
         ];
         long.extend(ids.iter().rev().map(|id| result(id)));
         long.extend([calls(&["i"]), result("i"), text_message("late")]);
-        let rendered = projection(&long).context(None);
+        // Extending a partial exchange changes provider order, never the journal
+        // sequence or any earlier request that a provider might still hold.
+        let mut live = projection(&long[..5]);
+        let first = live.context(None);
+        let complete = projection(&long);
+        live.messages.extend_from_slice(&complete.messages[5..]);
+        let rendered = live.context(None);
+        assert_eq!(rendered, live.context(None));
+        assert_eq!(live, complete);
+        assert_eq!(first, projection(&long[..5]).context(None));
         let batches = rendered.iter().filter_map(|entry| match entry {
             Entry::Message(skyhook_display::provider::protocol::Message::Tool(batch)) => Some(
                 batch
@@ -815,7 +934,7 @@ mod tests {
         store.append(child.clone(), child_start).await.unwrap();
         let png = crate::tests::png(b"image payload").await;
         let image = store
-            .store_image(Some("test.png".into()), &png)
+            .store_image(Some("test.png".into()), png.clone())
             .await
             .unwrap();
         let notes = skyhook_media::AttachmentRef::Text(skyhook_media::TextRef {
@@ -839,7 +958,7 @@ mod tests {
         let replay = envelope(
             ReplayFormat::Messages,
             "original-model",
-            payload,
+            payload.clone(),
             Binding::Free,
         );
         let reasoning = AssistantItem::reasoning("reasoning-item", 0, "reasoning", Some(replay));
@@ -851,7 +970,7 @@ mod tests {
         let tool = Message::Tool(ToolResult {
             call_id: "read-1".into(),
             name: "read".into(),
-            result: json!({"ok":true}),
+            result: payload.into(),
             images: vec![image.clone()],
             is_error: false,
         });
@@ -913,7 +1032,7 @@ mod tests {
         expected.history_lifetime = history_lifetime;
         assert_eq!(restored, expected);
         // Value equality ignores key order and the sign of zero; the wire bytes must not.
-        let wire = |request: &ModelRequest| serde_json::to_string(&request.context[1]).unwrap();
+        let wire = |request: &ModelRequest| serde_json::to_string(&request.context).unwrap();
         assert_eq!(wire(&restored), wire(&expected));
         let mut cache = skyhook_media::LoadedBlobs::default();
         store.load_blobs(&mut restored, &mut cache).await.unwrap();
@@ -985,7 +1104,7 @@ mod tests {
         let projection = projected(store, agent).await;
         assert_eq!(projection.messages[3].message, signed);
         let replays = |request: &ModelRequest, projection: &Projection| {
-            (request.context).starts_with(&render_history(projection.history()))
+            (request.context).starts_with(&projection.clone().context(None))
         };
         assert!(replays(&replayed(before).await, &projection));
         // A mode switch changes the conversation too: bound reasoning before it is

@@ -176,7 +176,7 @@ mod tests {
 
     use skyhook_display::ChildPage;
     use skyhook_display::job::{JobRole, JobState, RunTiming};
-    use skyhook_display::session::TranscriptPage;
+    use skyhook_display::session::ConversationPage;
 
     fn issued(id: u64, parent: u64, state: JobState) -> JobEnvelope {
         let mut call = job(id, 1, "call");
@@ -303,7 +303,7 @@ mod tests {
         let roots = [parent, job(5, 1, "other")];
         let mut window = Window::opened(
             root(),
-            TranscriptPage {
+            ConversationPage {
                 first: 0,
                 records: Vec::new(),
                 facts: Default::default(),

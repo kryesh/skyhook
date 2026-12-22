@@ -361,7 +361,7 @@ mod tests {
     use std::sync::{Arc, atomic::Ordering};
 
     use super::*;
-    use crate::tool::authorization::Asking;
+    use crate::tool::authorization::{Asking, AuthorizationArguments};
     use crate::{
         job::CancellationToken,
         remote::tests::{ConnectionFactory, ShimFactory},
@@ -591,13 +591,15 @@ mod tests {
         subject: &AuthorizationSubject,
     ) -> Result<(), RemoteError> {
         let permissions = route.permissions();
-        let arguments = serde_json::to_value(route.authorization_arguments())
-            .expect("route arguments serialize");
+        let arguments = AuthorizationArguments {
+            route: Some(route.authorization_arguments()),
+            ..Default::default()
+        };
         let authorize = router.authorization.authorize(
             subject,
-            "connect_target".to_owned(),
+            "connect_target",
             permissions,
-            arguments,
+            &arguments,
             &[],
             Asking::Allowed,
         );
@@ -798,14 +800,14 @@ mod tests {
         let path = |target: &str| crate::tests::path_resource(&target.parse().unwrap(), "/src");
         let mcp = ResourceId::mcp("server", "operation");
         let asked = || policy.requests.lock().unwrap().len();
+        let arguments = AuthorizationArguments::default();
         let authorize = async |resource: &ResourceId| {
             let permission = PermissionUse::exact(Capability::Write, resource.clone());
-            let (tool, arguments) = ("tool".to_owned(), serde_json::Value::Null);
             let authorize = (router.authorization).authorize(
                 &caller,
-                tool,
+                "tool",
                 vec![permission],
-                arguments,
+                &arguments,
                 &[],
                 Asking::Allowed,
             );
@@ -820,24 +822,22 @@ mod tests {
         assert_eq!(authorize(&mcp).await.unwrap(), 3);
         assert_eq!(authorize(&path("build")).await.unwrap(), 4);
         assert_eq!(authorize(&path("deep")).await.unwrap(), 5);
-        let (tool, arguments) = ("connect_target".to_owned(), serde_json::Value::Null);
         let route = (router.authorization).authorize(
             &caller,
-            tool,
+            "connect_target",
             stale.permissions(),
-            arguments,
+            &arguments,
             &[],
             Asking::Allowed,
         );
         assert_matches!(route.await, Err(AuthorizationError::TargetRedefined));
-        let (tool, arguments) = ("tool".to_owned(), serde_json::Value::Null);
         let permission = PermissionUse::exact(Capability::Write, path("build"));
         let admitted = [stale.identity()];
         let forwarded = (router.authorization).authorize(
             &caller,
-            tool,
+            "tool",
             vec![permission],
-            arguments,
+            &arguments,
             &admitted,
             Asking::Allowed,
         );

@@ -12,6 +12,7 @@ pub mod error;
 pub mod output;
 #[cfg(not(target_family = "wasm"))]
 pub mod path;
+pub mod reads;
 pub mod schema;
 #[cfg(not(target_family = "wasm"))]
 pub mod source;

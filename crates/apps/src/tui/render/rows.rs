@@ -9,6 +9,7 @@ use std::{ops::Index, sync::OnceLock};
 #[derive(Default)]
 pub(super) struct Laid {
     pub(super) rows: Vec<Row>,
+    pub(super) prefix: crate::tui::markdown::Prefix,
     /// Sorted and unique.
     pub(super) sources: Vec<u64>,
     /// Fenced code found while laying out Markdown, for highlight scheduling.
@@ -112,12 +113,12 @@ impl RowBlocks {
     }
     /// Lay the `dirty` entries out again, then sum heights from the first entry
     /// that moved.
-    pub(super) fn layout(&mut self, dirty: &[usize], mut lay_out: impl FnMut(usize) -> Laid) {
+    pub(super) fn layout(&mut self, dirty: &[usize], mut lay_out: impl FnMut(usize, &mut Laid)) {
         for &index in dirty {
             let block = &mut self.blocks[index];
             let height = block.laid.rows.len();
             block.order.take();
-            block.laid = lay_out(index);
+            lay_out(index, &mut block.laid);
             let sources = &mut block.laid.sources;
             sources.extend(block.laid.fences.highlight_sources());
             sources.sort_unstable();
@@ -165,10 +166,8 @@ mod tests {
             let mut blocks = Self::default();
             blocks.reset(1);
             let mut rows = Some(rows);
-            blocks.layout(&[0], |_| Laid {
-                rows: rows.take().expect("one entry"),
-                sources: Vec::new(),
-                fences: Document::default(),
+            blocks.layout(&[0], |_, laid| {
+                laid.rows = rows.take().expect("one entry");
             });
             blocks
         }
@@ -222,15 +221,12 @@ mod tests {
                 let rows = (0..(index + round) % 4).map(|row| format!("{round}:{index}:{row}"));
                 self.0[index] = (rows.collect(), vec![index as u64 % 2, 7, 7]);
             }
-            actual.layout(dirty, |index| {
+            actual.layout(dirty, |index, laid| {
                 let line = |text: &String| ratatui::text::Line::from(text.clone());
                 let row =
                     |text| super::super::tests::fixture_row(line(text), Default::default(), 0, 80);
-                Laid {
-                    rows: self.0[index].0.iter().map(row).collect(),
-                    sources: self.0[index].1.clone(),
-                    fences: Document::default(),
-                }
+                laid.rows = self.0[index].0.iter().map(row).collect();
+                laid.sources = self.0[index].1.clone();
             });
             self.check(actual);
         }

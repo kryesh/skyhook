@@ -112,13 +112,33 @@ async fn tunnel(stream: &mut TcpStream, authority: &str, proxy: &Intercept) -> i
     }
     request.extend_from_slice(b"\r\n");
     stream.write_all(&request).await?;
-    // Read byte by byte: whatever follows the answer's head is the server's.
-    let mut answer = Vec::new();
-    while !answer.ends_with(b"\r\n\r\n") {
-        if answer.len() == ANSWER_BYTES {
+    answer(stream).await
+}
+
+async fn answer(stream: &mut TcpStream) -> io::Result<()> {
+    let mut answer = vec![0; ANSWER_BYTES];
+    let mut used: usize = 0;
+    loop {
+        if used == ANSWER_BYTES {
             return Err(io::Error::other("the proxy's answer is too long"));
         }
-        answer.push(stream.read_u8().await?);
+        // Consume only the head. The tunnel may already have bytes in the same packet,
+        // and the delimiter may have begun in the previous read.
+        let read = stream.peek(&mut answer[used..]).await?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let from = used.saturating_sub(3);
+        let end = answer[from..used + read]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|offset| from + offset + 4);
+        let until = end.unwrap_or(used + read);
+        stream.read_exact(&mut answer[used..until]).await?;
+        if end.is_some() {
+            break;
+        }
+        used = until;
     }
     let line = answer.split(|byte| *byte == b'\r').next();
     let line = line.unwrap_or_default();
@@ -386,6 +406,30 @@ mod tests {
                  Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=\r\n\r\n"
             );
             assert_eq!(tunnels.try_recv().ok(), tunnelled.then_some(asked));
+        }
+    }
+
+    /// The limit ends at the delimiter, even when the first bytes of the tunnel
+    /// arrive with the answer.
+    #[tokio::test]
+    async fn a_proxy_answer_ends_where_the_tunnel_begins() {
+        let (listener, address) = listen().await;
+        for size in [64, ANSWER_BYTES, ANSWER_BYTES + 1] {
+            let mut reader = TcpStream::connect(address).await.unwrap();
+            let (mut writer, _) = listener.accept().await.unwrap();
+            let mut head = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+            head.resize(size - 4, b'x');
+            head.extend_from_slice(b"\r\n\r\nfirst");
+            writer.write_all(&head).await.unwrap();
+            let agreed = bounded(answer(&mut reader)).await;
+            if size > ANSWER_BYTES {
+                assert!(agreed.is_err());
+            } else {
+                agreed.unwrap();
+                let mut first = [0; 5];
+                bounded(reader.read_exact(&mut first)).await.unwrap();
+                assert_eq!(&first, b"first");
+            }
         }
     }
 

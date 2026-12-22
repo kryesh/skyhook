@@ -1,9 +1,6 @@
 //! Registration options: how a tool is exposed, bound, authorized and described.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, OnceLock},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use schemars::JsonSchema;
 use serde_json::Value;
@@ -13,10 +10,10 @@ use skyhook_display::job::JobRole;
 
 use super::{
     RegistryError, ScriptBinding, ToolPlacement,
-    schema::{add_conditional, check_conditional, normalize_result_schema, validate_output_schema},
+    schema::{check_conditional, validate_output_schema},
 };
 use skyhook_display::tool::policy::{Capability, CapabilitySet, ResourceId};
-use skyhook_tools::schema::result_schema;
+use skyhook_tools::schema::{ResultSchema, normalize_result_schema};
 
 /// (object pointer, property name, the property's schema for an agent)
 pub(super) type ConditionalProperty = (String, String, ComputedSchema);
@@ -53,36 +50,6 @@ pub enum ResultDocs {
     Described,
 }
 
-/// A result schema shared across registrations and their surfaces.
-#[derive(Clone)]
-pub struct ResultSchema {
-    schema: Arc<Value>,
-    normalized: Arc<OnceLock<Arc<Value>>>,
-}
-
-impl From<Value> for ResultSchema {
-    fn from(schema: Value) -> Self {
-        Self {
-            schema: Arc::new(schema),
-            normalized: Arc::default(),
-        }
-    }
-}
-
-impl ResultSchema {
-    // A clone can still be registered with conditional properties. Normalize in place
-    // only when the declaration is ours alone, and share one copy otherwise.
-    fn normalize(&mut self) {
-        self.schema = self
-            .normalized
-            .get_or_init(|| {
-                normalize_result_schema(Arc::make_mut(&mut self.schema));
-                self.schema.clone()
-            })
-            .clone();
-    }
-}
-
 #[derive(Default)]
 pub struct ToolOptions {
     pub(super) job_role: JobRole,
@@ -100,7 +67,7 @@ pub struct ToolOptions {
     pub(super) conditional_inputs: Vec<ConditionalProperty>,
     pub(super) restriction: Option<(Capability, Restriction)>,
     /// Like `conditional_inputs`, for properties of the result schema.
-    conditional_outputs: Vec<ConditionalProperty>,
+    pub(super) conditional_outputs: Vec<ConditionalProperty>,
     output_schema: Option<ResultSchema>,
     pub(super) result_docs: ResultDocs,
 }
@@ -241,6 +208,12 @@ impl ToolOptions {
     }
 
     #[must_use]
+    pub(in crate::tool) fn root_read(mut self, tool: skyhook_tools::spec::ReadTool) -> Self {
+        self.script_binding = ScriptBinding::RootRead(tool);
+        self
+    }
+
+    #[must_use]
     pub fn script_unavailable(mut self) -> Self {
         self.script_binding = ScriptBinding::Unavailable;
         self
@@ -258,32 +231,24 @@ impl ToolOptions {
         self
     }
 
-    pub(super) fn prepare_output(&mut self) -> Result<(), RegistryError> {
-        let Some(output) = &mut self.output_schema else {
-            return Ok(());
+    pub(super) fn prepare_output(&mut self) -> Result<Option<Arc<Value>>, RegistryError> {
+        let Some(output) = self.output_schema.take() else {
+            return Ok(None);
         };
         // Check the declaration before normalization turns `true` into `{}`.
-        check_conditional(&output.schema, &self.conditional_outputs, "output")?;
-        output.normalize();
+        check_conditional(output.declared(), &self.conditional_outputs, "output")?;
+        let schema = output.into_normalized();
         // A location must also survive removal of annotations.
-        check_conditional(&output.schema, &self.conditional_outputs, "output")?;
-        validate_output_schema(&output.schema)
-    }
-
-    pub(super) fn output_for(&self, capabilities: &CapabilitySet) -> Option<Arc<Value>> {
-        let mut output = self.output_schema.as_ref()?.schema.clone();
-        if !self.conditional_outputs.is_empty() {
-            let schema = Arc::make_mut(&mut output);
-            add_conditional(schema, &self.conditional_outputs, capabilities, None);
-        }
-        Some(output)
+        check_conditional(&schema, &self.conditional_outputs, "output")?;
+        validate_output_schema(&schema)?;
+        Ok(Some(schema))
     }
 
     /// Register results by `O`'s serialization contract: an absent field is a
     /// skipped `Option<T>`, described as `T`.
     #[must_use]
     pub fn result<O: JsonSchema + 'static>(self) -> Self {
-        self.output_schema(result_schema::<O>())
+        self.output_schema(ResultSchema::of::<O>())
     }
 
     #[must_use]

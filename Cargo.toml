@@ -3,7 +3,9 @@ resolver = "2"
 members = [
     "crates/base",
     "crates/macros",
+    "crates/markdown",
     "crates/media",
+    "crates/script",
     "crates/skyhook",
     "crates/display",
     "crates/config",
@@ -23,7 +25,7 @@ members = [
 default-members = ["crates/apps"]
 
 [workspace.package]
-version = "0.8.3"
+version = "0.8.4"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
@@ -36,8 +38,10 @@ skyhook-config = { path = "crates/config" }
 skyhook-display = { path = "crates/display" }
 skyhook-link = { path = "crates/link" }
 skyhook-macros = { path = "crates/macros" }
+skyhook-markdown = { path = "crates/markdown" }
 skyhook-media = { path = "crates/media" }
 skyhook-root = { path = "crates/root" }
+skyhook-script = { path = "crates/script" }
 skyhook-tools = { path = "crates/tools" }
 skyhook-worker = { path = "crates/worker" }
 skyhook-security = { path = "crates/products/security" }
@@ -79,6 +83,7 @@ image = { version = "0.25", default-features = false, features = [
 indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
+memchr = "2"
 mimalloc = "0.1"
 jsonschema = { version = "0.67", default-features = false }
 proc-macro2 = "1"
@@ -112,7 +117,6 @@ serde_path_to_error = "0.1"
 serde-saphyr = "3.1"
 serde_with = { version = "3", default-features = false, features = ["macros"] }
 sha2 = "0.11"
-struson = "0.8"
 tempfile = "3"
 tera = { version = "2", default-features = false, features = [
     "preserve_order",

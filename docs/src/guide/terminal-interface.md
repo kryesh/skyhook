@@ -85,8 +85,10 @@ shows briefly on the notice line instead. An export finishes even if you switch 
 session meanwhile.
 
 An expanded job card shows a summary of the job's output: the preview the model sees, with what
-it left out, and the [file](../reference/job-output.md#spill-files) each field past 4 MiB is
-kept in, to open there. Reading it does not acknowledge the agent's pending
+it left out, and where to find each field kept in a [file](../reference/job-output.md#spill-files).
+Expand a call under a script to see its own result. For [snapshots kept on the
+root](../reference/job-output.md#script-calls-on-a-connected-root), the card loads the preview
+from there while connected. Reading it does not acknowledge the agent's pending
 notifications. Select a job and press `c` to confirm, then request cancellation (useful for
 background jobs, since interrupting already cancels the foreground tool).
 

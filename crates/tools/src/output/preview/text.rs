@@ -1,18 +1,18 @@
 //! How one string is shortened, with the record of what that leaves out.
 use serde_json::Value;
 
-use super::{HEAD_SHARE, TEXT_BYTES, TEXT_LINES, pool::Text};
-use skyhook_display::job::output::OutputTruncation;
-use skyhook_tools::output::FieldPointer;
+use super::{HEAD_SHARE, TEXT_BYTES, TEXT_LINES, json_bytes, pool::Text, serialized_bytes};
+use crate::output::FieldPointer;
+use crate::output::OutputTruncation;
 
 /// The prefix of `text` kept within `bytes` (and `lines`, preferring whole lines
 /// there), and its record when it is shorter than the string.
-pub(super) fn shorten(
-    text: &Text,
+fn shorten<'a>(
+    text: &'a Text,
     field: &FieldPointer,
     bytes: usize,
     lines: Option<usize>,
-) -> (Value, Option<OutputTruncation>) {
+) -> (&'a str, Option<OutputTruncation>) {
     let prefix = &text.prefix;
     let line_end = lines.and_then(|lines| {
         prefix
@@ -22,11 +22,11 @@ pub(super) fn shorten(
             .nth(lines - 1)
             .map(|(index, _)| index + 1)
     });
-    let mut end = bytes.min(prefix.len()).min(line_end.unwrap_or(usize::MAX));
-    end = match std::str::from_utf8(&prefix[..end]) {
-        Ok(_) => end,
-        Err(error) => error.valid_up_to(),
-    };
+    let limit = bytes.min(prefix.len()).min(line_end.unwrap_or(usize::MAX));
+    let valid = std::str::from_utf8(&prefix[..limit]).unwrap_or_else(|error| {
+        std::str::from_utf8(&prefix[..error.valid_up_to()]).expect("valid UTF-8 prefix")
+    });
+    let mut end = valid.len();
     if lines.is_some()
         && end < text.bytes
         && let Some(last) = prefix[..end].iter().rposition(|&byte| byte == b'\n')
@@ -37,9 +37,9 @@ pub(super) fn shorten(
     if end > 0 && prefix.get(end) == Some(&b'\n') && prefix[end - 1] == b'\r' {
         end -= 1;
     }
-    let kept = String::from_utf8_lossy(&prefix[..end]).into_owned();
+    let kept = &valid[..end];
     if end >= text.bytes {
-        return (kept.into(), None);
+        return (kept, None);
     }
     let line = 1 + prefix[..end].iter().filter(|&&byte| byte == b'\n').count();
     let offset =
@@ -50,7 +50,35 @@ pub(super) fn shorten(
         next_start: line,
         next_offset: (offset != 0).then_some(offset),
     };
-    (kept.into(), Some(record))
+    (kept, Some(record))
+}
+
+pub(super) fn sample(
+    text: &Text,
+    field: &FieldPointer,
+    clip: usize,
+) -> (Value, Option<OutputTruncation>) {
+    let (kept, cut) = shorten(text, field, clip, None);
+    // Cut only when the omitted suffix saves more than the record costs.
+    // The shared prefix and surrounding quotes cancel; escaping can only add bytes.
+    if let Some(record) = &cut
+        && clip < text.limit
+        && text.bytes <= text.limit
+    {
+        let saved = json_bytes(record);
+        if text.bytes - kept.len() <= saved
+            && let (whole, None) = shorten(text, field, text.limit, None)
+            && serialized_bytes(&whole[kept.len()..], saved + 2).is_ok()
+        {
+            return (whole.into(), None);
+        }
+    }
+    (kept.into(), cut)
+}
+
+pub(super) fn head_only(text: &Text, field: &FieldPointer) -> (Value, Option<OutputTruncation>) {
+    let (kept, record) = shorten(text, field, TEXT_BYTES, Some(TEXT_LINES));
+    (kept.into(), record)
 }
 
 /// `text` within the text-field limits, keeping its first and last whole lines
@@ -58,9 +86,8 @@ pub(super) fn shorten(
 /// the tail what that leaves. Text whose last line alone is over the tail's
 /// bytes is cut at its end instead, which a position inside a line continues.
 pub(super) fn ends(text: &Text, field: &FieldPointer) -> (Value, Option<OutputTruncation>) {
-    let (head_only, record) = shorten(text, field, TEXT_BYTES, Some(TEXT_LINES));
-    if record.is_none() {
-        return (head_only, record);
+    if text.bytes <= TEXT_BYTES && text.lines <= TEXT_LINES && text.prefix.len() >= text.bytes {
+        return head_only(text, field);
     }
     let total_lines = text.lines;
     let share = |limit: usize| limit * HEAD_SHARE.0 / HEAD_SHARE.1;
@@ -73,7 +100,7 @@ pub(super) fn ends(text: &Text, field: &FieldPointer) -> (Value, Option<OutputTr
         <[u8]>::len,
     );
     if tail_lines == 0 {
-        return (head_only, record);
+        return head_only(text, field);
     }
     let (next_start, tail_start) = (head_lines + 1, total_lines - tail_lines + 1);
     let kept = format!(
@@ -108,7 +135,7 @@ fn leading_lines(prefix: &[u8], lines: usize, bytes: usize) -> (&[u8], usize) {
 /// at most `lines`, whose `cost`s, each line's with its terminator, are together
 /// within `budget`. Its first bytes start a line only when it is the `whole`
 /// string.
-pub(in crate::job::output) fn trailing_lines(
+pub fn trailing_lines(
     end: &[u8],
     whole: bool,
     lines: usize,

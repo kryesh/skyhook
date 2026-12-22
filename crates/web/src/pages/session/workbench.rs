@@ -141,7 +141,6 @@ pub fn Workbench(room: RwSignal<bool>) -> impl IntoView {
         View::all(products)
     });
     let workspace = bench.workspace;
-    workspace.follow();
     let agents = Agents::new(shown);
     let shown_view = Memo::new(move |_| {
         let view = bench.view.get();
@@ -151,6 +150,9 @@ pub fn Workbench(room: RwSignal<bool>) -> impl IntoView {
             View::Agents
         }
     });
+    workspace.follow(Memo::new(move |_| {
+        shown.visible(Side::Right) && shown_view.get() == View::Changes
+    }));
     let order = Memo::new(move |_| views.with(|views| Pane::order(views, split.get())));
     let tab = tab(shown);
     let strip = move |side| {

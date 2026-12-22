@@ -8,14 +8,12 @@ use skyhook_base::path::TargetPath;
 use super::{Input, SpilledStream};
 use crate::fs::PermissionPolicy;
 
-/// Read a resolved path, naming it relative to `workspace`; a file's bytes from
-/// `from` on.
+/// Read a resolved path, naming it relative to `workspace`.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Read {
     pub path: TargetPath,
     pub workspace: TargetPath,
     pub mode: ReadMode,
-    pub from: ReadFrom,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -28,7 +26,25 @@ pub enum ReadMode {
     },
     Directory,
     /// A regular file's bytes.
-    File,
+    File(ReadRange),
+}
+
+/// A file's bytes from `from` up to (but not including) `end`, or to EOF.
+/// An opening event always reports the length of the file, not this range.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct ReadRange {
+    pub from: ReadFrom,
+    pub end: Option<u64>,
+    pub page: Option<ReadPage>,
+}
+
+/// Stop after `bytes` from the starting position or `lines` LF terminators
+/// and one following byte, whichever comes first. The extra byte distinguishes
+/// the last page from one that continues.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct ReadPage {
+    pub bytes: u64,
+    pub lines: u64,
 }
 
 /// What a read sends as it runs, in order.
@@ -46,7 +62,7 @@ pub enum ReadEvent {
 pub enum ReadEnd {
     /// The directory's entries were all sent.
     Directory,
-    /// The file's bytes were all sent; `shown` names it relative to the workspace.
+    /// The requested bytes were sent; `shown` names it relative to the workspace.
     File { shown: String },
     /// The text file was captured on this target; only its first bytes were sent.
     Spilled(SpilledStream),

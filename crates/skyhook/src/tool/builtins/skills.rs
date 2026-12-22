@@ -365,13 +365,18 @@ impl HostSkills {
     {
         let paths =
             (names.iter()).flat_map(|name| [name.clone(), format!("{name}/{INSTRUCTIONS_FILE}")]);
-        let resolved = files::resolve(machine, directory, paths).await?;
-        let (resolved, _) = resolved.as_chunks::<2>();
+        let mut resolved = files::resolve(machine, directory, paths).await?.into_iter();
+        let pairs = std::iter::from_fn(move || Some([resolved.next()?, resolved.next()?]));
         let inside = |path: String| match spelled {
             "." => path,
             _ => format!("{spelled}/{path}"),
         };
-        for (name, [skill, instructions]) in names.into_iter().zip(resolved) {
+        use futures_util::StreamExt;
+        // Each read can hold MAX_TEXT_BYTES. Overlap a few, keeping discovery order
+        // for warnings and the first error that stops the scan.
+        const READS: usize = 4;
+        let skills = futures_util::stream::iter(names.into_iter().zip(pairs));
+        let loads = skills.map(|(name, [skill, instructions])| async move {
             let entry = inside(name.clone());
             let file = inside(format!("{name}/{INSTRUCTIONS_FILE}"));
             let skipped = |path, (skip, error)| SkillWarning::skipped(path, &name, skip, error);
@@ -393,7 +398,11 @@ impl HostSkills {
                 Err(Unadmitted::Entry(skip, error)) => Err(skipped(entry, (skip, error))),
                 Err(Unadmitted::Instructions(skip, error)) => Err(skipped(file, (skip, error))),
             };
-            match loaded {
+            Ok::<_, T::Unreachable>(loaded)
+        });
+        let mut pending = loads.buffered(READS);
+        while let Some(loaded) = pending.next().await {
+            match loaded? {
                 Ok(entry) => {
                     self.entries.insert(entry.name.clone(), Arc::new(entry));
                 }
@@ -513,12 +522,13 @@ enum Unadmitted {
 
 fn skill_files(
     name: &str,
-    directory: &files::Sought,
-    instructions: &files::Sought,
+    directory: files::Sought,
+    instructions: files::Sought,
 ) -> Result<(ResolvedPath, ResolvedPath), Unadmitted> {
     let entry = || Subject::Path(directory.spelled.clone());
-    let root = directory.found.clone();
-    let root = root.map_err(|failure| Unadmitted::Entry(None, failure.into()))?;
+    let root = directory
+        .found
+        .map_err(|failure| Unadmitted::Entry(None, failure.into()))?;
     if !root.directory {
         let error = ToolError::failed("entry is not a directory");
         let error = error.operation(Operation::Load, entry());
@@ -528,7 +538,7 @@ fn skill_files(
         let error = ToolError::failed(invalid).operation(Operation::Validate, entry());
         return Err(Unadmitted::Entry(Some(Skip::Name), error));
     }
-    let file = (instructions.found.clone()).map_err(|failure| {
+    let file = instructions.found.map_err(|failure| {
         let absent = files::absent(&failure).then_some(Skip::NoInstructions);
         Unadmitted::Instructions(absent, failure.into())
     })?;
@@ -721,7 +731,7 @@ async fn inspect_asset(
         Finished::Image(image) => {
             let storing = PartialContext::new(Operation::StoreImage, subject());
             let image = store
-                .store_image(Some(asset.clone()), &image)
+                .store_image(Some(asset.clone()), image)
                 .await
                 .map_err(ToolError::annotated(storing))?;
             Ok(serialized(SkillOutput::Image {
@@ -995,10 +1005,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join(".agents/skills/missing-instructions");
         fs::create_dir_all(&missing).await.unwrap();
+        // Reading this file finishes after discovery already knows the other is
+        // missing, but its warning still comes first in name order.
+        let broken = temp.path().join(".agents/skills/broken");
+        fs::create_dir(&broken).await.unwrap();
+        fs::write(broken.join("SKILL.md"), [0xff]).await.unwrap();
         let skills = workspace_skills(temp.path()).await;
-        let [warning] = skills.warnings() else {
+        let [first, warning] = skills.warnings() else {
             panic!("{:?}", skills.warnings());
         };
+        assert_matches!(first.entry(), Some(("broken", Skip::NotText)));
         let text = warning.to_string();
         assert!(
             text.starts_with("resolve path") && text.contains("missing-instructions/SKILL.md"),

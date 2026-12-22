@@ -12,7 +12,9 @@
 use std::sync::Arc;
 
 use crate::{
-    markdown::{Align, Block, Inline, ListItem, Picture, Target, nodes, plain, untrusted},
+    markdown::{
+        Align, Block, Inline, ListItem, MessageBlocks, Picture, Target, nodes, plain, untrusted,
+    },
     table::SortKey,
 };
 use leptos::prelude::*;
@@ -63,22 +65,46 @@ pub fn Markdown(
     #[prop(optional)]
     line: bool,
 ) -> impl IntoView {
-    // Keep each block mounted while its neighbours change. A fence keeps its parser
-    // for as long as the same language occupies that position.
     let blocks = Memo::new(move |_| {
         text.with(|text| nodes(text, untrusted, Picture::of))
             .into_iter()
             .map(Arc::new)
             .collect::<Vec<_>>()
     });
-    let each = move || blocks.get().into_iter().enumerate();
+    markdown(blocks, reader, size, quiet, line)
+}
+
+pub(super) fn message(text: Signal<Arc<str>>, reader: bool) -> impl IntoView {
+    let message = Memo::new_owning(move |held: Option<MessageBlocks>| {
+        let mut held = held.unwrap_or_default();
+        held.update(text.get());
+        (held, true)
+    });
+    markdown(message, reader, MarkdownSize::Body, false, false)
+}
+
+// Keep each block mounted while its neighbours change. A fence keeps its parser
+// for as long as the same language occupies that position.
+fn markdown<T: AsRef<[Arc<Block>]> + Send + Sync + 'static>(
+    blocks: Memo<T>,
+    reader: bool,
+    size: MarkdownSize,
+    quiet: bool,
+    line: bool,
+) -> impl IntoView {
+    let each = move || {
+        blocks
+            .with(|held| held.as_ref().to_vec())
+            .into_iter()
+            .enumerate()
+    };
     let language = |block: &Block| match block {
         Block::Code { language, .. } => language.clone(),
         _ => None,
     };
     let key = move |(at, block): &(usize, Arc<Block>)| (*at, language(block));
     let draw = move |(at, initial): (usize, Arc<Block>)| {
-        let block = Memo::new(move |_| blocks.with(|blocks| blocks.get(at).cloned()));
+        let block = Memo::new(move |_| blocks.with(|blocks| blocks.as_ref().get(at).cloned()));
         let Some(name) = language(&initial) else {
             return (move || {
                 block

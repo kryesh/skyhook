@@ -33,7 +33,7 @@ impl crate::op::Operation for Search {
         _: &super::Local,
         events: Events<SearchEvent>,
     ) -> Result<Vec<Skipped>, Failure> {
-        skyhook_base::blocking(move || search_blocking(&self, &events)).await
+        super::produce(move || search_blocking(&self, &events)).await
     }
 }
 
@@ -49,7 +49,7 @@ impl crate::op::Operation for Glob {
     }
 
     async fn perform(self, _: &super::Local, events: Events<Vec<String>>) -> Result<(), Failure> {
-        skyhook_base::blocking(move || glob_blocking(&self, &events)).await
+        super::produce(move || glob_blocking(&self, &events)).await
     }
 }
 
@@ -290,27 +290,14 @@ impl Worker<'_> {
         };
         let mut sink = SearchSink {
             matcher: &self.matcher,
-            lines: Vec::new(),
+            parts: Vec::new(),
+            lines: super::Batch::default(),
             events: search.events,
         };
         let searched = self.searcher.search_file(&self.matcher, &file, &mut sink);
         // Only a complete search can publish matches: even a late NUL excludes the file.
         match searched {
-            Ok(()) if sink.lines.is_empty() => {}
-            Ok(()) => {
-                let path = relative_path(search.workspace, path);
-                let mut lines = super::Batch::default();
-                for line in sink.lines {
-                    let text = line.excerpt.text.len();
-                    if let Some(part) = lines.push(line, text) {
-                        let path = path.clone();
-                        let part = SearchEvent::Part { path, lines: part };
-                        let _ = search.events.send_blocking(part);
-                    }
-                }
-                let lines = lines.take();
-                let _ = (search.events).send_blocking(SearchEvent::File { path, lines });
-            }
+            Ok(()) => sink.send(search.workspace, path),
             Err(SearchStop::Skip(reason)) => search.skip(path, reason),
             Err(SearchStop::Cancelled) => {}
         }
@@ -398,8 +385,29 @@ impl grep_searcher::SinkError for SearchStop {
 /// Collects one file's matched lines, each cut to a window around its match.
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
-    lines: Vec<MatchLine>,
+    parts: Vec<Vec<MatchLine>>,
+    lines: super::Batch<MatchLine>,
     events: &'a Events<SearchEvent>,
+}
+
+impl SearchSink<'_> {
+    fn send(mut self, workspace: &Path, path: &Path) {
+        let lines = self.lines.take();
+        if lines.is_empty() {
+            return;
+        }
+        let path = relative_path(workspace, path);
+        for lines in self.parts {
+            let part = SearchEvent::Part {
+                path: path.clone(),
+                lines,
+            };
+            if self.events.send_blocking(part).is_err() {
+                return;
+            }
+        }
+        let _ = self.events.send_blocking(SearchEvent::File { path, lines });
+    }
 }
 
 impl Sink for SearchSink<'_> {
@@ -427,7 +435,12 @@ impl Sink for SearchSink<'_> {
             .flatten()
             .map(|found| found.start()..found.end());
         let excerpt = excerpt(shown, found);
-        self.lines.push(MatchLine { number, excerpt });
+        let text = excerpt.text.len();
+        if let Some(part) = self.lines.push(MatchLine { number, excerpt }, text) {
+            // Adjacent parts of the same file tend to hold similar line counts.
+            self.lines.items.reserve_exact(part.len());
+            self.parts.push(part);
+        }
         Ok(true)
     }
     fn binary_data(&mut self, _searcher: &Searcher, _offset: u64) -> Result<bool, Self::Error> {
@@ -580,6 +593,21 @@ mod tests {
         };
         assert_eq!(walked.as_str(), path.to_str().unwrap());
         assert_eq!(error, OsError::from(source()));
+    }
+
+    #[test]
+    fn a_late_nul_discards_even_full_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("input");
+        let binary = format!("{}\0hidden", "needle\n".repeat(20_000));
+        std::fs::write(&file, binary).unwrap();
+        let (events, end) = searched(root.path(), &file, &json!({"pattern":"needle"}));
+        assert!(events.is_empty());
+        let skipped = end.unwrap();
+        let [skipped] = skipped.as_slice() else {
+            panic!("{skipped:?}");
+        };
+        assert_eq!(skipped.reason, SkipReason::Binary);
     }
 
     /// A long line's window is placed by the match as searched, even one on its `\r`,

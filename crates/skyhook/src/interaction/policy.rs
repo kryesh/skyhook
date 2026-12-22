@@ -2,20 +2,21 @@
 use super::{PromptReply, UiInteraction};
 use crate::tool::policy::{Approval, Policy, PolicyDecision};
 use skyhook_display::interaction::{ApprovalMode, ApprovalReply, Asked};
-use skyhook_display::tool::policy::{AuthorizationRequest, Capability, PermissionUse, ResourceId};
+use skyhook_display::tool::policy::{AuthorizationRequest, Capability, ResourceKind};
 use tokio::sync::watch;
 
-fn requires_prompt(permission: &PermissionUse) -> bool {
-    match permission.capability {
+fn requires_prompt(capability: &Capability, resource: ResourceKind) -> bool {
+    match capability {
         // These capabilities are enforced by the core capability gate, not an
         // approval dialog. MCP adapters normally declare requires only.
         Capability::Read | Capability::Agents | Capability::Interactive | Capability::Mcp => false,
         Capability::Exec | Capability::Targets | Capability::Network | Capability::Host(_) => true,
         // A workspace is written unasked on the session host and on a target alike:
         // a target's own connection was approved before anything reached it.
-        Capability::Write => !matches!(&permission.resource, ResourceId::Workspace { .. }),
+        Capability::Write => resource != ResourceKind::Workspace,
     }
 }
+
 /// Asks whoever attends the session to approve what needs a person's approval, unless
 /// the session's mode allows every call. A prompt still pending once the mode becomes
 /// [`ApprovalMode::Allow`] is withdrawn and its call allowed, as an answer allowing it
@@ -26,9 +27,17 @@ pub struct HostApprovalPolicy {
 }
 
 impl Policy for HostApprovalPolicy {
+    fn delegates_script_reads(&self) -> bool {
+        !requires_prompt(&Capability::Read, ResourceKind::Workspace)
+    }
+
     fn authorize(&self, request: AuthorizationRequest) -> Approval<'_> {
         let allowed = *self.mode.borrow() == ApprovalMode::Allow;
-        if allowed || !request.permissions.iter().any(requires_prompt) {
+        if allowed
+            || !request.permissions.iter().any(|permission| {
+                requires_prompt(&permission.capability, permission.resource.kind())
+            })
+        {
             return Approval::Decided(PolicyDecision::allow());
         }
         let mut mode = self.mode.clone();
@@ -67,6 +76,7 @@ mod tests {
     use super::*;
     use Capability::*;
     use skyhook_display::interaction::{Dismissed, PromptAnswer};
+    use skyhook_display::tool::policy::{PermissionUse, ResourceId};
 
     /// A root agent's request to run `true` in the workspace.
     fn approval_request() -> AuthorizationRequest {
@@ -115,6 +125,7 @@ mod tests {
     #[test]
     fn automatic_approvals_go_unasked_and_others_are_asked_unless_allowed() {
         let automatic = [
+            PermissionUse::new(Read, workspace("root")),
             PermissionUse::new(Read, mcp_item("build")),
             PermissionUse::new(Agents, mcp_item("build")),
             PermissionUse::new(Write, workspace("root")),
@@ -141,6 +152,8 @@ mod tests {
             PermissionUse::new(Write, mcp_item("root")),
         ];
         let (asking, allowing) = (policy(ApprovalMode::Ask), policy(ApprovalMode::Allow));
+        assert!(asking.delegates_script_reads());
+        assert!(allowing.delegates_script_reads());
         assert_eq!(decided(&asking, &[]), Some(PolicyDecision::allow()));
         assert_eq!(decided(&asking, &automatic), Some(PolicyDecision::allow()));
         for approval in &approvals {

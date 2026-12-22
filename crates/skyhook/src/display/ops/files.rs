@@ -16,8 +16,9 @@ use skyhook_display::{
 };
 use skyhook_tools::spec::TargetTool as _;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -54,25 +55,19 @@ async fn differences(
     diff: &Diff,
 ) -> Result<<Diff as skyhook_display::Operation>::Reply, Refusal> {
     let base = match diff.base {
-        Base::Head => skyhook_root::Base::Head,
+        Base::Head(ref details) => skyhook_root::Base::Head(details.clone()),
         Base::Session => skyhook_root::Base::HeadLimitedTo(session.store().root_changes().await?),
     };
     Ok(session.root_files().diff(base, diff.extra.clone()).await?)
 }
 
-/// What an open session's subscriptions read of its workspace, for all of them: each diff
-/// followed, with its latest answer and the revision of the session it is as of. One read
-/// runs at a time, which answers every subscription to its diff whose moves came before
-/// it began, so the subscriptions together read once per change, and a person's own calls
-/// never wait behind them. A read the root did not answer answers every subscription whose
-/// moves came before it began, whatever its diff: the root is what failed, and asking it
-/// again for each would ask it once per subscription.
+/// A session's subscriptions take turns reading the root. Each diff shares its
+/// latest answer among subscribers, and a failed read answers every waiting diff.
 #[derive(Default)]
 pub(in crate::display) struct Followed {
-    reading: tokio::sync::Mutex<()>,
+    reading: tokio::sync::Mutex<Option<(u64, Refusal)>>,
+    failures: AtomicU64,
     diffs: std::sync::Mutex<HashMap<Diff, Follow>>,
-    /// The latest read that failed, and the revision it was as of.
-    failed: std::sync::Mutex<Option<(u64, Refusal)>>,
 }
 
 #[derive(Default)]
@@ -81,222 +76,156 @@ struct Follow {
     read: Option<(u64, Arc<Differences>)>,
 }
 
-type Reply = <Diff as skyhook_display::Operation>::Reply;
-
 impl Followed {
-    fn follow(&self, diff: &Diff) {
-        let mut diffs = self.diffs.lock().unwrap();
-        diffs.entry(diff.clone()).or_default().subscribers += 1;
-    }
-
-    /// A turn of the one read the session's subscriptions make at a time, for one read
-    /// of a subscription of another kind.
-    pub(in crate::display) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    pub(in crate::display) async fn turn(&self) -> impl Drop + '_ {
         self.reading.lock().await
     }
 
-    fn unfollow(&self, diff: &Diff) {
-        let mut diffs = self.diffs.lock().unwrap();
-        if let Some(follow) = diffs.get_mut(diff) {
-            follow.subscribers -= 1;
-            if follow.subscribers == 0 {
-                diffs.remove(diff);
-            }
-        }
-    }
-
-    /// How `session`'s workspace differs from `HEAD` as `diff` asks, as of revision `seen`
-    /// at least: the answer of a read begun since, the failure of any read begun since, or
-    /// a read of its own.
+    /// A journal change can share any answer read since it happened. A new
+    /// subscription shares only a failure while waiting its turn: an external
+    /// edit or a reconnection need not advance the journal.
     async fn read(
         &self,
         session: &SessionHandle,
         diff: &Diff,
-        seen: u64,
+        change: Option<u64>,
     ) -> Result<Arc<Differences>, Refusal> {
-        let _reading = self.reading.lock().await;
-        if let Some((as_of, answer)) = self
-            .diffs
-            .lock()
-            .unwrap()
-            .get(diff)
-            .and_then(|follow| follow.read.as_ref())
+        let failures = self.failures.load(Ordering::Relaxed);
+        let mut failed = self.reading.lock().await;
+        if let Some(seen) = change
+            && let Some((as_of, answer)) = &self.diffs.lock().unwrap()[diff].read
             && *as_of >= seen
         {
             return Ok(answer.clone());
         }
-        if let Some((as_of, refusal)) = self.failed.lock().unwrap().as_ref()
-            && *as_of >= seen
+        let as_of = session.store().revision();
+        if let Some((when, refusal)) = failed.as_ref()
+            && *when >= change.unwrap_or(as_of)
+            && (change.is_some() || failures != self.failures.load(Ordering::Relaxed))
         {
             return Err(refusal.clone());
         }
-        // Whatever the session publishes from here on comes after what this read shows.
-        let as_of = session.store().revision();
-        let answer = differences(session, diff)
-            .await
-            .map(Differences::of)
-            .map(Arc::new);
-        match &answer {
-            Ok(answer) => {
-                if let Some(follow) = self.diffs.lock().unwrap().get_mut(diff) {
-                    follow.read = Some((as_of, answer.clone()));
-                }
-            }
-            Err(refusal) => *self.failed.lock().unwrap() = Some((as_of, refusal.clone())),
-        }
-        answer
+        let read = differences(session, diff).await.inspect_err(|refusal| {
+            *failed = Some((as_of, refusal.clone()));
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        })?;
+        *failed = None;
+        let answer = Arc::new(Differences::of(read));
+        self.diffs.lock().unwrap().get_mut(diff).unwrap().read = Some((as_of, answer.clone()));
+        Ok(answer)
     }
 }
 
-/// One subscription's following of a diff, given up as it is dropped.
-struct Following {
+/// One workspace diff followed until the session closes, without keeping it open.
+pub struct FilesSubscription {
     open: Weak<Open>,
     diff: Diff,
-}
-
-impl Drop for Following {
-    fn drop(&mut self) {
-        if let Some(open) = self.open.upgrade() {
-            open.followed.unfollow(&self.diff);
-        }
-    }
-}
-
-/// A subscription to how the workspace of a session open in this process differs from
-/// `HEAD`, after its first answer: the workspace is read again once the session journals
-/// a change of files, an `exec` job ends or a turn completes, and what changed of the
-/// answer is yielded. Whatever of these the session publishes while it reads is answered
-/// by one more read, which the session's other subscriptions to the same diff share. It
-/// holds nothing of the session, and ends as the session closes.
-pub struct FilesSubscription {
-    following: Following,
     /// None after an unanswered read, until a fresh answer clears it.
     held: Option<Arc<Differences>>,
-    /// The revision of the latest move taken, which the next read is as of at least.
-    seen: u64,
-    /// Set once moves were missed: the next read is as of the session's revision then.
-    lagged: bool,
     published: broadcast::Receiver<ObservedEvent>,
     ending: watch::Receiver<Option<Closure>>,
-    /// Set once something the answer may show moved and the workspace is not read since,
-    /// so a read that was cancelled is made again.
-    due: bool,
+    /// The latest change taken but not yet answered, even across cancellation.
+    due: Option<u64>,
+}
+
+impl Drop for FilesSubscription {
+    fn drop(&mut self) {
+        if let Some(open) = self.open.upgrade() {
+            let mut diffs = open.followed.diffs.lock().unwrap();
+            let follow = diffs.get_mut(&self.diff).unwrap();
+            follow.subscribers -= 1;
+            if follow.subscribers == 0 {
+                diffs.remove(&self.diff);
+            }
+        }
+    }
 }
 
 impl Viewer {
-    /// Subscribe to how the workspace differs from `HEAD` as `diff` asks: its answer, and
-    /// what changes of it as files change.
-    pub async fn subscribe_files(&self, diff: Diff) -> Result<(Reply, FilesSubscription), Refusal> {
+    /// Even a first read the root leaves unanswered follows the next change.
+    pub async fn subscribe_files(
+        &self,
+        diff: Diff,
+    ) -> Result<(FilesPush, FilesSubscription), Refusal> {
         self.ended()?;
         let open = self.open();
-        open.followed.follow(&diff);
-        let following = Following {
+        open.followed
+            .diffs
+            .lock()
+            .unwrap()
+            .entry(diff.clone())
+            .or_default()
+            .subscribers += 1;
+        // Subscribe before the read: a change during it prompts another read.
+        let mut subscription = FilesSubscription {
             open: Arc::downgrade(open),
             diff,
-        };
-        // Followed before the first read, so whatever moves while it reads is read again.
-        let published = open.session.store().published();
-        let seen = open.session.store().revision();
-        let first = (open.followed)
-            .read(&open.session, &following.diff, seen)
-            .await?;
-        let subscription = FilesSubscription {
-            following,
-            held: Some(first.clone()),
-            seen,
-            lagged: false,
-            published,
+            held: None,
+            published: open.session.store().published(),
             ending: open.ending.clone(),
-            due: false,
+            due: None,
         };
-        Ok((first.answer().clone(), subscription))
+        let first = subscription.read(open).await;
+        self.ended()?;
+        Ok((first.expect("nothing was held"), subscription))
     }
 }
 
 impl FilesSubscription {
-    /// What changed of the answer next, once something has. Cancelling it loses nothing.
-    pub async fn recv(&mut self) -> Result<FilesPush, Missed> {
-        loop {
-            if !self.due {
-                self.moved().await?;
-                self.due = true;
+    async fn read(&mut self, open: &Open) -> Option<FilesPush> {
+        let answer = open
+            .followed
+            .read(&open.session, &self.diff, self.due)
+            .await;
+        self.due = None;
+        match answer {
+            Ok(answer) => {
+                let push = answer.since(self.held.as_deref());
+                self.held = Some(answer);
+                push
             }
-            // One read answers every move told so far.
-            loop {
-                match self.published.try_recv() {
-                    Ok(event) if changes_files(&event.event) => {
-                        self.seen = self.seen.max(event.revision);
-                    }
-                    Ok(_) => {}
-                    Err(TryRecvError::Lagged(_)) => self.lagged = true,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Closed) => return Err(subscription::closed(&self.ending)),
-                }
-            }
-            let open = self
-                .following
-                .open
-                .upgrade()
-                .ok_or_else(|| subscription::closed(&self.ending))?;
-            if std::mem::take(&mut self.lagged) {
-                self.seen = self.seen.max(open.session.store().revision());
-            }
-            let read = open
-                .followed
-                .read(&open.session, &self.following.diff, self.seen);
-            let read = read.await;
-            drop(open);
-            self.due = false;
-            let pushed = match read {
-                Ok(answer) => {
-                    let push = answer.since(self.held.as_deref());
-                    self.held = Some(answer);
-                    push
-                }
-                // A read the session's closing cut short ends the subscription with it.
-                Err(_) if self.ending.borrow().is_some() => {
-                    return Err(subscription::closed(&self.ending));
-                }
-                Err(refusal) => {
-                    self.held = None;
-                    Some(FilesPush::Unanswered(refusal))
-                }
-            };
-            if let Some(pushed) = pushed {
-                return Ok(pushed);
+            Err(refusal) => {
+                self.held = None;
+                Some(FilesPush::Unanswered(refusal))
             }
         }
     }
 
-    /// Once the session journaled a change of files, ended an `exec` job or completed a
-    /// turn, or why the session ended.
-    async fn moved(&mut self) -> Result<(), Missed> {
-        let Self {
-            published,
-            ending,
-            seen,
-            lagged,
-            ..
-        } = self;
-        let moved = async {
-            loop {
-                match published.recv().await {
-                    Ok(ObservedEvent { revision, event }) if changes_files(&event) => {
-                        *seen = (*seen).max(revision);
-                        return Ok(());
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        *lagged = true;
-                        return Ok(());
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Closed) => return Err(()),
+    /// What changed of the answer next, once something has. Cancelling it loses nothing.
+    pub async fn recv(&mut self) -> Result<FilesPush, Missed> {
+        loop {
+            // Drain what has arrived before reading once for all of it.
+            if self.due.is_some() && self.published.is_empty() {
+                let open = self
+                    .open
+                    .upgrade()
+                    .ok_or_else(|| subscription::closed(&self.ending))?;
+                let push = self.read(&open).await;
+                if self.ending.borrow().is_some() {
+                    return Err(subscription::closed(&self.ending));
                 }
+                if let Some(push) = push {
+                    return Ok(push);
+                }
+                continue;
             }
-        };
-        tokio::select! {
-            missed = subscription::ending(ending) => Err(missed),
-            moved = moved => moved.map_err(|()| subscription::closed(&self.ending)),
+            let event = tokio::select! {
+                missed = subscription::ending(&mut self.ending) => return Err(missed),
+                event = self.published.recv() => event,
+            };
+            let revision = match event {
+                Ok(event) if changes_files(&event.event) => event.revision,
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => {
+                    let open = self
+                        .open
+                        .upgrade()
+                        .ok_or_else(|| subscription::closed(&self.ending))?;
+                    open.session.store().revision()
+                }
+                Err(RecvError::Closed) => return Err(subscription::closed(&self.ending)),
+            };
+            self.due = Some(revision.max(self.due.unwrap_or_default()));
         }
     }
 }
@@ -450,7 +379,7 @@ pub(in crate::display) struct Saves {
 
 /// The next save's id, counted across every viewer of the process, so a front end that
 /// goes on with a save after it rejoined names no other viewer's.
-static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
 
 /// A save whose pieces are still to come: the write on the root that takes them.
 struct Pending {
@@ -461,7 +390,7 @@ struct Pending {
 
 impl Saves {
     fn begin(&self, pending: Pending) -> SaveId {
-        let save = SaveId(NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let save = SaveId(NEXT_SAVE.fetch_add(1, Ordering::Relaxed));
         self.put(save, pending);
         save
     }
@@ -501,13 +430,13 @@ pub(in crate::display) mod tests {
     use skyhook_base::bounded::Bounded;
     use skyhook_base::files::{EntryKind, Expected, ReadFrom};
     use skyhook_base::path::TargetPath;
+    use skyhook_base::workspace::{Details, Difference, Mark, Node};
     use skyhook_display::Attendance::Attended;
     use skyhook_display::session::{
         ChangeAuthor, ChangeKind, FileChange, Page, RuntimeEvent, SessionEvent,
     };
     use skyhook_display::{Base, Diff, Edits, FilesPush, Missed, ReadFile, Save, Tree};
     use skyhook_display::{Opening, Refusal, Rest, SavePiece, Saved};
-    use skyhook_root::{Mark, Node};
 
     /// A workspace in a repository with nothing committed, whose sessions are kept where
     /// its ignore rules leave them out.
@@ -762,6 +691,51 @@ pub(in crate::display) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_target_that_matches_the_editor_read_is_not_a_file_digest() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        repository(root.path());
+        let sessions = sessions(root.path());
+        let viewer = Viewer::Local(new(&sessions).await);
+        let link = root.path().join("current");
+        std::fs::write(root.path().join("a"), "next").unwrap();
+        std::fs::write(root.path().join("next"), "new contents").unwrap();
+        symlink("a", &link).unwrap();
+        let read = || ReadFile {
+            path: text(&link),
+            from: ReadFrom::Start,
+            limit: Bounded::new::<32>(),
+        };
+        let first = bounded(viewer.call(read())).await.unwrap().unwrap();
+        assert_eq!(&first.bytes[..], b"next");
+
+        std::fs::remove_file(&link).unwrap();
+        symlink("next", &link).unwrap();
+        let diff = Diff {
+            base: Base::Head(Details {
+                open: [text(&link)].into(),
+                inventory: true,
+            }),
+            extra: Default::default(),
+        };
+        let (FilesPush::Afresh(answer), _) = bounded(viewer.subscribe_files(diff)).await.unwrap()
+        else {
+            panic!("expected workspace diff");
+        };
+        let held = skyhook_display::Differences::of(answer);
+        let file = held.file(text(&link).as_str()).unwrap();
+        let Difference::Lines { hunks, .. } = &file.difference else {
+            panic!("expected the target name");
+        };
+        assert_eq!(hunks[0].lines[0].text, "next");
+        assert_eq!(file.digest, None);
+        let now = bounded(viewer.call(read())).await.unwrap().unwrap();
+        assert_eq!(&now.bytes[..], b"new contents");
+    }
+
     /// A subscriber to the workspace's differences, in this process or across a
     /// connection, is pushed what each change of files changed of them, and only that:
     /// a save of one file pushes that file alone. A connection hushed, as cutting it does,
@@ -776,7 +750,7 @@ pub(in crate::display) mod tests {
         let across = joined(&wired.client, &local).await;
         let path = |name: &str| text(root.path().join(name));
         let diff = Diff {
-            base: Base::Head,
+            base: Base::Head(Default::default()),
             extra: Default::default(),
         };
         let viewers = [Viewer::Local(local.clone()), across.clone()];
@@ -800,6 +774,38 @@ pub(in crate::display) mod tests {
                 assert!(gone.is_empty());
             }
         }
+        // Only the open file needs a push when two files change without changing mark.
+        let inventory = Diff {
+            base: Base::Head(Details {
+                open: [path("a0")].into(),
+                inventory: true,
+            }),
+            extra: Default::default(),
+        };
+        let (FilesPush::Afresh(first), mut editor) =
+            bounded(across.subscribe_files(inventory)).await.unwrap()
+        else {
+            panic!("expected workspace diff");
+        };
+        let mut held = skyhook_display::Differences::of(first);
+        for file in held.files().unwrap() {
+            let open = file.path == path("a0");
+            assert_eq!(matches!(file.difference, Difference::Lines { .. }), open);
+            assert_eq!(file.digest.is_some(), open);
+        }
+        std::fs::write(root.path().join("a0"), "edited").unwrap();
+        std::fs::write(root.path().join("b0"), "edited").unwrap();
+        local
+            .session()
+            .store()
+            .append(local.session().root_agent().clone(), saved("/w/a0"))
+            .await
+            .unwrap();
+        let push = bounded(editor.recv()).await.unwrap();
+        let mut changed = Vec::new();
+        held.pushed(push, |path, moved| changed.push((path.clone(), moved)));
+        assert_eq!(changed, [(path("a0"), false)]);
+        drop(editor);
         let (_, mut subscription) = bounded(across.subscribe_files(diff)).await.unwrap();
         wired.hushed.cancel();
         std::fs::write(root.path().join("hushed"), "hushed").unwrap();
@@ -840,13 +846,33 @@ pub(in crate::display) mod tests {
         repository(root.path());
         let (sessions, connector, _kept) = crate::display::local::tests::remote(root.path(), "");
         let local = new(&sessions).await;
+        let other = sessions.open(Opening::resume(local.facts().id, Attended));
+        let other = bounded(other).await.unwrap();
         let diff = Diff {
-            base: Base::Head,
+            base: Base::Head(Default::default()),
             extra: Default::default(),
         };
-        let subscribe = || bounded(local.subscribe_files(diff.clone()));
-        let (_, mut first) = subscribe().await.unwrap();
-        let (_, mut second) = subscribe().await.unwrap();
+        let (_, mut first) = bounded(local.subscribe_files(diff.clone())).await.unwrap();
+        // No journal revision separates the clean full answer, the newer
+        // inventory and a switch back to full detail.
+        std::fs::write(root.path().join("a"), "edit").unwrap();
+        let inventory = Diff {
+            base: Base::Head(Details {
+                open: Default::default(),
+                inventory: true,
+            }),
+            extra: Default::default(),
+        };
+        let (marks, _) = bounded(other.subscribe_files(inventory)).await.unwrap();
+        let (full, mut second) = bounded(other.subscribe_files(diff)).await.unwrap();
+        for push in [marks, full] {
+            let FilesPush::Afresh(Ok(skyhook_base::workspace::Diffed::Files { files, .. })) = push
+            else {
+                panic!("{push:?}")
+            };
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, text(root.path().join("a")));
+        }
         connector.serving.served();
         connector.serving.calls.holding.store(true, SeqCst);
         std::fs::write(root.path().join("a"), "a").unwrap();
@@ -888,7 +914,7 @@ pub(in crate::display) mod tests {
         let (sessions, connector, _kept) = crate::display::local::tests::remote(root.path(), "");
         let local = new(&sessions).await;
         let diff = Diff {
-            base: Base::Head,
+            base: Base::Head(Default::default()),
             extra: Default::default(),
         };
         let (_, mut subscription) = bounded(local.subscribe_files(diff)).await.unwrap();
@@ -916,7 +942,7 @@ pub(in crate::display) mod tests {
         let local = new(&sessions).await;
         let viewer = Viewer::Local(local.clone());
         let diff = Diff {
-            base: Base::Head,
+            base: Base::Head(Default::default()),
             extra: Default::default(),
         };
         let allow = skyhook_display::SetApprovals {
@@ -985,23 +1011,24 @@ pub(in crate::display) mod tests {
         }
     }
 
-    /// A read the root leaves unanswered answers every subscription behind it, whatever its
-    /// diff: subscriptions of three diffs, and one made once it failed, are each answered
-    /// why by the one read, which alone asked the root.
+    /// A failed read answers everyone waiting, even another viewer joining with a new
+    /// diff. Subscribing again after reconnecting gets a fresh answer at the same revision.
     #[tokio::test]
     async fn a_read_the_root_leaves_unanswered_answers_every_subscription_behind_it() {
         use std::sync::atomic::Ordering::SeqCst;
         let root = tempfile::tempdir().unwrap();
         let (sessions, connector, _kept) = crate::display::local::tests::remote(root.path(), "");
         let local = new(&sessions).await;
+        let other = sessions.open(Opening::resume(local.facts().id, Attended));
+        let other = bounded(other).await.unwrap();
         let diff = |base, lines: u64| Diff {
             base,
             extra: [(TargetPath::new("/w/a"), Bounded::try_from(lines).unwrap())].into(),
         };
         let diffs = [
-            diff(Base::Head, 100),
+            diff(Base::Head(Default::default()), 100),
             diff(Base::Session, 100),
-            diff(Base::Head, 5),
+            diff(Base::Head(Default::default()), 5),
         ];
         let mut subscriptions = Vec::new();
         for diff in diffs {
@@ -1023,15 +1050,29 @@ pub(in crate::display) mod tests {
             connector.serving.calls.holding.store(false, SeqCst);
             connector.serving.calls.permits.add_permits(1);
         };
-        let (pushed, ()) =
-            bounded(async { tokio::join!(futures_util::future::join_all(reads), cut) }).await;
-        let joined = bounded(local.subscribe_files(diff(Base::Head, 7))).await;
-        let joined = joined.map(drop).unwrap_err();
+        let inventory = diff(
+            Base::Head(Details {
+                open: Default::default(),
+                inventory: true,
+            }),
+            7,
+        );
+        let joining = other.subscribe_files(inventory.clone());
+        let (pushed, joined, ()) =
+            bounded(async { tokio::join!(futures_util::future::join_all(reads), joining, cut) })
+                .await;
+        let (joined, mut replacement) = joined.unwrap();
+        assert!(matches!(joined, FilesPush::Unanswered(_)));
         for push in pushed {
-            assert_eq!(push.unwrap(), FilesPush::Unanswered(joined.clone()));
+            assert_eq!(push.unwrap(), joined);
         }
         let served = connector.serving.served();
         assert_eq!(served.iter().filter(|op| *op == "Diff").count(), 1);
+
+        let before = store.revision();
+        let (recovered, _) = bounded(other.subscribe_files(inventory)).await.unwrap();
+        assert_eq!(recovered, subscriptions[0].0);
+        assert_eq!(store.revision(), before);
 
         // The root answers again, identically: this still clears the failure.
         store
@@ -1039,10 +1080,9 @@ pub(in crate::display) mod tests {
             .await
             .unwrap();
         let (first, mut subscription) = subscriptions.pop().unwrap();
-        assert_eq!(
-            bounded(subscription.recv()).await.unwrap(),
-            FilesPush::Afresh(first)
-        );
+        assert!(matches!(first, FilesPush::Afresh(_)));
+        assert_eq!(bounded(subscription.recv()).await.unwrap(), first);
+        assert_eq!(bounded(replacement.recv()).await.unwrap(), first);
         local.session().shutdown().await.unwrap();
     }
 
@@ -1057,7 +1097,7 @@ pub(in crate::display) mod tests {
         let (sessions, connector, _kept) = crate::display::local::tests::remote(root.path(), "");
         let local = new(&sessions).await;
         let diff = Diff {
-            base: Base::Head,
+            base: Base::Head(Default::default()),
             extra: Default::default(),
         };
         let (_, mut taking) = bounded(local.subscribe_files(diff.clone())).await.unwrap();

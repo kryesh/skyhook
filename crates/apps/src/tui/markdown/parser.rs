@@ -8,7 +8,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use skyhook_display::markdown::events;
+use skyhook_markdown::{Prose, events};
 use std::ops::Range;
 
 #[derive(Default)]
@@ -43,6 +43,7 @@ pub(super) struct Parsed {
     pub(super) lines: Vec<ParsedLine>,
     /// Closed, named fences: the sources the highlight cache may color.
     pub(super) fences: Document,
+    pub(super) prefix: super::Prefix,
 }
 
 /// Pulldown emits an end event even for an unfinished fence. Its source range
@@ -110,6 +111,7 @@ struct Renderer<'a> {
     next_code_id: usize,
     spans: Vec<Span<'static>>,
     gap: bool,
+    resumed: bool,
     heading: usize,
     bold: usize,
     italic: usize,
@@ -196,7 +198,7 @@ impl Renderer<'_> {
     }
 
     fn begin(&mut self) {
-        if self.gap && !self.lines.is_empty() {
+        if self.gap && (self.resumed || !self.lines.is_empty()) {
             let origin = self.origin();
             self.lines.push(ParsedLine {
                 info: LineInfo {
@@ -361,29 +363,35 @@ impl Renderer<'_> {
                 } = std::mem::replace(&mut code.source, CodeSource::Literal)
                     && !source.is_empty()
                 {
-                    let trailing_newline = source.ends_with('\n');
-                    let document = Document {
-                        sections: vec![Section::Code {
-                            source: source.as_str().into(),
-                            language,
-                            indent: 0,
-                            gutters: Default::default(),
-                            role: tool_view::Role::Constant,
-                        }],
-                    };
-                    let closed = fence.closed(self.input);
-                    let mut lines = document.lines(self.highlights.filter(|_| closed));
-                    if closed {
+                    let role = tool_view::Role::Constant;
+                    if fence.closed(self.input) {
+                        let document = Document {
+                            sections: vec![Section::Code {
+                                source: source.as_str().into(),
+                                language,
+                                indent: 0,
+                                gutters: Default::default(),
+                                role,
+                            }],
+                        };
+                        let mut lines = document.lines(self.highlights);
                         self.fences.sections.extend(document.sections);
-                    }
-                    // Markdown's text() flushes the preceding row at a final
-                    // newline; it does not emit split()'s trailing empty row.
-                    if trailing_newline {
-                        lines.pop();
-                    }
-                    for line in lines {
-                        self.spans.extend(line.spans);
-                        self.flush(true);
+                        if source.ends_with('\n') {
+                            lines.pop();
+                        }
+                        for line in lines {
+                            self.spans.extend(line.spans);
+                            self.flush(true);
+                        }
+                    } else {
+                        // Nothing can highlight an unfinished fence. Don't copy
+                        // and hash it as a document whose key would be discarded.
+                        let source = crate::tui::format::Clean::from(source);
+                        let style = Style::default().fg(role.color());
+                        for line in source.split_terminator('\n') {
+                            self.spans.push(Span::styled(line.to_owned(), style));
+                            self.flush(true);
+                        }
                     }
                 }
                 if self.code.as_ref().unwrap().rows == 0 && self.spans.is_empty() {
@@ -559,6 +567,16 @@ pub(super) fn parse(
     width: usize,
     cache: Option<&tool_view::HighlightCache>,
 ) -> Parsed {
+    parse_from(text, placeholder, width, cache, 0)
+}
+
+pub(super) fn parse_from(
+    text: &str,
+    placeholder: bool,
+    width: usize,
+    cache: Option<&tool_view::HighlightCache>,
+    start: usize,
+) -> Parsed {
     let mut renderer = Renderer {
         input: text,
         width,
@@ -566,7 +584,8 @@ pub(super) fn parse(
         marker_spans: 0,
         next_code_id: 0,
         spans: Vec::new(),
-        gap: false,
+        gap: start != 0,
+        resumed: start != 0,
         heading: 0,
         bold: 0,
         italic: 0,
@@ -582,16 +601,47 @@ pub(super) fn parse(
         origin: None,
         last_origin: 0,
     };
-    for (event, range) in events(text) {
-        renderer.event(event, range);
+    let mut prose = Prose::default();
+    let suffix = &text[start..];
+    let mut prefix = super::Prefix {
+        through: start,
+        rows: 0,
+    };
+    let mut depth = 0usize;
+    for (event, range) in events(suffix) {
+        let top = match &event {
+            Event::Start(_) => {
+                depth += 1;
+                None
+            }
+            Event::End(tag) => {
+                depth -= 1;
+                (depth == 0).then_some(*tag)
+            }
+            _ => None,
+        };
+        renderer.event(event, start + range.start..start + range.end);
+        // An empty heading, for instance, can leave an origin pending for
+        // the next row. Only resume after consuming that origin.
+        if let Some(tag) = top
+            && let Some(end) = prose.end(suffix, tag, &range)
+            && renderer.origin.is_none()
+            && !renderer.lines.is_empty()
+        {
+            prefix = super::Prefix {
+                through: start + end,
+                rows: renderer.lines.len(),
+            };
+        }
     }
     renderer.flush(false);
-    if placeholder && renderer.lines.is_empty() {
+    if placeholder && start == 0 && renderer.lines.is_empty() {
         renderer.lines.push(ParsedLine::default());
     }
     Parsed {
         lines: renderer.lines,
         fences: renderer.fences,
+        prefix,
     }
 }
 

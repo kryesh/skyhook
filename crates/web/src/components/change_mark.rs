@@ -1,6 +1,7 @@
 //! A file's change in the root's tree: its letter, in the change's tone.
 
 use leptos::prelude::*;
+use skyhook_base::workspace;
 
 use super::Tone;
 
@@ -43,13 +44,13 @@ impl Mark {
 }
 
 /// How a file differs from `HEAD`, as the root reads it, marked.
-impl From<skyhook_root::Mark> for Mark {
-    fn from(mark: skyhook_root::Mark) -> Self {
+impl From<workspace::Mark> for Mark {
+    fn from(mark: workspace::Mark) -> Self {
         match mark {
-            skyhook_root::Mark::Modified => Self::Modified,
-            skyhook_root::Mark::Added => Self::Added,
-            skyhook_root::Mark::Deleted => Self::Deleted,
-            skyhook_root::Mark::Untracked => Self::Untracked,
+            workspace::Mark::Modified => Self::Modified,
+            workspace::Mark::Added => Self::Added,
+            workspace::Mark::Deleted => Self::Deleted,
+            workspace::Mark::Untracked => Self::Untracked,
         }
     }
 }

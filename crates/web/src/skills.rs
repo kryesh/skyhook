@@ -688,10 +688,10 @@ mod tests {
 
         // Undo during a save, then a peer revision and a stale refusal. The
         // answer belongs to this file even after switching tabs.
-        opens.typed(&node, "ours".into());
+        opens.typed(&node, "ours".to_owned());
         let sent = opens.save(&node, false).unwrap();
         assert_eq!(sent.mode.header(), Some(("If-Match", "\"3\"".into())));
-        assert_eq!(opens.typed(&node, "three".into()), None);
+        assert_eq!(opens.typed(&node, "three".to_owned()), None);
         assert!(follow(&mut opens, &skills_at("4")).is_empty());
         opens.skill_tab(
             Node::skill(Owner::You, "other").within(INSTRUCTIONS_FILE),

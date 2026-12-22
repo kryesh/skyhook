@@ -31,7 +31,7 @@ impl FileUpload {
     async fn open(path: TargetPath, events: &Events<FetchEvent>) -> Result<Self, Fault> {
         super::step(events, FetchStep::ReadUpload(path.clone())).await;
         let opened = crate::fs::open_regular(path.native(), u64::MAX).await;
-        let length = opened.map_err(upload)?.metadata().map_err(os)?.len();
+        let length = opened.map_err(upload)?.opening_length();
         Ok(Self { path, length })
     }
 

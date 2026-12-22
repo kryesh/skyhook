@@ -51,7 +51,7 @@ impl JobLine {
 
 #[component]
 pub fn ToolCalls(
-    #[prop(into)] rows: Signal<Vec<ToolRow>>,
+    rows: Memo<Vec<Arc<ToolRow>>>,
     #[prop(into)] open: Signal<Vec<RowKey>>,
     #[prop(into)] on_toggle: Callback<(RowKey, bool)>,
     /// The details of an open row, as the row now stands.
@@ -65,13 +65,6 @@ pub fn ToolCalls(
     let keys = Memo::new(move |_| {
         rows.with(|rows| rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>())
     });
-    let by_key = Memo::new(move |_| {
-        rows.with(|rows| {
-            (rows.iter())
-                .map(|row| (row.key.clone(), row.clone()))
-                .collect::<HashMap<_, _>>()
-        })
-    });
     let drawn = Drawn {
         open,
         on_toggle,
@@ -81,12 +74,15 @@ pub fn ToolCalls(
     };
     view! {
         <div class="tool-calls">
-            <For each=move || keys.get() key=Clone::clone let:key>
+            <ForEnumerate each=move || keys.get() key=Clone::clone let(index, key)>
                 {
-                    let row = Memo::new(move |_| by_key.with(|rows| rows.get(&key).cloned()));
+                    let row = Memo::new(move |_| {
+                        let at = index.get();
+                        rows.with(|rows| rows.get(at).filter(|row| row.key == key).cloned())
+                    });
                     tool_row(row, drawn, None)
                 }
-            </For>
+            </ForEnumerate>
         </div>
     }
 }
@@ -154,7 +150,7 @@ impl Calls {
         match key {
             UnderKey::Row(key) => {
                 let cell = self.held.with_value(|held| held.get(&key).cloned());
-                let row = Memo::new(move |_| cell.as_ref().map(|cell| (*cell.get()).clone()));
+                let row = Memo::new(move |_| cell.as_ref().map(Get::get));
                 tool_row(row, drawn, Some(self))
             }
             UnderKey::More(after) => {
@@ -182,7 +178,7 @@ pub fn MoreCalls(page: (JobId, Option<JobId>), pages: CallPages) -> impl IntoVie
 
 fn summary(row: &ToolRow) -> Vec<Span> {
     let summary = &row.line.summary;
-    let mut spans = vec![Span::new(&row.tool).tone(Tone::Info)];
+    let mut spans = vec![Span::new(row.tool()).tone(Tone::Info)];
     if let Some(target) = &summary.target {
         spans.push(Span::new(format!(" @{target}")).tone(Tone::Accent));
     }
@@ -205,7 +201,7 @@ fn call_count(keys: &[UnderKey]) -> String {
     }
 }
 
-fn tool_row(row: Memo<Option<ToolRow>>, drawn: Drawn, calls: Option<Calls>) -> AnyView {
+fn tool_row(row: Memo<Option<Arc<ToolRow>>>, drawn: Drawn, calls: Option<Calls>) -> AnyView {
     let Some((key, depth, script)) = row.with_untracked(|row| {
         let row = row.as_ref()?;
         Some((
@@ -218,7 +214,7 @@ fn tool_row(row: Memo<Option<ToolRow>>, drawn: Drawn, calls: Option<Calls>) -> A
     };
     let id = format!("tool-row-{}", super::slug(&format!("{key:?}")));
     let summary =
-        Signal::derive(move || row.with(|row| row.as_ref().map(summary).unwrap_or_default()));
+        Signal::derive(move || row.with(|row| row.as_deref().map(summary).unwrap_or_default()));
     let glyph = Memo::new(move |_| row.with(|row| Some(row.as_ref()?.line.glyph())));
     let children = match key {
         RowKey::Job(parent) if script && Nested::at(depth).children => {
@@ -259,8 +255,9 @@ fn tool_row(row: Memo<Option<ToolRow>>, drawn: Drawn, calls: Option<Calls>) -> A
     view! {
         <div>
             <Disclosure open=open summary=summary meta=meta glyph=glyph controls=id.clone() style=DisclosureStyle::Compact on_toggle=toggle/>
-            {move || open.get().then(|| view! {
-                <div id=id.clone() class="tool-calls-body">{drawn.panel.run(row)}</div>
+            {move || open.get().then(|| {
+                let details = Memo::new(move |_| row.with(|row| row.as_deref().cloned()));
+                view! { <div id=id.clone() class="tool-calls-body">{drawn.panel.run(details)}</div> }
             })}
             {children}
         </div>

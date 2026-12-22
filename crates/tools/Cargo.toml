@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+indexmap.workspace = true
 jsonschema.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -16,7 +17,8 @@ serde_bytes.workspace = true
 serde_with.workspace = true
 skyhook-base.workspace = true
 skyhook-config.workspace = true
-struson.workspace = true
+skyhook-media.workspace = true
+struson = "0.8"
 thiserror.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -24,18 +26,21 @@ base64.workspace = true
 dom_query = "0.30"
 dom_smoothie = "0.20"
 encoding_rs = "0.8"
+futures-util.workspace = true
+grep-matcher.workspace = true
+grep-regex.workspace = true
 # The version dom_query builds its tree with.
 html5ever = "0.40"
 http.workspace = true
+memchr.workspace = true
+serde_json_path = "0.7"
 serde_path_to_error.workspace = true
-skyhook-media.workspace = true
 skyhook-worker.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-futures-util.workspace = true
 image.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "test-util"] }

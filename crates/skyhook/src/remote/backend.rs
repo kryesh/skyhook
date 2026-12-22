@@ -82,6 +82,8 @@ impl std::fmt::Debug for ConnectorError {
 /// A byte stream a host hands a session, which the host may take back.
 pub struct Lent {
     pub transport: Transport,
+    /// The daemon process serving this stream, when the host can resume scripts.
+    pub daemon: Option<[u8; 16]>,
     /// How the host takes the stream back, once it does. Every call reads it as it
     /// starts, so from then on none starts on the stream or on what it carries; the
     /// session ends what runs there through its own path, and only then ends the stream,
@@ -141,6 +143,7 @@ impl From<Transport> for Lent {
     fn from(transport: Transport) -> Self {
         Self {
             transport,
+            daemon: None,
             closing: tokio::sync::watch::channel(None).1,
         }
     }
@@ -157,6 +160,13 @@ pub enum Caller {
     Viewer,
 }
 
+/// Dropping the lease requests retirement of the script, even if detached.
+/// An offline daemon acts on it at the next reconciliation that reaches it.
+pub struct ScriptLease {
+    pub id: skyhook_base::job::ScriptId,
+    pub owner: Box<dyn Send + Sync>,
+}
+
 /// How a host reaches a session's root that is not in this process.
 pub trait RootConnector: Send + Sync + 'static {
     /// One byte stream to a worker serving the session's root, from the worker's
@@ -164,6 +174,23 @@ pub trait RootConnector: Send + Sync + 'static {
     /// says. Dropping the future, or the transport's `owner`, releases
     /// everything the stream holds.
     fn connect(&self, caller: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>>;
+
+    /// For a daemon root, keep this script on its machine until the lease drops.
+    fn script(&self, _session: &str) -> Option<ScriptLease> {
+        None
+    }
+
+    /// The current leases for a start on a surviving stream while control is down.
+    fn offline_scripts(&self) -> Option<skyhook_base::job::ScriptLeases> {
+        None
+    }
+
+    /// The connection that read this launch's workspace file, if it is still the
+    /// one `connect` would give this session. Readmit it under the same rules before
+    /// returning it, and only to that launch.
+    fn initial(&self) -> BoxFuture<'_, Result<Option<super::Initial>, ConnectorError>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// A connection's worker serves the session's root in `root`, the directory it
     /// resolved: the session runs there from its first connection on, so a host whose

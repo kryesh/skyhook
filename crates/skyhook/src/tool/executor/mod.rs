@@ -29,6 +29,7 @@ use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::{JobSpec, JobState};
 use skyhook_display::tool::policy::{Capability, CapabilitySet, PermissionUse};
+use skyhook_tools::spec::ReadTool;
 use skyhook_tools::target::ExecutionLocation;
 use skyhook_tools::{
     diagnostic,
@@ -47,7 +48,6 @@ struct InvocationPlan {
 }
 
 struct PlannedCall {
-    origin: Option<skyhook_display::session::ModelCallOrigin>,
     agent: AgentId,
     tool: Arc<crate::tool::RegisteredTool>,
     authorization_arguments: crate::tool::authorization::AuthorizationArguments,
@@ -60,8 +60,6 @@ struct PlannedCall {
     launch: JobLaunch,
     /// How much of a finished result the call's reads present: a script holds results whole.
     fit: crate::job::output::Fit,
-    /// The schema the job's stored result follows.
-    output_schema: Option<Arc<Value>>,
     /// What the call runs, admitted once; its paths resolve in place where it runs.
     work: super::catalog::Work,
 }
@@ -155,6 +153,26 @@ impl ToolExecutor {
         self
     }
 
+    pub(super) fn root_machine(&self) -> &crate::target::RootMachine {
+        self.shared.router.root_machine()
+    }
+
+    /// Only reads offered at this call site, registered as built-ins, and
+    /// allowed independently of their arguments can bypass per-call approval.
+    pub(super) fn script_reads(&self, surface: &super::catalog::ToolSurface) -> Vec<ReadTool> {
+        let policy = self.shared.router.authorization().policy();
+        if !self.caller_location.is_root() || !policy.delegates_script_reads() {
+            return Vec::new();
+        }
+        surface
+            .specs()
+            .filter_map(|tool| match tool.script_binding {
+                ScriptBinding::RootRead(read) => Some(read),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn root_location(&self) -> &ExecutionLocation {
         &self.shared.root_location
     }
@@ -234,7 +252,7 @@ impl ToolExecutor {
         parent: Option<JobId>,
     ) -> futures_util::future::BoxFuture<'a, Result<PlannedInvocation, ToolError>> {
         Box::pin(async move {
-            let plan = self
+            let (plan, output_schema) = self
                 .plan_registered(kind, agent, name, arguments, parent)
                 .await
                 .map_err(|error| {
@@ -246,7 +264,7 @@ impl ToolExecutor {
                     )
                     .at(placement.site(&self.caller_location)))
                 })?;
-            let spec = self.job_spec(&plan);
+            let spec = self.job_spec(kind, &plan.call, output_schema);
             Ok(PlannedInvocation { kind, plan, spec })
         })
     }
@@ -327,7 +345,7 @@ impl ToolExecutor {
             if matches!(kind, InvocationKind::Model) {
                 return self.run_model_call(plan, lease).await;
             }
-            let started = match self.start(plan, lease).await {
+            let started = match self.start(kind, plan, lease).await {
                 Ok(started) => started,
                 Err(error) => return Err(error).into(),
             };
@@ -341,12 +359,13 @@ impl ToolExecutor {
     /// returns the moved job at once.
     async fn run_model_call(&self, plan: InvocationPlan, lease: crate::job::JobLease) -> Reported {
         let started = match movable(&plan) {
-            false => self.start(plan, lease).await,
+            false => self.start(InvocationKind::Model, plan, lease).await,
             true => {
                 let (job, executor) = (lease.id(), self.clone());
                 let fallback = prepare_fallback(&plan);
                 let jobs = &self.shared.jobs;
-                let starting = async move { executor.start(plan, lease).await };
+                let starting =
+                    async move { executor.start(InvocationKind::Model, plan, lease).await };
                 let mut starting = jobs.supervisor().spawn(starting);
                 tokio::select! {
                     biased;

@@ -1,10 +1,10 @@
 //! Wrapping and source-versus-decoration geometry for Markdown rows.
-use super::parser::{LineInfo, parse};
+use super::parser::{LineInfo, parse_from};
 use super::{
-    CodeGeometry, Layout, LayoutLine, LineIds, RowLayout, RowSource, SourceSpan, text_len,
+    CodeGeometry, Layout, LayoutLine, LineIds, Prefix, RowLayout, RowSource, SourceSpan, text_len,
 };
 use crate::tui::tool_view;
-use crate::tui::wrapping::{cells, cells_width, truncated, wrap_line, wrap_words};
+use crate::tui::wrapping::{cells, truncated, wrap_line, wrap_words};
 use ratatui::text::{Line, Span};
 
 /// Wrap source inside its paragraph/container, then add geometry-only code
@@ -15,8 +15,23 @@ pub(crate) fn layout_highlighted(
     width: usize,
     cache: Option<&tool_view::HighlightCache>,
 ) -> Layout {
+    layout_suffix(text, placeholder, width, cache, 0)
+}
+
+pub(crate) fn layout_suffix(
+    text: &str,
+    placeholder: bool,
+    width: usize,
+    cache: Option<&tool_view::HighlightCache>,
+    start: usize,
+) -> Layout {
     let width = width.max(1);
-    let parsed = parse(text, placeholder, width, cache);
+    let parsed = parse_from(text, placeholder, width, cache, start);
+    let mut prefix = Prefix {
+        through: parsed.prefix.through,
+        rows: 0,
+    };
+    let mut lines = parsed.prefix.rows;
     // Table lines vary in number with the width; their cells, which do not,
     // identify their source, so only other lines take line identities.
     let mut ids = LineIds::default();
@@ -66,25 +81,19 @@ pub(crate) fn layout_highlighted(
                 .max()
                 .unwrap_or(0)
                 .min(width.saturating_sub(1));
-            let longest = block
-                .iter()
-                .map(|(line, _, info)| {
-                    line.spans
-                        .iter()
-                        .skip(info.prefix_spans)
-                        .map(|span| cells_width(&span.content))
-                        .sum::<usize>()
-                })
-                .max()
-                .unwrap_or(0);
             // Very narrow containers prioritize a source grapheme over padding.
-            let widest = block
-                .iter()
-                .flat_map(|(line, _, info)| line.spans.iter().skip(info.prefix_spans))
-                .flat_map(|span| cells(&span.content))
-                .map(|(_, _, width)| width)
-                .max()
-                .unwrap_or(0);
+            let mut longest = 0;
+            let mut widest = 0;
+            for (line, _, info) in &block {
+                let mut length = 0;
+                for span in line.spans.iter().skip(info.prefix_spans) {
+                    for (_, _, width) in cells(&span.content) {
+                        length += width;
+                        widest = widest.max(width);
+                    }
+                }
+                longest = longest.max(length);
+            }
             let code = CodeGeometry::new(width, indent, longest, widest);
             let decoration = LayoutLine {
                 layout: RowLayout::decoration(
@@ -100,11 +109,16 @@ pub(crate) fn layout_highlighted(
             output.push(decoration);
         } else {
             layout_source(line, id, info, width, None, &mut output);
+            if lines > 0 {
+                lines -= 1;
+                prefix.rows = output.len();
+            }
         }
     }
     Layout {
         lines: output,
         fences: parsed.fences,
+        prefix,
     }
 }
 
@@ -116,19 +130,19 @@ fn layout_source(
     code: Option<CodeGeometry>,
     output: &mut Vec<LayoutLine>,
 ) {
-    let text: String = line.spans.iter().map(|span| &*span.content).collect();
-    let body = line
-        .spans
-        .split_off(info.prefix_spans.min(line.spans.len()));
+    let body = if info.prefix_spans == 0 {
+        std::mem::take(&mut line.spans)
+    } else {
+        line.spans
+            .split_off(info.prefix_spans.min(line.spans.len()))
+    };
     let source_prefix = text_len(&line);
     let source_prefix_width = line
         .width()
         .max(info.continuation.width())
         .min(width.saturating_sub(1));
-    let continuation = truncated(info.continuation, width.saturating_sub(1));
-    let indent = source_prefix_width.max(continuation.width());
     let budget = code.map_or_else(
-        || width.saturating_sub(indent).max(1),
+        || width.saturating_sub(source_prefix_width).max(1),
         |code| code.body_width().max(1),
     );
     let body = Line {
@@ -136,35 +150,44 @@ fn layout_source(
         style: line.style,
         alignment: line.alignment,
     };
-    let wrapped = if code.is_some() {
+    let mut wrapped = if code.is_some() {
         wrap_line(body, budget, budget)
     } else {
         wrap_words(body, budget)
     };
-    let mut start = 0;
-    for (index, mut body) in wrapped.into_iter().enumerate() {
-        let first = index == 0;
-        if first {
-            let mut spans = line.spans.clone();
-            spans.append(&mut body.spans);
-            body.spans = spans;
-        }
-        let layout = RowLayout::source(
-            if first {
-                Line::default()
-            } else {
-                continuation.clone()
-            },
-            if first { source_prefix } else { 0 },
-            if first { source_prefix_width } else { 0 },
-            code,
-        );
-        let row_start = start;
-        start += text_len(&body);
+    if !line.spans.is_empty() {
+        line.spans.append(&mut wrapped[0].spans);
+        wrapped[0] = line;
+    }
+    let first = RowLayout::source(Line::default(), source_prefix, source_prefix_width, code);
+    if wrapped.len() == 1 {
         output.push(LayoutLine {
-            layout: layout.with_source(source.slice(row_start..start, &text)),
-            line: body,
+            layout: first.with_source(source),
+            line: wrapped.pop().unwrap(),
         });
+        return;
+    }
+
+    // Only a cut through table cells needs their shown text to map back to source.
+    let text = match source {
+        RowSource::Line { .. } => String::new(),
+        RowSource::Cells(_) => wrapped
+            .iter()
+            .flat_map(|row| &row.spans)
+            .map(|span| &*span.content)
+            .collect(),
+    };
+    let continuation = truncated(info.continuation, width.saturating_sub(1));
+    let rest = RowLayout::source(continuation, 0, 0, code);
+    let layouts = std::iter::once(first).chain(std::iter::repeat_n(rest, wrapped.len() - 1));
+    let mut start = 0;
+    for (line, layout) in wrapped.into_iter().zip(layouts) {
+        let end = start + text_len(&line);
+        output.push(LayoutLine {
+            layout: layout.with_source(source.slice(start..end, &text)),
+            line,
+        });
+        start = end;
     }
 }
 

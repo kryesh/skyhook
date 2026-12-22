@@ -194,8 +194,8 @@ macro_rules! bearing {
     // Walk each relation in the other direction, starting at the nodes named by the event.
     (@hits $phase:tt, $n:expr $(; each $cond:expr, $($relation:expr),+)+) => {
         concat!($($(
-            " UNION ALL SELECT '", $phase, "',m.subject,'rests' FROM named en CROSS JOIN (",
-            $relation, ") m ON m.node=en.node WHERE ", $cond,
+            " UNION ALL SELECT '", $phase, "',s.id,'rests' FROM named en CROSS JOIN node s ON s.id IN \
+             (SELECT m.subject FROM (", $relation, ") m WHERE m.node=en.node) WHERE ", $cond,
         )+)+)
     };
     // The events naming the node that bear on the phase's work by their own effects, with

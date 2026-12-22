@@ -6,8 +6,10 @@ use std::collections::HashSet;
 use leptos::prelude::*;
 use skyhook_base::bounded::Bounded;
 use skyhook_base::path::TargetPath;
+use skyhook_base::workspace::{
+    Diffed, Difference, FileDiff, Hunk, LINES, LineEnd, MAX_LINES, Sign, Unread,
+};
 use skyhook_display::code::Language;
-use skyhook_root::{Diffed, Difference, FileDiff, Hunk, LINES, LineEnd, MAX_LINES, Sign};
 
 use crate::components::{
     Button, ChangeMark, CodeBlock, CodeLine, Disclosure, DisclosureStyle, LineMark, ListBeside,
@@ -24,8 +26,8 @@ use super::workspace::{Workspace, root};
 pub fn ChangesView(workspace: Workspace, on_open: Callback<String>) -> impl IntoView {
     // Keep the list mounted as individual files change, not a copy of every hunk.
     let answer = Memo::new(move |_| {
-        workspace.differences.with(|held| {
-            Some(match held.as_ref()?.answer() {
+        workspace.details(|held| {
+            Some(match held?.answer() {
                 Ok(diff) => Ok(matches!(diff, Diffed::Files { .. })),
                 Err(refusal) => Err(refused(refusal)),
             })
@@ -50,14 +52,16 @@ pub fn ChangesView(workspace: Workspace, on_open: Callback<String>) -> impl Into
 #[component]
 fn ChangeList(workspace: Workspace, keys: Memo<Vec<String>>, root: Memo<String>) -> impl IntoView {
     let totals = Memo::new(move |_| {
-        workspace.diffed(|files| {
-            (files.iter()).fold((0, 0), |(added, removed), file| match file.difference {
-                Difference::Lines {
-                    added: more,
-                    removed: fewer,
-                    ..
-                } => (added + more, removed + fewer),
-                _ => (added, removed),
+        workspace.details(|held| {
+            held?.files().map(|files| {
+                (files.iter()).fold((0, 0), |(added, removed), file| match file.difference {
+                    Difference::Lines {
+                        added: more,
+                        removed: fewer,
+                        ..
+                    } => (added + more, removed + fewer),
+                    _ => (added, removed),
+                })
             })
         })
     });
@@ -74,7 +78,7 @@ fn ChangeList(workspace: Workspace, keys: Memo<Vec<String>>, root: Memo<String>)
                 {
                     let name = path.clone();
                     let marked = path.clone();
-                    let mark = Memo::new(move |_| workspace.file(&marked, |file| Mark::from(file.mark)));
+                    let mark = Memo::new(move |_| workspace.details(|held| Some(Mark::from(held?.file(&marked)?.mark))));
                     view! {
                         <button type="button" data-sk-hover="true" class="change-list-file" on:click=move |_| workspace.reveal.set(Some(path.clone()))>
                             {move || mark.get().map(|mark| view! { <ChangeMark mark=mark/> })}
@@ -99,18 +103,16 @@ fn DiffView(workspace: Workspace, on_open: Callback<String>) -> impl IntoView {
     let closed = RwSignal::new(HashSet::<String>::new());
     let root = Memo::new(move |_| root(shown).unwrap_or_default());
     let keys = Memo::new(move |_| {
-        let keys = workspace.diffed(|files| {
-            (files.iter())
-                .map(|file| file.path.as_str().to_owned())
-                .collect::<Vec<_>>()
+        let keys = workspace.details(|held| {
+            held?.files().map(|files| {
+                (files.iter())
+                    .map(|file| file.path.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            })
         });
         keys.unwrap_or_default()
     });
-    let cut = Memo::new(move |_| {
-        workspace
-            .differences
-            .with(|held| held.as_ref().is_some_and(|diff| diff.more()))
-    });
+    let cut = Memo::new(move |_| workspace.details(|held| held.is_some_and(|diff| diff.more())));
     // A file asked for is opened and brought into view once its diff is drawn.
     Effect::new(move |_| {
         let Some(path) = workspace.reveal.get() else {
@@ -170,8 +172,8 @@ fn FileDiffView(
     let file = {
         let path = path.clone();
         Memo::new_owning(move |previous: Option<Option<FileDiff>>| {
-            workspace.differences.with(|held| {
-                let file = held.as_ref().and_then(|held| held.file(&path));
+            workspace.details(|held| {
+                let file = held.and_then(|held| held.file(&path));
                 match previous {
                     Some(previous) if previous.as_ref() == file => (previous, false),
                     _ => (file.cloned(), true),
@@ -366,17 +368,13 @@ fn lines(hunk: &Hunk, paired: bool, language: Option<&Language>) -> AnyView {
 /// What a file's diff says where its lines are not shown.
 fn unshown(difference: &Difference) -> String {
     match difference {
-        Difference::Lines { .. } => String::new(),
+        Difference::Lines { .. } | Difference::Omitted => String::new(),
         Difference::Unmeasured { old, new } => {
             format!("Too different to compare: {old} lines before, {new} after.")
         }
         Difference::Binary => "Not text.".to_owned(),
         Difference::Submodule => "A repository of its own.".to_owned(),
-        Difference::Unread(skyhook_root::Unread::Workspace(failure)) => {
-            crate::workbench::files::failed(failure)
-        }
-        Difference::Unread(skyhook_root::Unread::Repository(unreadable)) => {
-            unreadable.reason.clone()
-        }
+        Difference::Unread(Unread::Workspace(failure)) => crate::workbench::files::failed(failure),
+        Difference::Unread(Unread::Repository(unreadable)) => unreadable.reason.clone(),
     }
 }

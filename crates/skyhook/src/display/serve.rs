@@ -14,13 +14,15 @@ use skyhook_display::wire::{
     ServedPage, ServerMessage, SessionsRequest, StreamId, Subscription, TerminalHello,
     TerminalTold, ViewerId, ViewerRequest, ViewerSubscription, Violation, decoded, write,
 };
-use skyhook_display::{Missed, PageRows, Refusal, Update, WorkspacePush};
+use skyhook_display::{
+    Begin, Load, Missed, Outline, PageRows, Perform, Refusal, Update, WorkspacePush,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
@@ -226,6 +228,7 @@ enum Asked {
 
 enum Done {
     Replied(Result<Vec<u8>, Refusal>),
+    Skipped,
     Opened(ViewerId, Result<local::Viewer, Refusal>),
 }
 
@@ -310,8 +313,31 @@ impl Served {
             } => self.stream(call, stream, |served, asked| {
                 let observed = (served.sessions.clone(), served.viewer(viewer)?);
                 let sending = served.sending(stream, &served.leaving);
-                Ok(forward(observed, call, sending, asked))
+                Ok(forward(observed, call, sending, asked, None))
             })?,
+            ClientMessage::Visit {
+                viewer,
+                stream,
+                begin,
+                observe,
+                outline,
+                load,
+                request,
+            } => {
+                // Reads are calls in their own right. Even if the stream lags and the
+                // client stops it before the history arrives, both must still answer.
+                let visit = Visit {
+                    begin,
+                    request: message.slice_ref(request),
+                    outlining: self.read(outline),
+                    loading: self.read(load),
+                };
+                self.stream(begin, stream, |served, asked| {
+                    let observed = (served.sessions.clone(), served.viewer(viewer)?);
+                    let sending = served.sending(stream, &served.leaving);
+                    Ok(forward(observed, observe, sending, asked, Some(visit)))
+                })?;
+            }
             ClientMessage::Subscribe {
                 call,
                 stream,
@@ -395,6 +421,27 @@ impl Served {
         }
     }
 
+    /// A visit's history read, after the observation has its snapshot.
+    fn read<O: Perform<local::Viewer>>(
+        &mut self,
+        call: CallId,
+    ) -> oneshot::Sender<(local::Viewer, O)> {
+        let (send, ready) = oneshot::channel::<(local::Viewer, O)>();
+        let sessions = self.sessions.clone();
+        let running = self.calls.spawn(async move {
+            let Ok((viewer, read)) = ready.await else {
+                return (call, Done::Skipped);
+            };
+            let reply = async {
+                sessions.admit().await?;
+                Ok(codec::encode(&viewer.call(read).await?)?)
+            };
+            (call, Done::Replied(reply.await))
+        });
+        self.running.insert(call, running);
+        send
+    }
+
     fn call(
         &mut self,
         call: CallId,
@@ -415,6 +462,7 @@ impl Served {
             return;
         }
         let reply = match done {
+            Done::Skipped => return,
             Done::Replied(reply) => reply,
             Done::Opened(id, opened) => opened.and_then(|viewer| {
                 let opened = (viewer.facts(), viewer.entry());
@@ -431,23 +479,26 @@ impl Served {
     }
 }
 
-fn replied(outbox: &Outbox, call: CallId, reply: Result<Vec<u8>, Refusal>) {
+/// Whether the reply was posted without a refusal, so the next stage may start.
+fn replied(outbox: &Outbox, call: CallId, reply: Result<Vec<u8>, Refusal>) -> bool {
     let refused = |refusal| {
         let refused = Message::of(&ServerMessage::Refused { call, refusal });
         refused.expect("a refusal encodes")
     };
-    let message = match reply {
-        Ok(reply) => Message::of(&ServerMessage::Replied {
+    let reply = reply.and_then(|reply| {
+        Message::of(&ServerMessage::Replied {
             call,
             reply: &reply,
-        }),
-        Err(refusal) => Ok(refused(refusal)),
-    };
-    let message = message.unwrap_or_else(|error| refused(error.into()));
-    if let Err(Oversized { ceiling }) = outbox.post(message, None, None) {
+        })
+        .map_err(Refusal::from)
+    });
+    let answered = reply.is_ok();
+    if let Err(Oversized { ceiling }) = outbox.post(reply.unwrap_or_else(refused), None, None) {
         let posted = outbox.post(refused(Refusal::Unreplied(ceiling)), None, None);
         posted.expect("a refusal fits a connection");
+        return false;
     }
+    answered
 }
 
 /// What one stream sends through its connection: at most [`QUEUED_UPDATES`] of its
@@ -461,6 +512,28 @@ struct Sending {
 }
 
 impl Sending {
+    /// Continue only after posting a successful reply. A departure, refusal or
+    /// oversized reply leaves no stream to end.
+    async fn start<T>(
+        &self,
+        call: CallId,
+        opening: impl Future<Output = Result<(Vec<u8>, T), Refusal>>,
+    ) -> Option<T> {
+        let opened = tokio::select! {
+            biased;
+            () = self.leaving.cancelled() => return None,
+            opened = opening => opened,
+        };
+        let (first, next) = match opened {
+            Ok(opened) => opened,
+            Err(refusal) => {
+                replied(&self.outbox, call, Err(refusal));
+                return None;
+            }
+        };
+        replied(&self.outbox, call, Ok(first)).then_some(next)
+    }
+
     /// A place for the stream's next message, taken before it is read: a stream whose
     /// client is behind reads nothing meanwhile, and its next read has all that changed
     /// since. None once the connection ends, as nothing waits on the client then.
@@ -493,40 +566,56 @@ impl Sending {
     }
 }
 
-/// Observe `viewer`'s session for `call`, once `sessions` admit it, and send what
-/// follows its snapshot by `sending`, presenting the agent `asked` names, until the
-/// stream ends, or at once once the connection ends: an observation not yet established
-/// then is not answered, and only an established stream posts its ending. The stream
-/// holds nothing of the viewer, which its client may leave while it keeps the stream.
-async fn forward(
+struct Visit {
+    begin: CallId,
+    request: Bytes,
+    outlining: oneshot::Sender<(local::Viewer, Outline)>,
+    loading: oneshot::Sender<(local::Viewer, Load)>,
+}
+
+/// Establish the observation, with each operation admitted separately. Only the
+/// reads keep the viewer after the snapshot; the stream never holds a seat.
+async fn observe(
     (sessions, viewer): (local::Sessions, local::Viewer),
+    call: CallId,
+    sending: &Sending,
+    visit: Option<Visit>,
+) -> Option<super::Updates> {
+    let reads = if let Some(visit) = visit {
+        let begun = async {
+            sessions.admit().await?;
+            let (op, load): (Begin, Load) = decoded(visit.request).await?;
+            let scope = viewer.call(op).await?;
+            Ok((codec::encode(&scope)?, load))
+        };
+        let page = sending.start(visit.begin, begun).await?;
+        Some((visit.outlining, visit.loading, page))
+    } else {
+        None
+    };
+    let observed = async {
+        sessions.admit().await?;
+        let Observation { snapshot, updates } = viewer.observe().await?;
+        Ok((codec::encode(&snapshot)?, updates))
+    };
+    let updates = sending.start(call, observed).await?;
+    if let Some((outlining, loading, page)) = reads {
+        let _ = outlining.send((viewer.clone(), Outline));
+        let _ = loading.send((viewer, page));
+    }
+    Some(updates)
+}
+
+async fn forward(
+    observed: (local::Sessions, local::Viewer),
     call: CallId,
     sending: Sending,
     mut asked: mpsc::UnboundedReceiver<Asked>,
+    visit: Option<Visit>,
 ) {
-    let observed = async {
-        sessions.admit().await?;
-        viewer.observe().await
+    let Some(mut updates) = observe(observed, call, &sending, visit).await else {
+        return;
     };
-    let observed = tokio::select! {
-        biased;
-        () = sending.leaving.cancelled() => return,
-        observed = observed => observed,
-    };
-    drop(viewer);
-    let Observation {
-        snapshot,
-        mut updates,
-    } = match observed {
-        Ok(observation) => observation,
-        Err(refusal) => return replied(&sending.outbox, call, Err(refusal)),
-    };
-    replied(
-        &sending.outbox,
-        call,
-        codec::encode(&snapshot).map_err(Refusal::from),
-    );
-    drop(snapshot);
     let stream = sending.stream;
     let send = |update, held| sending.send(&ServerMessage::Update { stream, update }, held);
     let left = |updates: &mut super::Updates| match updates.try_recv() {
@@ -572,26 +661,16 @@ async fn forward(
     sending.end(missed);
 }
 
-/// Subscribe as `subscribed` does for `call`, and push what changes after what it holds
-/// first by `sending`, as `asked` says, until the stream ends, or at once once the
-/// connection ends: a subscription not yet established then is not answered, and only an
-/// established stream posts its ending.
+/// Push changes until the stream or connection ends.
 async fn push(
     subscribed: impl Future<Output = Result<(Vec<u8>, Pushing), Refusal>>,
     call: CallId,
     sending: Sending,
     mut asked: mpsc::UnboundedReceiver<Asked>,
 ) {
-    let subscribed = tokio::select! {
-        biased;
-        () = sending.leaving.cancelled() => return,
-        subscribed = subscribed => subscribed,
+    let Some(mut pushing) = sending.start(call, subscribed).await else {
+        return;
     };
-    let (first, mut pushing) = match subscribed {
-        Ok(subscribed) => subscribed,
-        Err(refusal) => return replied(&sending.outbox, call, Err(refusal)),
-    };
-    replied(&sending.outbox, call, Ok(first));
     let stream = sending.stream;
     let missed = loop {
         let Some(held) = sending.place().await else {
@@ -755,7 +834,7 @@ impl Pushing {
 #[cfg(test)]
 pub(in crate::display) mod tests {
     use super::*;
-    use crate::display::local::tests::{ended, new, opening, sessions};
+    use crate::display::local::tests::{Admission, admitting, ended, new, opening, sessions};
     use crate::display::ops::prompts::tests::next;
     use crate::display::{Sessions, Viewer};
     use crate::tests::bounded;
@@ -967,6 +1046,7 @@ pub(in crate::display) mod tests {
     #[tokio::test]
     async fn a_subscriber_is_pushed_each_change_and_afresh_once_it_lags() {
         use crate::display::local::tests::Telling;
+        use skyhook_display::session::{SessionTitle, TitleSource};
         use skyhook_display::{ListPush, ListQuery, Order, PageRows, SessionList};
         let root = tempfile::tempdir().unwrap();
         let id = |id: u8| skyhook_display::identity::SessionId::from_bytes([id; 16]);
@@ -1025,6 +1105,22 @@ pub(in crate::display) mod tests {
             }
         })
         .await;
+
+        // An oversized first reply releases the subscription without waiting for
+        // the client's Unobserve. Let only its subscription request through.
+        let ceiling = Unfinished {
+            bytes: 64 * 1024,
+            ..Unfinished::CONNECTION
+        };
+        let mut large = listed(id(8), 300);
+        large.row.summary.title = SessionTitle::of("x".repeat(ceiling.bytes), TitleSource::User);
+        host.change(id(8), Some(large));
+        let mut limited = wired_within(&host.sessions(), ceiling).await;
+        limited.to_server.hold();
+        limited.to_server.release(1);
+        let refused = bounded(limited.client.subscribe_list(query)).await;
+        assert!(matches!(refused, Err(Refusal::Unreplied(_))));
+        assert_eq!(host.subscribers(), 0);
     }
 
     /// Another viewer of `viewer`'s session, through `sessions`.
@@ -1132,6 +1228,87 @@ pub(in crate::display) mod tests {
         };
         assert_eq!(next.revision, published);
         local.session().shutdown().await.unwrap();
+    }
+
+    async fn visiting<'a>(viewer: &'a Viewer, admission: &Admission) -> remote::Visit<'a> {
+        let Viewer::Remote(viewer) = viewer else {
+            unreachable!()
+        };
+        let load = Load {
+            agent: viewer.facts().root.clone(),
+            want: skyhook_display::Want::Conversation(skyhook_display::session::Page::Last),
+            page: 64,
+            list: 128,
+        };
+        let (_, visit) = bounded(viewer.visit(Begin { choice: None }, load))
+            .await
+            .unwrap();
+        // Open, Begin and Observe passed. Both history reads must be waiting.
+        admission.entered(5).await;
+        assert_eq!(admission.permits.available_permits(), 0);
+        visit
+    }
+
+    /// One outbound message after opening is enough. Hold both history reads at
+    /// admission, journal a record after the snapshot and see it on both paths.
+    #[tokio::test]
+    async fn a_visit_observes_before_history_and_admits_each_operation() {
+        let root = tempfile::tempdir().unwrap();
+        let (sessions, admission) = admitting(root.path(), 3);
+        let local = new(&sessions).await;
+        let mut wired = wired(&sessions).await;
+        wired.to_server.hold();
+        wired.to_server.release(2);
+        let viewer = joined(&wired.client, &local).await;
+        let visit = visiting(&viewer, &admission).await;
+        let (snapshot, updates, outline, loaded) = bounded(visit.observe()).await.unwrap();
+        let note = Note {
+            agent: local.facts().root.clone(),
+            message: "during".into(),
+        };
+        assert_eq!(bounded(local.call(note)).await.unwrap(), Noted::Journaled);
+        let mut updates = crate::display::Updates::Remote(updates);
+        let sequence = next(&mut updates, |event| match event {
+            RuntimeEvent::Record(record) => match &record.event {
+                SessionEvent::Status { message } if message == "during" => Some(record.sequence),
+                _ => None,
+            },
+            _ => None,
+        })
+        .await;
+        assert!(sequence > snapshot.applied);
+        // The reads still answer if the stream is stopped, as it is on lag.
+        drop(updates);
+        wired.to_server.release(1);
+        admission.permits.add_permits(2);
+        let (outline, loaded) = bounded(futures_util::future::try_join(outline, loaded))
+            .await
+            .unwrap();
+        assert_eq!(admission.permits.available_permits(), 0);
+        assert_eq!(outline.agents.agents[0].agent, viewer.facts().root);
+        let skyhook_display::Read::Conversation(_, page) = loaded.read else {
+            panic!("a conversation")
+        };
+        assert!(page.records.iter().any(|read| read.sequence() == sequence));
+        local.session().shutdown().await.unwrap();
+    }
+
+    /// Cancelling a visit with both history reads awaiting admission must release
+    /// the viewer without waiting for either, even if the observation is kept.
+    #[tokio::test]
+    async fn abandoning_a_visit_during_history_releases_the_viewer() {
+        let root = tempfile::tempdir().unwrap();
+        let (sessions, admission) = admitting(root.path(), 3);
+        let wired = wired(&sessions).await;
+        let viewer = bounded(wired.client.open(opening(&sessions).await))
+            .await
+            .unwrap();
+        let visit = visiting(&viewer, &admission).await;
+        let (_, updates, outline, loaded) = bounded(visit.observe()).await.unwrap();
+        drop((outline, loaded));
+        drop(viewer);
+        let mut kept = crate::display::Updates::Remote(updates);
+        assert_eq!(ended(&mut kept).await, Missed::Closed(Closure::Stopped));
     }
 
     /// A viewer through a connection leaving releases its seat, though its client keeps
@@ -1284,13 +1461,8 @@ pub(in crate::display) mod tests {
     /// departure, as every other call unanswered then is, though it is admitted after.
     #[tokio::test]
     async fn an_observation_being_admitted_as_its_connection_departs_is_refused_with_it() {
-        use crate::display::local::tests::{Admission, admitting};
         let root = tempfile::tempdir().unwrap();
-        let admission = Arc::new(Admission {
-            entered: tokio::sync::Notify::new(),
-            permits: Semaphore::new(1),
-        });
-        let sessions = admitting(root.path(), admission.clone());
+        let (sessions, admission) = admitting(root.path(), 1);
         let local = new(&sessions).await;
         let (_to_server, client_out, server_in) = Gate::new();
         let (_to_client, server_out, client_in) = Gate::new();
@@ -1317,9 +1489,8 @@ pub(in crate::display) mod tests {
         let work = tokio::spawn(work);
         let viewer = joined(&Sessions::Remote(client), &local).await;
         // The join took the one permit; the observation waits for another.
-        bounded(admission.entered.notified()).await;
         let observation = tokio::spawn(async move { viewer.observe().await });
-        bounded(admission.entered.notified()).await;
+        admission.entered(2).await;
         depart.send(()).unwrap();
         bounded(departing).await.unwrap();
         admission.permits.add_permits(1);

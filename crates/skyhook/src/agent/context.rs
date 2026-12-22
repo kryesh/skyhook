@@ -2,7 +2,7 @@
 
 use crate::{
     agent::HarnessError,
-    provider::ProviderContext,
+    provider::{ProviderContext, ResponseStream},
     session::{OpenedHistory, Projection, Requested, SessionError, SessionStore},
 };
 use skyhook_display::identity::AgentId;
@@ -95,6 +95,16 @@ impl AgentContext {
         }
     }
 
+    /// No refresh or selection runs between attempts. The projection and surface
+    /// still build the same request, and the cache holds exactly its loaded blobs.
+    pub(super) fn retry(
+        &mut self,
+        mut request: ModelRequest,
+    ) -> Result<ResponseStream, HarnessError> {
+        request.blobs = self.blobs.clone();
+        Ok(self.provider()?.invoke(request))
+    }
+
     /// The last journal sequence the history reflects.
     pub fn through(&self) -> RecordSeq {
         self.through
@@ -148,7 +158,7 @@ impl AgentContext {
     }
 
     /// The next request as the provider receives it, with the context to journal.
-    pub fn request(&self, tail: Option<&Message>) -> (ModelContext, ModelRequest) {
+    pub fn request(&mut self, tail: Option<&Message>) -> (ModelContext, ModelRequest) {
         let surface = self.surface();
         let model = ModelContext {
             purpose: ModelPurpose::Agent,

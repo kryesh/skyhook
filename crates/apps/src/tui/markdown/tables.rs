@@ -255,10 +255,12 @@ fn wrap_cell(cell: Line<'static>, id: LineId, width: usize) -> Vec<(Line<'static
     for mut line in wrap_words(cell, width) {
         let source = start..start + text_len(&line);
         start = source.end;
+        let mut replaced = false;
         for span in &mut line.spans {
             // Only the borderless fallback can be narrower than a grapheme.
             // Show a replacement there, rather than overwriting the next cell.
             if cells(&span.content).any(|(_, _, w)| w > width) {
+                replaced = true;
                 span.content = cells(&span.content)
                     .map(|(_, g, w)| if w > width { "�" } else { g })
                     .collect::<String>()
@@ -269,22 +271,22 @@ fn wrap_cell(cell: Line<'static>, id: LineId, width: usize) -> Vec<(Line<'static
         // selection. Inside a cell they must not push padding/borders outward;
         // the span still stands for them.
         while let Some(span) = line.spans.last_mut() {
-            let trimmed = span.content.trim_end();
-            if trimmed.is_empty() {
+            let trimmed = span.content.trim_end().len();
+            if trimmed == 0 {
                 line.spans.pop();
             } else {
-                if trimmed.len() != span.content.len() {
-                    span.content = trimmed.to_owned().into();
+                if trimmed != span.content.len() {
+                    span.content.to_mut().truncate(trimmed);
                 }
                 break;
             }
         }
-        let shown: String = line.spans.iter().map(|span| &*span.content).collect();
+        let shown = text_len(&line);
         let span = SourceSpan {
             line: id,
-            text: (shown != text[source.clone()]).then(|| text.clone()),
+            text: (replaced || shown != source.len()).then(|| text.clone()),
             source,
-            shown: 0..shown.len(),
+            shown: 0..shown,
         };
         lines.push((line, span));
     }
@@ -355,22 +357,23 @@ mod tests {
             assert!(span.style.add_modifier.contains(Modifier::BOLD));
         }
         let lines = table(STYLED, 22);
-        let spans: Vec<_> = lines[3..].iter().flat_map(|line| &line.spans).collect();
-        let has = |text: &str, test: &dyn Fn(Style) -> bool| {
-            spans
+        let styled = |test: &dyn Fn(Style) -> bool| {
+            lines[3..]
                 .iter()
-                .any(|span| span.content == text && test(span.style))
+                .flat_map(|line| &line.spans)
+                .filter(|span| test(span.style))
+                .map(|span| &*span.content)
+                .collect::<String>()
         };
-        for text in ["abcd", "ef"] {
-            assert!(has(text, &|style| style
-                .add_modifier
-                .contains(Modifier::BOLD)));
-        }
-        assert!(has("cd", &|style| style
-            .add_modifier
-            .contains(Modifier::ITALIC)));
-        let code = theme().ui.emphasis;
-        assert!(has("e", &|style| style.fg == Some(code)));
+        assert_eq!(
+            styled(&|s| s.add_modifier.contains(Modifier::BOLD)),
+            "abcdef"
+        );
+        assert_eq!(
+            styled(&|s| s.add_modifier.contains(Modifier::ITALIC)),
+            "abcd e"
+        );
+        assert_eq!(styled(&|s| s.fg == Some(theme().ui.emphasis)), "abcde");
     }
 
     #[test]

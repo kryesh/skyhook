@@ -219,7 +219,7 @@ mod tests {
     use crate::tests::bounded;
     use crate::tui::model::Tab;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-    use skyhook_display::session::SessionEvent;
+    use skyhook_display::session::{ConversationRecord, SessionEvent};
 
     /// Stepping through the history `source` shows on a screen `height` rows tall moves the
     /// thumb only the way it steps, and pages landing not at all but to the start once
@@ -256,7 +256,7 @@ mod tests {
                     assert!(
                         transcript
                             .records()
-                            .all(|(_, record)| matches!(record.event, SessionEvent::Status { .. }))
+                            .all(|(_, record)| matches!(record, ConversationRecord::Entry(entry) if matches!(entry.event, SessionEvent::Status { .. })))
                     );
                     // Only the page that finds the start moves a pinned top, there.
                     at = Track::of(app).shown.start;

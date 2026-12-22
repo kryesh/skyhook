@@ -6,9 +6,8 @@ use super::entries::{Dep, presents};
 use super::window::List;
 use skyhook_base::job::JobId;
 use skyhook_display::session::{
-    EventRecord, Fact, Page, PageFacts, RecordSeq, RequestSeq, SessionEvent, TranscriptPage,
+    ConversationPage, ConversationRecord, EventRecord, Fact, Page, PageFacts, RecordSeq, RequestSeq,
 };
-use skyhook_display::shown;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -16,43 +15,40 @@ use std::sync::Arc;
 pub struct Transcript {
     /// The ordinals read, and those kept: the records the conversation can show.
     pub run: List<u64>,
-    records: HashMap<u64, Arc<EventRecord>>,
+    records: HashMap<u64, ConversationRecord>,
     /// What presenting the loaded records reads beyond them.
     pub facts: PageFacts,
 }
 
 impl Transcript {
     /// The loaded record at `ordinal`.
-    pub fn record(&self, ordinal: u64) -> Option<&Arc<EventRecord>> {
+    pub fn record(&self, ordinal: u64) -> Option<&ConversationRecord> {
         self.records.get(&ordinal)
     }
 
     /// The loaded records in ordinal order.
-    pub fn records(&self) -> impl Iterator<Item = (u64, &Arc<EventRecord>)> + '_ {
+    pub fn records(&self) -> impl Iterator<Item = (u64, &ConversationRecord)> + '_ {
         (self.run.kept().iter()).map(|ordinal| (*ordinal, &self.records[ordinal]))
     }
 
     /// Add what `page`, of up to `size` records, read where it adjoins what is loaded,
     /// and what presenting it reads.
-    pub(super) fn place(&mut self, page: Page<u64>, read: TranscriptPage, size: usize) {
-        let TranscriptPage {
+    pub(super) fn place(&mut self, page: Page<u64>, read: ConversationPage, size: usize) {
+        let ConversationPage {
             first,
             records,
             facts,
         } = read;
-        self.facts.merge(facts);
+        self.facts.merge_conversation(facts);
         let full = records.len() == size;
-        let read: Vec<_> = (first..).zip(records).collect();
-        let kept = read
-            .iter()
-            .map(|(ordinal, record)| (*ordinal, presents(&record.event)));
+        let kept = (first..).zip(records.iter().map(presents));
         if self.run.insert(page, kept, full) {
             // A page from an end reads the transcript afresh.
             if matches!(page, Page::First | Page::Last) {
                 self.records.clear();
             }
-            for (ordinal, record) in read {
-                if presents(&record.event) {
+            for (ordinal, record) in (first..).zip(records) {
+                if presents(&record) {
                     self.records.entry(ordinal).or_insert(record);
                 }
             }
@@ -71,13 +67,14 @@ impl Transcript {
         (fact, turn): (Option<Fact>, Option<i64>),
         reading: bool,
     ) -> (bool, Option<Dep>) {
-        let placed = self.run.push(ordinal, presents(&record.event));
+        let projected = ConversationRecord::project(record);
+        let placed = self.run.push(ordinal, presents(&projected));
         if placed {
-            self.records.insert(ordinal, record.clone());
+            self.records.insert(ordinal, projected);
         }
         let (run, records) = (self.run.kept(), &self.records);
         let holds = |sequence| reading || held(run, records, sequence);
-        let call = self.facts.observe(record, fact, turn, holds);
+        let call = self.facts.observe_conversation(record, fact, turn, holds);
         (placed, call.map(|(message, call)| Dep::Call(message, call)))
     }
 
@@ -107,19 +104,16 @@ impl Transcript {
     pub(super) fn shown_jobs(&self) -> HashSet<JobId> {
         self.records
             .values()
-            .flat_map(|record| shown(record))
+            .flat_map(ConversationRecord::shown)
             .collect()
     }
 
     /// The requests the loaded records make or answer.
     pub(super) fn shown_requests(&self) -> HashSet<RequestSeq> {
-        let made = self
-            .records
-            .values()
-            .filter_map(|record| match record.event {
-                SessionEvent::ModelRequested { .. } => Some(record.sequence.request()),
-                _ => None,
-            });
+        let made = self.records.values().filter_map(|record| match record {
+            ConversationRecord::Request(at) => Some(at.request()),
+            _ => None,
+        });
         let answered = self.facts.answers.values().map(|answer| answer.request);
         made.chain(answered).collect()
     }
@@ -127,6 +121,6 @@ impl Transcript {
 
 /// Whether `records`, loaded at the ordinals `run`, hold the record at `sequence`: an
 /// agent's records are in sequence order, as their ordinals are.
-fn held(run: &[u64], records: &HashMap<u64, Arc<EventRecord>>, sequence: RecordSeq) -> bool {
-    (run.binary_search_by_key(&sequence, |ordinal| records[ordinal].sequence)).is_ok()
+fn held(run: &[u64], records: &HashMap<u64, ConversationRecord>, sequence: RecordSeq) -> bool {
+    (run.binary_search_by_key(&sequence, |ordinal| records[ordinal].sequence())).is_ok()
 }

@@ -137,8 +137,10 @@ pub(crate) async fn read_regular<T: Target>(
     let read = op::Read {
         path: path.clone(),
         workspace: path.clone(),
-        mode: op::ReadMode::File,
-        from,
+        mode: op::ReadMode::File(op::ReadRange {
+            from,
+            ..Default::default()
+        }),
     };
     let too_large = || {
         Failure::at(

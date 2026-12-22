@@ -3,15 +3,12 @@
 //! on the client's own machine, so the account's configuration is handed to it whole,
 //! and its calls are approved by whoever attends it.
 
-use std::sync::Arc;
-
-use skyhook::remote::RootConnector;
 use skyhook_display::{Closure, identity::HostName};
 use skyhook_link::Terminal;
 
 use crate::{
     account::Account,
-    link::{Gone, Links, PeerId, Sought},
+    link::{Gone, PeerId, Sought},
 };
 
 /// A client's terminal at a display connection: the account the client acts as, the
@@ -29,19 +26,18 @@ impl Tethered {
     /// The root of a session `self` opens: the directory the terminal offered, on a
     /// stream that terminal's control connection opens once the server holds it, for as
     /// long as the client is enrolled; none once the terminal is gone.
-    pub(super) fn root(&self, links: &Arc<Links>) -> Result<Arc<dyn RootConnector>, Closure> {
+    pub(super) fn root(&self) -> Result<Sought, Closure> {
         if let Some(gone) = self.gone.get() {
             return Err(*gone);
         }
         let (client, terminal, workspace) = (self.client, self.terminal, self.root.clone());
         let gone = self.gone.clone();
-        let sought = Sought::Terminal {
+        Ok(Sought::Terminal {
             client,
             terminal,
             workspace,
             gone,
-        };
-        Ok(links.root(self.account.id, sought))
+        })
     }
 
     pub(super) fn serves(&self, client: PeerId, workspace: &str) -> bool {
@@ -292,6 +288,129 @@ pub(super) mod tests {
         assert!(root.join("made").is_file());
         hosted.model.says("here");
         assert_eq!(bounded(answered).await.unwrap().unwrap(), "here");
+    }
+
+    /// A viewer can select each read a script threw away, even while the script is
+    /// waiting for an answer. Only the terminal can supply what lies past the head
+    /// the server kept, and it supplies the original, not the file as it stands now.
+    #[tokio::test]
+    async fn a_tethered_scripts_discarded_reads_remain_selectable_after_reopening() {
+        use skyhook_config::target::TargetRef;
+        use skyhook_display::{
+            Load, Outcome, Output, Scripted, StartScript, Want,
+            agent::QuestionAnswer,
+            job::{FilePlace, JobEnd, JobState, OutputPreview, PageUnit},
+            session::Page,
+        };
+
+        let hosted = Hosted::start().await;
+        let identity = registered(&hosted, "alice").await;
+        let (_root, root) = directory();
+        // The files differ only past the 512 bytes the server can show by itself.
+        let head = "sample!\n".repeat(64);
+        let last = head.lines().count() + 1;
+        let files = [("a.txt", "sample A"), ("b.txt", "sample B")];
+        for (path, tail) in files {
+            std::fs::write(root.join(path), format!("{head}{tail}\n")).unwrap();
+        }
+        let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
+        let viewer = terminal.open("skyhook").await;
+        let session = viewer.facts().id;
+        let mut updates = bounded(viewer.observe()).await.unwrap().updates;
+        let source = "await tool.read({path:'a.txt'});
+                      await tool.read({path:'b.txt'});
+                      await tool.search({pattern:'sample', no_ignore:true});
+                      await tool.ask({header:'end', prompt:'Finish?'});"
+            .to_owned();
+        let Scripted { job } = bounded(viewer.call(StartScript { source })).await.unwrap();
+        let prompt = asked(&mut updates).await;
+        std::fs::write(root.join("a.txt"), "changed").unwrap();
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+
+        let content = |id, line| Output {
+            field: Some("/result/content".parse().unwrap()),
+            start: Some(line),
+            unit: Some(PageUnit::Lines),
+            ..Output::whole(id)
+        };
+        let page = async |viewer: &Viewer, output: Output| {
+            let saved = bounded(viewer.call(output)).await.unwrap();
+            let preview = saved.view.presentation.unwrap().preview.unwrap();
+            let field = preview.field().unwrap();
+            let file = saved
+                .files
+                .iter()
+                .find(|file| &file.field == field)
+                .unwrap();
+            assert_eq!(file.place, FilePlace::Target(TargetRef::Root));
+            preview
+        };
+        let inspect = async |viewer: &Viewer, state| {
+            let load = Load {
+                agent: viewer.facts().root.clone(),
+                want: Want::Roots(Page::First.into()),
+                page: 10,
+                list: 10,
+            };
+            let loaded = bounded(viewer.call(load)).await.unwrap();
+            let script = loaded.jobs.iter().find(|root| root.id == job).unwrap();
+            assert_eq!(script.state, state);
+            let mut pages = loaded.children.into_iter();
+            let children = pages.find(|page| page.parent == job).unwrap().jobs;
+            let reads = files.map(|(path, _)| {
+                let mut reads = children.iter().filter(|child| child.spec.tool == "read");
+                let read = reads.find(|child| child.spec.arguments["path"] == path);
+                read.unwrap().id
+            });
+            let search = children
+                .iter()
+                .find(|child| child.spec.tool == "search")
+                .unwrap();
+            let matches = Output {
+                field: Some("/result/matches".parse().unwrap()),
+                ..Output::whole(search.id)
+            };
+            let OutputPreview::Members(found) = page(viewer, matches).await else {
+                panic!("expected the search's matches by file");
+            };
+            for (id, (path, expected)) in reads.into_iter().zip(files) {
+                let OutputPreview::Lines(text) = page(viewer, content(id, last)).await else {
+                    panic!("expected the selected read's lines");
+                };
+                assert_eq!(text.lines(), [expected]);
+                assert_eq!(found.members[path][last - 1], format!("{last}: {expected}"));
+            }
+            reads
+        };
+        let reads = inspect(&viewer, JobState::Running).await;
+        let reply = [("end".parse().unwrap(), QuestionAnswer::Text("Yes".into()))];
+        let answer = PromptAnswer::Questions(reply.into());
+        bounded(viewer.call(Answer { prompt, answer }))
+            .await
+            .unwrap();
+        let ended = bounded(viewer.call(Outcome { job })).await.unwrap();
+        assert_eq!(ended.end, JobEnd::Completed);
+        assert_eq!(inspect(&viewer, JobState::Completed).await, reads);
+        drop((updates, viewer));
+        closed(&hosted, "alice", session).await;
+
+        let web = hosted.connect("alice").await;
+        let reader = bounded(web.open(Opening::resume(session, Attended)))
+            .await
+            .unwrap();
+        let why = reader.facts().read_only.as_deref().unwrap();
+        let OutputPreview::Lines(first) = page(&reader, content(reads[0], 1)).await else {
+            panic!("expected the head of the selected read");
+        };
+        assert_eq!(first.lines(), head.lines().collect::<Vec<_>>());
+        let next = content(reads[0], first.next_start.unwrap());
+        let refused = bounded(reader.call(next)).await.unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+        drop(reader);
+        closed(&hosted, "alice", session).await;
+
+        let reopened = terminal.resume(session).await.unwrap();
+        assert_eq!(inspect(&reopened, JobState::Completed).await, reads);
     }
 
     /// A tethered terminal's draft is offered the modes its directory's file sets, its
@@ -716,7 +835,12 @@ pub(super) mod tests {
             [session]
         );
         let stats = bounded(terminal.sessions.call(Stats { session })).await;
-        assert_eq!(stats.unwrap(), listed[0]);
+        let stats = stats.unwrap();
+        let row = &listed[0];
+        assert_eq!(row.host, stats.host);
+        assert_eq!(row.started, stats.started);
+        assert_eq!(row.agents, stats.totals.agents);
+        assert_eq!(row.usage, stats.totals.usage);
         for viewer in &unlisted {
             let session = viewer.facts().id;
             let refused = bounded(terminal.sessions.call(Stats { session })).await;

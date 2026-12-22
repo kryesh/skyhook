@@ -6,7 +6,7 @@ use crate::tui::model;
 impl App {
     /// Whether the draft is taller than its box, so scrolling moves through it.
     pub(super) fn composer_overflows(&self) -> bool {
-        self.editor.rows() > self.composer_rows()
+        self.editor.layout().rows() > self.composer_rows()
     }
     /// Draft rows the composer box shows.
     pub(super) fn composer_rows(&self) -> usize {
@@ -15,10 +15,9 @@ impl App {
     /// Scroll the draft's view without moving its cursor.
     pub(super) fn scroll_composer(&mut self, step: isize) {
         let visible = self.composer_rows();
-        let bottom = self.editor.rows().saturating_sub(visible);
-        // From the rows shown, which a resize may have clamped below the stored top.
-        let top = (self.composer_scroll)
-            .map_or_else(|| self.editor.cursor_top(visible), |top| top.min(bottom));
+        let layout = self.editor.layout();
+        let bottom = layout.rows().saturating_sub(visible);
+        let top = layout.visible(visible, self.composer_scroll).start;
         self.composer_scroll = Some(top.saturating_add_signed(step).min(bottom));
         self.dirty = true;
     }

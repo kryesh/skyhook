@@ -10,7 +10,7 @@ use crate::tui::tool_view::Document;
 use ratatui::text::Line;
 use std::ops::Range;
 
-pub(crate) use layout::layout_highlighted;
+pub(crate) use layout::{layout_highlighted, layout_suffix};
 pub(crate) use parser::title;
 
 /// Source and decoration stay separate: wrapping and code padding must not add
@@ -248,9 +248,14 @@ impl TextIds {
         id
     }
 
+    pub fn segment(&self) -> Segment {
+        use std::hash::Hasher;
+        Segment::Markdown(self.0.finish())
+    }
+
     pub fn markdown(&mut self, source: &str) -> Segment {
         use std::hash::Hasher;
-        let segment = Segment::Markdown(self.0.finish());
+        let segment = self.segment();
         self.0.write(source.as_bytes());
         self.0.write_u8(b'\n');
         segment
@@ -442,6 +447,14 @@ impl CodeGeometry {
 pub(crate) struct Layout {
     pub lines: Vec<LayoutLine>,
     pub fences: Document,
+    /// Source byte and row just after the last reusable paragraph.
+    pub prefix: Prefix,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Prefix {
+    pub through: usize,
+    pub rows: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

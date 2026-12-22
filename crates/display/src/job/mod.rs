@@ -17,6 +17,7 @@ use skyhook_tools::target::ExecutionLocation;
 mod entry;
 mod name;
 pub mod output;
+mod schema;
 pub mod shown;
 mod views;
 
@@ -27,8 +28,8 @@ pub use output::{
     MemberPage, OutputPreview, OutputTruncation, PageUnit,
 };
 pub use views::{
-    JOB_VIEW_SCHEMAS, JobEnvelope, JobListing, JobMetadata, JobStatus, JobView, JobViewSchemas,
-    MoveTrigger, Notice, Presentation, Release, ViewKind, Waiting,
+    JOB_VIEW_SCHEMAS, JobEnvelope, JobListing, JobMetadata, JobOwner, JobStatus, JobView,
+    JobViewSchemas, MoveTrigger, Notice, Presentation, Release, ViewKind, Waiting,
 };
 
 #[derive(Clone, Copy, Debug, JsonSchema, Serialize, PartialEq, Eq, NamedEnum)]
@@ -179,6 +180,7 @@ pub struct JobSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<JobName>,
     pub arguments: Value,
+    #[serde(default, with = "schema")]
     pub output_schema: Option<Arc<Value>>,
     pub accepts_input: bool,
     /// Launched in the background, which is not whether it still is.

@@ -21,9 +21,9 @@ use crate::{
 use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::mcp::McpServerStatus;
-use skyhook_display::provider::protocol::ReasoningSpan;
+use skyhook_display::provider::protocol::ResponseEvent;
 use skyhook_display::session::SessionPhase;
-use skyhook_display::session::{JournalFailure, RootTurn};
+use skyhook_display::session::{FirstPrompt, JournalFailure, RootTurn, UserPart};
 use skyhook_display::{
     Change,
     session::{
@@ -53,6 +53,8 @@ pub(crate) struct CoreState {
     pub(crate) spills: crate::session::OwnSpills,
     /// What a list row of the session shows beside its counters. Never journaled.
     pub(super) listed: super::Listed,
+    /// The first text sent to the root. Only its arrival changes the listing.
+    pub(super) prompt: Option<FirstPrompt>,
     /// The revision of the last record the commit being applied published, for its
     /// live step to read.
     pub(crate) published: u64,
@@ -190,6 +192,7 @@ impl CoreState {
             contracts: crate::session::Contracts::opened(&records, children),
             targets: crate::target::TargetRegistry::opened(targets),
             spills: crate::session::OwnSpills::opened(spills),
+            prompt,
             ..Self::default()
         };
         let root = state
@@ -201,7 +204,6 @@ impl CoreState {
             mode,
             title,
             reply: super::listed::Reply::of(presentation, reply),
-            prompt,
             ..super::Listed::default()
         };
         let counted = (state.agent_states.iter())
@@ -241,8 +243,8 @@ impl CoreState {
     }
 
     /// The first text the root was sent, once it was sent one.
-    pub(crate) fn prompt(&self) -> Option<skyhook_display::session::FirstPrompt> {
-        self.listed.prompt.clone()
+    pub(crate) fn prompt(&self) -> Option<FirstPrompt> {
+        self.prompt.clone()
     }
 
     /// The sequence the next record takes.
@@ -288,7 +290,17 @@ impl CoreState {
             self.listed.mode = self.root_mode(&record.agent);
         }
         self.listed.answered(record);
-        self.listed.prompted(record);
+        if self.prompt.is_none()
+            && let SessionEvent::MessageCommitted {
+                message: Message::User(parts),
+            } = &record.event
+            && record.agent.parent().is_none()
+        {
+            self.prompt = parts.iter().find_map(|part| match part {
+                UserPart::Text { text } => Some(FirstPrompt::of(text)),
+                _ => None,
+            });
+        }
         Ok((job, read))
     }
 
@@ -592,16 +604,16 @@ impl Observed {
 
     /// Fold `event`, streamed for `request` and arriving now, returning the notice telling
     /// observers the response changed, unless they were told since it was last read, and
-    /// the span of each reasoning item it streamed where the event ended it.
+    /// the completion and reasoning spans where the event ended it.
     pub(super) fn stream(
         &mut self,
         (agent, request): (AgentId, RequestSeq),
-        event: skyhook_display::provider::protocol::ResponseEvent,
-    ) -> (Option<ObservedEvent>, Option<Vec<ReasoningSpan>>) {
+        event: ResponseEvent,
+    ) -> (Option<ObservedEvent>, Option<super::StreamEnd>) {
         let key = (agent, request);
         let now = chrono::Utc::now().timestamp_millis();
         let responses = &mut self.views.responses;
-        let timed = skyhook_display::session::stream(responses, key.clone(), event, now);
+        let end = skyhook_display::session::stream(responses, key.clone(), event, now);
         let told = !self.unread_responses.insert(key.clone());
         let notice = (!told).then(|| {
             self.notice(RuntimeEvent::ResponseChanged {
@@ -609,7 +621,7 @@ impl Observed {
                 request,
             })
         });
-        (notice, timed)
+        (notice, end)
     }
 
     /// How `request`'s response changed for a viewer that holds `sent` of it, which

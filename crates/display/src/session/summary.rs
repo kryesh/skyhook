@@ -125,16 +125,17 @@ skyhook_base::string_newtype! {
 /// Whether `char` is one a [`FirstPrompt`] holds as a space: a control character, which
 /// SQL's text functions may stop at, or a line or paragraph break.
 fn breaks(char: char) -> bool {
-    char.is_control() || BREAKS.contains(&char)
+    if char.is_ascii() {
+        char.is_ascii_control()
+    } else {
+        char.is_control() || BREAKS.contains(&char)
+    }
 }
 
 impl FirstPrompt {
     /// `prompt`, each control character and line break a space.
     pub fn of(prompt: &str) -> Self {
-        let spaced: String = (prompt.chars())
-            .map(|char| if breaks(char) { ' ' } else { char })
-            .collect();
-        Self::try_from(spaced).expect("its breaks made spaces")
+        Self(prompt.replace(breaks, " "))
     }
 }
 
@@ -151,7 +152,7 @@ skyhook_base::string_newtype! {
     /// The start of an answer, shown to people as plain text: its first line with text,
     /// trimmed and cut short.
     pub struct ReplyLine(NotALine) = |line| {
-        let unbroken = !line.chars().any(|char| char.is_control() || BREAKS.contains(&char));
+        let unbroken = !line.chars().any(breaks);
         let fits = unbroken && line.chars().count() <= REPLY_CHARS;
         (fits && line.chars().any(shows)).then_some(()).ok_or(NotALine)
     };
@@ -191,7 +192,7 @@ impl ReplyLine {
 /// A session's title and where it came from.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionTitle {
-    pub text: String,
+    pub text: Arc<str>,
     pub source: TitleSource,
 }
 
@@ -205,7 +206,10 @@ impl SessionTitle {
             TitleSource::Prompt => FirstPrompt::of(&text).into(),
             TitleSource::User | TitleSource::Generated => text,
         };
-        Some(Self { text, source })
+        Some(Self {
+            text: text.into(),
+            source,
+        })
     }
 }
 
@@ -313,7 +317,7 @@ mod tests {
         let titled = |text: &str, source| SessionTitle::of(text.to_owned(), source);
         let text = |source| titled(&prompt, source).map(|title| title.text);
         assert_eq!(text(TitleSource::Prompt).as_deref(), Some(first.as_str()));
-        assert_eq!(text(TitleSource::User), Some(prompt.clone()));
+        assert_eq!(text(TitleSource::User).as_deref(), Some(prompt.as_str()));
         assert_eq!(titled(" \n", TitleSource::Prompt), None);
     }
 

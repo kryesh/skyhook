@@ -90,9 +90,12 @@ pub(crate) enum Currency {
     Stale,
 }
 
-/// The latest task on each row's node or on one merged into it.
-fn last_tasks(db: &Db, rows: &mut [ShelfRow]) -> Result<()> {
-    let ids: Vec<_> = rows.iter().map(|row| row.node.id).collect();
+/// The latest task on the node of each row that is `wanted`, or on one merged into it.
+fn last_tasks(db: &Db, rows: &mut [ShelfRow], wanted: impl Fn(NodeId) -> bool) -> Result<()> {
+    let (at, ids): (Vec<usize>, Vec<NodeId>) = (rows.iter().enumerate())
+        .filter(|(_, row)| wanted(row.node.id))
+        .map(|(at, row)| (at, row.node.id))
+        .unzip();
     db.scan(
         concat!(
             "SELECT j.key,t.id,t.phase,s.state FROM json_each(?1) j JOIN task t ON t.id=(",
@@ -101,7 +104,7 @@ fn last_tasks(db: &Db, rows: &mut [ShelfRow]) -> Result<()> {
         ),
         params![json_list(&ids)?],
         |row| {
-            rows[row.get::<i64>(0)? as usize].last = Some(LastTask {
+            rows[at[row.get::<i64>(0)? as usize]].last = Some(LastTask {
                 id: TaskId(row.get(1)?),
                 phase: enum_column(row, 2)?,
                 state: enum_column(row, 3)?,
@@ -109,6 +112,44 @@ fn last_tasks(db: &Db, rows: &mut [ShelfRow]) -> Result<()> {
             Ok(ControlFlow::Continue(()))
         },
     )
+}
+
+/// Every rank includes the node id. Select on the keys, not the larger rows, and
+/// compute even expensive keys (folded titles, scores and relevance) just once.
+fn prefix<K: Ord>(
+    mut rows: Vec<ShelfRow>,
+    limit: usize,
+    direction: Direction,
+    key: impl Fn(&ShelfRow) -> K,
+) -> Vec<ShelfRow> {
+    if limit >= rows.len() {
+        rows.sort_by_cached_key(key);
+        if direction == Direction::Descending {
+            rows.reverse();
+        }
+        return rows;
+    }
+    let mut keys: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (key(row), i))
+        .collect();
+    // Rows arrive by id, so a shelf of ties is already ordered.
+    if keys.is_sorted() {
+        if direction == Direction::Descending {
+            rows.reverse();
+        }
+        rows.truncate(limit);
+        return rows;
+    }
+    let compare = |a: &(K, usize), b: &(K, usize)| direction.applied(a.cmp(b));
+    keys.select_nth_unstable_by(limit, compare);
+    keys.truncate(limit);
+    keys.sort_unstable_by(compare);
+    let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
+    keys.into_iter()
+        .map(|(_, i)| rows[i].take().expect("one key per row"))
+        .collect()
 }
 
 /// The first `limit` rows of `kind`, most relevant first or in `order`.
@@ -138,50 +179,57 @@ fn shelf(
     };
     // Defer work that doesn't affect the order until the visible rows are known.
     let rank_work = order.is_none() && !matches!(kind, NodeKind::Component | NodeKind::Finding);
-    let rank_tasks = rank_work || matches!(order, Some((NodeOrder::LastTask, _)));
+    let by_task = matches!(order, Some((NodeOrder::LastTask, _)));
     let rank_owing = rank_work || matches!(order, Some((NodeOrder::Owes, _)));
     if rank_owing {
         summary.fill_owing(kind, &mut rows);
     }
-    if rank_tasks {
-        last_tasks(db, &mut rows)?;
+    if by_task {
+        last_tasks(db, &mut rows, |_| true)?;
+    } else if rank_work {
+        // A latest task ranks its row only while live, and the summary names those subjects.
+        let live: BTreeSet<_> = summary.running.values().flatten().collect();
+        last_tasks(db, &mut rows, |node| live.contains(&node))?;
     }
     let mut assessed = None;
-    if let Some((order, direction)) = order {
+    rows = if let Some((order, direction)) = order {
         match order {
-            NodeOrder::Id => {}
-            NodeOrder::Status => rows
-                .sort_by_cached_key(|row| (row.node.status.map(NodeStatus::as_str), row.node.id)),
-            NodeOrder::LastTask => {
-                rows.sort_by_cached_key(|row| (row.last.map(|task| task.id), row.node.id))
-            }
-            NodeOrder::Owes => rows.sort_by_cached_key(|row| (row.owing_rank(), row.node.id)),
-            NodeOrder::Title => {
-                rows.sort_by_cached_key(|row| (row.node.title.to_lowercase(), row.node.id))
-            }
+            NodeOrder::Id => rows,
+            NodeOrder::Status => prefix(rows, limit, direction, |row| {
+                (row.node.status.map(NodeStatus::as_str), row.node.id)
+            }),
+            NodeOrder::LastTask => prefix(rows, limit, direction, |row| {
+                (row.last.map(|task| task.id), row.node.id)
+            }),
+            NodeOrder::Owes => prefix(rows, limit, direction, |row| {
+                (row.owing_rank(), row.node.id)
+            }),
+            NodeOrder::Title => prefix(rows, limit, direction, |row| {
+                (row.node.title.to_lowercase(), row.node.id)
+            }),
             NodeOrder::Score => {
                 let all = assessments(db, &rows)?;
-                let tenths = |id: &NodeId| {
-                    all.get(id)
-                        .map(|a| (a.vector.score() * 10.0).round() as i64)
-                };
-                rows.sort_by_cached_key(|row| (tenths(&row.node.id), row.node.id));
+                let ranked = prefix(rows, limit, direction, |row| {
+                    let tenths = all
+                        .get(&row.node.id)
+                        .map(|a| (a.vector.score() * 10.0).round() as i64);
+                    (tenths, row.node.id)
+                });
                 assessed = Some(all);
+                ranked
             }
-        }
-        if order != NodeOrder::Id && direction == Direction::Descending {
-            rows.reverse();
         }
     } else {
         let facts = Facts::read(db, kind)?;
-        rows.sort_by_cached_key(|row| facts.rank(kind, row));
-    }
-    rows.truncate(limit);
+        prefix(rows, limit, Direction::Ascending, |row| {
+            facts.rank(kind, row)
+        })
+    };
     if !rank_owing {
         summary.fill_owing(kind, &mut rows);
     }
-    if !rank_tasks {
-        last_tasks(db, &mut rows)?;
+    if !by_task {
+        last_tasks(db, &mut rows, |_| true)?;
     }
     let assessed = match (assessed, kind) {
         (Some(assessed), _) => assessed,
@@ -477,6 +525,21 @@ mod tests {
             [severe.candidate, unassessed.candidate, minor.candidate].map(NodeId::from)
         );
 
+        let summary = store.run_facts().unwrap().summary;
+        for (order, second) in [
+            (None, unassessed.candidate),
+            (
+                Some((NodeOrder::Score, Direction::Descending)),
+                minor.candidate,
+            ),
+        ] {
+            let shelf = store
+                .shelf(&summary, (NodeKind::Candidate, order), 2)
+                .unwrap();
+            let ids: Vec<_> = shelf.rows.iter().map(|row| row.node.id).collect();
+            assert_eq!(ids, [severe.candidate, second].map(NodeId::from));
+        }
+
         judge(&store, minor.flaw, FlawStatus::Confirmed);
         assert_eq!(order(NodeKind::Flaw)[0], NodeId::from(minor.flaw));
 
@@ -571,6 +634,7 @@ mod tests {
         let summary = store.run_facts().unwrap().summary;
         for (column, [a, b, c]) in [
             (NodeOrder::Id, [old, middle, new]),
+            (NodeOrder::Title, [old, middle, new]),
             (NodeOrder::Status, [new, old, middle]),
             (NodeOrder::LastTask, [middle, new, old]),
         ] {

@@ -9,7 +9,7 @@ mod updates;
 
 pub use super::ops::files::FilesSubscription;
 pub use super::ops::pages::PageSubscription;
-pub use aside::{Aside, reopening};
+pub use aside::{Aside, ForLaunch, reopening};
 pub use host::{
     AccountsListing, ConfigurationListing, Following, Host, HostFuture, HostsListing, HostsTold,
     Kept, Listing, Presents, Resumed, RowChanges, RowStream, WorkspaceListing,
@@ -44,6 +44,16 @@ use tokio_util::sync::CancellationToken;
 /// How long what a front end asks of a root on a [sessionless](Sessions::sessionless)
 /// connection may take before it is given up.
 pub(crate) const SESSIONLESS: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ask a deleted session's root to discard its script snapshots if reachable now.
+pub async fn forget_snapshots(root: &dyn crate::remote::RootConnector, session: SessionId) {
+    let cleanup = async {
+        if let Ok(connection) = Sessionless::open(root).await {
+            connection.forget_snapshots(session).await;
+        }
+    };
+    let _ = tokio::time::timeout(SESSIONLESS, cleanup).await;
+}
 
 /// The directory a host's root actually serves, without opening a session or
 /// running an operation there. Like directory completion, give up after the
@@ -237,7 +247,11 @@ impl Sessions {
                 message,
             } => {
                 self.offers(&product, place.kind())?;
-                let (startup, hosting) = self.0.host.launch(&product, &place, Aside(self)).await?;
+                let opening = ForLaunch {
+                    product: &product,
+                    place: &place,
+                };
+                let (startup, hosting) = self.0.host.launch(opening).await?;
                 let launch = startup.new_session(attendance, &blocked)?;
                 let launch = launch.selecting(&choice, mode.as_ref(), approvals, mcp)?;
                 Creation {
@@ -460,7 +474,7 @@ impl Sessions {
             match &live {
                 Some(session) => Ok(session
                     .store()
-                    .read(|state| (state.summary(), state.prompt().filter(|_| prompts)))),
+                    .read(|state| (state.summary(), if prompts { state.prompt() } else { None }))),
                 None => SessionStore::discover(root, id, product, schema, prompts).await,
             }
         };
@@ -690,19 +704,14 @@ pub(super) mod tests {
         fn admit(&self) -> HostFuture<'_, ()> {
             Box::pin(async {
                 if let Some(admission) = &self.admission {
-                    admission.entered.notify_one();
+                    admission.entered.add_permits(1);
                     admission.permits.acquire().await.unwrap().forget();
                 }
                 Ok(())
             })
         }
 
-        fn launch<'a>(
-            &'a self,
-            _: &'a HostName,
-            _: &'a Place,
-            _: Aside<'a>,
-        ) -> HostFuture<'a, (Startup, Hosting)> {
+        fn launch<'a>(&'a self, _: ForLaunch<'a>) -> HostFuture<'a, (Startup, Hosting)> {
             Box::pin(async { Ok(self.own.started()) })
         }
 
@@ -829,7 +838,7 @@ pub(super) mod tests {
             let was = at.map(|at| rows.remove(at));
             let told = |found: &Found| skyhook_display::Told {
                 row: found.row.clone(),
-                prompt: found.prompt.clone(),
+                prompt: found.prompt.clone().map(Arc::new),
             };
             let change = RowChange::between(was.as_ref().map(told), now.as_ref().map(told));
             rows.extend(now);
@@ -850,13 +859,8 @@ pub(super) mod tests {
     }
 
     impl Host for Telling {
-        fn launch<'a>(
-            &'a self,
-            product: &'a HostName,
-            place: &'a Place,
-            aside: Aside<'a>,
-        ) -> HostFuture<'a, (Startup, Hosting)> {
-            self.own.launch(product, place, aside)
+        fn launch<'a>(&'a self, opening: ForLaunch<'a>) -> HostFuture<'a, (Startup, Hosting)> {
+            self.own.launch(opening)
         }
 
         fn startup<'a>(
@@ -953,16 +957,30 @@ pub(super) mod tests {
     /// What a [`Gated`] host admits calls by: each call it is asked to admit is told, and
     /// takes one of `permits`.
     pub(in crate::display) struct Admission {
-        pub(in crate::display) entered: Notify,
+        entered: Semaphore,
         pub(in crate::display) permits: Semaphore,
     }
 
-    /// The sessions of a [`Gated`] host of the scratch place under `root`, which admits
-    /// each call as `admission` lets it.
-    pub(in crate::display) fn admitting(root: &Path, admission: Arc<Admission>) -> Sessions {
-        let host = Arc::new(gating(root, Some(admission)));
+    impl Admission {
+        pub(in crate::display) async fn entered(&self, count: u32) {
+            bounded(self.entered.acquire_many(count))
+                .await
+                .unwrap()
+                .forget();
+        }
+    }
+
+    pub(in crate::display) fn admitting(root: &Path, permits: usize) -> (Sessions, Arc<Admission>) {
+        let admission = Arc::new(Admission {
+            entered: Semaphore::new(0),
+            permits: Semaphore::new(permits),
+        });
+        let host = Arc::new(gating(root, Some(admission.clone())));
         let offered = vec![(skyhook(), PlaceKind::Scratch)];
-        Sessions::hosted(host, offered, OpenSessions::default())
+        (
+            Sessions::hosted(host, offered, OpenSessions::default()),
+            admission,
+        )
     }
 
     /// A [`Gated`] host of the scratch place under `root`, admitting each call as
@@ -1869,6 +1887,21 @@ pub(super) mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(row(free).held, Held::Free);
         assert_eq!(row(elsewhere).held, Held::Elsewhere);
+        let mut query = List::newest().query;
+        query.filter.session = Some(free);
+        let all = bounded(sessions.call(List {
+            query: query.clone(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(all.counts.unwrap().all(), 3);
+        let one = bounded(sessions.call(List {
+            query: query.uncounted(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(one.rows, all.rows);
+        assert_eq!(one.rows, [row(free).clone()]);
         let listed = row(here.facts().id);
         assert_eq!(listed.held, Held::Here);
         let own = (
@@ -1953,7 +1986,11 @@ pub(super) mod tests {
         bounded(async {
             loop {
                 let row = rows.recv().await.unwrap();
-                if row.summary.title.is_some_and(|title| title.text == "named") {
+                if row
+                    .summary
+                    .title
+                    .is_some_and(|title| title.text.as_ref() == "named")
+                {
                     return;
                 }
             }
@@ -2029,7 +2066,10 @@ pub(super) mod tests {
             }
         });
         let renamed = renamed.await;
-        let renamed = (renamed.held, renamed.summary.title.map(|title| title.text));
+        let renamed = (
+            renamed.held,
+            renamed.summary.title.map(|title| title.text.to_string()),
+        );
         assert_eq!(renamed, (Held::Here, title.clone()));
         let moved = skyhook_display::Site::Deleted(skyhook_display::Uprooted::Machine);
         *host.site.lock().unwrap() = Some(moved);
@@ -2039,7 +2079,10 @@ pub(super) mod tests {
         let listed = rows.into_iter().find(|row| row.id == id).unwrap();
         let shown = (row.held, &row.site, &row.summary);
         assert_eq!(shown, (Held::Free, &listed.site, &listed.summary));
-        assert_eq!(listed.summary.title.map(|title| title.text), title);
+        assert_eq!(
+            listed.summary.title.map(|title| title.text.to_string()),
+            title
+        );
         *host.site.lock().unwrap() = None;
 
         let viewer = new(&sessions).await;
@@ -2068,7 +2111,10 @@ pub(super) mod tests {
         open.end(id, Closure::Stopped);
         release.send(()).unwrap();
         let row = rest(&open, &mut heard, id).await.pop().unwrap();
-        let closed = (row.held, row.summary.title.map(|title| title.text));
+        let closed = (
+            row.held,
+            row.summary.title.map(|title| title.text.to_string()),
+        );
         assert_eq!(closed, (Held::Free, title));
         assert_eq!(row.summary.asking, Default::default());
 
@@ -2149,13 +2195,8 @@ pub(super) mod tests {
     struct Machined(Own, Arc<crate::remote::tests::ServingConnector>);
 
     impl Host for Machined {
-        fn launch<'a>(
-            &'a self,
-            product: &'a HostName,
-            place: &'a Place,
-            aside: Aside<'a>,
-        ) -> HostFuture<'a, (Startup, Hosting)> {
-            self.0.launch(product, place, aside)
+        fn launch<'a>(&'a self, opening: ForLaunch<'a>) -> HostFuture<'a, (Startup, Hosting)> {
+            self.0.launch(opening)
         }
         fn startup<'a>(
             &'a self,

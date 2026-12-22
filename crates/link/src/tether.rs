@@ -47,15 +47,20 @@ impl Terminal {
 #[derive(Clone, Copy, Debug)]
 pub enum Peer {
     /// A machine's daemon.
-    Machine,
+    Machine([u8; 16]),
     /// A command line, running in this terminal.
     Client(Terminal),
 }
 
 impl Peer {
+    /// One daemon incarnation across all its reconnects, never a credential.
+    pub fn machine() -> Self {
+        Self::Machine(random())
+    }
+
     pub(crate) fn role(self) -> Role {
         match self {
-            Self::Machine => Role::Machine,
+            Self::Machine(_) => Role::Machine,
             Self::Client(_) => Role::Client,
         }
     }

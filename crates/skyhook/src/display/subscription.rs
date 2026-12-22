@@ -5,7 +5,7 @@ use super::{Sessions, Viewer, local};
 use skyhook_display::product::page::Disclosed;
 use skyhook_display::{
     Closure, Diff, Draft, DraftCatalog, FilesPush, Hosts, HostsPush, Inspected, ListPush, Missed,
-    Operation, Output, OutputPush, PageRows, Refusal, Supplied, remote,
+    Output, OutputPush, PageRows, Refusal, Supplied, remote,
 };
 
 use tokio::sync::watch;
@@ -107,7 +107,7 @@ subscription!(
 subscription!(
     /// How the workspace differs from `HEAD` as `diff` asks, then what changes of
     /// that answer as its files change, until the session closes.
-    Viewer::subscribe_files(diff: Diff) -> (<Diff as Operation>::Reply, FilesSubscription), FilesPush
+    Viewer::subscribe_files(diff: Diff) -> (FilesPush, FilesSubscription), FilesPush
 );
 subscription!(
     /// What `output` reads of the job now, then what changes of it.

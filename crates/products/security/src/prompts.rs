@@ -173,17 +173,17 @@ mod tests {
         let group = r#"
             const research = async (action, args) => (await tool['research_' + action](args)).unwrap();
             const at = (file, line) => ({code: {file, start_line: line, end_line: line}});
-            const component = await research('upsert', {record:{kind:'component',title:'parser',body:'request parser',input:false,in_scope:true,files:['input.c']}});
-            const input = await research('upsert', {record:{kind:'state',scope:'input',title:'request',body:'raw request bytes',location:at('input.c',1),trust:'untrusted'}});
-            const path = await research('upsert', {record:{kind:'path',title:'request parsing',body:'raw request parsing',steps:[{component,note:'parse is called on every request'}]}});
+            const [component] = await research('upsert', {records:[{kind:'component',title:'parser',body:'request parser',input:false,in_scope:true,files:['input.c']}]});
+            const [input] = await research('upsert', {records:[{kind:'state',scope:'input',title:'request',body:'raw request bytes',location:at('input.c',1),trust:'untrusted'}]});
+            const [path] = await research('upsert', {records:[{kind:'path',title:'request parsing',body:'raw request parsing',steps:[{component,note:'parse is called on every request'}]}]});
             await research('link', {add:[{path_state:{path,state:input,access:'read',location:at('input.c',1)}}]});
-            const flaw = await research('upsert', {record:{kind:'flaw',title:'Unchecked copy',body:'the request length is copied into a fixed buffer',component,location:at('input.c',8),cwe:120}});
-            const candidate = await research('upsert', {record:{kind:'candidate',title:'Unchecked copy',body:'request length overflows a fixed buffer',paths:[path],flaws:[flaw]}});
+            const [flaw] = await research('upsert', {records:[{kind:'flaw',title:'Unchecked copy',body:'the request length is copied into a fixed buffer',component,location:at('input.c',8),cwe:120}]});
+            const [candidate] = await research('upsert', {records:[{kind:'candidate',title:'Unchecked copy',body:'request length overflows a fixed buffer',paths:[path],flaws:[flaw]}]});
             await research('assess', {candidate,vector:'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N',note:'unauthenticated request controls memory corruption'});
-            const deployment = await research('upsert', {record:{kind:'premise',scope:'deployment',title:'profile',body:'the profile is enabled'}});
-            const other = await research('upsert', {record:{kind:'path',title:'profile',body:'optional profile',steps:[{component,note:'parse'}]}});
+            const [deployment] = await research('upsert', {records:[{kind:'premise',scope:'deployment',title:'profile',body:'the profile is enabled'}]});
+            const [other] = await research('upsert', {records:[{kind:'path',title:'profile',body:'optional profile',steps:[{component,note:'parse'}]}]});
             await research('link', {add:[{path_premise:{path:other,premise:deployment}}]});
-            const sibling = await research('upsert', {record:{kind:'candidate',title:'optional',body:'optional input',paths:[other],flaws:[flaw]}});
+            const [sibling] = await research('upsert', {records:[{kind:'candidate',title:'optional',body:'optional input',paths:[other],flaws:[flaw]}]});
             const review = (id, verdict) => tool.agent({mode:'validate',depth:1,name:`validate-${id}`,prompt:`Review candidate ${id}. ${verdict}`});
             await review(sibling, 'unproven');
             await review(candidate, 'validated');
@@ -234,8 +234,9 @@ mod tests {
             .await;
         let candidate = first.candidate;
         let premise = fixture
-            .success("research_upsert", json!({"record":{"kind":"premise","title":"the listener is enabled","body":"set at startup","scope":"code"}}))
-            .await;
+            .success("research_upsert", json!({"records":[{"kind":"premise","title":"the listener is enabled","body":"set at startup","scope":"code"}]}))
+            .await[0]
+            .clone();
         let link = json!({"add":[{"flaw_premise":{"flaw":first.flaw,"premise":premise}}]});
         fixture.success("research_link", link).await;
         let body = script("validate-gaps.js");
@@ -251,17 +252,17 @@ mod tests {
         );
         assert_eq!(gaps().await, json!([undecided]));
         let chain =
-            json!({"record":{"kind":"candidate","id":candidate,"flaws":[first.flaw, other]}});
+            json!({"records":[{"kind":"candidate","id":candidate,"flaws":[first.flaw, other]}]});
         fixture.success("research_upsert", chain).await;
         let off = format!("flaw {other} lies off every action's steps: a missing step or action?");
         assert_eq!(gaps().await, json!([undecided, off]));
         let actions =
-            json!({"record":{"kind":"candidate","id":candidate,"paths":[first.path, later]}});
+            json!({"records":[{"kind":"candidate","id":candidate,"paths":[first.path, later]}]});
         fixture.success("research_upsert", actions).await;
         assert_eq!(gaps().await, json!([undecided]));
         let link = json!({"add":[{"path_premise":{"path":later,"premise":premise}}]});
         fixture.success("research_link", link).await;
-        let repeated = json!({"record":{"kind":"candidate","id":candidate,"paths":[later, first.path, later]}});
+        let repeated = json!({"records":[{"kind":"candidate","id":candidate,"paths":[later, first.path, later]}]});
         fixture.success("research_upsert", repeated).await;
         let on_path =
             format!("code premise {premise} of path {later} is undecided: the listener is enabled");
@@ -285,7 +286,8 @@ mod tests {
         let result = fixture.script(format!("const map = {map};\n{body}")).await;
         let mut files = Vec::new();
         for id in result["components"].as_array().unwrap() {
-            let node = fixture.success("research_node", json!({"id":id})).await;
+            let nodes = fixture.success("research_node", json!({"ids":[id]})).await;
+            let node = &nodes[0];
             let flags = [&node["input"], &node["in_scope"]].map(Value::clone);
             files.push((flags, node["files"].clone()));
         }
@@ -320,9 +322,10 @@ mod tests {
         }
         let path = fixture.script(r#"
             const research = async (action, args) => (await tool['research_' + action](args)).unwrap();
-            const parser = await research('upsert', {record:{kind:'component',title:'parser',body:'parses',input:false,in_scope:true,files:['src/a.c','src/b.c']}});
-            const main = await research('upsert', {record:{kind:'component',title:'main',body:'starts',input:false,in_scope:true,files:['main.c']}});
-            const path = await research('upsert', {record:{kind:'path',title:'request',body:'request',steps:[{component:main,note:'reads'},{component:parser,note:'parses'}]}});
+            const [parser, main] = await research('upsert', {records:[
+                {kind:'component',title:'parser',body:'parses',input:false,in_scope:true,files:['src/a.c','src/b.c']},
+                {kind:'component',title:'main',body:'starts',input:false,in_scope:true,files:['main.c']}]});
+            const [path] = await research('upsert', {records:[{kind:'path',title:'request',body:'request',steps:[{component:main,note:'reads'},{component:parser,note:'parses'}]}]});
             return path;
         "#).await;
         let body = script("sweep-measure.js");

@@ -201,9 +201,9 @@ pub(crate) mod tests {
     use std::assert_matches;
 
     /// An SSE frame, named `event` if at all.
-    pub(crate) fn sse(event: Option<&str>, data: impl Into<String>) -> SseEvent {
+    pub(crate) fn sse(event: Option<&str>, data: impl Into<bytes::Bytes>) -> SseEvent {
         SseEvent {
-            event: event.map(str::to_owned),
+            event: event.map(|name| bytes::Bytes::copy_from_slice(name.as_bytes())),
             data: data.into(),
         }
     }
@@ -323,7 +323,7 @@ pub(crate) mod tests {
             .await;
         assert_eq!(
             events.into_iter().collect::<Result<Vec<_>, _>>().unwrap(),
-            [(None, "one".to_owned()), (None, "two".to_owned())]
+            [(None, "one".into()), (None, "two".into())]
         );
         let requests = server.finish().await;
         assert_eq!(requests.len(), 1);

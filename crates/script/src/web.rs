@@ -275,7 +275,7 @@ pub(super) fn throw(
 mod tests {
     use serde_json::json;
 
-    use crate::tool::javascript::tests::evaluate_wrapper;
+    use crate::tests::evaluate_wrapper;
 
     /// UTF-8 text coding, base64 strings, structured clones and timers follow their
     /// browser contracts.

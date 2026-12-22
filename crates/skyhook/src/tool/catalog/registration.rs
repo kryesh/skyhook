@@ -101,7 +101,7 @@ impl ToolRegistryBuilder {
         let name = name.into();
         validate_name(&name)?;
         check_conditional(&input_schema, &options.conditional_inputs, "input")?;
-        options.prepare_output()?;
+        let output_schema = options.prepare_output()?;
         if options.supports_name && input_schema["properties"].get(NAME).is_some() {
             return Err(RegistryError::Schema(
                 "named tools reserve the name argument for job metadata".to_owned(),
@@ -116,6 +116,7 @@ impl ToolRegistryBuilder {
                 name,
                 description: description.into(),
                 input_schema,
+                output_schema,
                 compile_on_offer,
                 options,
                 admit: Box::new(admit),
@@ -245,6 +246,7 @@ mod tests {
         let root = AgentId::root(SessionId::from_bytes([1; 16]));
         let manual = "Read.\n\nResult: the saved text.";
         let options = ToolOptions::default().result_docs(ResultDocs::Described);
+        let mut shared = None;
         for (options, description, expected) in [
             (options, manual, manual),
             (
@@ -262,7 +264,9 @@ mod tests {
                 .build()
                 .surface_for_agent(&CapabilitySet::default(), None, &root);
             let spec = surface.get("read").unwrap();
-            let schema = spec.result_schema.as_deref().unwrap();
+            let schema = spec.result_schema.as_ref().unwrap();
+            let first = shared.get_or_insert_with(|| schema.clone());
+            assert!(Arc::ptr_eq(first, schema));
             assert_eq!(schema["type"], "string");
             assert!(schema.get("$schema").is_none());
             assert_eq!(definitions(&surface)[0].description, expected);

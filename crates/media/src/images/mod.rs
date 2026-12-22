@@ -142,14 +142,6 @@ pub enum FitError {
     Unfittable(ImageBytes),
 }
 
-/// What a provider is sent of one stored image.
-#[derive(Debug)]
-pub enum Prepared {
-    Fitted(Image),
-    /// Sent as a note of why in its place; the stored original is kept.
-    Omitted(FitError),
-}
-
 /// An image kept in its source encoding. Construction proves the bytes decode as
 /// a supported format within [`MAX_IMAGE_BYTES`], so producers never pair bytes
 /// with a separate media type and the session stores whatever they produce. It
@@ -160,10 +152,10 @@ pub enum Prepared {
 pub struct Image {
     format: ImageFormat,
     #[serde(serialize_with = "raw")]
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
 }
 
-fn raw<S: Serializer>(bytes: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
+fn raw<S: Serializer>(bytes: &Arc<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_bytes(bytes)
 }
 
@@ -223,7 +215,7 @@ impl Image {
     }
 
     /// An image the session store admitted, which decoded when it was stored.
-    pub(super) fn stored(format: ImageFormat, bytes: Arc<[u8]>) -> Self {
+    pub(super) fn stored(format: ImageFormat, bytes: Arc<Vec<u8>>) -> Self {
         Self { format, bytes }
     }
 
@@ -235,8 +227,12 @@ impl Image {
         &self.bytes
     }
 
+    pub fn into_bytes(self) -> Vec<u8> {
+        Arc::unwrap_or_clone(self.bytes)
+    }
+
     pub fn base64(&self) -> String {
-        STANDARD.encode(&self.bytes)
+        STANDARD.encode(self.bytes())
     }
 
     /// This image within `limits`: itself when it already is, else a copy

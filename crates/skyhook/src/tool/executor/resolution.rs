@@ -12,7 +12,6 @@ use crate::tool::admission::{
 };
 use crate::tool::target_tools::read_file;
 use skyhook_base::failure::{Effects, PathFact};
-use skyhook_base::files::ReadFrom;
 use skyhook_base::path::TargetPath;
 use skyhook_config::target::Revisions;
 use skyhook_tools::{
@@ -207,7 +206,7 @@ impl ToolExecutor {
         call: &mut PlannedCall,
         pending: Pending,
         targets: Targets<'_>,
-        preapproved: Option<Preapproved>,
+        preapproved: Option<(Preapproved, skyhook_worker::origin::ProcessEnvironment)>,
         sent: &mut Option<Preapproved>,
     ) -> Result<Resolution, ToolError> {
         let Pending {
@@ -226,12 +225,8 @@ impl ToolExecutor {
                 let connection = &targets.0[index];
                 let landed = match preapproved {
                     None => None,
-                    Some(flown) => {
+                    Some((flown, environment)) => {
                         let spills = self.shared.jobs.spills(flown.job);
-                        let environment = match self.agent(tool, location) {
-                            Some(root) => root.agent_environment().await?,
-                            None => Default::default(),
-                        };
                         let site = (location.clone(), environment, spills);
                         match call.work.fly(connection, site) {
                             Some(flight) => {
@@ -248,10 +243,9 @@ impl ToolExecutor {
                         admit_paths(&target, call.work.paths(), location).await,
                         None,
                     ),
-                    Some(Landed::Performing(resolved)) => (
-                        preflight(call.work.paths(), resolved, location),
-                        preapproved,
-                    ),
+                    Some(Landed::Performing(resolved)) => {
+                        (preflight(call.work.paths(), resolved, location), *sent)
+                    }
                     Some(Landed::Held(resolved)) => {
                         (preflight(call.work.paths(), resolved, location), None)
                     }
@@ -427,10 +421,11 @@ impl PendingSource {
         let read = op::Read {
             path,
             workspace: self.location.workspace.clone(),
-            mode: op::ReadMode::File,
-            from: ReadFrom::Start,
+            mode: op::ReadMode::File(Default::default()),
         };
-        let (_, _, bytes) = read_file(&self.target, read, &self.location).await?;
+        let (_, _, chunks) = read_file(&self.target, read, &self.location).await?;
+        use futures_util::TryStreamExt as _;
+        let bytes = tokio_util::io::StreamReader::new(chunks.map_ok(bytes::Bytes::from));
         Ok(Source::stream(op::Input::new(bytes)))
     }
 }

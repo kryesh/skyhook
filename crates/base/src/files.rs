@@ -1,6 +1,7 @@
 //! A target's files as both ends read them: a directory's entries, the names a directory
 //! is completed from, where a read starts, what a write expects to replace, and the
 //! directories a call created.
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::failure::{Effects, Failure};
@@ -58,6 +59,25 @@ pub enum EntryKind {
     Directory,
     Symlink,
     Other,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct Skipped {
+    pub path: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// A directory entry could not be listed
+    Unlisted,
+    /// The file could not be opened
+    Unopened,
+    /// Reading stopped partway, including at a line beyond the memory guard
+    Unread,
+    /// File excluded as binary
+    Binary,
 }
 
 /// What the names a directory is completed from begin with.

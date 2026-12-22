@@ -192,6 +192,9 @@ impl Context {
         if let Some((name, value)) = self.session.prepare(&provider.transport.session, request) {
             headers.insert(name, Value::Fixed(value));
         }
+        // Nothing reads this invocation's history after placement. Release
+        // it before allocating the complete wire body.
+        request.context = Vec::new();
         let headers = headers.resolve().await?;
         Ok((headers, serde_json::Value::Object(encoded.body).to_string()))
     }
@@ -450,7 +453,7 @@ pub(crate) mod tests {
         let event = |data| Ok(transport::SseEvent { event: None, data });
         frames
             .into_iter()
-            .map(|frame| event(frame.to_string()))
+            .map(|frame| event(frame.to_string().into()))
             .collect()
     }
 

@@ -16,7 +16,8 @@ pub use atomic::StagedWriter;
 pub use atomic::{AtomicWriteError, CommitMode, PermissionPolicy, StagedFile, sync_directory};
 pub(crate) use atomic::{Contents, WriteError, atomic_write, rename};
 pub use guarded::{
-    AsyncFile, OpenFile, open_regular_blocking, read_regular, read_regular_blocking,
+    AsyncFile, OpenFile, open_regular_blocking, open_regular_with_metadata, read_regular,
+    read_regular_blocking,
 };
 pub use guarded::{admit_regular, open_regular, read_to_limit};
 pub use guarded::{open_as_looked, unlinked_directory};

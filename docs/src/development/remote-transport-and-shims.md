@@ -1,9 +1,10 @@
 # Remote transport and shims
 
-Remote execution changes where an operation runs, not who owns the agent or job. Provider calls,
-agent loops, policy decisions, job state, saved output, and session blobs remain owned by the
-Skyhook host. A shim runs individual operations and streams their output back; it does not create
-a session database or run a second agent harness.
+The session host owns provider calls, agent loops, policy decisions, jobs and the journal.
+A shim performs individual operations. A connected session root also runs
+[JavaScript](#scripts-on-a-connected-root) and can perform reads for it locally. Neither
+hosts a second session. Output files can stay on the machine that produced them; the
+session records where to read them.
 
 ## Responsibility boundaries
 
@@ -35,6 +36,9 @@ a session database or run a second agent harness.
 - The common client performs the shim handshake and runs typed operations on the shim's machine.
   The host's tools render their events into the job's output exactly as they render a local
   call's.
+- `skyhook-root` adds operations to the worker's, including `Script`. Only the connection to
+  the session's root can carry a script and its callbacks, even when a daemon also serves
+  as a named target.
 - The worker (`skyhook-worker`) performs operations and reports typed facts; it runs no tool,
   renders no text and asks for no permission. A relayed SSH or WinRM stream is one of its
   operations. The shim binary itself only reads its arguments, checks its own hash, prunes old
@@ -45,8 +49,8 @@ operation whether its target is the session host or a connection.
 
 ## Protocol
 
-A host and a shim exchange typed frames over one byte stream, the shim's standard input and
-output.
+A host and a worker exchange typed frames over one byte stream, the shim's standard input
+and output or a stream supplied by a connector.
 
 - **Operation sets.** A connection carries one of two sets of operations. A shim serves the
   worker's own (`skyhook_worker::protocol::Operations`), which is all a named target is ever
@@ -79,10 +83,9 @@ output.
   pieces. A peer over either bound, or sending a piece of a call never issued, is a protocol
   violation and the connection ends. A frame that needs pieces begins only once the frames
   already begun leave room for it whole, in bytes and in number, so many large frames at once
-  wait their turn rather than end the connection. This bounds a frame in flight, never a tool: a
-  tool's inline content is at most 4 MiB of model content, and files, command output, downloads
-  and uploads stream as many frames. Only a list of millions of paths makes a single frame larger
-  than 256 MiB, and such a frame is a protocol violation that ends the connection. A stream
+  wait their turn rather than end the connection. Files, command output, downloads and uploads
+  stream as many frames. A single frame larger than 256 MiB is a protocol violation that ends
+  the connection. A stream
   that ends while a frame's pieces are unfinished is a failed stream, as one that ends inside a
   frame is.
 - **Workspaces.** Calls naming the same workspace share one resolution (`Workspace`). The
@@ -100,8 +103,8 @@ output.
 - **Ending.** Dropping a call cancels it on the worker and takes back what the client had not
   begun to send of it; a call whose request was not yet sent is never sent. The client ends a
   connection, and the worker stops that connection's calls and acknowledges the end only once
-  all their work has returned and the processes they started are killed, so nothing a connection
-  started is still changing files when its end is acknowledged or the shim exits. On a
+  all their work has returned and the processes they started are killed. For a daemon
+  script the call owns only the attachment, not the isolate or its local reads. On a
   stream a host lent the session, a root's or a machine's, the client waits for that
   acknowledgement with no time limit: the connection ends with it, or once the link takes the
   stream for lost. On a connection the session made itself to a target, it waits a short grace
@@ -112,6 +115,81 @@ output.
 A peer that breaks this contract, for example with a contained call whose operation names other
 paths than those it resolves, fails the connection with a typed `protocol::Violation`.
 
+### Scripts on a connected root
+
+`ConnectedRoot` starts a script on the session's pooled root connection, as `Script`
+on a tether or `Attach` on a daemon. It sends the source, runtime configuration for the
+calling agent and, where the session
+[delegates reads](architecture.md#script-execution), their scope. The root runs the isolate.
+All exchanges belong to that run:
+
+- Events carry console output, requests for host calls and batches of completed local reads.
+  Console lines stream into the script's captures in UTF-8 chunks. Each batch and the
+  script's return or failure can span many flow-controlled events. The session assembles
+  them within that script before issuing calls, recording reads as child jobs or settling it.
+  It checks the reported tools against the delegated set and the spill names against the
+  session. The root supplies the arguments and results, not the owning agent or job identities.
+  Snapshots stay on the root in the session's spill directory. Inspection reaches them over
+  the pooled connection, not through the script, so a viewer can read them after the script
+  ends as long as the root is reachable and still holds them.
+  For a large glob or search, the root-only `Sample` operation reads the spill
+  up to its recorded length. The request includes any page selectors and, when reading
+  the enclosing result, its inline parts. The root returns the fitted preview or page,
+  including any shape, cuts and continuation. For small snapshots or when sending the
+  selectors and inline parts would cost more, the session reads the snapshot instead.
+- Each time JavaScript yields, the root checks the calls issued together. If any is not a
+  delegated read without a target, the whole turn goes to the host in issue order, as one
+  batch. The host registers all siblings before starting any, so a `wait` sees its siblings.
+  Otherwise the root starts the reads locally. A read that needs the host only after the
+  local attempt goes back on its own. If local reads overlap host calls, the root signals
+  outstanding work when the overlap begins, before forwarding any new requests. It clears
+  the signal after reporting or handing back the last read.
+- The root sends completed reads in issue order within each batch, skipping pending reads.
+  It sends at 64 completions, 25 ms after the first or before a host request, so `jobs` can
+  see prior results. Replies can arrive in any order on the call's input, each identified by
+  request id and length, and can span many input chunks.
+- `receive()` takes input from that script's job. Tool requests go through the session's
+  script executor as the originating agent, with its workspace, capabilities and
+  approvals. They can themselves use the same connection. No peer acquires a general way to
+  start calls on the host. The host does [trust the root](trust-model.md#a-connected-root)
+  to issue the calls the source requested and to see the replies.
+- To cancel, the host closes the script's input, even mid-reply, and stops accepting
+  requests. On a daemon the input closure travels as an explicit cancellation packet.
+  The root stops the isolate and outstanding reads and sends completed reads. The host
+  drains events within the job's cancellation grace. Work may have taken effect even
+  when the corresponding records never reach the host.
+- The end reports the script's return or failure. A tether loses the run with the stream.
+
+**Resuming a daemon script.** A session keeps one logical stream per script. It reattaches
+on a new pooled connection after a transport loss, even when only the daemon's input
+was cut. The first retry is immediate, as is any retry after the session receives a new
+chunk or learns the daemon accepted another reply chunk. Without such progress, retries
+for that script start at least 100 ms apart. Cancellation ends the wait.
+Other calls on the lost connection, including commands issued by the script, fail as
+usual and are not repeated. The same JavaScript can receive those failures. The daemon
+owns the isolate and all its local work; losing an attachment neither cancels it nor
+makes the connection wait for its work to end.
+
+The server numbers runs within a random server incarnation. The daemon starts each at most
+once, including if the first acknowledgement is lost. It keeps the end until the server
+releases the run. A newer attachment supersedes the previous one, even if they arrive out
+of order. Both ends count the chunks they have received, exchanging counts on attachment
+and acknowledging as they go. Each keeps up to one window of unacknowledged chunks in
+memory, retransmitting only the missing suffix. A partial packet is discarded with the
+connection; a partial batch, reply or return stays with the run. The host's callback tasks
+and the daemon's pending promises stay in place. Neither the source nor the calls execute
+again. A stream from a different daemon process fails the run.
+
+On each control connection and when a run is released, the server sends the machine's live
+script set and the number through which it is current. Releases can share a single update,
+which reaches the daemon before any later request to open a stream. This retires missing
+runs, even without another session stream, and prevents late starts from reviving them.
+A new server retires every previous run. A start can arrive ahead of the current set over
+an existing stream. If control is still offline when the start is sent, it carries the
+current set too, so finished scripts need not accumulate. Older sets cannot supersede
+newer ones. A detached run can compute and perform delegated reads until it needs more
+space or a host response; [a disconnected machine can keep using CPU](trust-model.md#a-connected-root).
+
 ## Connection lifecycle
 
 Connection startup is shared by the callers of a route. Cancelling one waiter stops its wait, and
@@ -119,34 +197,51 @@ the last waiter to leave stops the startup; redefining a target on the route sto
 callers plan again. Transport or protocol failure during execution discards the pooled connection
 so later work establishes a new one, and so does a call that finds the connection failed since
 it opened. It does not transparently replay the failed tool operation;
-output a tool already captured remains inspectable.
+the session keeps what it received, but reading bytes held only on a target requires that
+target to be reachable again.
 
 The connection to a root its host connects is pooled as a route's is, on no route: its startup
 is shared, the last waiter to leave stops it, a failure discards it, and the next work that
 needs the root asks the connector for another. No redefinition stops it, and it asks for no
 approval. A failing connector is a connection failure of its own kind, naming the connector.
 
-A shim spills text snapshots, unsaved fetch bodies and command streams over 4 MiB on the
-target. Each file holds the whole field, not just the excess. The files are under
+A worker spills text snapshots, unsaved fetch bodies and command streams over 4 MiB on the
+target. For local script reads a root spills text, glob paths and search matches when the
+field exceeds 512 bytes.
+Each file holds the whole field, not just the excess. The files are under
 `~/.cache/skyhook/spill/<session id>/`
-(`$XDG_CACHE_HOME` when set; `%LOCALAPPDATA%\skyhook\spill\<session id>\` on Windows), beside its
-own `shims` directory. The host chooses the limit and file name. The shim uses a private
-directory on Unix and inherited access on Windows. It stages each file, publishes it only
+(`$XDG_CACHE_HOME` when set; `%LOCALAPPDATA%\skyhook\spill\<session id>\` on Windows).
+For a shim the host chooses the limit and file name. The worker uses a private directory
+on Unix and inherited access on Windows. A script reports a snapshot only after saving it.
+For ordinary spills the worker stages each file, publishes it only
 when complete and reports the resolved path, which must be Unicode. Each write to a
 staged file is blocking work the connection counts, so none outlives the connection's end. A
 write its file took before a deadline ended the command's reading is in the file published and
 in the counts reported with it; if that write fails, the stream is lost.
-While a command whose stream it is keeping runs,
-the shim reports the stream's latest bytes and the lines counted so far: at most the tail it
-reports at the end, at most as often as the host asks, and only when the report before was
-taken, so a slow connection never holds the command's output up. A stream that ends while its
-command runs on is reported once more, and that report waits to be taken. For a text file
-past the host's limit the shim counts and validates the bytes as it stages them, sending
-only a preview prefix. It drops the staged copy on invalid UTF-8, a NUL byte or cancellation.
-A later page of the snapshot or a command stream starts at the page's
-first line, which the shim finds, so nothing before that line crosses the connection; the shim
-stops looking for the line once the page is dropped. A read that needs the whole field reads the
-file from its start.
+While a command whose stream it is keeping runs, the shim reports the stream's latest bytes,
+line count and byte offset of the first retained character within its line. This locates a
+fragment even when the preceding newline is outside the reported tail. The shim sends at
+most the tail it reports at the end, at most as often as the host asks, and only when the
+previous report was taken, so a slow connection never holds the command's output up. A
+stream that ends while its command runs on is reported once more, and that report waits to
+be taken. For a text file past the host's limit the shim counts and validates the bytes as it
+stages them, sending only a preview prefix. It drops the staged copy on invalid UTF-8, a NUL
+byte or cancellation.
+A viewer names a spill under the root’s current cache. A model call reads the recorded
+path on the admitted route, even if the machine now uses a different cache directory.
+A later page of a snapshot or command stream starts at its first line or at the byte the
+previous page reached. The root can select lines there and return just the page and
+continuation. A shim sends a range instead: the requested lines with a byte of lookahead,
+or for a search as much of the remaining field as the session needs to match the pattern.
+Both stop looking if the page is dropped. A preview can request only a prefix;
+the opening still reports the whole file's length so the session can reject a short file.
+A whole read starts at the beginning.
+
+For [session deletion](../guide/server.md#deleting-a-session) the server can send a daemon
+`ForgetSnapshots` with the 16-byte session id. The daemon looks only in that session's
+directory under its current spill root, not at recorded paths. It removes regular files
+named for script snapshots, leaving other tools' spills alone. It does not follow links
+at the spill root, session directory or file, or descend into subdirectories.
 
 Dropping the last owner of a pooled connection ends it. Session shutdown cancels startups, admits
 no new ones, and ends each connection once the connections its shim carries as their origin have
@@ -256,8 +351,8 @@ inherited reach those processes unchanged.
 A link joins a server to a peer that connects out to it, a machine's daemon or a tethered
 command line. Every
 connection of a link is a WebSocket the peer dials under the server's URL, so a link passes
-through an ordinary reverse proxy. `skyhook-link` holds both ends, and knows nothing of what a
-connection carries but its version.
+through an ordinary reverse proxy. `skyhook-link` holds both ends. It carries script leases
+on control connections without interpreting the operations that streams carry.
 
 - **Identity.** A peer is an Ed25519 key pair that it generates once and keeps. The server
   knows a peer by its public key alone.
@@ -289,7 +384,8 @@ connection carries but its version.
   is held in place of one that does not. The server's first message on a control connection it
   holds says so. To open a stream, the server sends on it a directory
   for the peer to serve and a random ticket. The peer dials a new connection at `/link/stream`,
-  authenticates there as on any other, presents the ticket, and serves the stream: a byte
+  authenticates there as on any other, presents the ticket and, for a machine, a random
+  identifier for this daemon process, and serves the stream: a byte
   stream of the kind an SSH session gives, for the protocol above. Each stream is a socket of
   its own, so a slow stream holds up no other and a stream that ends ends alone. A ticket is
   redeemed once, and only by the peer it was sent to; it authorizes nothing by itself. The
@@ -387,8 +483,10 @@ The server's end of a link is [`skyhook-server`](architecture.md#the-server)'s:
   first telling each control connection what its key is from then on: revoked, or unknown.
   That is sent only if the socket takes it at once; nothing waits for the peer, and nothing it
   does afterwards keeps a connection.
-- **Sessions' streams.** A session rooted on a machine asks for a stream to the machine's
-  daemon each time it connects, serving its workspace there, after checking in the store that
+- **Sessions' streams.** A new session on a machine or terminal can keep the stream that
+  read its workspace file if the same control connection still serves it and the workspace
+  resolves afresh to the same directory. Every connection to a machine's daemon, including
+  that first stream, serves the session's workspace after checking in the store that
   its account may still use the machine and that the machine is neither revoked nor out of
   date; while the machine is offline it waits for it. A connection to a machine as a session's
   target asks for a stream the same way, by the machine's id, serving the target's workspace;
@@ -412,8 +510,8 @@ The server's end of a link is [`skyhook-server`](architecture.md#the-server)'s:
   stream a session holds to it as a target is barred (`Closing::Barred`), so no call starts on
   it or on what it carries and the next is sought afresh and refused, while what runs there
   finishes and the stream ends with its last call.
-- **Terminals' streams.** A session rooted in a tethered command line's directory asks for a
-  stream to that command line's terminal each time it connects, after checking in the store
+- **Terminals' streams.** A session rooted in a tethered command line's directory connects
+  to that command line's terminal, each time after checking in the store
   that the client is enrolled; while the server holds no control connection of that terminal it
   waits for one, until the terminal is gone, when it fails with why the terminal's sessions end
   (a session being opened there is refused so). The stream is kept under the client and the
@@ -440,14 +538,15 @@ the machine at hand.
 - **Streams.** Each stream the server opens is served as a task of the daemon's own process,
   as a tethered terminal serves its streams: one connection of the [protocol](#protocol), with
   the directory the server named as its authorization root, for the root's operations where a
-  shim serves the worker's, so a session whose root is the machine runs its MCP servers there,
-  but for its central ones, which the server calls.
+  shim serves the worker's. A session rooted on the machine runs its scripts and its MCP
+  servers there, except for central MCP servers, which the session host calls.
   Each stream's root is given what the targets of the connector's configuration file are
   decoded from, as the connector read and checked it when it started
   (`FileTargets::written_in`). Asked for its file (`RootFile`), the root answers those targets
   alone: the directory's `.skyhook/config.yaml` is read by the server, through the root, and
-  handed to the session it opens there. A session's calls, and the commands they start, belong to its stream and to no
-  other session's. A panic in a call ends its own stream; a fault that ends the process (an
+  handed to the session it opens there. Other than [scripts](#scripts-on-a-connected-root),
+  a session's calls and the commands they start belong to its stream and no other session's.
+  A panic in a call ends its own stream; a fault that ends the process (an
   abort, a fault in memory or the kernel's out-of-memory killer) ends every stream on the
   machine.
 - **A stream's end.** When a stream ends, its serving stops as a shim does whose client
@@ -479,8 +578,8 @@ every shim on this machine with Cargo's `dev` profile. `just build-shims-release
 with the size-optimised, stripped `shim-release` profile in the
 [release image build](setup.md#release-builds), so it needs Docker or Podman rather than Zig. One
 `shim` binary per platform serves every protocol that platform uses. It is cross-compiled with
-`cargo zigbuild` for every target in the justfile's `worker_targets` and staged into
-`target/shims/` as `<os>-<arch>`, replacing the previous variant. `just setup` installs
+`cargo zigbuild` for each target below and staged into `target/shims/` as `<os>-<arch>`,
+replacing the previous variant. `just setup` installs
 `cargo-zigbuild` and those targets for the debug recipes; Zig itself must be installed separately.
 
 | Platform | Architecture | Rust target | Artifact |
@@ -505,9 +604,11 @@ distinct from an unsupported remote platform. Library hosts inject their own
 [embedded catalog](embedding.md#embedded-shim-catalog) rather than inheriting the binaries'
 catalog.
 
-The daemon is built for the same targets by the same means: `just build-daemons` stages debug
-builds into `target/daemons/` as `<os>-<arch>`, and `just build-daemons-release` stages the image
-build's. A release daemon is built with the `release` profile, for speed rather than size: it is
+The daemon uses `cargo zigbuild` for the same platforms and shares the shim's Linux targets.
+V8 publishes its Windows archive for `x86_64-pc-windows-msvc`, so the Windows daemon targets
+MSVC and links its runtime statically. `just build-daemons` stages debug builds into
+`target/daemons/` as `<os>-<arch>`, and `just build-daemons-release` stages the image build's.
+A release daemon is built with the `release` profile, for speed rather than size: it is
 installed on a machine once, where a shim is carried inside the applications and copied to each
 target. The staged names are the ones a server
 [hands daemons out](../guide/server.md#downloading-the-daemon) by, so a server started with

@@ -4,65 +4,87 @@
 //! output are decoded when their intent is unambiguous; everything else is ignored.
 use super::ReasoningFormat;
 use crate::provider::codec::{
-    common::{is_signed, lenient, lenient_count, lenient_u64},
+    common::{is_signed, lenient_u64, take_string},
     usage::Observed,
 };
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use std::borrow::Cow;
 
 pub(super) struct Chunk {
-    /// The response ID shared by every chunk of one completion.
-    pub id: Option<String>,
     pub choice: Option<Choice>,
     pub usage: Option<Observed>,
 }
 
-#[derive(Deserialize)]
 pub(super) struct Choice {
-    #[serde(default, deserialize_with = "object_or_default")]
     pub delta: Delta,
-    #[serde(default, deserialize_with = "lenient")]
     pub finish_reason: Option<String>,
     // Non-streaming Chat output, sent by some servers in place of deltas.
-    #[serde(default, deserialize_with = "lenient_delta")]
     pub message: Option<Delta>,
 }
 
-#[derive(Default, Deserialize)]
+impl Choice {
+    pub(super) fn read(value: &mut Value) -> Self {
+        Self {
+            delta: value
+                .get_mut("delta")
+                .and_then(Delta::read)
+                .unwrap_or_default(),
+            finish_reason: take_string(value, "finish_reason"),
+            message: value.get_mut("message").and_then(Delta::read),
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Delta {
-    #[serde(default, deserialize_with = "lenient_text")]
     pub content: Option<String>,
-    #[serde(default, deserialize_with = "lenient_text")]
     pub refusal: Option<String>,
-    #[serde(default, deserialize_with = "lenient_text")]
     pub reasoning_content: Option<String>,
-    #[serde(default, deserialize_with = "lenient_text")]
     pub reasoning: Option<String>,
     /// Signed thinking blocks sent by some proxies, each carrying a fragment of
     /// its `thinking` text and, in a trailing delta, its `signature`.
-    #[serde(default, deserialize_with = "lenient_objects")]
     pub thinking_blocks: Vec<Native<ThinkingBlock>>,
     /// A router's reasoning objects, each continued across deltas while it receives output.
-    #[serde(default, deserialize_with = "lenient_objects")]
     pub reasoning_details: Vec<Native<Detail>>,
-    #[serde(default, deserialize_with = "lenient_tool_calls")]
     pub tool_calls: Option<Vec<ToolDelta>>,
 }
 
 impl Delta {
-    /// The reasoning text this delta carries. `reasoning_content` is primary;
-    /// `reasoning` and the thinking blocks' fragments are fallbacks for the same
-    /// text. A completing block re-sends text already carried, so it adds none.
-    pub(super) fn reasoning_text(&self) -> Option<Cow<'_, str>> {
-        [&self.reasoning_content, &self.reasoning]
-            .into_iter()
-            .filter_map(Option::as_deref)
-            .find(|text| !text.is_empty())
-            .map(Cow::Borrowed)
+    fn read(value: &mut Value) -> Option<Self> {
+        let Value::Object(fields) = value.take() else {
+            return None;
+        };
+        let mut delta = Self::default();
+        for (field, value) in fields {
+            match field.as_str() {
+                "content" => delta.content = lenient_text(value),
+                "refusal" => delta.refusal = lenient_text(value),
+                "reasoning_content" => delta.reasoning_content = lenient_text(value),
+                "reasoning" => delta.reasoning = lenient_text(value),
+                "thinking_blocks" => delta.thinking_blocks = lenient_objects(value),
+                "reasoning_details" => delta.reasoning_details = lenient_objects(value),
+                "tool_calls" => {
+                    if let Value::Array(calls) = value {
+                        delta.tool_calls =
+                            Some(calls.into_iter().filter_map(ToolDelta::read).collect());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(delta)
+    }
+
+    /// `reasoning_content` is primary; `reasoning` and the thinking blocks'
+    /// fragments are fallbacks for the same text. A completing block re-sends
+    /// text already carried, so it adds none.
+    pub(super) fn take_reasoning_text(&mut self) -> Option<String> {
+        self.reasoning_content
+            .take()
+            .filter(|text| !text.is_empty())
+            .or_else(|| self.reasoning.take().filter(|text| !text.is_empty()))
             .or_else(|| {
                 let text: String = self.fragments().collect();
-                (!text.is_empty()).then_some(Cow::Owned(text))
+                (!text.is_empty()).then_some(text)
             })
     }
 
@@ -226,61 +248,64 @@ impl ParseNative for Detail {
     }
 }
 
-#[derive(Deserialize)]
 pub(super) struct ToolDelta {
-    #[serde(default, deserialize_with = "lenient_count")]
     pub index: Option<u64>,
-    #[serde(default, deserialize_with = "lenient")]
     pub id: Option<String>,
-    #[serde(default, deserialize_with = "object_or_default")]
     pub function: Function,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 pub(super) struct Function {
-    #[serde(default, deserialize_with = "lenient")]
     pub name: Option<String>,
     /// Normally a JSON text fragment; some servers send the decoded value.
-    #[serde(default, deserialize_with = "arguments_text")]
     pub arguments: Option<String>,
 }
 
-/// An object that deserializes as `T`; anything else is absent.
-fn object_as<T: DeserializeOwned>(value: Value) -> Option<T> {
-    value
-        .is_object()
-        .then(|| serde_json::from_value(value).ok())
-        .flatten()
-}
-
-fn object_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
-    deserializer: D,
-) -> Result<T, D::Error> {
-    Ok(object_as(Value::deserialize(deserializer)?).unwrap_or_default())
+impl ToolDelta {
+    fn read(mut call: Value) -> Option<Self> {
+        if !call.is_object() {
+            return None;
+        }
+        let function = call
+            .get_mut("function")
+            .map(|function| Function {
+                name: take_string(function, "name"),
+                // Other JSON values stay as text so argument validation rejects them.
+                arguments: match function.get_mut("arguments").map(Value::take) {
+                    Some(Value::String(text)) => Some(text),
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.to_string()),
+                },
+            })
+            .unwrap_or_default();
+        Some(Self {
+            index: call.get("index").and_then(lenient_u64),
+            id: take_string(&mut call, "id"),
+            function,
+        })
+    }
 }
 
 /// Text, or an array of content parts whose `text` fields are concatenated.
-fn lenient_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
+fn lenient_text(value: Value) -> Option<String> {
+    match value {
         Value::String(text) => Some(text),
         Value::Array(parts) => Some(
             parts
-                .iter()
-                .filter_map(|part| match part {
-                    Value::String(text) => Some(text.as_str()),
-                    part => part.get("text").and_then(Value::as_str),
+                .into_iter()
+                .filter_map(|mut part| match part {
+                    Value::String(text) => Some(text),
+                    _ => take_string(&mut part, "text"),
                 })
                 .collect(),
         ),
         _ => None,
-    })
+    }
 }
 
 /// Native reasoning objects typed by `parse`; other entries are ignored.
-fn lenient_objects<'de, D: Deserializer<'de>, T: ParseNative>(
-    deserializer: D,
-) -> Result<Vec<Native<T>>, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
+fn lenient_objects<T: ParseNative>(value: Value) -> Vec<Native<T>> {
+    match value {
         Value::Array(blocks) => blocks
             .into_iter()
             .filter_map(|block| match block {
@@ -292,32 +317,10 @@ fn lenient_objects<'de, D: Deserializer<'de>, T: ParseNative>(
             })
             .collect(),
         _ => Vec::new(),
-    })
+    }
 }
 
 /// A typed view of a native reasoning object.
 trait ParseNative {
     fn parse(raw: &Map<String, Value>) -> Self;
-}
-
-fn arguments_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    // Other JSON values stay as text so argument validation rejects them.
-    Ok(match Value::deserialize(deserializer)? {
-        Value::String(text) => Some(text),
-        Value::Null => None,
-        value => Some(value.to_string()),
-    })
-}
-
-fn lenient_tool_calls<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<ToolDelta>>, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Array(calls) => Some(calls.into_iter().filter_map(object_as).collect()),
-        _ => None,
-    })
-}
-
-fn lenient_delta<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Delta>, D::Error> {
-    Ok(object_as(Value::deserialize(deserializer)?))
 }

@@ -66,7 +66,7 @@ impl JobManager {
                         None
                     };
                     let spec = Arc::new(spec);
-                    journaled.push((agent.clone(), SessionEvent::JobCreated { job, spec }));
+                    journaled.push((agent.clone(), SessionEvent::job_created(job, spec)));
                     if let Some(event) = next {
                         starts.push((agent, event));
                     }

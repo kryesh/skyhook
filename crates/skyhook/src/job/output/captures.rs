@@ -6,6 +6,7 @@
 use super::*;
 
 mod stream;
+pub(super) use stream::Content;
 pub(crate) use stream::{CompletedCapture, HostOutput};
 
 use skyhook_tools::output::CaptureKind;
@@ -58,13 +59,54 @@ pub(crate) fn available_captures(saved: &Saved, terminal: bool) -> Vec<CaptureDe
         .map(|capture| CaptureDescriptor {
             output: None,
             field: capture.pointer.clone(),
-            // A field whose saved bytes are gone is no complete one: it shows empty,
-            // and reading it says so.
+            // A field whose saved bytes are gone is no complete one.
             complete: complete
                 && capture.referenced
                 && !saved.unreadable.contains_key(&capture.pointer),
         })
         .collect()
+}
+
+/// A running job has no result yet. Its live captures share a page's budget,
+/// with a separate continuation at each capture's own pointer.
+pub(super) fn live(
+    saved: &Saved,
+    job: JobId,
+    cancellation: &super::super::CancellationToken,
+) -> Result<Vec<CaptureDescriptor>, ToolError> {
+    let mut captures = available_captures(saved, false);
+    let streams = saved.captures.values().filter(|row| !row.empty).count();
+    let Some(budget) = CONTENT_BYTES.checked_div(streams) else {
+        return Ok(captures);
+    };
+    for capture in &mut captures {
+        let row = &saved.captures[&capture.field];
+        if row.empty {
+            continue;
+        }
+        let mut args = OutputArgs::new(job);
+        args.limit = Some(LIVE_LINES);
+        args.field = Some(capture.field.clone());
+        let page = saved
+            .bytes(row)
+            .and_then(|reader| reader::latest(reader, args, budget, cancellation));
+        check_cancelled(cancellation)?;
+        let view = match page {
+            Ok(None) => continue,
+            Ok(Some(page)) => JobView {
+                id: Some(job),
+                state: Some(JobState::Running),
+                presentation: Some(skyhook_display::job::Presentation {
+                    preview: Some(OutputPreview::Lines(page)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Err(error) => JobView::failure(saved.failed(error).to_string(), None, false),
+        };
+        capture.output = Some(Box::new(view));
+    }
+    Ok(captures)
 }
 
 #[cfg(test)]

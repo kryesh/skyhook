@@ -18,6 +18,7 @@ grep-searcher = "0.1"
 http.workspace = true
 iana-time-zone.workspace = true
 ignore.workspace = true
+memchr.workspace = true
 picky-asn1 = "0.10"
 picky-asn1-der = "0.5"
 picky-asn1-x509 = "0.16"

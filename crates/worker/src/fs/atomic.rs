@@ -130,7 +130,7 @@ impl WriteError {
 /// reached, parked when that is a live database's, and hashed only when it is the file
 /// named, as [`hashes_to`] judges it.
 fn holds(registry: &mut Registry, destination: &Path, digest: [u8; 32]) -> io::Result<bool> {
-    use super::live::{Probe, Reached, identity, regular};
+    use super::live::{Descriptor, Probe, Reached, regular};
     let absent = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => Ok(false),
         _ => Err(error),
@@ -146,10 +146,10 @@ fn holds(registry: &mut Registry, destination: &Path, digest: [u8; 32]) -> io::R
         Err(error) => return absent(error),
     };
     // Closed under the lock when its file is unknown, as a guarded open's is.
-    let reached = identity(&file)?;
+    let reached = Descriptor::inspect(&file)?;
     let probe = Probe {
         file: Some(Reached {
-            identity: reached,
+            identity: reached.identity,
             aliased: true,
         }),
         directory: None,
@@ -158,10 +158,10 @@ fn holds(registry: &mut Registry, destination: &Path, digest: [u8; 32]) -> io::R
     let Some(file) = registry.admit(&probe, file) else {
         return Ok(false);
     };
-    if reached != named {
+    if reached.identity != named {
         return Ok(false);
     }
-    hashes_to(&file, file.metadata()?.len(), digest)
+    hashes_to(&file, reached.metadata(&file)?.len(), digest)
 }
 
 /// Whether `file`, `length` bytes long as it opened, holds content of `digest`, hashed

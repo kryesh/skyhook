@@ -1,7 +1,5 @@
-//! Saved JSON sequences read as the arrays they present, and saved JSON that fails to read.
+//! Saved JSON sequences read as the arrays they present.
 use std::io::{self, BufRead, Read};
-
-use super::ToolError;
 
 /// A detected `Sequence` read as the array it presents, keeping every byte of its
 /// values. Detection already validated the input as whitespace-separated objects
@@ -89,10 +87,6 @@ impl<R: BufRead> Read for SequenceArray<R> {
         self.input.consume(read);
         Ok(written)
     }
-}
-
-pub(super) fn saved_json(error: impl std::fmt::Display) -> ToolError {
-    ToolError::failed(format!("saved output is not valid JSON: {error}"))
 }
 
 #[cfg(test)]

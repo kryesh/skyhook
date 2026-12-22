@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use super::duration;
 use crate::diagnostic::PartialContext;
 use crate::output::ProducedOutput;
-use crate::schema::Absence;
+use crate::schema::{Absence, ResultSchema};
 use crate::spec::TargetTool;
 use crate::{
     error::{AdmissionError, CallError},
@@ -37,10 +37,7 @@ impl TargetTool for RunCommand {
     type Input = ExecArgs;
     type Admitted = Exec;
     type Op = op::Exec;
-
-    fn result_schema() -> Option<serde_json::Value> {
-        Some(crate::schema::result_schema::<ProcessOutput>())
-    }
+    const RESULT: Option<fn() -> ResultSchema> = Some(ResultSchema::of::<ProcessOutput>);
 
     fn admit(args: ExecArgs) -> Result<Exec, AdmissionError> {
         Ok(Exec {
@@ -104,15 +101,15 @@ impl TargetTool for RunCommand {
                 Some(op::ExecEvent::Output { pipe, text }) => {
                     let (stdout, stderr) = captures.as_mut().ok_or_else(|| unavailable(pipe))?;
                     match pipe {
-                        Pipe::Stdout => stdout.write(&text).await?,
-                        Pipe::Stderr => stderr.write(&text).await?,
+                        Pipe::Stdout => stdout.write(text).await?,
+                        Pipe::Stderr => stderr.write(text).await?,
                     }
                 }
-                Some(op::ExecEvent::Latest { pipe, extent, text }) => {
+                Some(op::ExecEvent::Latest { pipe, tail }) => {
                     let (stdout, stderr) = captures.as_mut().ok_or_else(|| unavailable(pipe))?;
                     match pipe {
-                        Pipe::Stdout => stdout.latest(extent, text).await?,
-                        Pipe::Stderr => stderr.latest(extent, text).await?,
+                        Pipe::Stdout => stdout.latest(tail).await?,
+                        Pipe::Stderr => stderr.latest(tail).await?,
                     }
                 }
             }
@@ -479,7 +476,7 @@ mod tests {
             let context = call(root.path(), producer.clone(), Default::default());
             let captured = async {
                 let mut capture = Capture::create(&context, TextCaptureField::Stdout).await?;
-                capture.write("output").await?;
+                capture.write("output".into()).await?;
                 capture.finish(op::StreamRest::None).await
             };
             let error = bounded(captured).await.err().unwrap();

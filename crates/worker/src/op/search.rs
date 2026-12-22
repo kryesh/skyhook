@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use skyhook_base::files::{SkipReason, Skipped};
 use skyhook_base::path::TargetPath;
 
 /// Search the files under a resolved `root`, naming them relative to `workspace`.
@@ -53,25 +54,6 @@ pub struct Excerpt {
     pub cut_after: bool,
     /// The whole line's length when it was cut.
     pub length: Option<usize>,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-pub struct Skipped {
-    pub path: String,
-    pub reason: SkipReason,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SkipReason {
-    /// A directory entry could not be listed
-    Unlisted,
-    /// The file could not be opened
-    Unopened,
-    /// Reading stopped partway, including at a line beyond the memory guard
-    Unread,
-    /// File excluded as binary
-    Binary,
 }
 
 /// List the files under a resolved directory `root` matching `pattern`, relative

@@ -9,7 +9,7 @@ use std::{
 
 use futures_util::{FutureExt as _, StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
-use skyhook_base::host::HostTotals;
+use skyhook_base::{host::HostTotals, job::ScriptLeases};
 use skyhook_worker::origin::transport::Transport;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -32,11 +32,18 @@ pub(crate) enum Request {
     /// The server holds this connection as its peer's, and asks for streams on it from
     /// now on. It is the first request on a connection, and one the server refuses
     /// instead is never sent it.
-    Held,
+    Held(Option<ScriptLeases>),
     /// Dial a stream, present `ticket` on it, and serve `root` there.
-    Open { ticket: Ticket, root: String },
+    Open {
+        ticket: Ticket,
+        root: String,
+    },
     /// The server closes the connection after this.
     Part(Parting),
+    Scripts(ScriptLeases),
+    /// A large live set can span several messages. Only the final Held or
+    /// Scripts message commits the set, including on reconnect.
+    MoreScripts(HashMap<u64, String>),
 }
 
 /// What the server tells a peer that should not dial again.
@@ -70,9 +77,12 @@ pub(crate) enum Notice {
 #[derive(Clone, Default)]
 pub struct Tickets(Arc<Mutex<Awaited>>);
 
+/// The stream and, for a machine, the daemon incarnation that serves it.
+type Opened = (Transport, Option<[u8; 16]>);
+
 /// Each stream awaited, with what ends it from the server's end.
 type Awaited =
-    HashMap<(PublicKey, Ticket), (oneshot::Sender<Transport>, WaitForCancellationFutureOwned)>;
+    HashMap<(PublicKey, Ticket), (oneshot::Sender<Opened>, WaitForCancellationFutureOwned)>;
 
 /// Why a stream asked of a peer did not arrive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -112,12 +122,13 @@ impl Tickets {
         socket: S,
     ) -> (Control, impl Future<Output = ()> + Send + use<S>) {
         let (requests, asked) = mpsc::channel(1);
+        let (scripts, leases) = watch::channel(None);
         let (parting, parted) = watch::channel(None);
         let (stopping, told) = watch::channel(false);
         let (totals, reported) = watch::channel(None);
         let (challenge, challenged) = mpsc::channel(1);
         let closed = CancellationToken::new();
-        let (sink, heard) = listen(socket);
+        let (sink, mut heard) = listen(socket);
         let notices = Notices {
             stopping,
             totals,
@@ -128,6 +139,7 @@ impl Tickets {
             key,
             tickets: self.clone(),
             requests,
+            scripts,
             parting,
             told,
             reported,
@@ -135,7 +147,15 @@ impl Tickets {
             alive: heard.alive(),
             closed: closed.clone(),
         };
-        let connection = connection(sink, heard, asked, challenged, parted, notices, closed);
+        let connection = connection(
+            sink,
+            heard,
+            (asked, leases),
+            challenged,
+            parted,
+            notices,
+            closed,
+        );
         (control, connection)
     }
 
@@ -143,11 +163,13 @@ impl Tickets {
     /// whoever asked that peer for the stream whose ticket it presents, which it has as
     /// long to present as a handshake's answer.
     pub async fn redeem<S: Socket>(&self, key: PublicKey, mut socket: S) -> Result<(), Unredeemed> {
-        let ticket = decode(&receive(&mut socket).await?)?;
+        let (ticket, process) = decode(&receive(&mut socket).await?)?;
         let awaited = self.awaited().remove(&(key, ticket));
         let (arrived, ending) = awaited.ok_or(Unredeemed::Unissued)?;
         let stream = transport(socket, ending);
-        arrived.send(stream).map_err(|_| Unredeemed::Unissued)
+        arrived
+            .send((stream, process))
+            .map_err(|_| Unredeemed::Unissued)
     }
 }
 
@@ -172,20 +194,70 @@ impl Notices {
     }
 }
 
+fn pieces(mut request: Request) -> impl Iterator<Item = Request> {
+    // One entry is at most a u64 and a 32-digit session id. Leave room for
+    // the map header and envelope in every message, including the last.
+    const PER_MESSAGE: usize = skyhook_base::limits::MESSAGE_BYTES / 64;
+    let mut remaining = match &mut request {
+        Request::Scripts(set) | Request::Held(Some(set)) if set.sessions.len() > PER_MESSAGE => {
+            Some(std::mem::take(&mut set.sessions).into_iter())
+        }
+        _ => None,
+    };
+    let mut last = Some(request);
+    std::iter::from_fn(move || {
+        if let Some(entries) = &mut remaining
+            && entries.len() != 0
+        {
+            return Some(Request::MoreScripts(
+                entries.by_ref().take(PER_MESSAGE).collect(),
+            ));
+        }
+        last.take()
+    })
+}
+
+type Live = Arc<Mutex<ScriptLeases>>;
+
 /// Send what the server asks on a control connection, pinging between, until the peer
 /// is gone, nothing is left to ask, the server parts with it, or it is `closed`;
 /// the peer's `notices` are heeded meanwhile.
 async fn connection<S: Socket>(
     mut sink: futures_util::stream::SplitSink<S, Sent>,
     mut heard: crate::socket::Listening<futures_util::stream::SplitStream<S>>,
-    mut asked: mpsc::Receiver<Request>,
+    (mut asked, leases): (mpsc::Receiver<Request>, watch::Receiver<Option<Live>>),
     mut challenged: mpsc::Receiver<()>,
     mut parted: watch::Receiver<Option<Parting>>,
     notices: Notices,
     closed: CancellationToken,
 ) {
-    let requests = stream::poll_fn(|cx| asked.poll_recv(cx));
-    let requests = requests.map(|request| encode(&request).map(Sent::Binary));
+    // Check for retirements *after* taking an Open: even when both are ready,
+    // every change published before that Open must reach the peer first.
+    let requests = stream::unfold(
+        (&mut asked, leases, true),
+        |(asked, mut leases, first)| async move {
+            let open = tokio::select! {
+                biased;
+                open = asked.recv() => Some(open?),
+                changed = leases.changed() => { changed.ok()?; None },
+            };
+            let update = if open.is_none() || leases.has_changed().ok()? {
+                let live = leases.borrow_and_update().clone();
+                let scripts = live.map(|live| live.lock().unwrap().clone());
+                if first {
+                    Some(Request::Held(scripts))
+                } else {
+                    scripts.map(Request::Scripts)
+                }
+            } else {
+                None
+            };
+            Some((update.into_iter().chain(open), (asked, leases, false)))
+        },
+    );
+    let requests = requests
+        .flat_map(|batch| stream::iter(batch.flat_map(pieces)))
+        .map(|request| encode(&request).map(Sent::Binary));
     let pings = stream::poll_fn(|cx| challenged.poll_recv(cx)).map(|()| Ok(Sent::Ping));
     let outgoing = stream::select(requests, pings);
     let parting = async { *parted.wait_for(Option::is_some).await.ok()? };
@@ -224,6 +296,7 @@ pub struct Control {
     key: PublicKey,
     tickets: Tickets,
     requests: mpsc::Sender<Request>,
+    scripts: watch::Sender<Option<Live>>,
     parting: watch::Sender<Option<Parting>>,
     /// Whether the peer said it is stopping.
     told: watch::Receiver<bool>,
@@ -287,8 +360,14 @@ impl Control {
     /// Tell the peer the server holds this connection as its own. Nothing is asked on a
     /// connection before it is held, so this is its first request and is never kept
     /// waiting.
-    pub fn held(&self) {
-        let _ = self.requests.try_send(Request::Held);
+    pub fn held(&self, scripts: Option<Live>) {
+        self.scripts.send_replace(scripts);
+    }
+
+    /// Reconcile the machine's scripts. Take one snapshot when the connection
+    /// can send it, however many releases have accumulated by then.
+    pub fn scripts(&self, leases: Live) {
+        self.scripts.send_replace(Some(leases));
     }
 
     /// Tell the peer why it need not dial again, and close the connection. A refusal
@@ -305,7 +384,7 @@ impl Control {
         &self,
         root: String,
         ending: WaitForCancellationFutureOwned,
-    ) -> Result<Transport, Unopened> {
+    ) -> Result<Opened, Unopened> {
         let ticket = Ticket(random());
         let (arrived, arriving) = oneshot::channel();
         let at = (self.key, ticket);
@@ -417,6 +496,46 @@ mod tests {
         assert_eq!(started.elapsed(), CHALLENGE);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_open_cannot_overtake_a_pending_retirement() {
+        let (near, mut far) = pair();
+        let key = Identity::generate().public_key();
+        let (control, connection) = Tickets::default().control(key, near);
+        let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
+        let live = Arc::new(Mutex::new(ScriptLeases {
+            through: skyhook_base::job::ScriptId {
+                server: [1; 16],
+                number: 3,
+            },
+            sessions: (1..=3).map(|i| (i, i.to_string())).collect(),
+        }));
+        let retire = |number| {
+            let mut set = live.lock().unwrap();
+            set.through.number += 1;
+            set.sessions.remove(&number);
+            drop(set);
+            control.scripts(live.clone());
+        };
+        control.held(Some(live.clone()));
+        let next = async |far: &mut crate::tests::Memory| {
+            decode::<Request>(&bounded(receive(far)).await.unwrap()).unwrap()
+        };
+        assert!(matches!(next(&mut far).await, Request::Held(Some(_))));
+        retire(1);
+        assert!(matches!(next(&mut far).await, Request::Scripts(_)));
+
+        // Queue both retirements and the Open without yielding to the writer.
+        retire(2);
+        retire(3);
+        let opening = control.open("/work".into(), CancellationToken::new().cancelled_owned());
+        let mut opening = std::pin::pin!(opening);
+        assert!(opening.as_mut().now_or_never().is_none());
+        assert!(
+            matches!(next(&mut far).await, Request::Scripts(set) if set.through.number == 6 && set.sessions.is_empty())
+        );
+        assert!(matches!(next(&mut far).await, Request::Open { .. }));
+    }
+
     /// A stream the peer says it does not serve fails the open that asked for it at once,
     /// and the control connection serves on: the next open is redeemed.
     #[tokio::test(start_paused = true)]
@@ -442,7 +561,9 @@ mod tests {
         assert_eq!(opened.map(drop), Err(Unopened::Unserved));
         let redeemed = async {
             let (mut peer, server) = pair();
-            send(&mut peer, &asked(&mut far).await).await.unwrap();
+            send(&mut peer, &(asked(&mut far).await, [0u8; 16]))
+                .await
+                .unwrap();
             tickets.redeem(holder, server).await.unwrap();
         };
         bounded(async { tokio::join!(open(), redeemed) })
@@ -509,7 +630,7 @@ mod tests {
         };
         let redeem = async |key| {
             let (mut peer, server) = pair();
-            send(&mut peer, &ticket).await.unwrap();
+            send(&mut peer, &(ticket, [0u8; 16])).await.unwrap();
             bounded(tickets.redeem(key, server)).await
         };
         assert!(matches!(redeem(other).await, Err(Unredeemed::Unissued)));

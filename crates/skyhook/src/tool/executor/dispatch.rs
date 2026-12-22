@@ -6,18 +6,26 @@ use crate::job::output::TargetFiles;
 use crate::job::{JobOutcome, stage};
 use crate::remote::PreparedConnection;
 use skyhook_display::job::JobEnd;
+use std::ops::ControlFlow::{Break, Continue};
 
 impl ToolExecutor {
-    pub(super) fn job_spec(&self, plan: &InvocationPlan) -> JobSpec {
-        let call = &plan.call;
+    pub(super) fn job_spec(
+        &self,
+        kind: InvocationKind,
+        call: &PlannedCall,
+        output_schema: Option<Arc<Value>>,
+    ) -> JobSpec {
         JobSpec {
             role: call.tool.job_role(),
-            origin: call.origin.clone(),
+            origin: match kind {
+                InvocationKind::Model => self.model_origin.clone(),
+                InvocationKind::Host | InvocationKind::Script => None,
+            },
             parent: call.parent,
             tool: call.tool.name().to_owned(),
             name: call.launch.name.clone(),
             arguments: Value::Object(call.authorization_arguments.tool.clone()),
-            output_schema: call.output_schema.clone(),
+            output_schema,
             accepts_input: call.tool.accepts_input(),
             background: call.launch.background,
             location: call.job_location.clone(),
@@ -28,12 +36,13 @@ impl ToolExecutor {
     /// preparing the call, unless it says otherwise.
     pub(super) async fn start(
         &self,
+        kind: InvocationKind,
         plan: InvocationPlan,
         lease: crate::job::JobLease,
     ) -> Result<StartedExecution, ToolError> {
         let fallback = prepare_fallback(&plan);
         let started = match lease.pending().await {
-            Ok(lease) => self.admit(plan, lease).await,
+            Ok(lease) => self.admit(kind, plan, lease).await,
             Err(error) => ended(error),
         };
         match started {
@@ -67,7 +76,7 @@ impl ToolExecutor {
                     return;
                 };
                 match executor.replan(lease.id()).await {
-                    Ok(plan) => drop(executor.admit(plan, lease).await),
+                    Ok(plan) => drop(executor.admit(InvocationKind::Host, plan, lease).await),
                     Err(error) => drop(executor.fail_start(lease, error).await),
                 }
             })
@@ -85,6 +94,7 @@ impl ToolExecutor {
     /// whole call, so the policy decides on current definitions.
     async fn admit(
         &self,
+        kind: InvocationKind,
         mut plan: InvocationPlan,
         lease: crate::job::JobLease<stage::Pending>,
     ) -> Result<StartedExecution, ToolError> {
@@ -96,14 +106,14 @@ impl ToolExecutor {
             cancellation: lease.cancellation_token(),
         };
         let mut replanned = false;
-        let (mut call, lease, connections, resolution) = loop {
+        let (subject, call, lease, connections, resolution) = loop {
             let InvocationPlan {
                 mut call,
                 admission,
             } = plan;
             let (connections, mut pending) = match admission {
                 Admission::Resolved(resolution) => {
-                    break (call, Lease::Pending(lease), Vec::new(), resolution);
+                    break (subject, call, Lease::Pending(lease), Vec::new(), resolution);
                 }
                 Admission::Routed {
                     connections,
@@ -157,25 +167,83 @@ impl ToolExecutor {
                 .await;
             // A call approved in advance may perform in the flight that resolves its
             // paths, which may change them as it spelled them.
-            let lease = match preapproved {
-                Some(_) => match lease.run(changes(&mut call)).await {
-                    Ok(lease) => Lease::Running(lease),
-                    Err(error) => return ended(error),
-                },
-                None => Lease::Pending(lease),
-            };
-            // A target slow to resolve the paths holds up no cancellation.
-            let mut sent = None;
-            let resolving = self.resolve(&mut call, pending, targets, preapproved, &mut sent);
-            match subject.cancellation.run_until_cancelled(resolving).await {
-                Some(Ok(resolution)) => break (call, lease, connections, resolution),
-                Some(Err(error)) => return Ok(lease.fail(self, error).await),
-                None => {
-                    let cancelled = stopped(sent, ToolError::cancelled_before_start());
-                    return Ok(lease.fail(self, cancelled).await);
+            let (lease, flight) = match preapproved {
+                None => (Lease::Pending(lease), None),
+                Some(approved) => {
+                    let running = match lease.run(changes(&mut call)).await {
+                        Ok(running) => running,
+                        Err(error) => return ended(error),
+                    };
+                    // Asking the root for its agent is still the caller's startup.
+                    let environment = match self.agent(&call.tool, &call.execution_location) {
+                        None => Default::default(),
+                        Some(root) => match subject
+                            .cancellation
+                            .run_until_cancelled(root.agent_environment())
+                            .await
+                        {
+                            Some(Ok(environment)) => environment,
+                            Some(Err(error)) => {
+                                return Ok(self.fail_start(running, error.into()).await);
+                            }
+                            None => return Ok(answered(running.cancel_before_start().await)),
+                        },
+                    };
+                    (Lease::Running(running), Some((approved, environment)))
                 }
+            };
+            // The worker may perform an approved operation before its reply reaches
+            // us. The script can abandon a held call, but not one already performing.
+            let independent = flight.is_some() && matches!(kind, InvocationKind::Script);
+            let resolving = async move |executor: &Self| {
+                let mut sent = None;
+                let targets = Targets(&connections);
+                let resolving = executor.resolve(&mut call, pending, targets, flight, &mut sent);
+                let resolved = subject.cancellation.run_until_cancelled(resolving).await;
+                match resolved {
+                    Some(Ok(resolution)) if resolution.performing.is_none() => {
+                        Continue((subject, call, lease, connections, resolution))
+                    }
+                    Some(Ok(resolution)) => Break(
+                        executor
+                            .launch(subject, call, lease, connections, resolution)
+                            .await,
+                    ),
+                    Some(Err(error)) => Break(Ok(lease.fail(executor, error).await)),
+                    None => {
+                        let cancelled = stopped(sent, ToolError::cancelled_before_start());
+                        Break(Ok(lease.fail(executor, cancelled).await))
+                    }
+                }
+            };
+            let resolved = if independent {
+                let executor = self.clone();
+                let starting = async move { resolving(&executor).await };
+                match self.shared.jobs.supervisor().spawn(starting).await {
+                    Ok(Some(result)) => result,
+                    Ok(None) => return Err(ToolError::cancelled()),
+                    Err(panicked) => std::panic::resume_unwind(panicked.into_panic()),
+                }
+            } else {
+                resolving(self).await
+            };
+            match resolved {
+                Continue(ready) => break ready,
+                Break(started) => return started,
             }
         };
+        self.launch(subject, call, lease, connections, resolution)
+            .await
+    }
+
+    async fn launch(
+        &self,
+        subject: AuthorizationSubject,
+        mut call: PlannedCall,
+        lease: Lease,
+        connections: Vec<PreparedConnection>,
+        resolution: Resolution,
+    ) -> Result<StartedExecution, ToolError> {
         let Resolution {
             target,
             job,
@@ -185,9 +253,9 @@ impl ToolExecutor {
             unresolved,
             performing,
         } = resolution;
-        let admitted = Targets(&connections).admitted();
         // A call performing as it flew was approved before it flew.
         if performing.is_none() {
+            let admitted = Targets(&connections).admitted();
             let asking = Asking::for_unresolved(&unresolved);
             let arguments = (&*call.tool, &call.authorization_arguments);
             let approved = self.approve(&subject, arguments, permissions, asking, &admitted);
@@ -321,17 +389,16 @@ impl ToolExecutor {
         &'a self,
         subject: &'a AuthorizationSubject,
         (tool, arguments): (
-            &crate::tool::RegisteredTool,
-            &crate::tool::authorization::AuthorizationArguments,
+            &'a crate::tool::RegisteredTool,
+            &'a crate::tool::authorization::AuthorizationArguments,
         ),
         permissions: Vec<PermissionUse>,
         asking: Asking,
         admitted: &'a [skyhook_config::target::Revisions],
     ) -> impl Future<Output = Result<(), AuthorizationError>> + Send + 'a {
-        let (arguments, tool) = (arguments.document(), tool.name().to_owned());
         (self.shared.router.authorization()).authorize(
             subject,
-            tool,
+            tool.name(),
             permissions,
             arguments,
             admitted,
@@ -353,7 +420,7 @@ impl ToolExecutor {
             arguments,
             spec.parent,
         );
-        let mut plan = planned
+        let (mut plan, _) = planned
             .await
             .map_err(|error| error.effects(Effects::NotStarted))?;
         // A script's call keeps its whole results when it is planned again.
@@ -752,6 +819,27 @@ mod tests {
         let lines = &paged.output.value["presentation"]["preview"]["lines"];
         assert_eq!(*lines, serde_json::json!(["line 11000", "line 11001"]));
 
+        factory.served();
+        let mut selected = page.clone();
+        selected["pattern"] = "line 12000".into();
+        let matched = executor
+            .run_model(agent, "jobs", selected.clone())
+            .await
+            .unwrap();
+        let lines = &matched.output.value["presentation"]["preview"]["lines"];
+        assert_eq!(
+            *lines,
+            serde_json::json!([{"line":12000,"text":"line 12000"}])
+        );
+
+        // Neither selector reaches this named target, even when a JSONPath
+        // over the enclosing result needs the entire text snapshot.
+        assert_eq!(factory.served(), ["Read"]);
+        let query = serde_json::json!({"job":read.job,"query":"$.content"});
+        let queried = executor.run_model(agent, "jobs", query).await.unwrap();
+        let preview = &queried.output.value["presentation"]["preview"];
+        assert_eq!(preview["matches"][0]["at"], "/result/content");
+        assert_eq!(factory.served(), ["Read"]);
         factory.hold_reads();
         let spec = JobSpec {
             background: true,
@@ -762,7 +850,7 @@ mod tests {
         let whole = serde_json::json!({"job": read.job});
         let mut reading = script;
         for (kind, arguments, parent) in [
-            (InvocationKind::Model, page.clone(), None),
+            (InvocationKind::Model, selected, None),
             (InvocationKind::Script, whole, Some(script)),
         ] {
             let call = {
@@ -862,6 +950,125 @@ mod tests {
         );
         let journaled = runtime.jobs.snapshot(placed.job).await.unwrap();
         assert_eq!(journaled.spec.location.workspace, "sub".into());
+        router.shutdown().await;
+    }
+
+    /// Losing a script while fetching the root's agent, or when the worker
+    /// held an outside write for approval, can still abandon the call.
+    #[tokio::test]
+    async fn a_script_can_abandon_remote_work_that_has_not_started() {
+        use crate::interaction::{UiInteraction, policy::HostApprovalPolicy};
+        use skyhook_display::interaction::ApprovalMode;
+        use std::sync::atomic::Ordering::SeqCst;
+        let runtime = crate::tests::TestRuntime::new().await;
+        let (directory, root) = served_root();
+        let connector = crate::remote::tests::ServingConnector::serving(directory.path());
+        let (ui, mut prompts) = UiInteraction::new();
+        let (switch, mode) = tokio::sync::watch::channel(ApprovalMode::Allow);
+        let policy = Arc::new(HostApprovalPolicy { ui, mode });
+        let (mut executor, router) = connected(&runtime, connector.clone(), root, policy);
+        executor.capabilities.insert(Capability::Targets);
+        let warm = serde_json::json!({"path":"inside.txt"});
+        executor
+            .run_host(&runtime.agent, "read", warm)
+            .await
+            .unwrap();
+        connector.served();
+        let start = async |tool: &str, args| {
+            let kind = InvocationKind::Script;
+            let call = executor
+                .create(kind, runtime.agent.clone(), tool, args, None)
+                .await
+                .unwrap();
+            let job = call.job();
+            let executor = executor.clone();
+            (
+                job,
+                tokio::spawn(async move { executor.run_reported(call, None).await }),
+            )
+        };
+        let abandon = async |(job, call): (JobId, tokio::task::JoinHandle<Reported>)| {
+            call.abort();
+            let ended = bounded(runtime.jobs.wait(job, true)).await.unwrap();
+            assert_eq!(ended.state, JobState::Cancelled);
+        };
+        let gate = &connector.answers;
+        gate.holding.store(true, SeqCst);
+        let command = start("exec", serde_json::json!({"command":"true"})).await;
+        bounded(gate.entered.notified()).await;
+        abandon(command).await;
+        gate.holding.store(false, SeqCst);
+        gate.permits.add_permits(1);
+
+        switch.send(ApprovalMode::Ask).unwrap();
+        let outside = runtime.root.path().join("outside");
+        let args = serde_json::json!({"path":outside, "content":"not written"});
+        let write = start("write", args).await;
+        let _prompt = bounded(prompts.recv()).await.unwrap();
+        abandon(write).await;
+        assert_eq!(connector.served(), ["Agent", "ContainedWrite"]);
+        assert!(!outside.exists());
+        router.shutdown().await;
+    }
+
+    /// An approved command can already be executing before the host hears
+    /// Performing. Failing its script then must not cancel or repeat it.
+    #[tokio::test]
+    async fn a_remote_command_survives_its_script_failing_before_its_flight_lands() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let runtime = crate::tests::TestRuntime::new().await;
+        let scratch = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(scratch.path()).unwrap();
+        let policy = crate::tests::RecordingPolicy::allowing();
+        let build = crate::target::tests::definition("build", crate::tests::text(&workspace), None);
+        let router = TargetRouter::test(&runtime, [build], policy).await;
+        let factory = Arc::new(crate::remote::tests::ServingFactory::default());
+        let router = router.with_connection_factory(factory.clone());
+        let mut builder = ToolRegistryBuilder::default();
+        crate::tool::target_tools::exec(&mut builder).unwrap();
+        let jobs = &runtime.jobs;
+        let facts = router.root().known_facts().unwrap();
+        let (mut executor, _slot) =
+            crate::tests::script_executor(jobs.clone(), builder, router.clone(), facts);
+        executor.capabilities.insert(Capability::Targets);
+
+        // Connect and resolve the workspace before holding the worker's replies.
+        let warm = serde_json::json!({"command":"true", "target":"build"});
+        executor
+            .run_host(&runtime.agent, "exec", warm)
+            .await
+            .unwrap();
+        factory.served();
+        factory.answers.holding.store(true, SeqCst);
+        let source = r#"
+            const command = "echo started >> calls; while [ ! -e release ]; do sleep 0.01; done; echo done";
+            await Promise.race([tool.exec({target:"build", command, bg:true}), receive()]);
+            throw new Error("stop script");
+        "#;
+        let script = crate::tests::script(&executor, &runtime.agent, source.into(), true)
+            .await
+            .job;
+        bounded(factory.answers.entered.notified()).await;
+        let calls = workspace.join("calls");
+        bounded(async {
+            while !calls.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let job = jobs.list(&runtime.agent).await.unwrap().last().unwrap().id;
+        jobs.send(script, Value::Null).await.unwrap();
+        let ended = bounded(jobs.wait(script, true)).await.unwrap();
+        assert_eq!(ended.state, JobState::Failed);
+        factory.answers.holding.store(false, SeqCst);
+        factory.answers.permits.add_permits(1);
+        std::fs::write(workspace.join("release"), "").unwrap();
+        let ended = bounded(jobs.wait(job, true)).await.unwrap();
+        assert_eq!(ended.state, JobState::Completed);
+        let saved = jobs.output(job).await;
+        assert_eq!(saved.test_bytes("/result/stdout").unwrap(), b"done\n");
+        assert_eq!(factory.served(), ["ContainedExec"]);
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "started\n");
         router.shutdown().await;
     }
 

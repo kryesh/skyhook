@@ -1,7 +1,7 @@
 //! The inferred type of a JSON value, merged across every value seen at each
 //! position, and its compact presentation.
 use indexmap::IndexMap;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use skyhook_base::enums::NamedEnum;
 
 /// Objects with more members than this are collections: their members are
@@ -59,7 +59,7 @@ impl Range {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Shape {
+pub struct Shape {
     scalars: Vec<Scalar>,
     object: Option<Box<ObjectShape>>,
     array: Option<Box<ArrayShape>>,
@@ -95,7 +95,7 @@ impl Shape {
     }
 
     /// The shape of an in-memory value.
-    pub(crate) fn of(value: &Value) -> Self {
+    pub fn of(value: &Value) -> Self {
         match value {
             Value::Null => Self::scalar(Scalar::Null),
             Value::Bool(_) => Self::scalar(Scalar::Boolean),
@@ -152,12 +152,20 @@ impl Shape {
 
     /// The compact notation within `bytes`, collapsing the deepest levels first;
     /// a collapsed object reads `"{…}"` and a collapsed array `[n, "…"]`.
-    pub(crate) fn render(&self, bytes: usize) -> Value {
+    pub fn render(&self, bytes: usize) -> Value {
+        self.sized(bytes).0
+    }
+
+    pub(super) fn sized(&self, limit: usize) -> (Value, usize) {
         let mut depth = self.depth();
         loop {
             let rendered = self.render_to(depth);
-            if depth == 0 || serde_json::to_vec(&rendered).map_or(0, |json| json.len()) <= bytes {
-                return rendered;
+            if depth == 0 {
+                let bytes = super::json_bytes(&rendered);
+                return (rendered, bytes);
+            }
+            if let Ok(bytes) = super::serialized_bytes(&rendered, limit) {
+                return (rendered, bytes);
             }
             depth -= 1;
         }
@@ -210,11 +218,12 @@ impl Shape {
             });
         }
         if let Some(array) = &self.array {
-            alternatives.push(match (array.lengths.max, depth) {
-                (0, _) => json!([0]),
-                (_, 0) => json!([array.lengths.render(), "…"]),
-                (_, depth) => json!([array.lengths.render(), array.element.render_to(depth - 1)]),
-            });
+            let lengths = array.lengths.render();
+            alternatives.push(Value::Array(match (array.lengths.max, depth) {
+                (0, _) => vec![lengths],
+                (_, 0) => vec![lengths, "…".into()],
+                (_, depth) => vec![lengths, array.element.render_to(depth - 1)],
+            }));
         }
         alternatives
     }
@@ -232,7 +241,7 @@ fn union(mut alternatives: Vec<Value>) -> Value {
             .collect::<Vec<_>>()
             .join("|")
             .into(),
-        _ => json!({"|": alternatives}),
+        _ => Value::Object(Map::from_iter([("|".into(), Value::Array(alternatives))])),
     }
 }
 
@@ -320,9 +329,10 @@ impl ObjectShape {
                     })
                     .collect::<Map<_, _>>(),
             ),
-            Members::Collection(value) => {
-                json!({"*": value.render_to(depth), "#": self.counts.render()})
-            }
+            Members::Collection(value) => Value::Object(Map::from_iter([
+                ("*".into(), value.render_to(depth)),
+                ("#".into(), self.counts.render()),
+            ])),
         }
     }
 }
@@ -338,6 +348,7 @@ fn collect(record: IndexMap<String, (usize, Shape)>) -> Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn merged_shapes_mark_optional_members_unions_and_length_ranges() {

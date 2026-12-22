@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use gix_object::bstr::ByteSlice as _;
@@ -7,7 +7,12 @@ use serde::{Deserialize, Serialize};
 use skyhook_base::{
     bounded::Bounded,
     failure::{Failure, Operation as Step, Subject},
+    hex::Sha256,
     path::TargetPath,
+    workspace::{
+        ANSWER_BYTES, Details, Diffed, Difference, FILES, FileDiff, Hunk, LINE_BYTES, LINES, Line,
+        LineEnd, MAX_LINES, Refusal, Sign, Span,
+    },
 };
 use skyhook_worker::{
     local::Local,
@@ -16,11 +21,7 @@ use skyhook_worker::{
 
 use crate::{
     Root,
-    answer::{
-        ANSWER_BYTES, Diffed, Difference, FILES, FileDiff, Hunk, LINE_BYTES, LINES, Line, LineEnd,
-        MAX_LINES, Refusal, Sign, Span,
-    },
-    changes::{self, Change, Side},
+    changes::{self, Change, Data, Side},
     git::Repository,
     workspace,
 };
@@ -52,7 +53,7 @@ pub struct Diff {
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Base {
     /// The workspace, against `HEAD`.
-    Head,
+    Head(Details),
     /// Those of these paths, and of the files below them, that the workspace holds,
     /// against `HEAD`. A path that resolves outside the workspace is left out.
     HeadLimitedTo(Vec<TargetPath>),
@@ -67,6 +68,10 @@ struct Budget {
 }
 
 impl Budget {
+    fn has_lines(&self) -> bool {
+        self.bytes != 0 && (self.lines != 0 || self.own != 0)
+    }
+
     /// Take one line, of the shared lines while any are left and then of the file's own,
     /// so a file's own lines change nothing the files after it are shown: whether one was
     /// left.
@@ -99,8 +104,8 @@ impl Operation for Diff {
 
     async fn perform(self, root: &Root, events: Events<Never>) -> Result<Diffed, Refusal> {
         let local: &Local = root.as_ref();
-        let limited = match self.base {
-            Base::Head => None,
+        let (limited, details) = match self.base {
+            Base::Head(details) => (None, details),
             Base::HeadLimitedTo(paths) => {
                 let paths = paths
                     .into_iter()
@@ -110,7 +115,10 @@ impl Operation for Diff {
                 let inside = (resolved.into_iter())
                     .filter_map(|path| path.found().ok())
                     .filter(|path| !path.outside);
-                Some(inside.map(|path| path.path).collect::<Vec<_>>())
+                (
+                    Some(inside.map(|path| path.path).collect::<Vec<_>>()),
+                    Details::default(),
+                )
             }
         };
         let (root, workspace) = (root.clone(), local.authorization_root().to_owned());
@@ -123,21 +131,35 @@ impl Operation for Diff {
             let Some(top) = repo.worktree.relative(&workspace) else {
                 return Ok(Diffed::NotARepository);
             };
+            let (index, head) = (repo.index()?, repo.head(top.as_ref())?);
             let scopes = match limited {
-                None => vec![top.clone()],
+                None => vec![top.into_owned()],
                 Some(paths) => (paths.iter())
                     .filter_map(|path| repo.worktree.relative(path.native()))
+                    .map(std::borrow::Cow::into_owned)
                     .collect(),
             };
-            let (index, head) = (repo.index()?, repo.head(top.as_ref())?);
+            let interrupted = |changes::Stopped| {
+                let subject = Subject::path(workspace.to_string_lossy().as_ref());
+                let stopped = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+                Refusal::Path(Failure::at(Step::Read, subject, stopped))
+            };
+            let candidates = changes::candidates(&repo, &index, &head, &scopes, &stopped)
+                .map_err(interrupted)?;
+            let measure = if details.inventory {
+                budget_prefix(&repo, &candidates, &details.open, &extra)
+            } else {
+                0
+            };
             let mut files = Vec::new();
             let mut budget = Budget {
                 lines: LINES as usize,
                 own: 0,
                 bytes: ANSWER_BYTES,
             };
+            let mut full = std::path::PathBuf::new();
             let mut each = |change: Change| {
-                let path = repo.worktree.file(change.path.as_ref());
+                let path = repo.worktree.file_in(change.path.as_ref(), &mut full);
                 let Some(path) = path.map(|path| TargetPath::new(path.to_string_lossy())) else {
                     return ControlFlow::Continue(());
                 };
@@ -146,25 +168,67 @@ impl Operation for Diff {
                 }
                 budget.own = extra.get(&path).map_or(0, |&own| u64::from(own) as usize);
                 let mark = change.mark;
-                let difference = difference(&repo, change, &mut budget, &stopped);
+                let open = details.open.contains(&path);
+                let (difference, digest) = if open || !details.inventory {
+                    difference(&repo, change, &mut budget, &stopped, true, open)
+                } else {
+                    if files.len() < measure && budget.has_lines() {
+                        difference(&repo, change, &mut budget, &stopped, false, false);
+                    }
+                    (Difference::Omitted, None)
+                };
                 files.push(FileDiff {
                     path,
                     mark,
                     difference,
+                    digest,
                 });
                 ControlFlow::Continue(())
             };
-            let compared = changes::compare(&repo, &index, &head, &scopes, &stopped, &mut each);
-            let compared = compared.map_err(|changes::Stopped| {
-                let subject = Subject::path(workspace.to_string_lossy().as_ref());
-                let stopped = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-                Refusal::Path(Failure::at(Step::Read, subject, stopped))
-            })?;
+            let compared = candidates
+                .compare(&repo, &stopped, &mut each)
+                .map_err(interrupted)?;
             let more = compared.is_break();
             Ok(Diffed::Files { files, more })
         })
         .await
     }
+}
+
+/// How many files' omitted lines can affect this inventory. If even every candidate
+/// path and every possible line fit, only lines before a requested file matter.
+/// Its position among candidates bounds its position among changes: some candidates
+/// may still prove clean. Count extra lines per candidate: lossy names can collide.
+fn budget_prefix(
+    repo: &Repository,
+    candidates: &changes::Candidates,
+    open: &BTreeSet<TargetPath>,
+    extra: &BTreeMap<TargetPath, Bounded<0, MAX_LINES>>,
+) -> usize {
+    let mut measure = 0;
+    let mut full = std::path::PathBuf::new();
+    let prefix = repo.worktree.top.to_string_lossy().len() + 1;
+    let mut left = ANSWER_BYTES - LINES as usize * LINE_BYTES;
+    for (at, name) in candidates.paths().enumerate() {
+        let mut cost = prefix + name.to_str_lossy().len();
+        if !open.is_empty() || !extra.is_empty() {
+            let Some(full) = repo.worktree.file_in(name, &mut full) else {
+                continue;
+            };
+            let path = TargetPath::new(full.to_string_lossy());
+            if open.contains(&path) {
+                measure = at;
+            }
+            if let Some(&lines) = extra.get(&path) {
+                cost += u64::from(lines) as usize * LINE_BYTES;
+            }
+        }
+        let Some(rest) = left.checked_sub(cost) else {
+            return FILES;
+        };
+        left = rest;
+    }
+    measure
 }
 
 /// How `change` differs, reading each side once, its hunks taking what `budget` leaves.
@@ -173,18 +237,26 @@ fn difference(
     change: Change,
     budget: &mut Budget,
     stopped: &dyn Fn() -> bool,
-) -> Difference {
+    show: bool,
+    open: bool,
+) -> (Difference, Option<[u8; 32]>) {
     if matches!(change.before, Side::Commit) || matches!(change.after, Side::Commit) {
-        return Difference::Submodule;
+        return (Difference::Submodule, None);
     }
     let path = change.path.as_ref();
     let before = match change.before.read(repo, path, stopped) {
         Ok(bytes) => bytes,
-        Err(unread) => return Difference::Unread(unread),
+        Err(unread) => return (Difference::Unread(unread), None),
     };
     match change.after.read(repo, path, stopped) {
-        Ok(after) => lines(&before, &after, budget),
-        Err(unread) => Difference::Unread(unread),
+        Ok(after) => {
+            let digest = match &after {
+                Data::File(bytes) if open => Some(*Sha256::of(bytes).as_bytes()),
+                _ => None,
+            };
+            (lines(before.bytes(), after.bytes(), budget, show), digest)
+        }
+        Err(unread) => (Difference::Unread(unread), None),
     }
 }
 
@@ -218,7 +290,7 @@ fn costly(input: &InternedInput<&[u8]>) -> bool {
 /// The lines `before` and `after` differ by, as [`Difference::Lines`] counts and shows
 /// them, the hunks taking what `budget` leaves, unchanged lines with changed ones, each line
 /// cut at [`LINE_BYTES`].
-fn lines(before: &[u8], after: &[u8], budget: &mut Budget) -> Difference {
+fn lines(before: &[u8], after: &[u8], budget: &mut Budget, show: bool) -> Difference {
     // A NUL among the first bytes, as Git judges.
     let binary = |bytes: &[u8]| bytes[..bytes.len().min(8000)].contains(&0);
     if binary(before) || binary(after) {
@@ -238,78 +310,81 @@ fn lines(before: &[u8], after: &[u8], budget: &mut Budget) -> Difference {
     let mut diff = imara_diff::Diff::compute(Algorithm::Myers, &input);
     let indent = |token| IndentLevel::for_ascii_line(input.interner[token].iter().copied(), 8);
     diff.postprocess_with_heuristic(&input, IndentHeuristic::new(indent));
-    let (added, removed) = (diff.count_additions() as u64, diff.count_removals() as u64);
     // Changed lines shown whole: one the answer's bytes cut short is not.
     let mut whole = 0;
     let mut hunks = Vec::new();
-    let mut show = |sign, token: imara_diff::Token| {
-        if budget.bytes == 0 || !budget.line() {
-            return None;
-        }
-        let (line, end) = match input.interner[token] {
-            [line @ .., b'\r', b'\n'] => (line, LineEnd::Crlf),
-            [line @ .., b'\n'] => (line, LineEnd::Lf),
-            line => (line, LineEnd::Missing),
-        };
-        let room = LINE_BYTES.min(budget.bytes);
-        let taken = line.len().min(room);
-        let lossy = line[..taken].to_str_lossy();
-        let text = cut(&lossy, room).to_owned();
-        let cut = taken < line.len() || text.len() < lossy.len();
-        whole += u64::from(sign != Sign::Unchanged && !(cut && room < LINE_BYTES));
-        budget.bytes -= text.len();
-        Some(Line {
-            sign,
-            text,
-            end,
-            cut,
-        })
-    };
     let mut changes = diff.hunks().peekable();
-    // The unchanged lines `from..to` of `before`, which `after` holds too.
-    let unchanged = |from: u32, to: u32| {
-        let tokens = input.before[from as usize..to as usize].iter();
-        tokens.map(|&token| (Sign::Unchanged, token))
-    };
-    while let Some(first) = changes.next() {
+    while budget.has_lines()
+        && let Some(first) = changes.next()
+    {
+        let mut lines = Vec::new();
+        let mut append = |sign, tokens: &[imara_diff::Token]| {
+            for &token in tokens {
+                if budget.bytes == 0 || !budget.line() {
+                    break;
+                }
+                let (line, end) = match input.interner[token] {
+                    [line @ .., b'\r', b'\n'] => (line, LineEnd::Crlf),
+                    [line @ .., b'\n'] => (line, LineEnd::Lf),
+                    line => (line, LineEnd::Missing),
+                };
+                let room = LINE_BYTES.min(budget.bytes);
+                let taken = line.len().min(room);
+                let lossy = line[..taken].to_str_lossy();
+                let text = cut(&lossy, room);
+                budget.bytes -= text.len();
+                if show {
+                    let cut = taken < line.len() || text.len() < lossy.len();
+                    whole += u64::from(sign != Sign::Unchanged && !(cut && room < LINE_BYTES));
+                    lines.push(Line {
+                        sign,
+                        text: text.to_owned(),
+                        end,
+                        cut,
+                    });
+                }
+            }
+        };
         let lead = first.before.start.min(CONTEXT);
-        let mut ordered: Vec<_> =
-            unchanged(first.before.start - lead, first.before.start).collect();
+        let before = |from: u32, to: u32| &input.before[from as usize..to as usize];
+        append(
+            Sign::Unchanged,
+            before(first.before.start - lead, first.before.start),
+        );
         let mut last = first.clone();
         loop {
-            let removed = input.before[last.before.start as usize..last.before.end as usize].iter();
-            let added = input.after[last.after.start as usize..last.after.end as usize].iter();
-            ordered.extend(removed.map(|&token| (Sign::Removed, token)));
-            ordered.extend(added.map(|&token| (Sign::Added, token)));
+            append(Sign::Removed, before(last.before.start, last.before.end));
+            append(
+                Sign::Added,
+                &input.after[last.after.start as usize..last.after.end as usize],
+            );
             let Some(next) =
                 changes.next_if(|next| next.before.start - last.before.end <= 2 * CONTEXT)
             else {
                 break;
             };
-            ordered.extend(unchanged(last.before.end, next.before.start));
+            append(Sign::Unchanged, before(last.before.end, next.before.start));
             last = next;
         }
         let trail = (input.before.len() as u32 - last.before.end).min(CONTEXT);
-        ordered.extend(unchanged(last.before.end, last.before.end + trail));
-        let span = |start: u32, end: u32| Span {
-            start: start - lead,
-            len: end + trail - (start - lead),
-        };
-        let old = span(first.before.start, last.before.end);
-        let new = span(first.after.start, last.after.end);
-        let count = ordered.len();
-        let lines: Vec<_> = (ordered.into_iter())
-            .map_while(|(sign, token)| show(sign, token))
-            .collect();
-        let cut = lines.len() < count;
+        append(
+            Sign::Unchanged,
+            before(last.before.end, last.before.end + trail),
+        );
         if lines.iter().any(|line| line.sign != Sign::Unchanged) {
+            let span = |start: u32, end: u32| Span {
+                start: start - lead,
+                len: end + trail - (start - lead),
+            };
+            let old = span(first.before.start, last.before.end);
+            let new = span(first.after.start, last.after.end);
             hunks.push(Hunk { old, new, lines });
         }
-        if cut {
-            break;
-        }
     }
-    drop(show);
+    if !show {
+        return Difference::Omitted;
+    }
+    let (added, removed) = (diff.count_additions() as u64, diff.count_removals() as u64);
     Difference::Lines {
         added,
         removed,
@@ -329,6 +404,11 @@ fn cut(text: &str, bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skyhook_base::workspace::Mark;
+
+    fn lines(before: &[u8], after: &[u8], budget: &mut Budget) -> Difference {
+        super::lines(before, after, budget, true)
+    }
 
     fn budget(lines: usize) -> Budget {
         Budget {
@@ -429,6 +509,9 @@ mod tests {
         let shown = lines(before, after, &mut whole);
         assert_eq!(shown, all(vec![near.clone(), far], false));
         assert_eq!(whole.lines, usize::MAX - 21);
+        let mut omitted = budget(usize::MAX);
+        super::lines(before, after, &mut omitted, false);
+        assert_eq!((omitted.lines, omitted.bytes), (whole.lines, whole.bytes));
         let mut shared_then_own = Budget {
             own: 2,
             ..budget(1)
@@ -443,15 +526,44 @@ mod tests {
         assert_eq!(lines(before, after, &mut budget(1)), all(Vec::new(), true));
     }
 
+    #[test]
+    fn a_staged_blob_gives_the_hunks_but_not_an_editor_digest() {
+        use gix_index::entry::{Flags, Mode, Stat};
+        use gix_object::{Kind, Write as _};
+
+        let top = tempfile::tempdir().unwrap();
+        let repo = crate::tests::repository(top.path());
+        let objects = gix_odb::at(top.path().join(".git/objects"), repo.worktree.hash).unwrap();
+        let id = objects.write_buf(Kind::Blob, b"next\n").unwrap();
+        std::fs::write(top.path().join("a"), "next\r\n").unwrap();
+        let head = repo.head("".into()).unwrap();
+        let mut index = gix_index::State::new(repo.worktree.hash);
+        index.dangerously_push_entry(
+            Stat::default(),
+            id,
+            Flags::ASSUME_VALID,
+            Mode::FILE,
+            "a".into(),
+        );
+        let found = changes::candidates(&repo, &index, &head, &["".into()], &|| false).unwrap();
+        let mut inspect = |change: Change| {
+            assert_eq!(change.mark, Mark::Added);
+            let (diff, digest) = difference(&repo, change, &mut budget(1), &|| false, true, true);
+            assert_eq!(diff, lines(b"", b"next\n", &mut budget(1)));
+            assert_eq!(digest, None);
+            ControlFlow::Break(())
+        };
+        let compared = found.compare(&repo, &|| false, &mut inspect).unwrap();
+        assert!(compared.is_break());
+    }
+
     /// The size alone settles an oversized addition, even if a stream of the file
     /// would be interrupted. It is the workspace file, not a Git object, that is too big.
     #[test]
     fn an_oversized_untracked_file_reports_its_limit_without_streaming() {
-        use crate::{
-            answer::{Mark, Unread},
-            git::LIMIT,
-        };
+        use crate::git::LIMIT;
         use skyhook_base::failure::Fault;
+        use skyhook_base::workspace::Unread;
 
         let top = tempfile::tempdir().unwrap();
         let repo = crate::tests::repository(top.path());
@@ -464,7 +576,8 @@ mod tests {
             before: Side::Absent,
             after: Side::File,
         };
-        let diff = difference(&repo, change, &mut budget(1), &|| true);
+        let (diff, digest) = difference(&repo, change, &mut budget(1), &|| true, true, true);
+        assert_eq!(digest, None);
         std::assert_matches!(
             diff,
             Difference::Unread(Unread::Workspace(Failure {
@@ -491,7 +604,7 @@ mod tests {
                 .map(|(name, lines)| (path(name), Bounded::try_from(*lines).unwrap()))
                 .collect();
             let diff = Diff {
-                base: Base::Head,
+                base: Base::Head(Default::default()),
                 extra,
             };
             let Ok(diffed) = crate::tests::bounded(root.run(diff).end()).await;
@@ -510,6 +623,64 @@ mod tests {
         assert_eq!(shown(&[("b", LINES)]).await, [LINES, 2, 0]);
         assert_eq!(shown(&[("c", 5)]).await, [LINES, 0, 5]);
         assert_eq!(shown(&[("a", 5), ("c", 7)]).await, [LINES + 5, 0, 7]);
+    }
+
+    /// An inventory has the same limits as the detailed answer. The last file can
+    /// lose lines or disappear altogether to the *omitted* lines of an earlier file.
+    #[tokio::test]
+    async fn inventory_keeps_the_exact_byte_cutoff_and_the_open_files_lines() {
+        let (root, directory) = crate::tests::root();
+        let top = directory.path();
+        crate::tests::repository(top);
+        let path = |name: &str| TargetPath::new(top.join(name).to_string_lossy());
+        let mut wide = vec![b'x'; LINE_BYTES - 3];
+        wide.extend_from_slice(b"\xff\r\n");
+        let wide = wide.repeat(ANSWER_BYTES / LINE_BYTES);
+        std::fs::write(top.join("a"), wide).unwrap();
+        std::fs::write(top.join("b"), "one\ntwo\n").unwrap();
+        let read = async |base, lines| {
+            let extra = [
+                (path("a"), Bounded::try_from(lines).unwrap()),
+                (path("b"), Bounded::new::<1>()),
+            ]
+            .into();
+            let Ok(diffed) = crate::tests::bounded(root.run(Diff { base, extra }).end()).await;
+            let Ok(Diffed::Files { files, more }) = diffed else {
+                panic!("the workspace is in a repository");
+            };
+            (files, more)
+        };
+        for (lines, cutoff) in [(0, false), (MAX_LINES, true)] {
+            let (mut files, more) = read(Base::Head(Default::default()), lines).await;
+            assert_eq!(more, cutoff);
+            assert_eq!(files.len(), if cutoff { 1 } else { 2 });
+            if !cutoff {
+                assert!(
+                    matches!(&files[1].difference, Difference::Lines { hunks, more: true, .. } if hunks[0].lines.len() == 1)
+                );
+            }
+            let open = |inventory| {
+                Base::Head(Details {
+                    open: [path("b")].into(),
+                    inventory,
+                })
+            };
+            if !cutoff {
+                files[1].digest = Some(*Sha256::of("one\ntwo\n").as_bytes());
+            }
+            assert_eq!(read(open(false), lines).await, (files.clone(), more));
+            files[0].difference = Difference::Omitted;
+            assert_eq!(read(open(true), lines).await, (files.clone(), more));
+            for file in &mut files {
+                file.difference = Difference::Omitted;
+                file.digest = None;
+            }
+            let inventory = Base::Head(Details {
+                open: BTreeSet::new(),
+                inventory: true,
+            });
+            assert_eq!(read(inventory, lines).await, (files, more));
+        }
     }
 
     /// A line is shown up to [`LINE_BYTES`] and marked cut past them, at a character's

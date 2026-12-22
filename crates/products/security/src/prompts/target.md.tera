@@ -12,8 +12,8 @@ Establish:
   under a short name in the `interfaces` of the component exposing it.
 - The assumed deployment: process boundaries, exposed interfaces, outbound reach,
   authentication, privileges, and relevant configuration or feature choices.
-- The deployment premises later reviews rest on, each `research_upsert` `{record: {kind: "premise",
-  scope: "deployment"}}`, one statement each: one per option the inventory finds in build and
+- The deployment premises later reviews rest on, each a `research_upsert` record
+  `{kind: "premise", scope: "deployment"}`, one statement each: one per option the inventory finds in build and
   configuration files and per platform the code branches on (OS, architecture, runtime and its
   version), actor (each role, tenant or other identity: what it may do and reach), caller
   behaviour (how an embedding application, client or front proxy calls the code and what it

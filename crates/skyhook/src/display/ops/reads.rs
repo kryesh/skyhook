@@ -10,7 +10,6 @@ use skyhook_display::{
     Output, Read, Title, Want, shown,
 };
 use skyhook_display::{Perform, Refusal};
-use std::collections::VecDeque;
 
 /// Children a parent's page holds.
 const CHILD_PAGE: usize = 16;
@@ -70,6 +69,15 @@ async fn load(session: &SessionHandle, load: Load) -> Result<Loaded, HarnessErro
         list,
     } = load;
     let (read, jobs, parents) = match want {
+        Want::Conversation(page) => {
+            let read = session.store().conversation(agent, page, size).await?;
+            let named = read
+                .records
+                .iter()
+                .flat_map(skyhook_display::session::ConversationRecord::shown);
+            let jobs = session.jobs().views(named.collect()).await?;
+            (Read::Conversation(page, Box::new(read)), jobs, Vec::new())
+        }
         Want::Transcript(page) => {
             let read = session.store().transcript(&agent, page, size).await?;
             transcribed(session, page, read).await?
@@ -90,7 +98,7 @@ async fn load(session: &SessionHandle, load: Load) -> Result<Loaded, HarnessErro
         }
         Want::Children(parents) => (Read::Children, Vec::new(), parents),
     };
-    let children = families(session, &jobs, parents).await?;
+    let children = families(session.jobs(), &jobs, parents).await?;
     Ok(Loaded {
         read,
         jobs,
@@ -112,29 +120,27 @@ async fn transcribed(
 /// The children of each parent in `parents` after its key, and of each script among
 /// `jobs`, with theirs, a page each, [`FAMILY_PAGES`] at most.
 async fn families(
-    session: &SessionHandle,
+    manager: &crate::job::JobManager,
     jobs: &[JobEnvelope],
     parents: Vec<(JobId, Option<JobId>)>,
 ) -> Result<Vec<ChildPage>, HarnessError> {
-    let scripts = |jobs: &[JobEnvelope]| -> Vec<(JobId, Option<JobId>)> {
-        let scripts = jobs.iter().filter(|job| job.spec.role == JobRole::Script);
-        scripts.map(|job| (job.id, None)).collect()
-    };
-    let mut parents: VecDeque<_> = parents.into_iter().chain(scripts(jobs)).collect();
+    fn scripts(jobs: &[JobEnvelope]) -> impl Iterator<Item = (JobId, Option<JobId>)> {
+        jobs.iter()
+            .filter(|job| job.spec.role == JobRole::Script)
+            .map(|job| (job.id, None))
+    }
+    let mut parents = parents;
+    parents.extend(scripts(jobs));
     let mut pages = Vec::new();
-    while pages.len() < FAMILY_PAGES
-        && let Some((parent, after)) = parents.pop_front()
-    {
-        let page = after.map_or(Page::First, Page::After);
-        let read = (session.jobs()).children(parent, page, CHILD_PAGE).await?;
-        let more = read.len() == CHILD_PAGE;
-        parents.extend(scripts(&read));
-        pages.push(ChildPage {
-            parent,
-            after,
-            jobs: read,
-            more,
-        });
+    while !parents.is_empty() && pages.len() < FAMILY_PAGES {
+        parents.truncate(FAMILY_PAGES - pages.len());
+        let read = manager.child_pages(parents, CHILD_PAGE).await?;
+        parents = read
+            .iter()
+            .flat_map(|page| scripts(&page.jobs))
+            .take(FAMILY_PAGES - pages.len() - read.len())
+            .collect();
+        pages.extend(read);
     }
     Ok(pages)
 }
@@ -202,6 +208,57 @@ mod tests {
     use crate::tests::bounded;
     use skyhook_display::job::JobEnd;
     use skyhook_display::product::RootMode;
+
+    #[tokio::test]
+    async fn script_families_keep_parent_order_and_each_pages_bound() {
+        use crate::tests::TestRuntime;
+        use skyhook_display::session::SessionEvent;
+        let runtime = TestRuntime::new().await;
+        let id = |n| JobId::new(n).unwrap();
+        let jobs = [
+            (1, None),
+            (2, None),
+            (3, Some(1)),
+            (4, Some(2)),
+            (5, Some(1)),
+            (6, Some(4)),
+        ];
+        let events = jobs
+            .into_iter()
+            .map(|(job, parent)| {
+                let mut spec = crate::tests::job_spec("script");
+                spec.role = JobRole::Script;
+                spec.parent = parent.map(id);
+                (
+                    runtime.agent.clone(),
+                    SessionEvent::job_created(id(job), spec.into()),
+                )
+            })
+            .collect();
+        runtime.store.append_all(events).await.unwrap();
+        let parents = vec![(id(2), None), (id(1), Some(id(3))), (id(1), None)];
+        let pages = families(&runtime.jobs, &[], parents).await.unwrap();
+        let rows: Vec<_> = pages
+            .iter()
+            .map(|page| {
+                let jobs = page.jobs.iter().map(|job| job.id.get()).collect::<Vec<_>>();
+                (page.parent.get(), page.after.map(|id| id.get()), jobs)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (2, None, vec![4]),
+                (1, Some(3), vec![5]),
+                (1, None, vec![3, 5]),
+                (4, None, vec![6]),
+                (5, None, vec![]),
+                (3, None, vec![]),
+                (5, None, vec![]),
+                (6, None, vec![]),
+            ]
+        );
+    }
 
     /// A job's outcome answers once the job has ended, however it ended, and again of
     /// one the session has let go of since, in this process or across a connection.

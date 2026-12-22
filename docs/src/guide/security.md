@@ -688,24 +688,28 @@ its generation, which still finishes before the next one starts.
 
 ## Native research tools
 
-Research tools are bound to the session's run, one tool per action. `research_upsert`,
-`research_set_status` and `research_list`, whose arguments depend on the kind of record, take
-them inside `record`, tagged by its `kind`; a `research_upsert` edit names the node's `id` too:
+Research tools are bound to the session's run, one tool per action. `research_set_status` and
+`research_list`, whose arguments depend on the kind of record, take them inside `record`, tagged
+by its `kind`. `research_upsert` takes such records as a list, `records`; an edit names the
+node's `id` too:
 
 ```js
-await tool.research_upsert({record: {kind: "premise", title: "32-bit builds",
-  body: "the library is built for 32-bit platforms", scope: "deployment"}});
-await tool.research_upsert({record: {kind: "premise", id: 7, title: "64-bit builds"}});
+await tool.research_upsert({records: [
+  {kind: "premise", title: "32-bit builds",
+    body: "the library is built for 32-bit platforms", scope: "deployment"},
+  {kind: "premise", id: 7, title: "64-bit builds"},
+]});
 await tool.research_set_status({record: {kind: "premise", id: 7, status: "holds"}, note: "set in the build"});
 await tool.research_begin({phase: "sweep", subjects: [3]});
 await tool.research_list({record: {kind: "candidate", state: "validated"}, page: {after: 0, limit: 50}});
-await tool.research_node({id: 7});
+await tool.research_node({ids: [7, 12]});
 await tool.research_search({file: "c/dec/*.c", line: 1189, kinds: ["state", "flaw"]});
 await tool.research_synthesis();
 ```
 
-`research_upsert` returns the node's ID on creation or edit. A duplicate input location
-instead returns `{id, status, differs}`: `reused` for a recorded state or `inactive` for a
+`research_upsert` writes its records in order, all or none; an error names the record that
+failed. It returns one result per record: the node's ID on creation or edit. A duplicate input
+location instead returns `{id, status, differs}`: `reused` for a recorded state or `inactive` for a
 retracted one, with `differs` true if the title, body or trust differs. On edit, omitting a
 field leaves it unchanged. Use `null` to clear a premise's `location` or a flaw's `cwe`.
 
@@ -720,7 +724,7 @@ computes the CVSS-B score and severity.
 | `research_verdict` | Record a candidate's verdict. | `security.research`, `security.verdict` |
 | `research_test` | Record a candidate's test. | `security.test` |
 | `research_report` | Record a root's report. | `security.verdict`, `write` |
-| `research_node` | Read a node by ID, even after a merge, with its neighbours and latest tasks. A candidate includes only the environments recorded for that candidate. | `read` |
+| `research_node` | Read nodes by ID, even after a merge, each with its neighbours and latest tasks, in the order asked. A candidate includes only the environments recorded for that candidate. | `read` |
 | `research_list` | List unmerged nodes of one kind, tasks or environments. With `{record: {kind: "environment"}}`, list all environments oldest first. Shared environments have no `candidate` field. | `read` |
 | `research_search` | Find nodes by text or code location. Matches on merged nodes appear under the surviving node. | `read` |
 | `research_task` | Read a task with its child's brief, reply and first events. | `read` |

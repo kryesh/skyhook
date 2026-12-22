@@ -104,7 +104,7 @@ impl<C> Output<C> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Abandon {
+enum Abandon {
     Retain,
     Discard,
 }
@@ -136,8 +136,7 @@ pub enum CaptureEvent {
     /// one before.
     Latest {
         id: CaptureId,
-        extent: skyhook_worker::op::Extent,
-        text: String,
+        tail: skyhook_worker::op::LiveTail,
     },
     Discard {
         id: CaptureId,
@@ -230,27 +229,35 @@ impl OutputContext {
         field: FieldPointer,
         kind: CaptureKind,
     ) -> io::Result<PendingOutput> {
-        self.pending_capture(field, kind, Abandon::Retain).await
+        blocking(self.reserve(field, kind, Abandon::Retain)).await
+    }
+
+    pub fn pending_stream_capture_blocking(
+        &self,
+        field: FieldPointer,
+        kind: CaptureKind,
+    ) -> io::Result<PendingOutput> {
+        let open = self.reserve(field, kind, Abandon::Retain);
+        open()
     }
 
     pub async fn text_capture(&self, field: TextCaptureField) -> io::Result<PendingOutput> {
-        self.pending_capture(field.pointer(), CaptureKind::Text, Abandon::Discard)
-            .await
+        blocking(self.reserve(field.pointer(), CaptureKind::Text, Abandon::Discard)).await
     }
 
-    pub(crate) async fn pending_capture(
+    fn reserve(
         &self,
         field: FieldPointer,
         kind: CaptureKind,
         abandon: Abandon,
-    ) -> io::Result<PendingOutput> {
+    ) -> impl FnOnce() -> io::Result<PendingOutput> + use<> {
         let (activity, id) = {
             let mut state = self.inner.state();
             let id = state.next;
             state.next = id.next();
             (self.activity(&mut state), id)
         };
-        tokio::task::spawn_blocking(move || {
+        move || {
             activity.send(CaptureEvent::Open { id, field, kind })?;
             Ok(PendingOutput {
                 writer: OutputWriter {
@@ -262,9 +269,7 @@ impl OutputContext {
                     state: ProducerState::Writing,
                 },
             })
-        })
-        .await
-        .map_err(io::Error::other)?
+        }
     }
 
     /// Register before handing work off, so settlement includes it even if
@@ -310,13 +315,20 @@ impl OutputContext {
         .map_err(io::Error::other)?
     }
 
-    pub async fn store_image(&self, file: Option<String>, image: &Image) -> io::Result<ImageRef> {
+    pub async fn store_image(&self, file: Option<String>, image: Image) -> io::Result<ImageRef> {
         let activity = self.activity(&mut self.inner.state());
-        let image = image.clone();
         tokio::task::spawn_blocking(move || activity.inner.sink.store_image(file, image))
             .await
             .map_err(io::Error::other)?
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    skyhook_base::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)?
 }
 
 struct Activity {
@@ -402,6 +414,16 @@ impl OutputWriter {
         })
     }
 
+    fn send_chunk(&mut self, data: Vec<u8>) -> io::Result<()> {
+        self.healthy()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.send(CaptureEvent::Write { id: self.id, data })?;
+        self.written = true;
+        Ok(())
+    }
+
     pub fn write_text(&mut self, text: &str) -> io::Result<()> {
         self.write_all(text.as_bytes())?;
         self.flush()
@@ -460,14 +482,8 @@ impl Write for OutputWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.healthy()?;
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
         let data = std::mem::take(&mut self.buffer);
-        self.send(CaptureEvent::Write { id: self.id, data })?;
-        self.written = true;
-        Ok(())
+        self.send_chunk(data)
     }
 }
 
@@ -484,38 +500,30 @@ impl AsyncOutput {
         // The blocking worker owns the turn. A cancelled waiter cannot let a
         // later write pass it or drop the writer while its sink is blocked.
         let mut writer = self.writer.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || operation(&mut writer))
-            .await
-            .map_err(io::Error::other)?
+        blocking(move || operation(&mut writer)).await
     }
 
     /// Tell the sink the latest of the stream this capture holds the first bytes of,
     /// after the writes accepted before it.
-    pub(crate) async fn latest(
-        &mut self,
-        extent: skyhook_worker::op::Extent,
-        text: String,
-    ) -> io::Result<()> {
+    pub(crate) async fn latest(&mut self, tail: skyhook_worker::op::LiveTail) -> io::Result<()> {
         self.run(move |writer| {
             writer.healthy()?;
             writer.send(CaptureEvent::Latest {
                 id: writer.id,
-                extent,
-                text,
+                tail,
             })
         })
         .await
     }
 
-    pub async fn write_text(&mut self, text: &str) -> io::Result<()> {
-        self.write_all(text.as_bytes()).await
-    }
-
-    pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let bytes = bytes.to_vec();
+    pub async fn write_text(&mut self, text: impl Into<String>) -> io::Result<()> {
+        let text = text.into();
         self.run(move |writer| {
-            writer.write_all(&bytes)?;
-            writer.flush()
+            if text.len() <= CHUNK_BYTES {
+                writer.send_chunk(text.into_bytes())
+            } else {
+                writer.write_text(&text)
+            }
         })
         .await
     }
@@ -624,7 +632,11 @@ pub(crate) mod tests {
     async fn settlement_orders_cancelled_writes_and_runtime_thread_abandonment() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let context = OutputContext::new(Arc::new(ChannelSink(sender.clone())));
-        for interrupted in [false, true] {
+        for (interrupted, text) in [
+            (false, "partial".to_owned()),
+            (true, "x".repeat(CHUNK_BYTES)),
+            (true, "€".repeat(CHUNK_BYTES + 1)),
+        ] {
             let pending = context
                 .text_capture(TextCaptureField::Stdout)
                 .await
@@ -634,10 +646,9 @@ pub(crate) mod tests {
             else {
                 panic!("missing open")
             };
-            let bytes = vec![b'x'; if interrupted { CHUNK_BYTES * 3 + 7 } else { 7 }];
             if interrupted {
                 let mut writer = pending.open_async();
-                poll_once(writer.write_all(&bytes)).await;
+                poll_once(writer.write_text(text.clone())).await;
                 bounded(async {
                     while sender.capacity() != 0 {
                         tokio::task::yield_now().await;
@@ -646,11 +657,10 @@ pub(crate) mod tests {
                 .await;
                 drop(writer);
             } else {
-                let bytes = bytes.clone();
+                let text = text.clone();
                 let writer = tokio::task::spawn_blocking(move || {
                     let mut writer = pending.open();
-                    writer.write_all(&bytes).unwrap();
-                    writer.flush().unwrap();
+                    writer.write_text(&text).unwrap();
                     writer
                 })
                 .await
@@ -660,13 +670,12 @@ pub(crate) mod tests {
             }
             let context = context.clone();
             let settling = tokio::spawn(async move { context.settle().await });
-            let mut received = Vec::new();
+            let mut chunks = text.as_bytes().chunks(CHUNK_BYTES);
             loop {
                 match bounded(receiver.recv()).await.unwrap() {
                     OutputEvent::Capture(CaptureEvent::Write { id: written, data }) => {
                         assert_eq!(written, id);
-                        assert!(data.len() <= CHUNK_BYTES);
-                        received.extend(data);
+                        assert_eq!(Some(data.as_slice()), chunks.next());
                     }
                     OutputEvent::Capture(CaptureEvent::Discard { id: discarded }) => {
                         assert_eq!(discarded, id);
@@ -676,13 +685,13 @@ pub(crate) mod tests {
                 }
             }
             bounded(settling).await.unwrap().unwrap();
-            assert_eq!(received, bytes);
+            assert!(chunks.next().is_none());
             assert!(receiver.try_recv().is_err());
         }
 
         poll_once(context.text_capture(TextCaptureField::Content)).await;
         let image = crate::tests::png(b"source").await;
-        poll_once(context.store_image(None, &image)).await;
+        poll_once(context.store_image(None, image.clone())).await;
         let settling = tokio::spawn(async move { context.settle().await });
         let mut opened = None;
         let mut discarded = None;
@@ -712,7 +721,13 @@ pub(crate) mod tests {
             let pending = context.text_capture(TextCaptureField::Stdout).await?;
             let mut writer = pending.open_async();
             writer.write_text("first").await?;
-            writer.latest(extent, "latest".into()).await
+            writer
+                .latest(skyhook_worker::op::LiveTail {
+                    extent,
+                    offset: extent.bytes - 6,
+                    text: "latest".into(),
+                })
+                .await
         };
         let taken = async {
             let mut events = Vec::new();
@@ -727,11 +742,11 @@ pub(crate) mod tests {
         let [
             OutputEvent::Capture(Open { .. }),
             OutputEvent::Capture(Write { data, .. }),
-            OutputEvent::Capture(Latest { extent: told, .. }),
+            OutputEvent::Capture(Latest { tail, .. }),
         ] = &events[..]
         else {
             panic!("an open, a write and the latest: {events:?}")
         };
-        assert_eq!((&data[..], *told), (&b"first"[..], extent));
+        assert_eq!((&data[..], tail.extent), (&b"first"[..], extent));
     }
 }

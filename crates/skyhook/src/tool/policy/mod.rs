@@ -50,6 +50,12 @@ pub enum Approval<'a> {
 pub trait Policy: Send + Sync {
     fn authorize(&self, request: AuthorizationRequest) -> Approval<'_>;
 
+    /// Whether scripts may perform built-in reads on the root without calling
+    /// this policy per read. The agent must still have the tools and capability.
+    fn delegates_script_reads(&self) -> bool {
+        false
+    }
+
     /// What a viewer of `session` may use, with its own file operations, of the paths
     /// outside its root, where this policy bounds it: each refused with why. A policy
     /// bounds no viewer unless it says so.
@@ -65,6 +71,10 @@ pub type ViewerBound<'a> = Box<dyn Fn(&PermissionUse) -> Result<(), String> + Se
 pub struct AllowAll;
 
 impl Policy for AllowAll {
+    fn delegates_script_reads(&self) -> bool {
+        true
+    }
+
     fn authorize(&self, _request: AuthorizationRequest) -> Approval<'_> {
         Approval::Decided(PolicyDecision::allow())
     }

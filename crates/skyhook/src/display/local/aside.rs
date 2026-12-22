@@ -1,15 +1,14 @@
 //! What a host reads of a root for its front end outside any session.
 use skyhook_base::failure::{Fault, IoKind};
-use skyhook_base::files::ReadFrom;
 use skyhook_base::path::TargetPath;
 use skyhook_config::file::{self, FILE_BYTES, Problem, Unread};
-use skyhook_display::Place;
 use skyhook_display::identity::HostName;
+use skyhook_display::{Place, Refusal};
 use skyhook_worker::op::{FsError, Read, ReadEnd, ReadEvent, ReadMode};
 
 use super::Sessions;
 use crate::config::workspace::Got;
-use crate::remote::Sessionless;
+use crate::remote::{Initial, Lent, Sessionless};
 
 /// What a host may read of a root for its front end outside any session: on the front
 /// end's one [sessionless](Sessions::sessionless) connection at a time, each read refused
@@ -27,6 +26,35 @@ impl Aside<'_> {
             Ok(Err(unreachable)) => unreached(unreachable),
             Err(refusal) => unreached(refusal),
         }
+    }
+}
+
+/// The workspace reader for a new session only. A draft or a resume gets an
+/// [`Aside`] instead: its stream always ends with the read.
+#[non_exhaustive]
+pub struct ForLaunch<'a> {
+    pub product: &'a HostName,
+    pub place: &'a Place,
+}
+
+impl ForLaunch<'_> {
+    /// Read for an actual launch, on its own fresh stream. Return it with the host's
+    /// evidence of its origin only when the workspace read succeeded. The host must
+    /// readmit it before handing it to that same session.
+    pub async fn workspace<T>(
+        self,
+        opening: impl Future<Output = Result<(Lent, T), Refusal>>,
+    ) -> (Got, Option<(T, Initial)>) {
+        let (lent, origin) = match opening.await {
+            Ok(opened) => opened,
+            Err(error) => return (unreached(error), None),
+        };
+        let (got, initial) = match Initial::read(lent, workspace).await {
+            Ok(opened) => opened,
+            Err(error) => return (unreached(error), None),
+        };
+        let ready = matches!(got, Got::Read(Ok(_))).then_some((origin, initial));
+        (got, ready)
     }
 }
 
@@ -50,8 +78,7 @@ async fn workspace(connection: &Sessionless) -> Got {
     let read = Read {
         path: TargetPath::new(path.to_string_lossy()),
         workspace,
-        mode: ReadMode::File,
-        from: ReadFrom::Start,
+        mode: ReadMode::File(Default::default()),
     };
     let mut running = match connection.run(read) {
         Ok(running) => running,
@@ -118,6 +145,43 @@ mod tests {
         let (sessions, _, at) = machined(root.path());
         let product = skyhook().profile().host;
         bounded(Aside(&sessions).workspace(&product, &at)).await
+    }
+
+    /// A launch cannot hold a revoked stream while the host configures a product,
+    /// or pass on a stream that serves a different directory by the time it opens.
+    #[tokio::test]
+    async fn a_launch_releases_a_stream_taken_back_or_no_longer_serving_its_workspace() {
+        use crate::remote::{Caller, Closing, Lender, RootConnector};
+        let root = tempfile::tempdir().unwrap();
+        let (_, connector, place) = machined(root.path());
+        let product = skyhook().profile().host;
+        let read = async || {
+            let lender = Lender::default();
+            let (signal, released) = tokio::sync::oneshot::channel::<()>();
+            let opening = async {
+                let mut lent = connector.connect(Caller::Viewer).await.unwrap();
+                lent.closing = lender.closing();
+                lent.transport.owner = Box::new((lent.transport.owner, signal));
+                Ok((lent, ()))
+            };
+            let launch = ForLaunch {
+                product: &product,
+                place: &place,
+            };
+            let (_, ready) = bounded(launch.workspace(opening)).await;
+            (lender, ready.unwrap().1, released)
+        };
+        let (lender, initial, released) = read().await;
+        lender.take_back(Closing::Lost);
+        bounded(released).await.unwrap_err();
+        let path = TargetPath::new(crate::tests::text(root.path()));
+        assert!(bounded(initial.serving(path)).await.is_none());
+
+        let (_lender, initial, released) = read().await;
+        let moved = tempfile::tempdir().unwrap();
+        let path = TargetPath::new(crate::tests::text(moved.path()));
+        assert!(bounded(initial.serving(path)).await.is_none());
+        bounded(released).await.unwrap_err();
     }
 
     /// Why `got` is refused.

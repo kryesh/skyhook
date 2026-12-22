@@ -24,9 +24,28 @@ skyhook batch --script workflow.js
 ```
 
 There is no Node.js environment or recursive `script` call. Calls use the same tool schemas,
-capabilities, approvals, and saved-output behavior as direct tool calls. Read the
+capabilities and approvals as direct tool calls. Read the
 [JavaScript reference](../reference/javascript.md) for supported globals, serialization,
 concurrency, result wrappers, and failure handling.
+
+## Where scripts run
+
+The session's `root` runs the JavaScript, even for a child agent working on another target.
+Standalone, that is the Skyhook process; in a scratch session, the server. On a machine it is
+that machine's daemon, and in a tethered session, the terminal serving the workspace. Selecting
+a target changes where a tool works, not where the script runs. For example, if a script reads
+a file on `build` and returns its line count, the root sees the entire file.
+
+[Trust the machine or terminal](../guide/server.md#scripts-on-a-machine-or-terminal) with the
+source, input and results. It can also request calls as the agent. The server owns
+the session, applies its permissions and records the script's output. The root can keep
+[intermediate results](../reference/job-output.md#script-calls-on-a-connected-root) without
+sending them all to the server.
+
+A daemon or tethered terminal can handle eligible `read`, `glob` and `search` calls locally.
+Calls like `jobs` make a round trip to the server. For commands and file writes on that same
+root, the server sends the work back to the root, adding another round trip. On a high-latency
+link, those delays add up when a script awaits one call at a time. Independent calls can overlap.
 
 For delegation and background work, continue with [jobs and agents](jobs-and-agents.md).
 The [tool reference](../reference/tools.md), [HTTP reference](../reference/http.md), and

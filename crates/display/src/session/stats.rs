@@ -14,6 +14,25 @@ use crate::{
 };
 use skyhook_base::job::JobId;
 
+/// One session in a statistics listing, with the totals from its report.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatsRow {
+    pub session: SessionId,
+    pub host: crate::identity::HostName,
+    /// The first 60 characters of the root's initial prompt after collapsing
+    /// whitespace, with an ellipsis if more followed.
+    pub prompt: Option<String>,
+    pub started: DateTime<Utc>,
+    pub finished: DateTime<Utc>,
+    pub agents: u64,
+    /// Agent-purpose requests, irrespective of retries.
+    pub requested: u64,
+    pub completed: u64,
+    pub tool_calls: u64,
+    /// All reported tokens, including retries and compactions.
+    pub usage: UsageTotals,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SessionStats {
     pub session: SessionId,

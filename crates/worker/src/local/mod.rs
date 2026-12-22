@@ -26,6 +26,20 @@ use crate::{
 /// The events an operation may have in flight before its consumer takes them.
 pub(crate) const EVENTS: usize = 16;
 
+/// A blocking reader may wait on a full event queue. Its consumer needs blocking
+/// threads too (even just to open a capture), so readers have their own pool. No
+/// async workers are needed there. Spawn within the caller's work scope as usual.
+async fn produce<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
+    use tokio::runtime::{Builder, Runtime};
+    static READERS: std::sync::LazyLock<Runtime> =
+        std::sync::LazyLock::new(|| Builder::new_current_thread().build().expect("reader pool"));
+    let task = {
+        let _pool = READERS.enter();
+        skyhook_base::spawn_blocking(read)
+    };
+    skyhook_base::joined(task.await).await
+}
+
 /// Matched lines, directory entries or paths gathered into events of about a chunk's
 /// bytes each, so a window of frames is a bound on bytes.
 struct Batch<T> {
@@ -170,10 +184,16 @@ impl AsRef<Local> for Local {
 }
 
 /// Start `operation` on `on`, in this process. Dropping what this returns stops it.
-pub fn perform<O: Operation>(operation: O, on: &O::On) -> Running<O, !> {
+pub fn perform<O: Operation>(operation: O, on: &O::On) -> Running<O, !>
+where
+    O::On: AsRef<Local>,
+{
     let (sender, receiver) = tokio::sync::mpsc::channel(EVENTS);
+    // A spawned task does not inherit its caller's blocking work scope.
+    let work = on.as_ref().work();
     let on = on.clone();
-    let task = tokio::spawn(async move { operation.perform(&on, Events::new(sender)).await });
+    let task =
+        tokio::spawn(work.scope(async move { operation.perform(&on, Events::new(sender)).await }));
     // Dropping the running operation drops its end, and with it the task.
     let task = tokio_util::task::AbortOnDropHandle::new(task);
     let end = async move { Ok(skyhook_base::joined(task.await).await) };

@@ -5,14 +5,15 @@ use serde_json::Value;
 use crate::tool::catalog::{Admitted, Invocation, RegistryError, ToolOptions};
 use crate::{
     job::{
-        JobError, JobManager,
+        JobError, JobFilter, JobManager,
         output::{DEFAULT_LIMIT, MAX_CONTEXT, OutputArgs, OutputOptions, PageLimit, Selectors},
     },
     tool::{ToolContext, ToolError, ToolOutput, ToolRegistryBuilder},
 };
 use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_base::job::JobId;
-use skyhook_display::job::{JobListing, JobName, output::PageUnit};
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::{JobListing, JobName, JobOwner, output::PageUnit};
 use skyhook_tools::{diagnostic::PartialContext, error::AdmissionError, output::FieldPointer};
 
 pub(crate) fn register(
@@ -22,13 +23,13 @@ pub(crate) fn register(
     let admitted = jobs.clone();
     builder.register(
         "jobs",
-        "Without `job`, list this agent's active jobs, excluding this call and its containing script; `older` counts those `limit` leaves out. With `job`, read, page, search or query that job's saved output and status immediately, returning its JobView in place of this call's. Whole-output reads attach saved images; field reads return one page in preview, without images",
+        "List jobs (default: yours, active), excluding this call and its containing script. `older` counts earlier matches. With `job`, return its JobView immediately, not another wrapper. Whole reads attach saved images; field reads return a page in preview. Use `wait` for background completion",
         ToolOptions::default().result::<JobListing>(),
         move |args: JobsArgs| {
             let (jobs, schemas) = (admitted.clone(), &skyhook_display::job::JOB_VIEW_SCHEMAS);
             let (schema, invocation) = match JobsRequest::try_from(args)? {
-                JobsRequest::List { all, limit } => {
-                    (&schemas.listing, Invocation::new(move |context| list(jobs, context, all, limit)))
+                JobsRequest::List(args) => {
+                    (&schemas.listing, Invocation::new(move |context| list(jobs, context, args)))
                 }
                 JobsRequest::Output(args) => (&schemas.view, Invocation::job_view(args.job, move |context| async move {
                     let job = args.job;
@@ -101,9 +102,19 @@ fn job_failure(error: JobError, operation: Operation, job: JobId) -> ToolError {
 async fn list(
     jobs: JobManager,
     context: ToolContext,
-    all: bool,
-    limit: PageLimit,
+    args: ListArgs,
 ) -> Result<ToolOutput, ToolError> {
+    let owner = match args.owner {
+        None => Some(context.agent().clone()),
+        Some(Scope::Session) => None,
+        Some(Scope::Owner(JobOwner::Root)) => Some(AgentId::root(context.agent().session())),
+        Some(Scope::Owner(JobOwner::Agent(id))) => {
+            Some(jobs.child_agent(id).await.ok_or_else(|| {
+                ToolError::invalid_arguments(format!("job {id} has no installed agent"))
+                    .operation(Operation::Lookup, Subject::argument(["owner"]))
+            })?)
+        }
+    };
     let current = jobs
         .snapshot(context.job())
         .await
@@ -117,28 +128,24 @@ async fn list(
     } else {
         None
     };
-    let except = [Some(context.job()), containing_script];
-    let (listed, older) = if all {
-        let newest = jobs.newest(
-            context.agent(),
-            except.into_iter().flatten().collect(),
-            crate::job::output::count(limit),
-        );
-        newest
+    let filter = JobFilter {
+        owner,
+        tool: args.tool,
+        before: args.before,
+        except: std::iter::once(context.job())
+            .chain(containing_script)
+            .collect(),
+    };
+    let limit = crate::job::output::count(args.limit);
+    let (listed, older) = if args.all {
+        jobs.newest(filter, limit)
             .await
             .map_err(|error| job_failure(error, Operation::Inspect, context.job()))?
     } else {
-        let mut active = jobs.active(context.agent());
-        active.retain(|job| !except.contains(&Some(job.id)));
-        let older = active
-            .len()
-            .saturating_sub(crate::job::output::count(limit));
-        (active.split_off(older), older)
+        jobs.newest_active(&filter, limit)
     };
     let listing = JobListing {
-        jobs: (listed.into_iter())
-            .map(|job| job.metadata_view(context.diagnostic_viewer()))
-            .collect(),
+        jobs: jobs.listing_views(&listed, context.agent(), context.diagnostic_viewer()),
         older: std::num::NonZeroUsize::new(older),
     };
     let listing = serde_json::to_value(listing).expect("a job listing serializes");
@@ -154,7 +161,13 @@ struct JobsArgs {
     /// Listing only: include finished jobs
     #[serde(default)]
     all: bool,
-    /// JSON Pointer in saved content, e.g. /result/stdout, /result/content, /result/console
+    /// Listing only: agent job ID, `root` or `session` (all agents); default: this agent. Includes script calls
+    owner: Option<Scope>,
+    /// Listing only: exact tool name
+    tool: Option<String>,
+    /// Listing only: IDs below this one; use the first listed ID for older jobs
+    before: Option<JobId>,
+    /// JSON Pointer in saved output, e.g. /result/stdout. Reuse `field` from a capture or truncation
     field: Option<FieldPointer>,
     /// One-based first line of text, or element, member or query match of JSON; use returned next_start to continue
     #[schemars(range(min = 1), extend("default" = 1))]
@@ -176,8 +189,24 @@ struct JobsArgs {
     query: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    Session,
+    #[serde(untagged)]
+    Owner(JobOwner),
+}
+
+struct ListArgs {
+    all: bool,
+    owner: Option<Scope>,
+    tool: Option<String>,
+    before: Option<JobId>,
+    limit: PageLimit,
+}
+
 enum JobsRequest {
-    List { all: bool, limit: PageLimit },
+    List(ListArgs),
     Output(OutputArgs),
 }
 
@@ -188,6 +217,9 @@ impl TryFrom<JobsArgs> for JobsRequest {
         let JobsArgs {
             job,
             all,
+            owner,
+            tool,
+            before,
             field,
             start,
             unit,
@@ -198,9 +230,11 @@ impl TryFrom<JobsArgs> for JobsRequest {
             query,
         } = args;
         match job {
-            Some(_) if all => Err(AdmissionError::invalid_arguments(
-                "all lists jobs; omit it with job",
-            )),
+            Some(_) if all || owner.is_some() || tool.is_some() || before.is_some() => {
+                Err(AdmissionError::invalid_arguments(
+                    "all, owner, tool and before list jobs; omit them with job",
+                ))
+            }
             Some(job) => Ok(Self::Output(OutputArgs {
                 job,
                 field,
@@ -228,10 +262,13 @@ impl TryFrom<JobsArgs> for JobsRequest {
                     "field, start, unit, offset, pattern, context and query read a job's output; pass job",
                 ))
             }
-            None => Ok(Self::List {
+            None => Ok(Self::List(ListArgs {
                 all,
+                owner,
+                tool,
+                before,
                 limit: limit.unwrap_or(DEFAULT_LIMIT),
-            }),
+            })),
         }
     }
 }
@@ -300,23 +337,40 @@ mod tests {
         };
         assert!(matches!(
             request(json!({})),
-            Ok(JobsRequest::List {
+            Ok(JobsRequest::List(ListArgs {
                 all: false,
-                limit: DEFAULT_LIMIT
-            })
+                limit: DEFAULT_LIMIT,
+                ..
+            }))
         ));
         // Selectors restating their defaults are a listing's, as schema-filling models send them.
         let listing = json!({"all":true, "limit":5, "start":1, "offset":0, "context":0});
         assert!(matches!(
             request(listing),
-            Ok(JobsRequest::List { all: true, limit }) if u64::from(limit) == 5
+            Ok(JobsRequest::List(ListArgs { all: true, limit, .. })) if u64::from(limit) == 5
         ));
         assert!(matches!(
             request(json!({"job":3, "pattern":"x"})),
             Ok(JobsRequest::Output(args)) if args.job.get() == 3 && args.pattern.as_deref() == Some("x")
         ));
+        let schema = skyhook_tools::schema::shared_input_schema::<JobsArgs>();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for owner in [json!(3), json!("root"), json!("session")] {
+            let value = json!({"owner":owner, "tool":"exec", "before":7});
+            assert!(validator.is_valid(&value), "{value}");
+            assert!(request(value).is_ok());
+        }
+        for owner in [json!(0), json!("child"), json!("3")] {
+            let value = json!({"owner":owner});
+            assert!(!validator.is_valid(&value), "{value}");
+            assert!(request(value).is_err());
+        }
         for value in [
             json!({"job":3, "all":true}),
+            json!({"job":3, "owner":"session"}),
+            json!({"job":3, "tool":"exec"}),
+            json!({"job":3, "before":2}),
+            json!({"before":0}),
             json!({"field":"/result"}),
             json!({"start":2}),
             json!({"limit":0}),
@@ -520,6 +574,128 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn job_listing_pages_matching_jobs_across_agents_and_scripts() {
+        use crate::tests::job_spec;
+
+        let runtime = TestRuntime::new().await;
+        let (root, jobs) = (&runtime.agent, &runtime.jobs);
+        let (executor, _slot) = tool_executor(jobs.clone(), runtime.root.path());
+        let agent = JobSpec {
+            role: JobRole::Agent,
+            accepts_input: true,
+            ..job_spec("agent")
+        };
+        let launch = jobs.test_running(root, agent).await;
+        let child = jobs.test_install(launch.id()).await;
+        let script = JobSpec {
+            role: JobRole::Script,
+            parent: Some(launch.id()),
+            ..job_spec("script")
+        };
+        let script = jobs.test_running(&child, script).await;
+        let nested = JobSpec {
+            parent: Some(script.id()),
+            ..job_spec("exec")
+        };
+        let finished = jobs.test_create(&child, nested.clone()).await;
+        let outcome = JobOutcome::Completed(ToolOutput::new(Value::Null).into());
+        jobs.finish(finished, outcome).await.unwrap();
+        jobs.test_claim(finished).await.unwrap();
+        let first = jobs.test_create(&child, nested.clone()).await;
+        let other = jobs.test_create(root, job_spec("exec")).await;
+        jobs.test_create(&child, job_spec("Exec")).await;
+        let last = jobs.test_create(&child, nested.clone()).await;
+        let cursor = jobs.test_create(&child, nested).await;
+
+        let page = async |args| {
+            executor
+                .run_host(root, "jobs", args)
+                .await
+                .unwrap()
+                .output
+                .value
+        };
+        for all in [false, true] {
+            let owned = page(
+                json!({"owner":launch.id(), "tool":"exec", "before":cursor, "limit":1, "all":all}),
+            )
+            .await;
+            assert_eq!(ids(&owned), [json!(last)]);
+            assert_eq!(owned["jobs"][0]["meta"]["owner"], json!(launch.id()));
+            assert_eq!(owned["older"], if all { 2 } else { 1 });
+            let session = page(
+                json!({"owner":"session", "tool":"exec", "before":cursor, "limit":2, "all":all}),
+            )
+            .await;
+            assert_eq!(ids(&session), [json!(other), json!(last)]);
+            assert_eq!(session["jobs"][0]["meta"].get("owner"), None);
+            assert_eq!(session["jobs"][1]["meta"]["owner"], json!(launch.id()));
+            assert_eq!(session["older"], if all { 2 } else { 1 });
+            let older =
+                page(json!({"owner":"session", "tool":"exec", "before":other, "all":all})).await;
+            let expected = if all {
+                vec![json!(finished), json!(first)]
+            } else {
+                vec![json!(first)]
+            };
+            assert_eq!(ids(&older), expected);
+            assert_eq!(older.get("older"), None);
+        }
+        let args = json!({"owner":"session", "all":true});
+        let listing = executor
+            .execute(child.clone(), "jobs", args, Some(script.id()))
+            .await
+            .unwrap();
+        let listed = ids(&listing.output.value);
+        assert!(!listed.contains(&json!(script.id())) && !listed.contains(&json!(listing.job)));
+        let rows = &listing.output.value["jobs"];
+        assert_eq!(rows[1]["id"], json!(finished));
+        assert_eq!(rows[1]["meta"].get("owner"), None);
+        let owner = &rows[0]["meta"]["owner"];
+        assert_eq!(owner, "root");
+        let args = json!({"owner":owner, "tool":"exec"});
+        let roots = executor.run_host(&child, "jobs", args).await.unwrap();
+        assert_eq!(ids(&roots.output.value), [json!(other)]);
+        let error = executor
+            .run_host(root, "jobs", json!({"owner":script.id()}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.diagnostic().context.subject,
+            Subject::argument(["owner"])
+        );
+    }
+
+    #[tokio::test]
+    async fn job_listing_keeps_a_finished_agents_jobs_on_reopen() {
+        use crate::job::tests::{reopen, resumes};
+        use crate::tests::job_spec;
+
+        let TestRuntime {
+            root, jobs, agent, ..
+        } = TestRuntime::new().await;
+        let (launch, child) = jobs.test_agent(&agent, job_spec("agent"), resumes()).await;
+        let launch = launch.into_test_id();
+        let job = jobs.test_create(&child, job_spec("exec")).await;
+        jobs.finish(job, JobOutcome::Completed(ToolOutput::default().into()))
+            .await
+            .unwrap();
+        jobs.test_claim(job).await.unwrap();
+        jobs.test_reply(launch, "done").await;
+        jobs.test_claim(launch).await.unwrap();
+
+        let jobs = reopen(jobs, root.path()).await;
+        let (executor, _slot) = tool_executor(jobs, root.path());
+        let args = json!({"owner":launch, "all":true});
+        let listing = executor.run_host(&agent, "jobs", args).await.unwrap();
+        assert_eq!(ids(&listing.output.value), [json!(job)]);
+        assert_eq!(
+            listing.output.value["jobs"][0]["meta"]["owner"],
+            json!(launch)
+        );
+    }
+
     /// A script's whole read of a saved result holds all of it, while a model's read of the
     /// same result is a preview. Reading those reads again, the model's preview stays as it
     /// was, and the script's whole result is previewed as its saved fields are.
@@ -567,6 +743,13 @@ mod tests {
         let child = child.unwrap().output.value;
         let cut = &child["presentation"]["truncated"][0];
         assert_eq!(cut["field"], "/result/result/stdout", "{child}");
+        let start = cut["next_start"].as_u64().unwrap();
+        let args = json!({"job": scripted.job, "field": cut["field"], "start": start, "limit": 1});
+        let next = executor.run_model(agent, "jobs", args).await.unwrap();
+        assert_eq!(
+            next.output.value["presentation"]["preview"]["lines"],
+            json!([format!("line {start}")])
+        );
     }
 
     /// An output read acknowledges the outcome it presents with its own finish:

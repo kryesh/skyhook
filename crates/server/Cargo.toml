@@ -78,6 +78,7 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 # The version the link encodes a stream's ticket with, which a peer presents.
 serde_bytes.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 # The version the library decodes images with: a prompt's attachments.
 image.workspace = true

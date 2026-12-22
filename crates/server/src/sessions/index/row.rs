@@ -39,6 +39,8 @@ pub(super) const SUMMARY: &str = "CAST(s.title AS BLOB), s.title_source, s.last_
      s.entries, s.mode, s.turn, s.working_since, s.approvals, s.questions, s.reply, \
      f.stop, f.failure, f.provider, f.detail";
 
+pub(super) const PROMPT: &str = "(SELECT text FROM session_prompt WHERE session = s.id)";
+
 pub(super) const STOPPED: &str = "LEFT JOIN session_stopped f ON f.session = s.id";
 
 /// The row of a session created at `created` that has told nothing yet.
@@ -63,7 +65,7 @@ pub(super) fn cells(summary: &SessionSummary, held: Option<Held>) -> Vec<Value> 
         RootTurn::Idle | RootTurn::Stopped(_) => None,
     };
     params![
-        title.map(|title| title.text.as_str()),
+        title.map(|title| title.text.as_ref()),
         title.map(|title| title.source),
         summary.last_millis,
         summary.entries,
@@ -78,6 +80,21 @@ pub(super) fn cells(summary: &SessionSummary, held: Option<Held>) -> Vec<Value> 
     ]
 }
 
+/// libsql reads TEXT only to its first NUL. Titles are read as blobs and replies
+/// exclude controls, but a mode or failure can require reading the row back.
+pub(in crate::sessions) fn reads_back(summary: &SessionSummary) -> bool {
+    let mode = summary.mode.as_ref().map(|mode| mode.as_str());
+    let detail = match &summary.turn {
+        RootTurn::Stopped(TurnFailure::Failed(failure)) => failure_cells(failure).2,
+        _ => None,
+    };
+    !mode
+        .into_iter()
+        .chain(detail)
+        .any(|text| text.contains('\0'))
+        && i64::try_from(summary.entries).is_ok()
+}
+
 /// Write `summary` as the row of `session`, held as `held` says, while it is `account`'s
 /// and kept.
 pub(in crate::sessions) fn write(
@@ -85,6 +102,7 @@ pub(in crate::sessions) fn write(
     (account, session): (AccountId, SessionId),
     summary: &SessionSummary,
     held: Option<Held>,
+    before: Option<&RootTurn>,
 ) -> DbResult<()> {
     let id = session.to_string();
     let stopped = match &summary.turn {
@@ -92,7 +110,7 @@ pub(in crate::sessions) fn write(
         RootTurn::Idle | RootTurn::Working { .. } => None,
     };
     // Gone before the turn it explains changes, as it refers to that turn.
-    if stopped.is_none() {
+    if stopped.is_none() && before.is_none_or(|turn| matches!(turn, RootTurn::Stopped(_))) {
         let sql = "DELETE FROM session_stopped WHERE session = \
                    (SELECT id FROM session WHERE id = ?1 AND account = ?2)";
         db.execute(sql, params![id.clone(), account.0])?;
@@ -100,7 +118,9 @@ pub(in crate::sessions) fn write(
     let mut values = params![id.clone(), account.0];
     values.extend(cells(summary, held));
     let written = db.execute(WRITE, values)?;
-    if let (1, Some(failure)) = (written, stopped) {
+    if let (1, Some(failure)) = (written, stopped)
+        && before != Some(&summary.turn)
+    {
         let (kind, provider, detail) = match failure {
             TurnFailure::Failed(failed) => {
                 let (kind, provider, detail) = failure_cells(failed);
@@ -141,9 +161,12 @@ pub(in crate::sessions) fn prompted(
     session: SessionId,
     prompt: &FirstPrompt,
 ) -> DbResult<()> {
-    let sql = "UPDATE session SET first_prompt = ?3 WHERE id = ?1 AND account = ?2";
+    let sql = "INSERT INTO session_prompt (session, text) \
+               SELECT id, ?3 FROM session WHERE id = ?1 AND account = ?2 \
+               ON CONFLICT (session) DO UPDATE SET text = excluded.text \
+               WHERE session_prompt.text <> excluded.text";
     let values = params![session.to_string(), account.0, prompt.as_str()];
-    db.execute(sql, values).map(drop)
+    db.execute(SqlText::Once(sql), values).map(drop)
 }
 
 /// The row whose [`SUMMARY`] columns start at `at`, then `s.open`, then what `sited!`
@@ -168,7 +191,7 @@ pub(super) fn row_at(row: &Row, at: i32) -> DbResult<SessionRow> {
 fn summary_at(row: &Row, at: i32) -> DbResult<SessionSummary> {
     let title = match row.get::<Option<Vec<u8>>>(at)? {
         Some(bytes) => Some(SessionTitle {
-            text: utf8(bytes, "a title")?,
+            text: utf8(bytes, "a title")?.into(),
             source: enum_column(row, at + 1)?,
         }),
         None => None,
@@ -237,7 +260,7 @@ fn found(
         let sought = bound.bind(search.as_str());
         found += &format!(
             " AND (instr(lower(s.title), lower({sought})) > 0 \
-             OR instr(lower(s.first_prompt), lower({sought})) > 0)"
+             OR instr(lower({PROMPT}), lower({sought})) > 0)"
         );
     }
     let (host, path) = match (&query.filter.workspace, on) {
@@ -566,7 +589,7 @@ mod tests {
     ) -> HostName {
         let product = product.parse().unwrap();
         insert(db, (account, session), &product, rooted).unwrap();
-        super::write(db, (account, session), summary, Some(Held::Free)).unwrap();
+        super::write(db, (account, session), summary, Some(Held::Free), None).unwrap();
         product
     }
 
@@ -933,7 +956,13 @@ mod tests {
             let found = shown.iter_mut().find(|r| r.row.id == id(number)).unwrap();
             let row = &mut found.row;
             row.summary.last_millis = last;
-            super::write(db, (listed.account, row.id), &row.summary, Some(row.held))?;
+            super::write(
+                db,
+                (listed.account, row.id),
+                &row.summary,
+                Some(row.held),
+                None,
+            )?;
         }
         pages(db, listed, &shown, rest)
     }
@@ -954,7 +983,7 @@ mod tests {
                 text: "a\0title".into(),
                 source: TitleSource::User,
             });
-            super::write(db, owner, &summary, Some(Held::Here))?;
+            super::write(db, owner, &summary, Some(Held::Here), None)?;
 
             assert_eq!(find(db, &scope, session)?.unwrap().0, product);
             let every = ListQuery::first(Order::NEWEST, PageRows::EVERY);
@@ -973,12 +1002,17 @@ mod tests {
     /// again; and open here or not.
     #[tokio::test]
     async fn a_row_reads_back_as_written() {
-        let (_root, store) = store();
-        let alice = write(&store, |db| Ok(account(db, "alice"))).await;
-        let session = id(1);
-        write(&store, move |db| {
-            kept(db, alice, session, ("skyhook", &Rooted::Scratch), &fresh(0));
-            Ok(())
+        let root = crate::store::tests::format_two();
+        let store = Database::open(root.path().join("system.db")).unwrap();
+        let alice = AccountId(7);
+        let session = write(&store, move |db| {
+            let mut query = ListQuery::first(Order::NEWEST, PageRows::EVERY);
+            query.search = Some("First text".parse().unwrap());
+            let found = || page(db, &scope(alice), &query);
+            let session = found()?.rows[0].id;
+            prompted(db, alice, session, &FirstPrompt::of("New text"))?;
+            assert!(found()?.rows.is_empty());
+            Ok(session)
         })
         .await;
         let failed = |failure| RootTurn::Stopped(TurnFailure::Failed(failure));
@@ -998,7 +1032,7 @@ mod tests {
         for (at, turn) in turns.into_iter().enumerate() {
             let written = SessionSummary {
                 title: Some(SessionTitle {
-                    text: format!("title {at}"),
+                    text: format!("title {at}").into(),
                     source: TitleSource::Generated,
                 }),
                 last_millis: 3,
@@ -1013,10 +1047,11 @@ mod tests {
             };
             let (row, held) = (written.clone(), [Held::Here, Held::Free][at % 2]);
             write(&store, move |db| {
-                super::write(db, (alice, session), &row, Some(held))
+                super::write(db, (alice, session), &row, Some(held), None)
             })
             .await;
-            let every = ListQuery::first(Order::NEWEST, PageRows::EVERY);
+            let mut every = ListQuery::first(Order::NEWEST, PageRows::EVERY);
+            every.search = Some("New text".parse().unwrap());
             let read = store
                 .read(move |db| page(db, &scope(alice), &every))
                 .await

@@ -29,14 +29,15 @@ use skyhook_display::provider::model::ProviderName;
 use skyhook_display::provider::protocol::{AssistantItem, BlockRef, ItemKind};
 use skyhook_display::reasoning::{self, ReasoningStatus};
 use skyhook_display::session::{
-    Applied, CompactionFailure, EventRecord, Message, MessageSeq, ModelPurpose,
-    ObservationSnapshot, ObservedResponse, PageFacts, RecordSeq, RequestFailure, RequestPhase,
-    RequestRecord, RequestSeq, Sender, SessionEvent, Settlement, TranscriptPage, UserBlock,
+    Applied, CompactionFailure, ConversationPage, ConversationRecord, EventRecord, MessageSeq,
+    ModelPurpose, ObservationSnapshot, ObservedResponse, PageFacts, Presented, RecordSeq,
+    RequestFailure, RequestPhase, RequestRecord, RequestSeq, Sender, SessionEvent, Settlement,
+    UserBlock,
 };
 use skyhook_media::AttachmentRef;
 
 use events::Delivery;
-pub use projection::Changes;
+pub use projection::{Changes, Items};
 use tools::{RowKey, ToolRow};
 
 /// Dismissals belong to a visit. Preparation can replace the opening warnings
@@ -64,6 +65,8 @@ impl DismissedWarnings {
 #[derive(Default)]
 pub struct Windows {
     watched: Option<AgentId>,
+    /// Lazily projected blocks of the watched agent's streaming responses.
+    streams: HashMap<RequestSeq, Vec<Option<Vec<Item>>>>,
     held: HashMap<AgentId, Window>,
 }
 
@@ -121,6 +124,7 @@ impl Windows {
         if let Some(previous) = self.current_mut() {
             previous.index = None;
         }
+        self.streams.clear();
         self.watched = Some(agent);
     }
 }
@@ -131,7 +135,7 @@ pub struct Window {
     agent: AgentId,
     /// The ordinal of the first record held.
     first: u64,
-    records: VecDeque<Arc<EventRecord>>,
+    records: VecDeque<ConversationRecord>,
     facts: PageFacts,
     jobs: HashMap<JobId, JobEnvelope>,
     /// The calls each script made, held apart from the records: what a streamed delta folds
@@ -149,13 +153,11 @@ pub struct Window {
 struct Ahead {
     /// The ordinal of its first record.
     first: u64,
-    records: VecDeque<Arc<EventRecord>>,
+    records: VecDeque<ConversationRecord>,
 }
 
-/// A script's calls as held: a prefix of its job's children in the order it made them, and
-/// whether its source holds any past them. A call is a job, whose id rises in the order the
-/// script makes them, so a call read and the same call told as it was made are one, and no
-/// call joins past one not yet held.
+/// A prefix of a script's children in registration order (increasing job id). Pages
+/// and live updates can overlap. A call appears once, never past a gap.
 #[derive(Default)]
 struct Calls {
     jobs: Vec<JobId>,
@@ -234,11 +236,11 @@ impl Window {
     /// beside it and the first `calls` of each script among them.
     pub fn opened(
         agent: AgentId,
-        page: TranscriptPage,
+        page: ConversationPage,
         jobs: Vec<JobEnvelope>,
         calls: Vec<ChildPage>,
     ) -> Self {
-        let TranscriptPage {
+        let ConversationPage {
             first,
             records,
             facts,
@@ -276,7 +278,7 @@ impl Window {
         }
     }
 
-    /// The calls under a row, in issue order, and whether any are left to read. A script
+    /// The calls under a row, in job id order, and whether any are left to read. A script
     /// not served a page yet has all its calls left to read.
     pub fn children(&self, parent: &JobEnvelope) -> (&[JobId], bool) {
         match self.calls.get(&parent.id) {
@@ -356,7 +358,7 @@ impl Window {
     /// Whether it holds the record `record`.
     pub fn holds(&self, record: RecordSeq) -> bool {
         (self.records)
-            .binary_search_by_key(&record, |held| held.sequence)
+            .binary_search_by_key(&record, ConversationRecord::sequence)
             .is_ok()
     }
 
@@ -389,12 +391,12 @@ impl Window {
     /// nothing is missing between. A page that begins before its end was read already and
     /// is left; one that begins past it, or holds nothing, says the records missed are no
     /// longer there to read, so the window goes on from what is ahead.
-    pub fn fill(&mut self, page: TranscriptPage, jobs: Vec<JobEnvelope>, calls: Vec<ChildPage>) {
+    pub fn fill(&mut self, page: ConversationPage, jobs: Vec<JobEnvelope>, calls: Vec<ChildPage>) {
         let Some(ahead) = self.ahead.take() else {
             return;
         };
         let end = self.end();
-        let TranscriptPage {
+        let ConversationPage {
             first,
             records,
             facts,
@@ -409,7 +411,7 @@ impl Window {
             return;
         }
         let before = (ahead.first - first).min(records.len() as u64) as usize;
-        self.reconcile(records.iter().take(before), facts);
+        self.reconcile(facts);
         self.records.extend(records.into_iter().take(before));
         for job in jobs {
             self.release(job);
@@ -431,7 +433,7 @@ impl Window {
             return fresh;
         }
         self.index = None;
-        self.reconcile(fresh.records.iter(), fresh.facts);
+        self.reconcile(fresh.facts);
         match fresh.first <= end {
             true => {
                 self.records.truncate((fresh.first - self.first) as usize);
@@ -459,16 +461,8 @@ impl Window {
         self
     }
 
-    /// A missed record can settle a row in the retained prefix. Job creation names
-    /// the call itself; the page supplies the request rows and other call results.
-    fn reconcile<'a>(
-        &mut self,
-        records: impl Iterator<Item = &'a Arc<EventRecord>>,
-        mut facts: PageFacts,
-    ) {
-        for record in records {
-            facts.observe(record, None, None, |at| self.holds(at));
-        }
+    /// A missed record can settle a row in the retained prefix.
+    fn reconcile(&mut self, facts: PageFacts) {
         if let Some(index) = &mut self.index {
             for &request in facts.requests.keys() {
                 index.changed(request.into());
@@ -477,14 +471,19 @@ impl Window {
                 index.changed((*message).into());
             }
         }
-        self.facts.merge(facts);
+        self.facts.merge_conversation(facts);
     }
 
     /// Hold `page`, read before the first record held, ahead of what it holds, with the
     /// `jobs` read beside it and the first `calls` of each script among them. A page that
     /// does not end where the window starts is not the one before it, and is left.
-    pub fn prepend(&mut self, page: TranscriptPage, jobs: Vec<JobEnvelope>, calls: Vec<ChildPage>) {
-        let TranscriptPage {
+    pub fn prepend(
+        &mut self,
+        page: ConversationPage,
+        jobs: Vec<JobEnvelope>,
+        calls: Vec<ChildPage>,
+    ) {
+        let ConversationPage {
             first,
             records,
             facts,
@@ -496,7 +495,7 @@ impl Window {
         for record in records.into_iter().rev() {
             self.records.push_front(record);
         }
-        self.facts.merge(facts);
+        self.facts.merge_conversation(facts);
         for job in jobs {
             self.jobs.entry(job.id).or_insert(job);
         }
@@ -524,7 +523,7 @@ impl Window {
         }
         // A call a script makes joins its calls as they hold it; a new script has made none
         // yet.
-        if let SessionEvent::JobCreated { job, spec } = &record.event {
+        if let SessionEvent::JobCreated { job, spec, .. } = &record.event {
             if let Some(parent) = spec.parent.filter(|_| spec.nests()) {
                 self.calls
                     .entry(parent)
@@ -539,17 +538,20 @@ impl Window {
         if applied.entry != Some(self.through()) {
             return;
         }
-        let from = self.records.front().map(|first| first.sequence);
+        let from = self.records.front().map(ConversationRecord::sequence);
         let holds = |at: RecordSeq| self.first == 0 || from.is_some_and(|from| at >= from);
-        let call = self.facts.observe(record, applied.fact, turn, holds);
+        let call = self
+            .facts
+            .observe_conversation(record, applied.fact, turn, holds);
         if let Some((message, _)) = call
             && let Some(index) = &mut self.index
         {
             index.changed(message.into());
         }
+        let record = ConversationRecord::project(record);
         match &mut self.ahead {
-            Some(ahead) => ahead.records.push_back(record.clone()),
-            None => self.records.push_back(record.clone()),
+            Some(ahead) => ahead.records.push_back(record),
+            None => self.records.push_back(record),
         }
     }
 
@@ -581,171 +583,157 @@ impl Window {
         live.jobs.get(&job).or_else(|| self.jobs.get(&job))
     }
 
-    fn items(
+    fn source(
         &self,
         live: &ObservationSnapshot,
-        range: std::ops::Range<u64>,
+        at: u64,
         completions: &HashMap<MessageSeq, u64>,
         caller: Option<&TargetRef>,
-        approving: &HashSet<JobId>,
-    ) -> Items {
-        let mut folded = Items::default();
-        for at in self.ordinals(range.clone()) {
-            let record = self.record(at);
-            let seq = record.sequence;
-            match &record.event {
-                SessionEvent::MessageCommitted {
-                    message: Message::User(parts),
-                } => {
-                    let ran = std::cell::LazyCell::new(|| self.ran_after(live, at + 1..range.end));
-                    for (index, part) in parts.iter().enumerate() {
-                        let key = Key::Part(seq, index);
-                        let kind = match part.block(&self.agent) {
-                            UserBlock::Input(sender, text) => Kind::User {
-                                sender,
-                                text: text.to_owned(),
-                                at: record.timestamp_millis,
-                                ran: (*ran).clone(),
-                            },
-                            UserBlock::Attachment(attachment) => {
-                                Kind::Attachment(attachment.clone())
-                            }
-                            UserBlock::JobEvents(events) => {
-                                if !events.is_empty() {
-                                    folded.delivery(Delivery {
-                                        record: Arc::clone(record),
-                                        index,
-                                    });
-                                }
-                                continue;
-                            }
-                            UserBlock::Compaction(_) => continue,
-                        };
-                        folded.push(key, kind);
-                    }
+        approving: impl Fn(JobId) -> bool,
+    ) -> Source {
+        let mut folded = Source::default();
+        let record = self.record(at);
+        let seq = record.sequence();
+        match record.presented() {
+            Presented::Job(job) => {
+                let resident = live.jobs.get(&job);
+                folded.resident = resident.is_some();
+                if let Some(job) = resident.or_else(|| self.jobs.get(&job)) {
+                    folded.row(ToolRow::job(job, 0, approving(job.id)));
                 }
-                SessionEvent::MessageCommitted {
-                    message: reply @ Message::Assistant(items),
-                } => {
-                    let message = seq.message();
-                    let answer = self.facts.answers.get(&message);
-                    let completed = completions.get(&message).map(|&at| self.record(at));
-                    let spans = completed.and_then(|record| match &record.event {
-                        SessionEvent::ResponseCompleted { reasoning, .. } => Some(reasoning),
-                        _ => None,
-                    });
-                    let source = answer.map_or(seq, |answer| answer.request.into());
-                    for item in items {
-                        match item {
-                            AssistantItem::Reasoning { id, blocks, .. } => {
-                                let span = spans
-                                    .and_then(|spans| spans.iter().find(|span| span.item == *id));
-                                // Timing belongs to the item, not each block in it.
-                                let mut blocks = blocks
-                                    .iter()
-                                    .filter(|block| !block.text.trim().is_empty())
-                                    .peekable();
-                                while let Some(block) = blocks.next() {
-                                    let timed = span.filter(|_| blocks.peek().is_none());
-                                    let ran = (
-                                        timed.map(|span| span.began),
-                                        timed.map(|span| span.ended),
-                                    );
-                                    let key = Key::Response(source, block.reference(id));
-                                    folded.reasoning(
-                                        key,
-                                        &block.text,
-                                        ReasoningStatus::Complete,
-                                        ran,
-                                    );
-                                }
-                            }
-                            AssistantItem::Text { id, blocks, .. } => {
-                                for block in
-                                    blocks.iter().filter(|block| !block.text.trim().is_empty())
-                                {
-                                    let key = Key::Response(source, block.reference(id));
-                                    folded.push(key, Kind::Text(block.text.clone()));
-                                }
-                            }
-                            AssistantItem::ToolCall { call, .. } => {
-                                let made = (message, call.id().to_owned());
-                                if !self.facts.admitted.contains(&made) {
-                                    let result = self.facts.results.get(&made);
-                                    folded.row(ToolRow::call(message, call, result, caller));
-                                }
-                            }
-                        }
-                    }
-                    if reply.answers()
-                        && let Some(request) =
-                            answer.and_then(|answer| self.request(live, answer.request))
-                    {
-                        // Settled, a request says how long it took; else its completion does.
-                        let completed = completed
-                            .map(|record| record.timestamp_millis - request.requested_millis);
-                        let took = request.took_millis().or(completed);
-                        let text = skyhook_display::provider::protocol::visible_text(items);
-                        folded.push(
-                            Key::Answered(seq),
-                            Kind::Answered {
-                                model: request.profile.name.to_string(),
-                                took,
-                                text,
-                            },
-                        );
-                    }
-                }
-                SessionEvent::JobCreated { job, spec } if !spec.nests() => {
-                    let resident = live.jobs.get(job);
-                    folded.resident |= resident.is_some();
-                    if let Some(job) = resident.or_else(|| self.jobs.get(job)) {
-                        folded.row(ToolRow::job(job, 0, approving.contains(&job.id)));
-                    }
-                }
-                SessionEvent::ModelRequested { .. } => {
-                    let request = seq.request();
-                    let Some(record) = self.request(live, request) else {
-                        continue;
+            }
+            Presented::Request => {
+                let request = seq.request();
+                let Some(record) = self.request(live, request) else {
+                    return folded;
+                };
+                if record.purpose == ModelPurpose::Agent {
+                    // What streamed shows until the message it committed does.
+                    let at = (self.agent.clone(), request);
+                    let streaming = match record.phase {
+                        RequestPhase::Open { message, .. } => message.is_none(),
+                        RequestPhase::Completed { reply: Some(_), .. } => false,
+                        _ => live.views.responses.contains_key(&at),
                     };
-                    if record.purpose == ModelPurpose::Agent {
-                        // What streamed shows until the message it committed does.
-                        let at = (self.agent.clone(), request);
-                        let streaming = match record.phase {
-                            RequestPhase::Open { message, .. } => message.is_none(),
-                            RequestPhase::Completed { reply: Some(_), .. } => false,
-                            _ => live.views.responses.contains_key(&at),
-                        };
-                        if streaming {
-                            folded.streams.push((at, Vec::new()));
-                        }
-                    }
-                    if let Some(failure) = Failure::of_request(record) {
-                        folded.push(Key::Failed(seq), Kind::Failure(failure));
+                    if streaming {
+                        folded.stream = Some(Box::new(at));
                     }
                 }
-                SessionEvent::AgentFailed { failure } if !self.facts.reported.contains(&seq) => {
-                    let failure = Failure {
-                        title: skyhook_display::words::TURN_FAILED,
-                        summary: String::new(),
-                        at: record.timestamp_millis,
-                        lines: vec![(String::new(), failure.to_string())],
-                        unauthenticated: None,
-                    };
+                if let Some(failure) = Failure::of_request(record) {
                     folded.push(Key::Failed(seq), Kind::Failure(failure));
                 }
-                SessionEvent::Status { message } => {
-                    folded.push(Key::Part(seq, 0), Kind::Status(message.clone()));
-                }
-                SessionEvent::Compaction { checkpoint } => {
-                    folded.push(Key::Part(seq, 0), Kind::Status(checkpoint.trigger.status()));
-                }
-                SessionEvent::CompactionFailed { .. } => {
-                    let said = CompactionFailure::STATUS.to_owned();
-                    folded.push(Key::Part(seq, 0), Kind::Status(said));
-                }
-                _ => {}
             }
+            Presented::User(record, parts) => {
+                let ran = std::cell::LazyCell::new(|| self.ran_after(live, at + 1..self.through()));
+                for (index, part) in parts.iter().enumerate() {
+                    let key = Key::Part(seq, index);
+                    let kind = match part.block(&self.agent) {
+                        UserBlock::Input(sender, text) => Kind::User {
+                            sender,
+                            text: text.into(),
+                            at: record.timestamp_millis,
+                            ran: (*ran).clone(),
+                        },
+                        UserBlock::Attachment(attachment) => Kind::Attachment(attachment.clone()),
+                        UserBlock::JobEvents(events) => {
+                            if !events.is_empty() {
+                                folded.delivery(Delivery {
+                                    record: Arc::clone(record),
+                                    index,
+                                });
+                            }
+                            continue;
+                        }
+                        UserBlock::Compaction(_) => continue,
+                    };
+                    folded.push(key, kind);
+                }
+            }
+            Presented::Assistant(reply) => {
+                let items = reply.items;
+                let message = seq.message();
+                let answer = self.facts.answers.get(&message);
+                let completed =
+                    completions
+                        .get(&message)
+                        .and_then(|&at| match self.record(at).presented() {
+                            Presented::Completed { at, reasoning, .. } => Some((at, reasoning)),
+                            _ => None,
+                        });
+                let spans = completed.map(|(_, reasoning)| reasoning);
+                let source = answer.map_or(seq, |answer| answer.request.into());
+                for item in items {
+                    match item {
+                        AssistantItem::Reasoning { id, blocks, .. } => {
+                            let span =
+                                spans.and_then(|spans| spans.iter().find(|span| span.item == *id));
+                            // Timing belongs to the item, not each block in it.
+                            let mut blocks = blocks
+                                .iter()
+                                .filter(|block| !block.text.trim().is_empty())
+                                .peekable();
+                            while let Some(block) = blocks.next() {
+                                let timed = span.filter(|_| blocks.peek().is_none());
+                                let ran =
+                                    (timed.map(|span| span.began), timed.map(|span| span.ended));
+                                let key = Key::Response(source, block.reference(id));
+                                folded.reasoning(key, &block.text, ReasoningStatus::Complete, ran);
+                            }
+                        }
+                        AssistantItem::Text { id, blocks, .. } => {
+                            for block in blocks.iter().filter(|block| !block.text.trim().is_empty())
+                            {
+                                let key = Key::Response(source, block.reference(id));
+                                folded.push(key, Kind::Text(block.text.as_str().into()));
+                            }
+                        }
+                        AssistantItem::ToolCall { call, .. } => {
+                            let made = (message, call.id().to_owned());
+                            if !self.facts.admitted.contains(&made) {
+                                let result = self.facts.results.get(&made);
+                                folded.row(ToolRow::call(message, call, result, caller));
+                            }
+                        }
+                    }
+                }
+                if reply.answers()
+                    && let Some(request) =
+                        answer.and_then(|answer| self.request(live, answer.request))
+                {
+                    // Settled, a request says how long it took; else its completion does.
+                    let completed = completed.map(|(at, _)| at - request.requested_millis);
+                    let took = request.took_millis().or(completed);
+                    folded.push(
+                        Key::Answered(seq),
+                        Kind::Answered {
+                            model: request.profile.name.to_string(),
+                            took,
+                            text: AnswerText(record.clone()),
+                        },
+                    );
+                }
+            }
+            Presented::AgentFailed(failure, at) if !self.facts.reported.contains(&seq) => {
+                let failure = Failure {
+                    title: skyhook_display::words::TURN_FAILED,
+                    summary: String::new(),
+                    at,
+                    lines: vec![(String::new(), failure.to_string())],
+                    unauthenticated: None,
+                };
+                folded.push(Key::Failed(seq), Kind::Failure(failure));
+            }
+            Presented::Status(message) => {
+                folded.push(Key::Part(seq, 0), Kind::Status(message.to_owned()));
+            }
+            Presented::Compaction(checkpoint) => {
+                folded.push(Key::Part(seq, 0), Kind::Status(checkpoint.trigger.status()));
+            }
+            Presented::CompactionFailed(_) => {
+                let said = CompactionFailure::STATUS.to_owned();
+                folded.push(Key::Part(seq, 0), Kind::Status(said));
+            }
+            _ => {}
         }
         folded
     }
@@ -753,16 +741,16 @@ impl Window {
     /// The mode and model the turn of the user message at `at` ran on: its first request,
     /// or, before one is made, what the agent runs on now.
     fn ran_after(&self, live: &ObservationSnapshot, range: std::ops::Range<u64>) -> Option<Ran> {
-        let after = self
-            .ordinals(range)
-            .map(|at| self.record(at))
-            .find_map(|record| match record.event {
-                SessionEvent::ModelRequested { .. } => {
-                    let request = self.request(live, record.sequence.request())?;
-                    (request.purpose == ModelPurpose::Agent).then_some(request)
-                }
-                _ => None,
-            });
+        let after =
+            self.ordinals(range)
+                .map(|at| self.record(at))
+                .find_map(|record| match record {
+                    ConversationRecord::Request(seq) => {
+                        let request = self.request(live, seq.request())?;
+                        (request.purpose == ModelPurpose::Agent).then_some(request)
+                    }
+                    _ => None,
+                });
         let request = after.or_else(|| {
             let latest = live.requests.latest(&self.agent)?;
             self.request(live, latest)
@@ -774,95 +762,52 @@ impl Window {
     }
 }
 
-/// The records decide where a response shows, even when more records follow it. Only
-/// what starts there needs folding again as it streams.
+/// What one record contributes. A request's response, if still live, precedes its failure.
 #[derive(Default, PartialEq)]
-pub struct Items {
-    /// Only the final range can end with the current work.
-    pub last: bool,
-    /// A resident job can still have live descendants or prompt cards in Chat.
-    pub resident: bool,
-    history: Vec<Item>,
-    /// Each response and what the records show after it, up to the next response.
-    streams: Vec<((AgentId, RequestSeq), Vec<Item>)>,
+struct Source {
+    // Don't reserve an agent and request key in every historical source.
+    stream: Option<Box<(AgentId, RequestSeq)>>,
+    resident: bool,
+    rows: Vec<Item>,
 }
 
-impl Items {
-    pub fn streaming(&self) -> bool {
-        !self.streams.is_empty()
-    }
-
-    /// A stream can extend the last run of steps, or separate two runs of calls or events.
-    pub fn settled(&self, chat: bool) -> &[Item] {
-        if self.streams.is_empty() {
-            return &self.history;
-        }
-        let mut settled = self.history.as_slice();
-        if let Some((last, rest)) = settled.split_last()
-            && let Some(next) = self.streams.iter().find_map(|(_, after)| after.first())
-            && matches!(
-                (&last.kind, &next.kind),
-                (Kind::Tools(_), Kind::Tools(_)) | (Kind::Events(_), Kind::Events(_))
-            )
-        {
-            settled = rest;
-        }
-        if chat {
-            while let Some((_, rest)) = settled.split_last().filter(|(last, _)| chat::step(last)) {
-                settled = rest;
-            }
-        }
-        settled
-    }
-
-    pub fn tail(&self, live: &ObservationSnapshot, chat: bool) -> Vec<Item> {
-        let mut tail = Self::default();
-        tail.history
-            .extend_from_slice(&self.history[self.settled(chat).len()..]);
-        for (at, after) in &self.streams {
-            if let Some(response) = live.views.responses.get(at) {
-                tail.response(at.1, response);
-            }
-            for item in after {
-                match &item.kind {
-                    Kind::Tools(rows) => rows.iter().for_each(|row| tail.row(row.clone())),
-                    Kind::Events(batches) => batches
-                        .iter()
-                        .for_each(|batch| tail.delivery(batch.clone())),
-                    _ => tail.history.push(item.clone()),
-                }
-            }
-        }
-        tail.history
+impl Source {
+    fn empty(&self) -> bool {
+        self.stream.is_none() && self.rows.is_empty()
     }
 
     fn unauthenticated(&self) -> bool {
-        self.history.iter().chain(self.streams.iter().flat_map(|(_, after)| after))
-            .any(|item| matches!(&item.kind, Kind::Failure(failure) if failure.unauthenticated.is_some()))
-    }
-
-    fn current(&mut self) -> &mut Vec<Item> {
-        self.streams
-            .last_mut()
-            .map_or(&mut self.history, |(_, after)| after)
+        self.rows.iter().any(|item| matches!(&item.kind, Kind::Failure(failure) if failure.unauthenticated.is_some()))
     }
 
     fn push(&mut self, key: Key, kind: Kind) {
-        self.current().push(Item { key, kind });
+        self.append(Item { key, kind });
+    }
+
+    fn append(&mut self, item: Item) {
+        // Most records and display ranges have one or two items. Don't
+        // keep space for several extra items in every one of them.
+        if self.rows.len() < 2 {
+            self.rows.reserve_exact(1);
+        }
+        self.rows.push(item);
     }
 
     fn row(&mut self, row: ToolRow) {
-        match self.current().last_mut() {
+        match self.rows.last_mut() {
             Some(Item {
                 kind: Kind::Tools(rows),
                 ..
-            }) => rows.push(row),
-            _ => self.push(Key::Tools(row.key.clone()), Kind::Tools(vec![row])),
+            }) => rows.push(Arc::new(row)),
+            _ => self.push(
+                Key::Tools(row.key.clone()),
+                Kind::Tools(vec![Arc::new(row)]),
+            ),
         }
     }
 
     fn delivery(&mut self, batch: Delivery) {
-        match self.current().last_mut() {
+        match self.rows.last_mut() {
             Some(Item {
                 kind: Kind::Events(batches),
                 ..
@@ -871,12 +816,28 @@ impl Items {
         }
     }
 
-    fn response(&mut self, request: RequestSeq, response: &ObservedResponse) {
+    fn extend(&mut self, rows: &[Item]) {
+        for row in rows {
+            match (self.rows.last_mut().map(|last| &mut last.kind), &row.kind) {
+                (Some(Kind::Tools(run)), Kind::Tools(more)) => run.extend_from_slice(more),
+                (Some(Kind::Events(run)), Kind::Events(more)) => run.extend_from_slice(more),
+                _ => self.append(row.clone()),
+            }
+        }
+    }
+
+    fn response(
+        &mut self,
+        request: RequestSeq,
+        response: &ObservedResponse,
+        cached: Option<&mut Vec<Option<Vec<Item>>>>,
+    ) {
         if matches!(response.settlement(), Some(Settlement::Committed(_))) {
             return;
         }
         let blocks = response.blocks();
-        for (index, block) in blocks.iter().enumerate() {
+        let project = |target: &mut Self, index: usize| {
+            let block = &blocks[index];
             let key = Key::Response(request.into(), block.block.clone());
             let next = blocks.get(index + 1).map(|next| next.began);
             match block.kind {
@@ -887,12 +848,27 @@ impl Items {
                         false => ReasoningStatus::Complete,
                     };
                     let ran = (Some(block.began), next);
-                    self.reasoning(key, &block.text, status, ran);
+                    target.reasoning(key, &block.text, status, ran);
                 }
                 ItemKind::Text if !block.text.trim().is_empty() => {
-                    self.push(key, Kind::Text(block.text.clone()));
+                    target.push(key, Kind::Text(block.text.as_str().into()));
                 }
                 ItemKind::Text | ItemKind::ToolCall => {}
+            }
+        };
+        if let Some(rows) = cached {
+            rows.resize_with(blocks.len(), || None);
+            for (index, held) in rows.iter_mut().enumerate() {
+                let items = held.get_or_insert_with(|| {
+                    let mut part = Source::default();
+                    project(&mut part, index);
+                    part.rows
+                });
+                self.rows.extend_from_slice(items);
+            }
+        } else {
+            for index in 0..blocks.len() {
+                project(self, index);
             }
         }
     }
@@ -906,6 +882,7 @@ impl Items {
         status: ReasoningStatus,
         (began, ended): (Option<i64>, Option<i64>),
     ) {
+        let key = Arc::new(key);
         let parts = skyhook_display::reasoning::parts(text, status);
         let last = parts.len().saturating_sub(1);
         for (index, part) in parts.iter().enumerate() {
@@ -925,8 +902,8 @@ impl Items {
                 began: began.filter(|_| timed),
                 ended: ended.filter(|_| timed),
             };
-            let key = Key::Section(Box::new(key.clone()), index);
-            self.push(key, Kind::Reasoning(reasoning));
+            let key = Key::Section(key.clone(), index);
+            self.push(key, Kind::Reasoning(Arc::new(reasoning)));
         }
     }
 }
@@ -947,7 +924,7 @@ pub enum Key {
     /// A run of tool rows, by its first.
     Tools(RowKey),
     /// A section of a block of reasoning, by the block's key and the section's place in it.
-    Section(Box<Key>, usize),
+    Section(Arc<Key>, usize),
     /// A chat summary has its own disclosure, independent of its first step.
     Steps(Box<Key>),
     /// The failure of a request, or of a turn no request's failure reports.
@@ -961,15 +938,15 @@ pub enum Kind {
     /// What the agent received, when, and the mode and model its turn ran on.
     User {
         sender: Sender,
-        text: String,
+        text: Arc<str>,
         at: i64,
         ran: Option<Ran>,
     },
     Attachment(AttachmentRef),
-    Reasoning(Reasoning),
+    Reasoning(Arc<Reasoning>),
     /// Text an agent wrote.
-    Text(String),
-    Tools(Vec<ToolRow>),
+    Text(Arc<str>),
+    Tools(Vec<Arc<ToolRow>>),
     /// Consecutive notifications as this agent received them.
     Events(Vec<Delivery>),
     /// A finished run of reasoning and tool rows in a chat.
@@ -985,8 +962,28 @@ pub enum Kind {
     Answered {
         model: String,
         took: Option<i64>,
-        text: String,
+        text: AnswerText,
     },
+}
+
+/// The copy action needs the whole answer, including whitespace-only blocks
+/// between the visible ones. Join it only when the reader actually copies it.
+#[derive(Clone, Debug)]
+pub struct AnswerText(ConversationRecord);
+
+impl PartialEq for AnswerText {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.sequence() == other.0.sequence()
+    }
+}
+
+impl AnswerText {
+    pub fn joined(&self) -> String {
+        let Presented::Assistant(reply) = self.0.presented() else {
+            unreachable!("only a committed assistant message answers a request")
+        };
+        skyhook_display::provider::protocol::visible_text(reply.items)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1147,10 +1144,10 @@ pub(crate) mod tests {
     use skyhook_display::job::{JobSpec, JobState, RunTiming};
     use skyhook_display::provider::model::ModelProfile;
     use skyhook_display::provider::protocol::{
-        LiveResponse, ReasoningSpan, ResponseEvent, Step, ToolCall, Usage,
+        LiveResponse, ReasoningSpan, ResponseEvent, Step, Usage,
     };
     use skyhook_display::session::{
-        AttemptRef, CompletedOutcome, ProfileSnapshot, RequestNumber, UserPart,
+        AttemptRef, CompletedOutcome, Message, ProfileSnapshot, RequestNumber, UserPart,
     };
     use std::num::NonZeroU64;
 
@@ -1167,11 +1164,22 @@ pub(crate) mod tests {
         })
     }
 
-    fn page(first: u64, records: Vec<Arc<EventRecord>>) -> TranscriptPage {
-        TranscriptPage {
+    fn applied(entry: u64) -> Applied {
+        Applied {
+            entry: Some(entry),
+            ..Applied::default()
+        }
+    }
+
+    fn page(first: u64, records: Vec<Arc<EventRecord>>) -> ConversationPage {
+        let mut facts = PageFacts::default();
+        for record in &records {
+            facts.observe_conversation(record, None, None, |_| true);
+        }
+        ConversationPage {
             first,
-            records,
-            facts: PageFacts::default(),
+            records: records.iter().map(ConversationRecord::project).collect(),
+            facts,
         }
     }
 
@@ -1187,9 +1195,33 @@ pub(crate) mod tests {
         }
     }
 
-    fn tool_call(id: &str, tool: &str) -> ToolCall {
+    fn completed(
+        request: RequestSeq,
+        message: MessageSeq,
+        outcome: CompletedOutcome,
+        span: Option<(i64, i64)>,
+    ) -> SessionEvent {
+        SessionEvent::ResponseCompleted {
+            attempt: AttemptRef {
+                request,
+                attempt: 1,
+            },
+            message,
+            outcome,
+            reasoning: span
+                .into_iter()
+                .map(|(began, ended)| ReasoningSpan {
+                    item: "r".parse().unwrap(),
+                    began,
+                    ended,
+                })
+                .collect(),
+        }
+    }
+
+    fn tool_call(id: &str, position: u32, tool: &str) -> AssistantItem {
         let call = json!({"id": id, "name": tool, "arguments": {"path": "notes.txt"}});
-        serde_json::from_value(call).unwrap()
+        AssistantItem::tool_call(id, position, serde_json::from_value(call).unwrap())
     }
 
     fn requested() -> SessionEvent {
@@ -1228,13 +1260,30 @@ pub(crate) mod tests {
         }
     }
 
+    fn open_request() -> RequestRecord {
+        request(RequestPhase::Open {
+            attempt: 1,
+            message: None,
+            usage: None,
+        })
+    }
+
+    fn completed_request(message: MessageSeq, at: i64) -> RequestRecord {
+        request(RequestPhase::Completed {
+            attempt: 1,
+            at,
+            usage: None,
+            reply: Some(message),
+        })
+    }
+
     pub(crate) fn transition(job: &mut JobEnvelope, state: JobState, at: i64) {
         job.state = state;
         job.timing = job.timing.after(state, at);
     }
 
     /// The job a call `call` of the message at `message` started, done.
-    pub(crate) fn job(id: u64, message: u64, call: &str) -> JobEnvelope {
+    pub(crate) fn job(number: u64, message: u64, call: &str) -> JobEnvelope {
         let spec: JobSpec = serde_json::from_value(json!({
             "parent": null,
             "origin": {"message": message, "call_id": call},
@@ -1248,7 +1297,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         JobEnvelope {
-            id: JobId::new(id).unwrap(),
+            id: id(number),
             agent: root(),
             spec: Arc::new(spec),
             invocation: Default::default(),
@@ -1265,12 +1314,40 @@ pub(crate) mod tests {
         }
     }
 
+    fn id(value: u64) -> JobId {
+        JobId::new(value).unwrap()
+    }
+
+    fn script(number: u64, message: u64) -> JobEnvelope {
+        let mut script = job(number, message, "s");
+        Arc::make_mut(&mut script.spec).role = JobRole::Script;
+        script
+    }
+
+    fn nested(number: u64, parent: u64) -> JobEnvelope {
+        let mut child = job(number, 0, "x");
+        let spec = Arc::make_mut(&mut child.spec);
+        spec.parent = Some(id(parent));
+        spec.origin = None;
+        child
+    }
+
+    fn created(job: &JobEnvelope) -> SessionEvent {
+        SessionEvent::job_created(job.id, job.spec.clone())
+    }
+
+    fn projected(window: &mut Window, live: &ObservationSnapshot) -> Items {
+        let mut changes = window.project(live, None);
+        assert_eq!(changes.ranges.len(), 1);
+        changes.ranges.pop().unwrap().1.into_items()
+    }
+
     fn history(window: &mut Window, live: &ObservationSnapshot) -> Vec<Item> {
         window
             .project(live, None)
             .ranges
             .into_iter()
-            .flat_map(|(_, items)| items.history)
+            .flat_map(|(_, patch)| patch.into_items().settled(false))
             .collect()
     }
 
@@ -1314,37 +1391,25 @@ pub(crate) mod tests {
     #[test]
     fn a_turn_folds_into_its_message_reasoning_and_one_run_of_tool_rows() {
         let reasoning = AssistantItem::reasoning("r", 0, "**Reading**\n\nlooking", None);
-        let calls = [("a", "read"), ("b", "script")]
-            .map(|(id, tool)| AssistantItem::tool_call(id, 1, tool_call(id, tool)));
+        let first = tool_call("a", 1, "read");
+        let second = tool_call("b", 1, "script");
         let message = RecordSeq::new(3).message();
-        let completed = SessionEvent::ResponseCompleted {
-            attempt: AttemptRef {
-                request: RecordSeq::new(2).request(),
-                attempt: 1,
-            },
+        let request_at = RecordSeq::new(2).request();
+        let completed = completed(
+            request_at,
             message,
-            outcome: CompletedOutcome::ToolUse,
-            reasoning: vec![ReasoningSpan {
-                item: "r".parse().unwrap(),
-                began: 2_000,
-                ended: 16_000,
-            }],
-        };
-        let started = SessionEvent::JobCreated {
-            job: JobId::new(1).unwrap(),
-            spec: job(1, 3, "a").spec,
-        };
-        let [first, second] = calls;
+            CompletedOutcome::ToolUse,
+            Some((2_000, 16_000)),
+        );
+        let read = job(1, 3, "a");
         let records = vec![
             record(1, user("read both")),
             record(2, requested()),
             record(3, assistant(vec![reasoning, first, second])),
             record(4, completed),
-            record(5, started),
+            record(5, created(&read)),
         ];
-        let mut window = Window::opened(root(), page(0, records), vec![job(1, 3, "a")], Vec::new());
-        window.facts.admitted.insert((message, "a".to_owned()));
-        let request_at = RecordSeq::new(2).request();
+        let mut window = Window::opened(root(), page(0, records), vec![read], Vec::new());
         let requested = request(RequestPhase::Requested);
         window.facts.requests.insert(request_at, requested);
         let live = ObservationSnapshot::default();
@@ -1376,9 +1441,143 @@ pub(crate) mod tests {
             .iter()
             .map(|row| (row.key.clone(), row.line.status.state))
             .collect();
-        let job_row = (RowKey::Job(JobId::new(1).unwrap()), JobState::Completed);
+        let job_row = (RowKey::Job(id(1)), JobState::Completed);
         let call_row = (RowKey::Call(message, "b".to_owned()), JobState::Queued);
         assert_eq!(rows, [call_row, job_row]);
+    }
+
+    /// One turn can span many requests without a line of prose breaking a
+    /// tool run. The sources change independently even within that one run.
+    #[test]
+    fn a_long_script_run_updates_one_call_without_replaying_the_others() {
+        use skyhook_display::session::{Fact, RecordedRun};
+
+        let mut live = ObservationSnapshot::default();
+        let mut window = Window::opened(
+            root(),
+            page(0, vec![record(1, user("inspect"))]),
+            vec![],
+            vec![],
+        );
+        let mut items = projected(&mut window, &live);
+        let draw = |window: &mut Window, live: &ObservationSnapshot, items: &mut Items| {
+            let mut changes = window.project(live, None);
+            assert_eq!(changes.ranges.len(), 1);
+            changes.ranges.pop().unwrap().1.apply(items);
+        };
+        let append = |window: &mut Window, event, requests, fact| {
+            let entry = window.end();
+            window.observe(
+                &record(entry + 1, event),
+                Applied {
+                    requests,
+                    fact,
+                    ..applied(entry)
+                },
+                None,
+            );
+        };
+        let mut scripts = Vec::new();
+        for n in 0..64 {
+            let at = RecordSeq::new(window.end() + 1).request();
+            let message = RecordSeq::new(window.end() + 2).message();
+            window.facts.requests.insert(at, open_request());
+            append(&mut window, requested(), vec![at], None);
+            draw(&mut window, &live, &mut items);
+            assert!(items.streaming());
+            let call = tool_call("s", 0, "script");
+            append(
+                &mut window,
+                assistant(vec![call]),
+                vec![at],
+                Some(Fact::Answers(at)),
+            );
+            window
+                .facts
+                .requests
+                .insert(at, completed_request(message, 5_000));
+            append(
+                &mut window,
+                completed(at, message, CompletedOutcome::ToolUse, None),
+                vec![at],
+                None,
+            );
+            draw(&mut window, &live, &mut items);
+            assert!(!items.streaming());
+            let mut script = script(2 * n + 1, message.get());
+            if n == 0 {
+                transition(&mut script, JobState::Running, 3000);
+                live.jobs.insert(script.id, script.clone());
+            } else {
+                window.unheld(vec![script.clone()]);
+            }
+            append(&mut window, created(&script), vec![], None);
+            draw(&mut window, &live, &mut items);
+            let child = nested(2 * n + 2, script.id.get());
+            append(
+                &mut window,
+                SessionEvent::JobCreated {
+                    job: child.id,
+                    spec: child.spec.clone(),
+                    recorded: Some(RecordedRun {
+                        started: 3100,
+                        ended: 3300,
+                    }),
+                },
+                vec![],
+                None,
+            );
+            assert_eq!(window.children(&script), (&[child.id][..], false));
+            window.unheld(vec![child]);
+            assert!(window.project(&live, None).ranges.is_empty());
+            scripts.push(script.id);
+        }
+        let before = items.settled(false);
+        assert_eq!(kinds(&before), ["user", "tools"]);
+        assert!(matches!(before[0].kind, Kind::User { ran: Some(_), .. }));
+        let Kind::Tools(rows) = &before[1].kind else {
+            unreachable!()
+        };
+        assert_eq!(
+            rows.iter()
+                .filter_map(|row| row.job_id())
+                .collect::<Vec<_>>(),
+            scripts
+        );
+        assert!(items.resident());
+        let mut first = live.jobs.remove(&scripts[0]).unwrap();
+        transition(&mut first, JobState::Completed, 8000);
+        window.unheld(vec![first]);
+        draw(&mut window, &live, &mut items);
+        assert!(!items.resident());
+        let after = items.settled(false);
+        let Kind::Tools(updated) = &after[1].kind else {
+            unreachable!()
+        };
+        assert!(updated[0].line.status.state.is_terminal());
+        assert_eq!(rows[1..], updated[1..]);
+        window.index = None;
+        assert_eq!(after, history(&mut window, &live));
+        // A line of prose seals the run, so Chat can fold it even while
+        // the agent is working. The disclosure key stays with the first job.
+        let text = AssistantItem::text("note", 0, "Moving on.");
+        append(&mut window, assistant(vec![text]), vec![], None);
+        let changes = window.project(&live, None);
+        let Ok([(_, seal), (_, next)]) = <[_; 2]>::try_from(changes.ranges) else {
+            unreachable!()
+        };
+        seal.apply(&mut items);
+        let next = next.into_items();
+        assert!(!items.last && next.last);
+        assert_eq!(kinds(&next.settled(false)), ["text"]);
+        let chat = chat::fold(
+            items.settled(true),
+            items.last,
+            &Default::default(),
+            &Default::default(),
+        );
+        assert!(matches!(chat[1].kind, Kind::Steps { count: 64, .. }));
+        assert_eq!(chat[1].key, Key::Steps(Box::new(before[1].key.clone())));
     }
 
     /// A background call can finish many turns later. Count the actual replacement
@@ -1387,7 +1586,8 @@ pub(crate) mod tests {
     fn a_late_job_and_new_text_replace_only_their_ranges_in_a_long_history() {
         use skyhook_display::session::{Answer, ObservedEvent, RuntimeEvent};
 
-        let mut transcript = page(0, Vec::new());
+        let mut records = Vec::new();
+        let mut facts = PageFacts::default();
         let mut live = ObservationSnapshot::default();
         let mut read = job(1, 3, "call");
         transition(&mut read, JobState::Running, 3_000);
@@ -1396,88 +1596,69 @@ pub(crate) mod tests {
             let first = 1 + turn * 6;
             let at = RecordSeq::new(first + 1).request();
             let message = RecordSeq::new(first + 4).message();
-            let mut done = request(RequestPhase::Completed {
-                attempt: 1,
-                at: 5_000,
-                usage: None,
-                reply: Some(message),
-            });
+            let mut done = completed_request(message, 5_000);
             done.phased = RecordSeq::new(first + 5);
-            transcript.facts.requests.insert(at, done);
-            transcript.facts.answers.insert(
+            facts.requests.insert(at, done);
+            facts.answers.insert(
                 message,
                 Answer {
                     request: at,
                     turn: None,
                 },
             );
-            transcript.records.extend([
+            records.extend([
                 record(first, user("review the changes")),
                 record(first + 1, requested()),
             ]);
             if turn == 0 {
-                let call = AssistantItem::tool_call("call", 0, tool_call("call", "read"));
-                transcript.records.push(record(3, assistant(vec![call])));
-                transcript
-                    .facts
-                    .admitted
-                    .insert((RecordSeq::new(3).message(), "call".into()));
-                transcript.records.push(record(
-                    4,
-                    SessionEvent::JobCreated {
-                        job: read.id,
-                        spec: read.spec.clone(),
-                    },
-                ));
+                let call = tool_call("call", 0, "read");
+                records.push(record(3, assistant(vec![call])));
+                records.push(record(4, created(&read)));
             }
             let reasoning =
                 AssistantItem::reasoning("r", 0, "## Comparing\n\nLooking at both versions", None);
             let text = AssistantItem::text("t", 1, "**Findings**\n\n".repeat(40));
-            transcript
-                .records
-                .push(record(first + 4, assistant(vec![reasoning, text])));
-            transcript.records.push(record(
+            records.push(record(first + 4, assistant(vec![reasoning, text])));
+            records.push(record(
                 first + 5,
-                SessionEvent::ResponseCompleted {
-                    attempt: AttemptRef {
-                        request: at,
-                        attempt: 1,
-                    },
-                    message,
-                    outcome: CompletedOutcome::Answer,
-                    reasoning: Vec::new(),
-                },
+                completed(at, message, CompletedOutcome::Answer, None),
             ));
         }
         // Load the first input and the last answer separately. The first input
         // absorbs the old leading range; the completion already follows the gap.
-        let first = page(0, vec![transcript.records.remove(0)]);
-        transcript.first = 1;
-        let completion = transcript.records.pop().unwrap();
-        let answer = transcript.records.pop().unwrap();
+        let first = page(0, vec![records.remove(0)]);
+        let completion = records.pop().unwrap();
+        let answer = records.pop().unwrap();
         let message = answer.sequence.message();
-        let mut missed = page(1 + transcript.records.len() as u64, vec![answer]);
+        let mut missed = page(1 + records.len() as u64, vec![answer]);
         missed
             .facts
             .answers
-            .insert(message, transcript.facts.answers.remove(&message).unwrap());
+            .insert(message, facts.answers.remove(&message).unwrap());
         let fresh = page(missed.first + 1, vec![completion]);
+        let mut transcript = page(1, records);
+        transcript.facts.requests = facts.requests;
+        transcript.facts.answers = facts.answers;
         let window = Window::opened(root(), transcript, Vec::new(), Vec::new());
         let mut window = window.rejoined(Window::opened(root(), fresh, Vec::new(), Vec::new()));
         assert_eq!(window.project(&live, None).ranges.len(), 500);
         window.prepend(first, Vec::new(), Vec::new());
-        let earlier = window.project(&live, None);
+        let mut earlier = window.project(&live, None);
         assert!(!earlier.replace);
         assert_eq!(earlier.removed, [RecordSeq::new(2)]);
         assert_eq!(earlier.ranges.len(), 1);
-        assert_eq!(earlier.ranges[0].0, RecordSeq::new(1));
+        let (start, patch) = earlier.ranges.pop().unwrap();
+        assert_eq!(start, RecordSeq::new(1));
+        let mut old = patch.into_items();
         window.fill(missed, Vec::new(), Vec::new());
-        let caught_up = window.project(&live, None);
+        let mut caught_up = window.project(&live, None);
         assert!(!caught_up.replace);
         assert_eq!(caught_up.ranges.len(), 1);
-        assert_eq!(caught_up.ranges[0].0, RecordSeq::new(2995));
+        let (end, patch) = caught_up.ranges.pop().unwrap();
+        assert_eq!(end, RecordSeq::new(2995));
+        let mut new = patch.into_items();
         assert_eq!(
-            kinds(&caught_up.ranges[0].1.history),
+            kinds(&new.settled(false)),
             ["user", "reasoning", "text", "answered"]
         );
         transition(&mut read, JobState::Completed, 3_000_000);
@@ -1489,31 +1670,27 @@ pub(crate) mod tests {
         let notice = SessionEvent::Status {
             message: "finished".into(),
         };
-        window.observe(
-            &record(3001, notice),
-            Applied {
-                entry: Some(window.end()),
-                ..Applied::default()
-            },
-            None,
-        );
+        window.observe(&record(3001, notice), applied(window.end()), None);
         let changed = window.project(&live, None);
         assert!(!changed.replace);
-        let [(first, old), (last, new)] = changed.ranges.as_slice() else {
+        let Ok([(first, earlier), (last, later)]) = <[_; 2]>::try_from(changed.ranges) else {
             unreachable!()
         };
-        assert_eq!((*first, *last), (RecordSeq::new(1), RecordSeq::new(2995)));
+        assert_eq!((first, last), (start, end));
+        earlier.apply(&mut old);
+        later.apply(&mut new);
+        let history = old.settled(false);
         assert_eq!(
-            kinds(&old.history),
+            kinds(&history),
             ["user", "tools", "reasoning", "text", "answered"]
         );
-        assert!(old.resident);
-        let Kind::Tools(rows) = &old.history[1].kind else {
+        assert!(old.resident());
+        let Kind::Tools(rows) = &history[1].kind else {
             unreachable!()
         };
         assert_eq!(rows[0].line.status.state, JobState::Completed);
         assert_eq!(
-            kinds(&new.history),
+            kinds(&new.settled(false)),
             ["user", "reasoning", "text", "answered", "status"]
         );
     }
@@ -1524,19 +1701,12 @@ pub(crate) mod tests {
     #[test]
     fn a_reasoning_blocks_parts_are_keyed_titled_and_timed_apart() {
         let reasoning = AssistantItem::reasoning("r", 0, "one\ntwo\n\n**Second**\n\nbody", None);
-        let completed = SessionEvent::ResponseCompleted {
-            attempt: AttemptRef {
-                request: RecordSeq::new(0).request(),
-                attempt: 1,
-            },
-            message: RecordSeq::new(1).message(),
-            outcome: CompletedOutcome::Answer,
-            reasoning: vec![ReasoningSpan {
-                item: "r".parse().unwrap(),
-                began: 2_000,
-                ended: 16_000,
-            }],
-        };
+        let completed = completed(
+            RecordSeq::new(0).request(),
+            RecordSeq::new(1).message(),
+            CompletedOutcome::Answer,
+            Some((2_000, 16_000)),
+        );
         let records = vec![record(1, assistant(vec![reasoning])), record(2, completed)];
         let mut window = Window::opened(root(), page(0, records), Vec::new(), Vec::new());
         let items = history(&mut window, &ObservationSnapshot::default());
@@ -1556,12 +1726,12 @@ pub(crate) mod tests {
         };
         let expected = [
             (
-                Key::Section(Box::new(block.clone()), 0),
+                Key::Section(Arc::new(block.clone()), 0),
                 folded("Reasoning", "one\ntwo"),
                 None,
             ),
             (
-                Key::Section(Box::new(block), 1),
+                Key::Section(Arc::new(block), 1),
                 folded("Second", "body"),
                 Some(Time::Took(14_000)),
             ),
@@ -1569,14 +1739,11 @@ pub(crate) mod tests {
         assert_eq!(parts, expected);
     }
 
-    /// What holds a script's calls is a prefix of them in the order made, whatever order
-    /// pages and the calls told as they are made arrive in: a call read and then told is
-    /// one; a call told while calls before it are left to read waits for them, then joins;
-    /// a page that begins at no call held is left; a page that ends before what is held
-    /// leaves what is held saying what follows.
+    /// Overlapping pages and live updates preserve the prefix in job id order.
+    /// A live update beyond a gap waits for the missing page; a page that starts
+    /// beyond a gap or ends before the current prefix does not change it.
     #[test]
     fn a_scripts_calls_are_a_prefix_whatever_order_they_arrive_in() {
-        let id = |id| JobId::new(id).unwrap();
         let ids = |ids: &[u64]| ids.iter().map(|at| id(*at)).collect::<Vec<_>>();
         let mut calls = Calls::default();
         calls.read(None, ids(&[2, 3]), false);
@@ -1601,32 +1768,17 @@ pub(crate) mod tests {
     }
 
     /// The calls a script made show under its row as they are held, apart from the frame's
-    /// rows: a first page in the order made with what is left to read after it, a script's
+    /// rows: a first page in job id order with what is left to read after it, a script's
     /// own calls a level further in, a later page after the last held; a new script's calls
     /// as they are made; a script with no page served all left to read; a rejoin leaving
     /// what was made meanwhile to read; an earlier page leaving what is held.
     #[test]
     fn a_scripts_calls_show_under_its_row_a_page_at_a_time() {
-        let nested = |id: u64, parent: u64| {
-            let mut job = job(id, 0, "x");
-            let mut spec = (*job.spec).clone();
-            (spec.parent, spec.origin) = (JobId::new(parent).ok(), None);
-            job.spec = Arc::new(spec);
-            job
-        };
-        let script = |id: u64| {
-            let mut job = job(id, 3, "s");
-            let mut spec = (*job.spec).clone();
-            spec.role = JobRole::Script;
-            job.spec = Arc::new(spec);
-            job
-        };
-        let id = |id| JobId::new(id).unwrap();
-        let created = |job: &JobEnvelope| SessionEvent::JobCreated {
-            job: job.id,
-            spec: job.spec.clone(),
-        };
-        let records = vec![record(1, created(&script(1))), record(2, user("meanwhile"))];
+        let first_script = script(1, 3);
+        let records = vec![
+            record(1, created(&first_script)),
+            record(2, user("meanwhile")),
+        ];
         let first = ChildPage {
             parent: id(1),
             after: None,
@@ -1642,7 +1794,7 @@ pub(crate) mod tests {
         let mut window = Window::opened(
             root(),
             page(0, records.clone()),
-            vec![script(1)],
+            vec![first_script.clone()],
             vec![first, theirs],
         );
         let live = ObservationSnapshot::default();
@@ -1684,7 +1836,7 @@ pub(crate) mod tests {
         let before = rows(&live, &window, &mut drawn);
         let mut changed = nested(3, 1);
         transition(&mut changed, JobState::Running, 3_400);
-        window.jobs.insert(id(3), changed);
+        window.jobs.insert(changed.id, changed);
         let mut asking = ObservationSnapshot::default();
         let approval = skyhook_display::tool::policy::AuthorizationRequest {
             agent: root(),
@@ -1712,20 +1864,18 @@ pub(crate) mod tests {
             jobs: vec![nested(5, 1)],
             more: false,
         }]);
-        let applied = |entry| Applied {
-            entry: Some(entry),
-            ..Applied::default()
-        };
         // A script started live takes its calls as it makes them, none of them a row of the
         // frame's own.
-        window.observe(&record(3, created(&script(6))), applied(2), None);
-        window.jobs.insert(id(6), script(6));
+        let live_script = script(6, 3);
+        window.observe(&record(3, created(&live_script)), applied(2), None);
+        window.jobs.insert(live_script.id, live_script);
         let mut inner = nested(7, 6);
         Arc::make_mut(&mut inner.spec).role = JobRole::Script;
         window.observe(&record(4, created(&inner)), applied(3), None);
-        window.jobs.insert(id(7), inner);
-        window.observe(&record(5, created(&nested(8, 7))), applied(4), None);
-        window.unheld(vec![nested(8, 7)]);
+        window.jobs.insert(inner.id, inner);
+        let call = nested(8, 7);
+        window.observe(&record(5, created(&call)), applied(4), None);
+        window.unheld(vec![call]);
         assert_eq!(shown(&window, 6), [row(7, 6, 1), row(8, 7, 2)]);
         // A page read while the call still ran neither duplicates it nor replaces
         // the state the session let go of while that page was in flight.
@@ -1745,17 +1895,17 @@ pub(crate) mod tests {
         assert_eq!(shown(&window, 6), [row(7, 6, 1), row(8, 7, 2)]);
         let rows: Vec<_> = (history(&mut window, &live).into_iter())
             .map(|item| match item.kind {
-                Kind::Tools(rows) => rows.iter().filter_map(ToolRow::job_id).collect(),
+                Kind::Tools(rows) => rows.iter().filter_map(|row| row.job_id()).collect(),
                 _ => Vec::new(),
             })
             .collect();
-        // The previous range, containing script 1, did not change.
-        assert_eq!(rows, [Vec::new(), vec![id(6)]]);
+        // Neither the earlier script nor the intervening input changed.
+        assert_eq!(rows, [vec![id(6)]]);
         // A script no page was served for has all its calls left to read.
         let unserved = Window::opened(
             root(),
             page(0, records.clone()),
-            vec![script(1)],
+            vec![first_script.clone()],
             Vec::new(),
         );
         assert_eq!(shown(&unserved, 1), [more(1, None)]);
@@ -1768,7 +1918,7 @@ pub(crate) mod tests {
             jobs: vec![nested(2, 1)],
             more: true,
         };
-        let fresh = Window::opened(root(), page(0, records), vec![script(1)], vec![fresh]);
+        let fresh = Window::opened(root(), page(0, records), vec![first_script], vec![fresh]);
         let mut rejoined = window.rejoined(fresh);
         let held = [
             row(2, 1, 1),
@@ -1812,14 +1962,7 @@ pub(crate) mod tests {
         assert!(!windows.resume(&child, None));
         assert_eq!(windows.current().unwrap().agent(), &root());
         windows.show(open(child.clone(), 0, vec![]));
-        windows.observe(
-            &record(6, user("while away")),
-            Applied {
-                entry: Some(5),
-                ..Applied::default()
-            },
-            None,
-        );
+        windows.observe(&record(6, user("while away")), applied(5), None);
         assert!(windows.current().unwrap().is_empty());
         assert!(windows.resume(&root(), Some(6)));
         let back = windows.current().unwrap();
@@ -1852,9 +1995,8 @@ pub(crate) mod tests {
         let delivered = |events| SessionEvent::MessageCommitted {
             message: Message::User(vec![UserPart::JobEvents { events }]),
         };
-        let id = JobId::new(1).unwrap();
         let message = JobEvent::Message(AgentMessage {
-            id,
+            id: id(1),
             name: Some("review".parse().unwrap()),
             message: RecordSeq::new(1).message(),
             text: "**Checking**".into(),
@@ -1869,7 +2011,7 @@ pub(crate) mod tests {
         let edited = JobEvent::Edited {
             paths: vec!["a.rs".into()],
         };
-        let call = AssistantItem::tool_call("c", 0, tool_call("c", "read"));
+        let call = tool_call("c", 0, "read");
         let records = vec![
             record(3, delivered(vec![host.clone(), edited.clone()])),
             record(4, requested()),
@@ -1884,17 +2026,10 @@ pub(crate) mod tests {
             Vec::new(),
         );
         let at = RecordSeq::new(4).request();
-        window.facts.requests.insert(
-            at,
-            request(RequestPhase::Open {
-                attempt: 1,
-                message: None,
-                usage: None,
-            }),
-        );
+        window.facts.requests.insert(at, open_request());
         let mut live = ObservationSnapshot::default();
-        let items = window.project(&live, None).ranges.pop().unwrap().1;
-        let tail = items.tail(&live, false);
+        let items = projected(&mut window, &live);
+        let tail = items.tail(&live, false, &mut Windows::default());
         assert!(items.settled(false).is_empty());
         assert_eq!(kinds(&tail), ["events", "tools", "events"]);
         let Kind::Events(latest) = &tail[2].kind else {
@@ -1921,7 +2056,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             kinds(&chat::fold(
-                items.tail(&live, true),
+                items.tail(&live, true, &mut Windows::default()),
                 true,
                 &Default::default(),
                 &Default::default()
@@ -1941,7 +2076,7 @@ pub(crate) mod tests {
             .responses
             .insert((root(), at), ObservedResponse::Streaming(streaming));
         assert_eq!(
-            kinds(&items.tail(&live, false)),
+            kinds(&items.tail(&live, false, &mut Windows::default())),
             ["events", "text", "events", "tools", "events"]
         );
     }
@@ -1958,12 +2093,8 @@ pub(crate) mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let applied = |entry| Applied {
-            entry: Some(entry),
-            ..Applied::default()
-        };
         window.observe(&record(9, user("go")), applied(3), None);
-        let call = AssistantItem::tool_call("c", 0, tool_call("c", "read"));
+        let call = tool_call("c", 0, "read");
         window.observe(&record(10, assistant(vec![call])), applied(4), None);
         window.observe(&record(11, requested()), applied(5), None);
         let mut other = (*record(12, user("elsewhere"))).clone();
@@ -1971,12 +2102,7 @@ pub(crate) mod tests {
         window.observe(&Arc::new(other), applied(6), None);
         assert_eq!((window.records.len(), window.earlier()), (3, Some(3)));
         let request_at = RecordSeq::new(11).request();
-        let open = RequestPhase::Open {
-            attempt: 1,
-            message: None,
-            usage: None,
-        };
-        window.facts.requests.insert(request_at, request(open));
+        window.facts.requests.insert(request_at, open_request());
         let delta = ResponseEvent::Delta {
             block: BlockRef::single("r"),
             kind: ItemKind::Reasoning,
@@ -1990,12 +2116,15 @@ pub(crate) mod tests {
         };
         window.observe(&record(13, status), applied(6), None);
         let mut live = ObservationSnapshot::default();
-        let items = window.project(&live, None).ranges.pop().unwrap().1;
-        assert_eq!(kinds(items.settled(false)), ["user", "tools"]);
-        assert_eq!(kinds(&items.tail(&live, false)), ["status"]);
+        let items = projected(&mut window, &live);
+        assert_eq!(kinds(&items.settled(false)), ["user", "tools"]);
+        assert_eq!(
+            kinds(&items.tail(&live, false, &mut Windows::default())),
+            ["status"]
+        );
         let streaming = ObservedResponse::Streaming(streaming);
         live.views.responses.insert((root(), request_at), streaming);
-        let tail = items.tail(&live, false);
+        let tail = items.tail(&live, false, &mut Windows::default());
         assert_eq!(kinds(&tail), ["reasoning", "status"]);
         let Kind::Reasoning(reasoning) = &tail[0].kind else {
             unreachable!()
@@ -2007,9 +2136,9 @@ pub(crate) mod tests {
         };
         assert_eq!((&reasoning.shown, reasoning.live), (&folded, true));
         assert_eq!(reasoning.time(), Some(Time::Since(50_000)));
-        assert_eq!(kinds(items.settled(true)), ["user"]);
+        assert_eq!(kinds(&items.settled(true)), ["user"]);
         let chat = chat::fold(
-            items.tail(&live, true),
+            items.tail(&live, true, &mut Windows::default()),
             true,
             &Default::default(),
             &Default::default(),
@@ -2035,14 +2164,9 @@ pub(crate) mod tests {
         use skyhook_display::session::{Answer, ResidentLedger};
 
         let at = RecordSeq::new(2).request();
-        let open = request(RequestPhase::Open {
-            attempt: 1,
-            message: None,
-            usage: None,
-        });
         let mut live = ObservationSnapshot {
             requests: ResidentLedger::opened(
-                [(at, open)].into(),
+                [(at, open_request())].into(),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -2089,14 +2213,48 @@ pub(crate) mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let shown = window
-            .project(&live, None)
-            .ranges
-            .pop()
-            .unwrap()
-            .1
-            .tail(&live, false);
+        let items = projected(&mut window, &live);
+        let mut windows = Windows::default();
+        let shown = items.tail(&live, false, &mut windows);
         assert_eq!(kinds(&shown), ["reasoning", "reasoning", "text", "text"]);
+        // Growth can revisit an earlier block, or switch timing without adding text.
+        let original = live.views.responses[&(root(), at)].clone();
+        let held = original
+            .blocks()
+            .iter()
+            .map(|block| block.text.len())
+            .sum::<usize>();
+        use skyhook_display::{Change, Growth, Piece, Streamed};
+        let mut refresh = |change| {
+            let streamed = Streamed {
+                agent: root(),
+                request: at,
+                change,
+            };
+            assert!(windows.streamed(&mut live, streamed).unwrap());
+            let updated = items.tail(&live, false, &mut windows);
+            assert_eq!(updated, items.tail(&live, false, &mut Windows::default()));
+            updated
+        };
+        let part = Piece::Appended {
+            block: 2,
+            at: text[1].text.len(),
+            text: "!".into(),
+        };
+        let grown = refresh(Change::Grew(Growth {
+            held,
+            current: 2,
+            pieces: vec![part],
+        }));
+        assert_eq!(shown[..2], grown[..2]);
+        assert_ne!(grown[2], shown[2]);
+        let active = refresh(Change::Grew(Growth {
+            held: held + 1,
+            current: 1,
+            pieces: Vec::new(),
+        }));
+        assert!(matches!(&active[1].kind, Kind::Reasoning(part) if part.live));
+        assert_eq!(refresh(Change::Whole(original)), shown);
         let chosen = HashMap::from([(shown[0].key.clone(), true), (shown[1].key.clone(), false)]);
 
         // The read sees the commit first. The observation is still streaming.
@@ -2117,19 +2275,7 @@ pub(crate) mod tests {
         let failed = SessionEvent::AgentFailed {
             failure: skyhook_display::session::Failure::Other("down".into()),
         };
-        let completed = SessionEvent::ResponseCompleted {
-            attempt: AttemptRef {
-                request: at,
-                attempt: 1,
-            },
-            message,
-            outcome: CompletedOutcome::Answer,
-            reasoning: vec![ReasoningSpan {
-                item: "r".parse().unwrap(),
-                began: 2500,
-                ended: 3000,
-            }],
-        };
+        let completed = completed(at, message, CompletedOutcome::Answer, Some((2500, 3000)));
         let mut newer = page(
             2,
             vec![record(3, reply), record(4, completed), record(5, failed)],
@@ -2143,17 +2289,16 @@ pub(crate) mod tests {
                 turn: None,
             },
         );
-        let mut done = request(RequestPhase::Completed {
-            attempt: 1,
-            at: 4_000,
-            usage: None,
-            reply: Some(message),
-        });
+        let mut done = completed_request(message, 4_000);
         done.phased = RecordSeq::new(4);
         newer.facts.requests.insert(at, done);
         let mut window = window.rejoined(Window::opened(root(), newer, Vec::new(), Vec::new()));
-        let committed = window.project(&live, None).ranges.pop().unwrap().1;
-        let items = [committed.settled(false), &committed.tail(&live, false)].concat();
+        let committed = projected(&mut window, &live);
+        let items = [
+            committed.settled(false),
+            committed.tail(&live, false, &mut Windows::default()),
+        ]
+        .concat();
         assert_eq!(
             kinds(&items),
             ["user", "reasoning", "reasoning", "text", "text", "answered"]
@@ -2174,7 +2319,7 @@ pub(crate) mod tests {
             unreachable!()
         };
         assert_eq!(
-            (&**model, *took, &**text),
+            (&**model, *took, text.joined().as_str()),
             ("stand/deep", Some(2_000), "**openclose**")
         );
     }
@@ -2289,10 +2434,6 @@ pub(crate) mod tests {
         assert_eq!(shape(&past), (4, 2, Some(6)));
         let live = ObservationSnapshot::default();
         assert_eq!(history(&mut past, &live).len(), 4);
-        let applied = |entry| Applied {
-            entry: Some(entry),
-            ..Applied::default()
-        };
         past.observe(&record(12, user("told")), applied(11), None);
         past.prepend(
             page(3, vec![record(4, user("before"))]),
@@ -2314,7 +2455,7 @@ pub(crate) mod tests {
         // A call drawn as waiting is drawn as the job that took it up once the record that
         // made the job is read.
         let message = RecordSeq::new(3).message();
-        let call = AssistantItem::tool_call("a", 1, tool_call("a", "read"));
+        let call = tool_call("a", 1, "read");
         let records = vec![
             record(1, user("read it")),
             record(2, requested()),
@@ -2325,7 +2466,7 @@ pub(crate) mod tests {
         let rows = |window: &mut Window| -> Vec<RowKey> {
             (history(window, &live).into_iter())
                 .flat_map(|item| match item.kind {
-                    Kind::Tools(rows) => rows.into_iter().map(|row| row.key).collect(),
+                    Kind::Tools(rows) => rows.into_iter().map(|row| row.key.clone()).collect(),
                     _ => Vec::new(),
                 })
                 .collect()
@@ -2343,13 +2484,7 @@ pub(crate) mod tests {
         let missed = page(
             3,
             vec![
-                record(
-                    4,
-                    SessionEvent::JobCreated {
-                        job: made.id,
-                        spec: made.spec.clone(),
-                    },
-                ),
+                record(4, created(&made)),
                 record(5, user("meanwhile")),
                 record(6, user("still")),
             ],
@@ -2363,28 +2498,11 @@ pub(crate) mod tests {
         // Jobs the session let go of while nothing was told stand as it last held them, newer
         // than a call read on a page before: a call read running that ended shows as it
         // ended, even when its creation is outside the transcript window.
-        let id = |id| JobId::new(id).unwrap();
-        let script = {
-            let mut job = job(1, 3, "s");
-            let mut spec = (*job.spec).clone();
-            spec.role = JobRole::Script;
-            job.spec = Arc::new(spec);
-            job
-        };
-        let call = {
-            let mut job = job(2, 0, "x");
-            let mut spec = (*job.spec).clone();
-            (spec.parent, spec.origin) = (Some(id(1)), None);
-            job.spec = Arc::new(spec);
-            job
-        };
+        let script = script(1, 3);
+        let call = nested(2, 1);
         let mut read_running = call.clone();
         transition(&mut read_running, JobState::Running, 3_000);
         let other = job(5, 0, "y");
-        let created = |job: &JobEnvelope| SessionEvent::JobCreated {
-            job: job.id,
-            spec: job.spec.clone(),
-        };
         let records = vec![record(1, created(&script)), record(2, created(&other))];
         let first = ChildPage {
             parent: id(1),
@@ -2392,7 +2510,7 @@ pub(crate) mod tests {
             jobs: vec![read_running],
             more: false,
         };
-        let jobs = vec![script.clone(), other.clone()];
+        let jobs = vec![script, other];
         let mut held = Window::opened(root(), page(0, records.clone()), jobs.clone(), vec![first]);
         held.unheld(vec![call]);
         let fresh = Window::opened(root(), page(0, records), jobs, Vec::new());
@@ -2427,11 +2545,7 @@ pub(crate) mod tests {
                 record(4, user("another input")),
             ],
         );
-        let mut open = request(RequestPhase::Open {
-            attempt: 1,
-            message: None,
-            usage: None,
-        });
+        let mut open = open_request();
         open.phased = RecordSeq::new(3);
         held.facts.requests.insert(at.request(), open);
         let held = Window::opened(root(), held, Vec::new(), Vec::new());
@@ -2466,10 +2580,13 @@ pub(crate) mod tests {
         window.fill(missed, Vec::new(), Vec::new());
         let changes = window.project(&live, None);
         assert!(changes.unauthenticated);
-        let failures: Vec<_> = changes
+        let items = changes
             .ranges
+            .into_iter()
+            .flat_map(|(_, patch)| patch.into_items().settled(false))
+            .collect::<Vec<_>>();
+        let failures: Vec<_> = items
             .iter()
-            .flat_map(|(_, items)| &items.history)
             .filter_map(|item| match &item.kind {
                 Kind::Failure(failure) => Some((&item.key, failure.summary.as_str())),
                 _ => None,

@@ -34,8 +34,8 @@ pub(crate) struct Jobs {
     /// Live only: per agent, its newest response with a call that has ended.
     pub(super) answered: HashMap<AgentId, MessageSeq>,
     dirty: Dirty,
-    /// Jobs whose status changed since the last take, which their transaction writes.
-    changed: BTreeSet<JobId>,
+    /// Status before the first change in this transaction, none for a new job.
+    changed: BTreeMap<JobId, Option<JobStatus>>,
     /// Jobs a change may have settled, which the next sweep evicts unless a lifecycle
     /// rule or a held descendant keeps them.
     leaving: Vec<JobId>,
@@ -174,7 +174,7 @@ impl Jobs {
             self.calls.insert(origin.clone(), id);
         }
         self.last = self.last.max(id.get());
-        self.changed.insert(id);
+        self.changed.insert(id, None);
         self.hold(id, entry);
     }
 
@@ -187,7 +187,6 @@ impl Jobs {
         if cancelled && entry.cancel == CancelState::Open {
             entry.cancel = CancelState::Requested { watched: None };
         }
-        self.leaving.push(id);
         self.hold(id, entry);
     }
 
@@ -198,6 +197,9 @@ impl Jobs {
     }
 
     fn hold(&mut self, id: JobId, entry: JobFacts) {
+        if !entry.resident() {
+            self.leaving.push(id);
+        }
         self.index.adopt(entry.spec.parent, id);
         self.index.add(id, &entry.agent, &Footprint::of(&entry));
         self.dirty.job(id);
@@ -215,13 +217,16 @@ impl Jobs {
         change: impl FnOnce(&mut JobFacts, &Stamps) -> T,
     ) -> Option<T> {
         let entry = self.entries.get_mut(&id)?;
-        let (before, status) = (Footprint::of(entry), JobStatus::of(entry));
+        let before = Footprint::of(entry);
+        let status = (!self.changed.contains_key(&id)).then(|| JobStatus::of(entry));
         let changed = change(entry, &self.stamps);
         if entry.end().is_some() && entry.restart().is_none() {
             entry.live.handles = None;
         }
-        if JobStatus::of(entry) != status {
-            self.changed.insert(id);
+        if let Some(status) = status
+            && JobStatus::of(entry) != status
+        {
+            self.changed.insert(id, Some(status));
         }
         let after = Footprint::of(entry);
         self.dirty.job(id);
@@ -282,11 +287,12 @@ impl Jobs {
         evicted
     }
 
-    /// The status of each job that changed since the last take, as it is now.
-    pub(crate) fn take_changed(&mut self) -> Vec<(JobId, JobStatus)> {
+    /// Each changed job's status before this transaction and as it leaves it.
+    pub(crate) fn take_changed(
+        &mut self,
+    ) -> impl Iterator<Item = (JobId, Option<JobStatus>, JobStatus)> + '_ {
         let changed = std::mem::take(&mut self.changed).into_iter();
-        let status = |id| Some((id, JobStatus::of(self.get(id)?)));
-        changed.filter_map(status).collect()
+        changed.filter_map(|(id, before)| Some((id, before, JobStatus::of(self.get(id)?))))
     }
 
     /// Whether every status change has been taken.

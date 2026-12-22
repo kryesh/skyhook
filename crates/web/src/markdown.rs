@@ -3,10 +3,10 @@
 //! link is what its reader's resolver makes of it.
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Tag};
-
-use skyhook_display::markdown::events;
+use skyhook_markdown::{Prose, events};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
@@ -214,12 +214,55 @@ pub fn nodes(
     resolve: impl Fn(&str) -> Target,
     picture: impl Fn(&str) -> Option<Picture>,
 ) -> Vec<Block> {
+    read(text, resolve, picture, |_, _| {})
+}
+
+/// The parsed blocks already on screen. A replacement never inherits blocks
+/// by identity or length alone.
+#[derive(Default)]
+pub struct MessageBlocks {
+    source: Arc<str>,
+    through: usize,
+    count: usize,
+    blocks: Vec<Arc<Block>>,
+}
+
+impl AsRef<[Arc<Block>]> for MessageBlocks {
+    fn as_ref(&self) -> &[Arc<Block>] {
+        &self.blocks
+    }
+}
+
+impl MessageBlocks {
+    pub fn update(&mut self, text: Arc<str>) {
+        if !text.starts_with(&self.source[..self.through]) || !Prose::resumes(&text, self.through) {
+            self.through = 0;
+            self.count = 0;
+        }
+        let start = self.through;
+        self.blocks.truncate(self.count);
+        let suffix = read(&text[start..], untrusted, Picture::of, |end, count| {
+            self.through = start + end;
+            self.count = self.blocks.len() + count;
+        });
+        self.blocks.extend(suffix.into_iter().map(Arc::new));
+        self.source = text;
+    }
+}
+
+fn read(
+    text: &str,
+    resolve: impl Fn(&str) -> Target,
+    picture: impl Fn(&str) -> Option<Picture>,
+    mut keep: impl FnMut(usize, usize),
+) -> Vec<Block> {
+    let mut prose = Prose::default();
     let mut stack = vec![Open::Root(Vec::new())];
     // Past the deepest nesting drawn, what opens reads as its words, gathered in one frame
     // at the bound: the tree stays shallow whatever the text, so nothing that walks it
     // runs out of stack, and each word is put once, so the work is the text's length.
     let mut deeper = 0usize;
-    for (event, _) in events(text) {
+    for (event, range) in events(text) {
         match event {
             Event::Start(_) if stack.len() > DEEPEST => {
                 if deeper == 0 {
@@ -229,11 +272,16 @@ pub fn nodes(
             }
             Event::End(_) if deeper > 1 => deeper -= 1,
             Event::Start(tag) => stack.push(open(tag, &resolve, &picture)),
-            Event::End(_) => {
+            Event::End(tag) => {
                 deeper = deeper.saturating_sub(1);
                 let closed = stack.pop().expect("an end closes what a start opened");
                 let parent = stack.last_mut().expect("the root is never closed");
                 close(closed, parent);
+                if let Open::Root(blocks) = parent
+                    && let Some(end) = prose.end(text, tag, &range)
+                {
+                    keep(end, blocks.len());
+                }
             }
             Event::Text(words) | Event::Html(words) | Event::InlineHtml(words) => {
                 inline(&mut stack, Inline::Text(words.into_string()));
@@ -544,6 +592,24 @@ pub fn words(block: &Block, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_messages_match_a_whole_read_even_when_a_reference_resolves_late() {
+        let mut shown = MessageBlocks::default();
+        let mut check = |text: &str| {
+            shown.update(text.into());
+            let whole = nodes(text, untrusted, Picture::of);
+            assert!(shown.blocks.iter().map(Arc::as_ref).eq(&whole), "{text:?}");
+        };
+        let text = "One *word*.\n\n## Two\n\n**Hello**\n\n[see][ref]\n\n```txt\n# heading\n\n```\n\n[ref]: /path";
+        for end in 0..=text.len() {
+            check(&text[..end]);
+        }
+        check(&text.replace("One", "New"));
+        check("Short");
+        check("one\n\n- list\n\n- item");
+        check("one\n\n- list\n\n- item\n    continuation");
+    }
 
     fn text(words: &str) -> Inline {
         Inline::Text(words.to_owned())

@@ -9,28 +9,43 @@ use libsql::ffi;
 use proc_macro2::Literal;
 use quote::quote;
 
-/// The session journal's schema.
-const JOURNAL: &str = include_str!("session.sql");
+/// The frozen format 2 layout, also used by the upgrade fixture.
+const BASELINE: &str = include_str!("session.sql");
 
-/// The journal's schema image, as `&[u8]`: the bytes every session is created from.
+/// Script calls completed and delivered by the root before being journaled.
+const RECORDINGS: &str = "ALTER TABLE job ADD COLUMN recorded_start_millis INTEGER;
+    ALTER TABLE job ADD COLUMN recorded_end_millis INTEGER
+      CHECK ((recorded_start_millis IS NULL) = (recorded_end_millis IS NULL));";
+
+/// The current schema image and the same SQL for upgrading older journals.
 #[proc_macro]
-pub fn image(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    match build(JOURNAL) {
+pub fn journal(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match build() {
         Ok(image) => {
             let image = Literal::byte_string(&image);
-            quote!(#image)
+            quote! {
+                const IMAGE: &[u8] = #image;
+                const RECORDINGS: &str = #RECORDINGS;
+                #[cfg(test)]
+                pub(super) const FORMAT_2: &str = #BASELINE;
+            }
         }
-        Err(message) => quote!(compile_error!(#message)),
+        Err(message) => quote!(compile_error!(#message);),
     }
     .into()
 }
 
-/// An empty in-memory database after `ddl`, serialized.
-fn build(ddl: &str) -> Result<Vec<u8>, String> {
+fn build() -> Result<Vec<u8>, String> {
     let db = Connection::open()?;
-    db.execute(ddl)
-        .map_err(|message| format!("the session journal's schema: {message}"))?;
-    db.serialize()
+    db.execute(BASELINE)?;
+    db.execute(RECORDINGS)?;
+    db.execute("PRAGMA user_version = 3")?;
+    // SQLite serializes in rollback mode. Set the write and read versions to WAL so
+    // enabling WAL need not journal and sync a change to page one of every new file.
+    let mut image = db.serialize()?;
+    image[18] = 2;
+    image[19] = 2;
+    Ok(image)
 }
 
 /// A connection of the SQLite libsql builds, closed when dropped.

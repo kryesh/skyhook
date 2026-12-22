@@ -21,7 +21,7 @@ use tokio::{
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
-use super::{CallId, CallIds, Frame, Violation};
+use super::{CallId, CallIds, Carried, Frame, Set, Violation, WorkerFrame};
 
 /// The most bytes a frame of a call's stream takes before it is sent in pieces.
 const PART_BYTES: usize = 64 * 1024;
@@ -148,12 +148,12 @@ struct Queued<F> {
 }
 
 impl<F: Frame> Queued<F> {
-    fn of(frame: F, written: Option<oneshot::Sender<()>>) -> Self {
+    fn of(frame: F) -> Self {
         let length = encoded_bytes(&frame);
         Self {
             frame,
             length,
-            written,
+            written: None,
         }
     }
 }
@@ -200,7 +200,7 @@ impl<F: Frame> Outbox<F> {
     /// Send `frame` after every frame sent before it on its stream. Once the writer
     /// has stopped, the frame is dropped.
     pub fn send(&self, frame: F) {
-        let queued = Queued::of(frame, None);
+        let queued = Queued::of(frame);
         self.queue(|waiting| waiting.push(queued));
     }
 
@@ -209,8 +209,17 @@ impl<F: Frame> Outbox<F> {
     /// meanwhile gathers into its next frame, rather than each piece of it taking a
     /// frame and a credit of its own.
     pub fn send_data(&self, frame: F) -> impl Future<Output = ()> + use<F> {
+        let length = encoded_bytes(&frame);
+        self.send_measured(frame, length)
+    }
+
+    fn send_measured(&self, frame: F, length: usize) -> impl Future<Output = ()> + use<F> {
         let (taken, written) = oneshot::channel::<()>();
-        let queued = Queued::of(frame, Some(taken));
+        let queued = Queued {
+            frame,
+            length,
+            written: Some(taken),
+        };
         self.queue(|waiting| waiting.push(queued));
         async move {
             let _ = written.await;
@@ -220,7 +229,7 @@ impl<F: Frame> Outbox<F> {
     /// Send credit for a call's stream ahead of the frames waiting: returning
     /// credit never waits behind another call's data.
     pub fn acknowledge(&self, frame: F) {
-        let queued = Queued::of(frame, None);
+        let queued = Queued::of(frame);
         self.queue(|waiting| waiting.acknowledgements.push_back(queued));
     }
 
@@ -229,6 +238,29 @@ impl<F: Frame> Outbox<F> {
     /// written to its end.
     pub fn withdraw(&self, call: CallId) -> Vec<F> {
         (self.queue(|waiting| waiting.withdraw(call))).unwrap_or_default()
+    }
+}
+
+impl<S: Set> Outbox<WorkerFrame<S>> {
+    /// The batch has already been measured, apart from the frame around it.
+    pub(super) fn send_events<O: Carried<S>>(
+        &self,
+        id: CallId,
+        (batch, bytes): (Vec<O::Event>, usize),
+    ) -> impl Future<Output = ()> + use<S, O> {
+        let frame = |batch| WorkerFrame::<S>::Events {
+            id,
+            events: O::into_events(batch),
+        };
+        // Every set wraps the events in a Vec. Beyond the empty array's header,
+        // MessagePack stores a 16- or 32-bit count once it no longer fits in four bits.
+        let count_bytes = match batch.len() {
+            0..=15 => 0,
+            16..=65_535 => 2,
+            _ => 4,
+        };
+        let length = encoded_bytes(&frame(Vec::new())) + count_bytes + bytes;
+        self.send_measured(frame(batch), length)
     }
 }
 
@@ -611,6 +643,27 @@ mod tests {
         WorkerFrame::InputAck { id }
     }
 
+    /// A frame's measured length must match its encoding exactly: it decides which
+    /// frames can begin in pieces and how much room to take without growing.
+    #[test]
+    fn event_sizes_include_the_call_and_array_header() {
+        let (outbox, writer) = Outbox::<WorkerFrame>::new();
+        for (id, count, size) in [(1, 15, 1), (128, 16, 3), (u64::MAX, 1, LARGE)] {
+            let batch: Vec<_> = (0..count)
+                .map(|_| ReadEvent::Bytes(vec![7; size]))
+                .collect();
+            let bytes = batch.iter().map(encoded_bytes).sum();
+            let _written = outbox.send_events::<Read>(call_id(id), (batch, bytes));
+            let Some(Taken::Frame(queued)) = lock(&writer.waiting).take() else {
+                panic!("event frame not queued");
+            };
+            assert_eq!(
+                queued.length,
+                rmp_serde::to_vec(&queued.frame).unwrap().len()
+            );
+        }
+    }
+
     /// Frames arrive whole and in order however the stream splits them, several in
     /// one read or one across many, events and ends too large for one frame in
     /// pieces put back together, and an acknowledgement sent after them first, the
@@ -683,7 +736,7 @@ mod tests {
 
     /// Append `frame` to `stream`, in pieces when it is too large for one frame.
     fn encoded(stream: &mut Vec<u8>, frame: WorkerFrame) {
-        let mut pieces = encode_frame(stream, Queued::of(frame, None)).unwrap();
+        let mut pieces = encode_frame(stream, Queued::of(frame)).unwrap();
         while let Some(left) = pieces {
             pieces = left.encode_next(stream).unwrap();
         }

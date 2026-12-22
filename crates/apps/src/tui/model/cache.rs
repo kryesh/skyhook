@@ -1,15 +1,16 @@
 use super::changes::Changes;
 use super::entries::{Dep, History, Inputs};
-use super::live::{live_tail, live_tail_responses};
+use super::live::{Live, grow_tail, live_tail, live_tail_responses};
 use super::{Entry, EntryKey, EntryView, Tab};
 use skyhook_base::job::JobId;
+use skyhook_display::Refresh;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::RequestSeq;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map};
 
 /// Retains rendered journal content across journal records and streaming events.
 /// History folds new records and rebuilds only the entries whose sources changed;
-/// the live tail and working indicator are rebuilt on each update. The caller
+/// the tail patches just the blocks that grew or changed timing. The caller
 /// invalidates it for presentation changes, which rebuild everything, as do a
 /// new agent, tab or detail setting, and a new day, since earlier times then show
 /// their date; a toggled entry rebuilds only its source.
@@ -22,9 +23,9 @@ pub struct ContentCache {
     identity: Option<BuiltFor>,
     history: History,
     /// Requests whose responses form the live tail.
-    live: Vec<RequestSeq>,
+    live: Vec<Live>,
     /// The built agent's requests whose responses changed since.
-    dirty_responses: HashSet<RequestSeq>,
+    dirty_responses: HashMap<RequestSeq, Refresh>,
     invalid: HashSet<Dep>,
     /// What changed since the renderer last took the changes.
     changes: Changes,
@@ -45,9 +46,14 @@ impl ContentCache {
     /// can replace content, reorder blocks, or end a block without changing its text.
     /// Never infer cache validity from string lengths.
     /// Another agent's are built afresh when it shows.
-    pub fn streamed(&mut self, agent: &AgentId, request: RequestSeq) {
+    pub fn streamed(&mut self, agent: &AgentId, request: RequestSeq, refresh: Refresh) {
         if (self.identity.as_ref()).is_some_and(|built| &built.agent == agent) {
-            self.dirty_responses.insert(request);
+            match self.dirty_responses.entry(request) {
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert(refresh);
+                }
+                hash_map::Entry::Occupied(mut slot) => slot.get_mut().include(refresh),
+            }
         }
     }
 
@@ -98,10 +104,27 @@ impl ContentCache {
             all_details,
             today,
         };
-        let dirty_responses = std::mem::take(&mut self.dirty_responses);
-        changed.extend(dirty_responses.iter().copied().map(Dep::Request));
         changed.extend(self.invalid.drain());
         let rebuild = self.identity.as_ref() != Some(&identity);
+        // A stream-only refresh does not edit any historical entries. Ledger
+        // changes, retries, disclosures and authoritative reads take the full path.
+        if !rebuild
+            && tab == Tab::Conversation
+            && changed.is_empty()
+            && self.history.same_places(inputs)
+            && grow_tail(
+                inputs,
+                &mut self.live,
+                &self.dirty_responses,
+                entries,
+                self.history.len(),
+                &mut self.changes,
+            )
+        {
+            self.dirty_responses.clear();
+            return;
+        }
+        changed.extend(self.dirty_responses.keys().copied().map(Dep::Request));
         let old = if rebuild {
             self.identity = Some(identity);
             let old = std::mem::take(entries);
@@ -113,19 +136,24 @@ impl ContentCache {
             tail
         };
         if tab == Tab::Conversation {
-            // Native events can replace equal-length text, reorder items, or end
-            // blocks: the live suffix is rebuilt whole, never journal entries.
             let requests: Vec<_> = if rebuild {
                 live_tail_responses(inputs, agent)
             } else {
-                let mut requests: Vec<_> =
-                    self.live.iter().copied().chain(dirty_responses).collect();
+                let mut requests: Vec<_> = self
+                    .live
+                    .iter()
+                    .map(|live| live.request)
+                    .chain(self.dirty_responses.keys().copied())
+                    .collect();
                 requests.sort_unstable();
                 requests.dedup();
                 requests
             };
             self.live = live_tail(inputs, requests, entries);
+        } else {
+            self.live.clear();
         }
+        self.dirty_responses.clear();
         // A rebuild keeps the layout of entries unchanged at their positions; a
         // reply committing to history takes the place of its live entries.
         let offset = if rebuild { 0 } else { self.history.len() };
@@ -400,9 +428,37 @@ mod tests {
             fold.refresh();
         }
         let streaming = fold.app.snapshot.clone();
-        turn.delta("text", ItemKind::Text, "answer");
+        // The call ends reasoning, restoring the working indicator. Its arguments
+        // keep streaming into the observation without changing the transcript.
+        turn.delta("call", ItemKind::ToolCall, "{");
+        next_response(&mut fold.app).await;
+        assert!(fold.app.content_dirty);
+        fold.refresh();
+        assert!(matches!(
+            fold.app.entries().last().unwrap().key(),
+            EntryKey::Working(_)
+        ));
+        fold.app.dirty = false;
+        turn.delta("call", ItemKind::ToolCall, "}");
+        next_response(&mut fold.app).await;
+        assert!(!fold.app.dirty && !fold.app.content_dirty);
+        assert!(streamed(&fold.app.snapshot, "{}"));
+        turn.delta("text", ItemKind::Text, "ans");
         next_response(&mut fold.app).await;
         fold.refresh();
+        // Two reads before the next frame; neither touches the reasoning.
+        for suffix in ["w\r", "er"] {
+            turn.delta("text", ItemKind::Text, suffix);
+            next_response(&mut fold.app).await;
+        }
+        let changes = fold.refresh();
+        let answer = fold
+            .app
+            .entries()
+            .iter()
+            .position(|entry| entry.body() == "answer")
+            .unwrap();
+        assert_eq!(changes.dirty, [answer]);
         // An equal-length authoritative replacement at the end must invalidate entries.
         let key = (agent, request);
         let provisional = fold.app.snapshot.views.responses[&key].blocks()[0]
@@ -636,9 +692,9 @@ mod tests {
             let job = job_of_call(&records, id).unwrap();
             tree.push((job, 0));
             tree.extend(records.iter().filter_map(|record| match &record.event {
-                SessionEvent::JobCreated { job: child, spec } if spec.parent == Some(job) => {
-                    Some((*child, 2))
-                }
+                SessionEvent::JobCreated {
+                    job: child, spec, ..
+                } if spec.parent == Some(job) => Some((*child, 2)),
                 _ => None,
             }));
         }

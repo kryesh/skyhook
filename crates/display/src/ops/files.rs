@@ -3,13 +3,13 @@
 use crate::identity::AgentId;
 use crate::session::{ChangeAuthor, FileChange, Page, RecordSeq};
 use serde::{Deserialize, Serialize};
+use skyhook_base::workspace::{Details, Diffed, FileDiff, MAX_LINES, Refusal};
 use skyhook_base::{bounded::Bounded, files::ReadFrom, path::TargetPath};
 use skyhook_config::target::TargetRef;
-use skyhook_root::{Diffed, FileDiff, MAX_LINES, Refusal};
 use std::collections::{BTreeMap, HashSet};
 
 /// The directory `dir`, each entry marked with how it differs from the `HEAD` of the
-/// directory's repository, as [`skyhook_root::Listing`] names it, and whether Git ignores it.
+/// directory's repository, as [`skyhook_base::workspace::Listing`] names it, and whether Git ignores it.
 #[derive(Serialize, Deserialize)]
 pub struct Tree {
     pub dir: TargetPath,
@@ -64,8 +64,12 @@ impl FileRead {
     /// as long as it now is. Answers where the page after it begins.
     pub fn onto(self, held: &mut Vec<u8>) -> Option<ReadFrom> {
         let next = self.next();
-        held.truncate(usize::try_from(self.offset).unwrap_or(usize::MAX));
-        held.extend_from_slice(&self.bytes);
+        if self.offset == 0 {
+            *held = self.bytes.into_vec();
+        } else {
+            held.truncate(usize::try_from(self.offset).unwrap_or(usize::MAX));
+            held.extend_from_slice(&self.bytes);
+        }
         next
     }
 }
@@ -79,7 +83,7 @@ pub struct Find {
 }
 
 /// How the workspace differs from `HEAD` under `base`, file by file, with at most
-/// [`LINES`](skyhook_root::LINES) lines of hunks shown across all of them, and of each file
+/// [`LINES`](skyhook_base::workspace::LINES) lines of hunks shown across all of them, and of each file
 /// in `extra` as many more as it names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Diff {
@@ -88,10 +92,10 @@ pub struct Diff {
 }
 
 /// What a diff compares with `HEAD`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Base {
     /// The whole workspace: everything uncommitted.
-    Head,
+    Head(Details),
     /// The files the session's journal records changed on its root, by its jobs, its
     /// host or its viewers, and those below a directory it records removed.
     Session,
@@ -177,7 +181,7 @@ impl Differences {
         let mut changed = Vec::new();
         let mut gone = Vec::new();
         changes(held, files, |change| match change {
-            Change::New(file) | Change::Other(file) => changed.push(file.clone()),
+            Change::New(file) | Change::Other(_, file) => changed.push(file.clone()),
             Change::Gone(path) => gone.push(path.clone()),
         });
         let same = before.is_some_and(|held| held.more() == *more);
@@ -192,21 +196,34 @@ impl Differences {
         matches!(self.0, Ok(Diffed::Files { more: true, .. }))
     }
 
+    /// Compare subscriptions, e.g. when switching between an inventory and full detail.
+    /// When acquiring detail for a previously omitted file, an editor can
+    /// keep a read that matches the new answer.
+    pub fn changed_since(
+        &self,
+        before: &Self,
+        keep: impl Fn(&FileDiff, &FileDiff) -> bool,
+        mut moved: impl FnMut(&TargetPath, bool),
+    ) {
+        changes(
+            before.files().unwrap_or_default(),
+            self.files().unwrap_or_default(),
+            |change| match change {
+                Change::New(file) => moved(&file.path, true),
+                Change::Other(old, file) if old.mark == file.mark && keep(old, file) => {}
+                Change::Other(_, file) => moved(&file.path, false),
+                Change::Gone(path) => moved(path, true),
+            },
+        );
+    }
+
     /// Hold a push, telling `moved` each changed path and whether it came or went.
     /// Only a whole snapshot needs comparing against every file held.
     pub fn pushed(&mut self, push: FilesPush, mut moved: impl FnMut(&TargetPath, bool)) {
         match push {
             FilesPush::Afresh(answer) => {
                 let next = Self::of(answer);
-                changes(
-                    self.files().unwrap_or_default(),
-                    next.files().unwrap_or_default(),
-                    |change| match change {
-                        Change::New(file) => moved(&file.path, true),
-                        Change::Other(file) => moved(&file.path, false),
-                        Change::Gone(path) => moved(path, true),
-                    },
-                );
+                next.changed_since(self, |_, _| false, moved);
                 *self = next;
             }
             FilesPush::Changed { files, gone, more } => {
@@ -242,7 +259,7 @@ fn order(files: &mut [FileDiff]) {
 
 enum Change<'a> {
     New(&'a FileDiff),
-    Other(&'a FileDiff),
+    Other(&'a FileDiff, &'a FileDiff),
     Gone(&'a TargetPath),
 }
 
@@ -255,7 +272,7 @@ fn changes(held: &[FileDiff], files: &[FileDiff], mut each: impl FnMut(Change<'_
         }
         match held.next_if(|old| old.path == file.path) {
             None => each(Change::New(file)),
-            Some(old) if old != file => each(Change::Other(file)),
+            Some(old) if old != file => each(Change::Other(old, file)),
             Some(_) => {}
         }
     }
@@ -267,7 +284,7 @@ fn changes(held: &[FileDiff], files: &[FileDiff], mut each: impl FnMut(Change<'_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook_root::{Difference, Mark};
+    use skyhook_base::workspace::{Difference, Mark};
 
     /// Pages are held where each begins: a file cut shorter between two pages answers an
     /// empty last page at its new length, and is held as long as that.
@@ -312,6 +329,7 @@ mod tests {
                         path: TargetPath::new(path),
                         mark,
                         difference: Difference::Binary,
+                        digest: None,
                     });
                 }
             }

@@ -1,13 +1,5 @@
-//! Automatic presentation of finished results, and the schema annotations it
-//! reads: `x-skyhook-preview` declares fields never shortened or text keeping
-//! both ends, and JSON-declared text is classified when saved.
+//! Automatic presentation of finished results.
 use super::*;
-use jsonschema::{JsonType, JsonTypeSet};
-use skyhook_tools::output::{FieldPresentation, PREVIEW};
-use skyhook_tools::schema::{
-    ABSENT,
-    navigate::{Node, Resolver, accepts, declared_types},
-};
 
 /// Preview the saved result within the budget, showing its complete fields and
 /// presented diagnostics whole; none when the run saved no result.
@@ -16,13 +8,6 @@ pub(super) fn project(
     cancellation: &super::super::CancellationToken,
 ) -> Result<Option<preview::Preview>, ToolError> {
     let root = FieldPointer::result();
-    if saved.presented.complete().contains(&root) {
-        return Ok(saved.result()?.map(|value| preview::Preview {
-            value,
-            shape: None,
-            truncated: Vec::new(),
-        }));
-    }
     let Some(result) = saved
         .product
         .as_ref()
@@ -30,335 +15,46 @@ pub(super) fn project(
     else {
         return Ok(None);
     };
+    let complete = saved.presented.complete().contains(&root);
+    if complete || fits_inline(saved, result) {
+        if !complete {
+            check_cancelled(cancellation)?;
+        }
+        return Ok(saved.result()?.map(|value| preview::Preview {
+            value,
+            shape: None,
+            truncated: Vec::new(),
+        }));
+    }
     let presented = &saved.presented;
     let reading = stream::Reading::Sampled { presented };
     let mut input = stream::json_text(saved, &root, result, reading)?;
     let clipped = input.take_clipped();
-    preview::preview(input, &root, presented, &clipped, cancellation).map(Some)
-}
-
-/// Insert `null` for each member the schema declares but `value` at `field` lacks, where
-/// the schema provably applies: a union branch counts only as the one that matches. A
-/// member whose schema declares the value its absence stands for stays absent; that
-/// value is returned under the member's pointer instead.
-pub(crate) fn fill_absent(
-    value: &mut Value,
-    field: &FieldPointer,
-    schema: &Value,
-) -> BTreeMap<FieldPointer, Value> {
-    fn visit<'a>(
-        value: &mut Value,
-        field: &FieldPointer,
-        schemas: &[Node<'a>],
-        root: &'a Value,
-        standing: &mut BTreeMap<FieldPointer, Value>,
-    ) {
-        if schemas.is_empty() {
-            return;
-        }
-        let applicable = ApplicableSchemas::new(schemas, root, value, Branches::Unique);
-        match value {
-            Value::Object(map) => {
-                for key in applicable.declared() {
-                    if map.contains_key(key) {
-                        continue;
-                    }
-                    match applicable.absent(key) {
-                        Some(stands) => drop(standing.insert(field.property(key), stands.clone())),
-                        None => drop(map.insert(key.clone(), Value::Null)),
-                    }
-                }
-                for (key, child) in map {
-                    let schemas = applicable.property(key);
-                    visit(child, &field.property(key), &schemas, root, standing);
-                }
-            }
-            Value::Array(items) => {
-                for (index, child) in items.iter_mut().enumerate() {
-                    let schemas = applicable.item(index);
-                    visit(child, &field.index(index), &schemas, root, standing);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut standing = BTreeMap::new();
-    visit(value, field, &[Node::root(schema)], schema, &mut standing);
-    standing
-}
-
-/// Apply the schema annotations in one walk, including those inside a complete
-/// field (a script can extract them). Only finalization needs JSON candidates.
-pub(crate) fn annotate(
-    value: &Value,
-    field: &FieldPointer,
-    schema: &Value,
-    presented: &mut Presented,
-    mut candidates: Option<&mut BTreeSet<FieldPointer>>,
-) {
-    fn visit(
-        value: &Value,
-        field: &FieldPointer,
-        schemas: &[Node<'_>],
-        root: &Value,
-        presented: &mut Presented,
-        candidates: &mut Option<&mut BTreeSet<FieldPointer>>,
-    ) {
-        if schemas.is_empty() {
-            return;
-        }
-        let applicable = ApplicableSchemas::new(schemas, root, value, Branches::Matching);
-        if let Some(shown) = applicable.presentation()
-            && (shown == FieldPresentation::Complete || value.is_string())
-        {
-            presented.extend([(field.clone(), shown)]);
-        }
-        match value {
-            Value::String(_) => {
-                if let Some(candidates) = candidates
-                    && applicable.declares_json()
-                {
-                    candidates.insert(field.clone());
-                }
-            }
-            Value::Object(map) => {
-                for (key, child) in map {
-                    let schemas = applicable.property(key);
-                    visit(
-                        child,
-                        &field.property(key),
-                        &schemas,
-                        root,
-                        presented,
-                        candidates,
-                    );
-                }
-            }
-            Value::Array(items) => {
-                for (index, child) in items.iter().enumerate() {
-                    let schemas = applicable.item(index);
-                    visit(
-                        child,
-                        &field.index(index),
-                        &schemas,
-                        root,
-                        presented,
-                        candidates,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-    visit(
-        value,
-        field,
-        &[Node::root(schema)],
-        schema,
+    Ok(Some(preview::preview(
+        input,
+        &root,
         presented,
-        &mut candidates,
-    );
+        &clipped,
+        cancellation,
+    )?))
 }
 
-/// Which `anyOf`/`oneOf` branches apply to a value.
-#[derive(Clone, Copy)]
-enum Branches {
-    /// Every branch the value may match: annotations hold wherever any may apply.
-    Matching,
-    /// The branch only when it is the one the value matches.
-    Unique,
-}
-
-// Share schema navigation across annotation queries over in-memory values.
-struct ApplicableSchemas<'a>(Vec<Node<'a>>);
-
-impl<'a> ApplicableSchemas<'a> {
-    fn new(schemas: &[Node<'a>], root: &'a Value, value: &Value, branches: Branches) -> Self {
-        let resolver = Resolver::new(root);
-        let mut applicable = Vec::new();
-        for schema in schemas {
-            expand(
-                &resolver,
-                *schema,
-                value,
-                branches,
-                &mut applicable,
-                &mut Vec::new(),
-            );
-        }
-        Self(applicable)
-    }
-
-    fn declared(&self) -> impl Iterator<Item = &'a String> {
-        (self.0.iter())
-            .filter_map(|node| node.schema.get("properties")?.as_object())
-            .flat_map(serde_json::Map::keys)
-    }
-
-    /// The presentation these schemas declare: complete when any does.
-    fn presentation(&self) -> Option<FieldPresentation> {
-        let declared = (self.0.iter()).filter_map(|node| {
-            node.schema[PREVIEW]
-                .as_str()?
-                .parse::<FieldPresentation>()
-                .ok()
-        });
-        declared.min_by_key(|presentation| *presentation != FieldPresentation::Complete)
-    }
-
-    /// The value the member `key` stands for when absent, as its schemas declare it.
-    fn absent(&self, key: &str) -> Option<&'a Value> {
-        (self.property(key).into_iter()).find_map(|node| node.schema.get(ABSENT))
-    }
-
-    fn declares_json(&self) -> bool {
-        self.0
-            .iter()
-            .any(|node| node.schema["contentMediaType"] == "application/json")
-    }
-
-    fn property(&self, key: &str) -> Vec<Node<'a>> {
-        self.0
-            .iter()
-            .filter_map(|node| Some(node.child(node.schema.get("properties")?.get(key)?)))
-            .collect()
-    }
-
-    fn item(&self, index: usize) -> Vec<Node<'a>> {
-        self.0.iter().filter_map(|node| node.item(index)).collect()
-    }
-}
-
-// Follow schema references and applicable enum/union branches without making a
-// blanket rule for similarly named fields in other variants.
-fn expand<'a>(
-    resolver: &Resolver<'a>,
-    node: Node<'a>,
-    value: &Value,
-    branches: Branches,
-    out: &mut Vec<Node<'a>>,
-    refs: &mut Vec<Node<'a>>,
-) {
-    // A partial result may omit required siblings. Their absence must not disable
-    // annotations on fields that were successfully captured.
-    out.push(node);
-    if let Some(target) = resolver.target(node)
-        && !refs.iter().any(|active| active.is(target))
-    {
-        refs.push(target);
-        expand(resolver, target, value, branches, out, refs);
-        refs.pop();
-    }
-    for key in ["anyOf", "oneOf", "allOf"] {
-        let Some(alternatives) = node.schema.get(key).and_then(Value::as_array) else {
-            continue;
-        };
-        let applies: Vec<_> = (alternatives.iter().map(|branch| node.child(branch)))
-            .filter(|branch| key == "allOf" || matches(resolver, *branch, value, &mut Vec::new()))
-            .collect();
-        if key == "allOf" || matches!(branches, Branches::Matching) || applies.len() == 1 {
-            for branch in applies {
-                expand(resolver, branch, value, branches, out, refs);
-            }
+/// The first fit shows every member unchanged if the compact value and an
+/// empty list of cuts fit even without exemptions, and no text field needs
+/// shortening. Leave splicing and all uncertain fits to the streaming walker.
+fn fits_inline(saved: &Saved, result: &Value) -> bool {
+    fn within_lines(value: &Value) -> bool {
+        match value {
+            Value::String(text) => text.lines().nth(preview::TEXT_LINES).is_none(),
+            Value::Object(map) => map.values().all(within_lines),
+            // Strings inside an array are samples, not line-limited text fields.
+            _ => true,
         }
     }
-}
-
-// A sound match never rejects a value its schema accepts, so it follows JSON
-// Schema rather than how typed tools read values: an integral number is an
-// integer, numbers are equal by value, and `required` applies only to objects.
-fn instance_of(types: JsonTypeSet, value: &Value) -> bool {
-    accepts(types, value)
-        || (types.contains(JsonType::Integer) && value.as_f64().is_some_and(|n| n.fract() == 0.0))
-}
-
-fn equal(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Number(left), Value::Number(right)) => left.as_f64() == right.as_f64(),
-        (Value::Array(left), Value::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| equal(left, right))
-        }
-        (Value::Object(left), Value::Object(right)) => {
-            left.len() == right.len()
-                && (left.iter())
-                    .all(|(key, left)| right.get(key).is_some_and(|right| equal(left, right)))
-        }
-        _ => left == right,
-    }
-}
-
-fn matches<'a>(
-    resolver: &Resolver<'a>,
-    node: Node<'a>,
-    value: &Value,
-    refs: &mut Vec<Node<'a>>,
-) -> bool {
-    let schema = node.schema;
-    if schema == &Value::Bool(false) {
-        return false;
-    }
-    if let Some(target) = resolver.target(node)
-        && !refs.iter().any(|active| active.is(target))
-    {
-        refs.push(target);
-        let applies = matches(resolver, target, value, refs);
-        refs.pop();
-        if !applies {
-            return false;
-        }
-    }
-    if let Some(constant) = schema.get("const")
-        && !equal(constant, value)
-    {
-        return false;
-    }
-    if let Some(variants) = schema.get("enum").and_then(Value::as_array)
-        && !variants.iter().any(|variant| equal(variant, value))
-    {
-        return false;
-    }
-    if declared_types(schema).is_some_and(|types| !instance_of(types, value)) {
-        return false;
-    }
-    if let Some(required) = schema.get("required").and_then(Value::as_array)
-        && value.is_object()
-        && required
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|key| value.get(key).is_none())
-    {
-        return false;
-    }
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-        for (key, property) in properties {
-            if let Some(child) = value.get(key)
-                && !matches(resolver, node.child(property), child, refs)
-            {
-                return false;
-            }
-        }
-    }
-    // Any branch of a union suffices, which keeps the match lax but sound.
-    for key in ["allOf", "anyOf", "oneOf"] {
-        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-            let mut matching = branches
-                .iter()
-                .map(|branch| matches(resolver, node.child(branch), value, refs));
-            let applies = if key == "allOf" {
-                matching.all(|applies| applies)
-            } else {
-                matching.any(|applies| applies)
-            };
-            if !applies {
-                return false;
-            }
-        }
-    }
-    true
+    saved.result_bytes + b"[]".len() <= preview::Accounting::Preview.budget()
+        && saved.result_bytes <= preview::TEXT_BYTES
+        && saved.fields().next().is_none()
+        && within_lines(result)
 }
 
 #[cfg(test)]
@@ -371,6 +67,7 @@ mod tests {
         },
         tool::ToolOutput,
     };
+    use skyhook_tools::output::PREVIEW;
 
     /// A job of `manager` that saved `value` under `schema`, failing with `error`
     /// when one is given.
@@ -387,6 +84,44 @@ mod tests {
             None => JobOutcome::Completed(output.into()),
         };
         super::super::tests::fixture_with(manager, agent, Some(schema), Some(outcome)).await
+    }
+
+    /// Inline results and captured results have the same first fit, including
+    /// text limits. Inside arrays, newlines alone do not cut strings.
+    #[tokio::test]
+    async fn inline_projection_agrees_with_the_streaming_preview() {
+        let (_root, manager, agent) = crate::job::tests::runtime().await;
+        let schema = json!({"type":"object", "properties": {
+            "log":{"type":"string", PREVIEW:"ends"},
+            "whole":{"type":"string", PREVIEW:"complete"}
+        }});
+        let lines = "é\r\n".repeat(preview::TEXT_LINES);
+        for value in [
+            json!(null),
+            json!({"log":lines, "items":[format!("{lines}more"), -0.0, 1e100, "😀\\\""]}),
+            json!({"log":format!("{lines}more"), "whole":format!("{lines}more")}),
+            json!({"nested":{"log":format!("{lines}more")}}),
+        ] {
+            let id = fixture(&manager, &agent, value.clone(), schema.clone(), None).await;
+            let mut saved = manager.test_output(id).await.test_saved();
+            let token = crate::job::CancellationToken::new();
+            let expected = preview::preview(
+                value.to_string().as_bytes(),
+                &FieldPointer::result(),
+                &saved.presented,
+                &Default::default(),
+                &token,
+            )
+            .unwrap();
+            let cancelled = token.child_token();
+            cancelled.cancel();
+            assert!(project(&mut saved, &cancelled).is_err());
+            let actual = project(&mut saved, &token).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
     }
 
     /// Follows a truncation marker or page continuation as a new field query.
@@ -590,57 +325,5 @@ mod tests {
             }
             assert_eq!(format!("{prefix}{remaining}"), text);
         }
-    }
-
-    /// A member whose schema declares what its absence stands for is left absent and
-    /// reported with that value, here in the branch that applies and nested in it.
-    #[test]
-    fn absent_members_fill_only_where_one_branch_provably_applies() {
-        let tagged = serde_json::json!({"oneOf": [
-            {"type":"object", "required":["kind"], "properties":{
-                "kind":{"const":"a"}, "x":{}, "done":{ABSENT:true},
-                "nested":{"type":"object", "properties":{"y":{}, "count":{ABSENT:0}}},
-            }},
-            {"type":"object", "required":["kind"], "properties":{"kind":{"const":"b"}, "z":{ABSENT:1}}},
-        ]});
-        let mut value = serde_json::json!({"kind":"a", "nested":{}});
-        let fill = |value: &mut Value, schema| fill_absent(value, &FieldPointer::root(), schema);
-        let standing = fill(&mut value, &tagged);
-        assert_eq!(
-            value,
-            serde_json::json!({"kind":"a", "nested":{"y":null}, "x":null})
-        );
-        let pointer = |pointer: &str| pointer.parse::<FieldPointer>().unwrap();
-        assert_eq!(
-            standing,
-            BTreeMap::from([
-                (pointer("/done"), Value::Bool(true)),
-                (pointer("/nested/count"), serde_json::json!(0)),
-            ])
-        );
-        // Either branch accepts the value, so neither is known to apply.
-        let untagged = serde_json::json!({"anyOf": [
-            {"type":"object", "properties":{"lines":{}}},
-            {"type":"object", "properties":{"next":{}}},
-        ]});
-        let mut value = serde_json::json!({"lines":1});
-        fill(&mut value, &untagged);
-        assert_eq!(value, serde_json::json!({"lines":1}));
-        // JSON Schema accepts 3.0 as the constant 3, so neither branch is unique.
-        let numeric = serde_json::json!({"anyOf": [
-            {"properties":{"n":{"const":3}, "a":{}}},
-            {"properties":{"b":{}}},
-        ]});
-        let mut value = serde_json::json!({"n":3.0});
-        fill(&mut value, &numeric);
-        assert_eq!(value, serde_json::json!({"n":3.0}));
-        // A branch discriminated through its own composition is told apart too.
-        let composed = serde_json::json!({"anyOf": [
-            {"allOf": [{"properties":{"kind":{"const":"a"}}, "required":["kind"]}], "properties":{"x":{}}},
-            {"allOf": [{"properties":{"kind":{"const":"b"}}, "required":["kind"]}], "properties":{"y":{}}},
-        ]});
-        let mut value = serde_json::json!({"kind":"a"});
-        fill(&mut value, &composed);
-        assert_eq!(value, serde_json::json!({"kind":"a", "x":null}));
     }
 }

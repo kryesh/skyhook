@@ -17,9 +17,7 @@ use skyhook_base::hex::Sha256;
 mod classify;
 mod images;
 pub use classify::{Classifier, Finished, Step, classify};
-pub use images::{
-    DecodeError, FitError, Image, ImageBytes, ImageEdge, ImageFormat, ImageLimits, Prepared,
-};
+pub use images::{DecodeError, FitError, Image, ImageBytes, ImageEdge, ImageFormat, ImageLimits};
 
 /// The largest single attachment a provider request can load, text or image.
 pub const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024;
@@ -273,13 +271,13 @@ pub enum AttachmentRef {
 
 /// Blob contents a provider request references, loaded by the session store.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LoadedBlobs(HashMap<BlobDigest, Arc<[u8]>>);
+pub struct LoadedBlobs(Arc<HashMap<BlobDigest, Arc<Vec<u8>>>>);
 
 impl LoadedBlobs {
     pub fn get(&self, blob: &BlobRef) -> Result<&[u8], LoadError> {
         self.0
             .get(&blob.sha256)
-            .map(|bytes| &**bytes)
+            .map(|bytes| bytes.as_slice())
             .ok_or(LoadError::NotLoaded)
     }
 
@@ -298,12 +296,22 @@ impl LoadedBlobs {
         self.0.contains_key(&blob.sha256)
     }
 
-    pub fn shared(&self, blob: &BlobRef) -> Option<Arc<[u8]>> {
-        self.0.get(&blob.sha256).cloned()
+    /// Forget references outside the current request without changing any request
+    /// that a provider still holds.
+    pub fn retain(&mut self, keep: impl Fn(&BlobRef) -> bool) {
+        let keep = |digest: &BlobDigest, bytes: &Arc<Vec<u8>>| {
+            keep(&BlobRef {
+                sha256: *digest,
+                bytes: bytes.len() as u64,
+            })
+        };
+        if self.0.iter().any(|(digest, bytes)| !keep(digest, bytes)) {
+            Arc::make_mut(&mut self.0).retain(|digest, bytes| keep(digest, bytes));
+        }
     }
 
-    pub fn insert(&mut self, blob: BlobRef, bytes: impl Into<Arc<[u8]>>) {
-        self.0.insert(blob.sha256, bytes.into());
+    pub fn insert(&mut self, blob: BlobRef, bytes: Vec<u8>) {
+        Arc::make_mut(&mut self.0).insert(blob.sha256, Arc::new(bytes));
     }
 }
 
