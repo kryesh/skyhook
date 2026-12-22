@@ -2,12 +2,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use skyhook::tool::ToolRegistryBuilder;
 use skyhook::tool::catalog::RegistryError;
-use skyhook_base::bounded::Bounded;
 
 use super::{Documented, Tool};
 use crate::capabilities::SecurityCapability;
 use crate::store::{
-    Cursor, ListQuery, Listed, NodeId, NodeKind, Page, Search, SearchError, SpentWork, TaskId,
+    ListQuery, Listed, NodeId, NodeKind, Page, Search, SearchError, Slots, SpentWork, TaskId,
 };
 
 /// The events a task read shows of its child's, `more` flagging the rest.
@@ -73,9 +72,8 @@ struct StartableArgs {
     running: Vec<NodeId>,
     #[serde(default)]
     spent: Vec<SpentWork>,
-    /// The last page's `next`
-    after: Option<Cursor>,
-    limit: Bounded<1, 1000>,
+    /// How many to start
+    limit: Slots,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -138,12 +136,12 @@ pub(super) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
         requires: &[SecurityCapability::Coordinate.capability()],
         ..read(
             "research_startable",
-            "The work that can start next. Continue with after = next until next is null",
+            "The first `limit` of the work that can start now. No review starts while your question to the user is open",
             Documented::Generated,
         )
     }
     .reads(builder, |store, a: StartableArgs| {
-        store.startable(&a.running, &a.spent, a.after, a.limit)
+        store.startable(&a.running, &a.spent, a.limit)
     })?;
     read(
         "research_synthesis",
@@ -153,7 +151,7 @@ pub(super) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
     .reads(builder, |store, a: SynthesisArgs| store.synthesis(&a.spent))?;
     read(
         "research_node",
-        "Read nodes in one call, merged or not, as an array in the order of `ids`: each the node of its kind with its neighbours, evidence, latest task ids and, for a premise or flaw, any status proposed outside its phase, for a state, its accesses by path, the flaws leaving it wrong, their decided premises and its latest check with the premises it rests on, for a candidate, its actions, chain, assessment, verdict and any proposed outside their phase, status, confidence, tests and the environments recorded for it; research_list lists those for any candidate",
+        "Read nodes in one call, merged or not, as an array in the order of `ids`: each the node of its kind with its neighbours, evidence, latest task ids and, for a component, its latest inventory look, `current` while it stands, for a premise or flaw, any status proposed outside its phase, for a state, its accesses by path, the flaws leaving it wrong, their decided premises and its latest check with the premises it rests on, for a candidate, its actions, chain, assessment, verdict and any proposed outside their phase, status, confidence, tests and the environments recorded for it; research_list lists those for any candidate",
         Documented::Described,
     )
     .reads(builder, |store, a: NodeArgs| store.nodes(&a.ids))?;

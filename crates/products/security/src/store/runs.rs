@@ -25,10 +25,46 @@ pub(crate) const SCHEMA: Schema = Schema::extended(
             include_str!("search.sql"),
             crate::store::ledger::views::derived_views!()
         ),
-        &[],
+        &[(4, merge_probes)],
     ),
     seed,
 );
+
+/// A sweep takes the paths a probe did, every component in scope is looked at, a failing
+/// deployment premise excludes a candidate by itself, and a write-up has parts. An earlier
+/// report stands whole as its summary.
+pub(in crate::store) fn merge_probes(db: &Db) -> DbResult<()> {
+    db.batch(concat!(
+        "DROP VIEW finding_scenario;
+         DROP VIEW candidate_state;
+         DROP VIEW candidate_result;
+         DROP VIEW flaw_standing;
+         DROP VIEW premise_standing;
+         ALTER TABLE run_probe RENAME TO run_location;
+         INSERT INTO run_location(kind) VALUES ('code');
+         CREATE INDEX event_examined ON event(id) WHERE kind='examined';
+         ALTER TABLE component DROP COLUMN input;
+         ALTER TABLE finding ADD COLUMN affected TEXT NOT NULL DEFAULT '';
+         ALTER TABLE finding ADD COLUMN cause TEXT NOT NULL DEFAULT '';
+         ALTER TABLE finding ADD COLUMN reproduction TEXT NOT NULL DEFAULT '';
+         ALTER TABLE finding ADD COLUMN fix TEXT NOT NULL DEFAULT '';
+         ALTER TABLE finding ADD COLUMN not_shown TEXT NOT NULL DEFAULT '';
+         UPDATE task SET phase='sweep' WHERE phase='probe';
+         UPDATE task_node SET phase='sweep' WHERE phase='probe';
+         UPDATE candidate_verdict SET verdict='unproven' WHERE verdict='excluded';
+         DELETE FROM run_phase WHERE phase='probe';
+         DELETE FROM task_phase WHERE name='probe';
+         DELETE FROM verdict_kind WHERE name='excluded';
+         INSERT INTO event_kind(name) VALUES ('examined'),('answered');
+         DELETE FROM bearing_rule;",
+        crate::store::ledger::views::derived_views!()
+    ))?;
+    bearing_rules(db, Seeding::Fill)?;
+    crate::store::ledger::fold::rebuild(db).map_err(|error| match error {
+        Error::Db(error) => error,
+        error => corrupt(error.to_string()),
+    })
+}
 
 fn seed(db: &Db, seeding: Seeding) -> DbResult<()> {
     let dictionaries = Dictionaries(db, seeding);
@@ -160,11 +196,30 @@ impl Store {
         self.read(started)
     }
 
+    /// Record that the run examines `revision` of its target from now.
+    pub(crate) fn examined(&self, actor: &AgentId, revision: &Text) -> Result<EventId> {
+        self.note(actor, EventKind::Examined, revision)
+    }
+
+    /// Record the answer to the user's request, in place of any before it.
+    pub(crate) fn answer(&self, actor: &AgentId, answer: &Text) -> Result<EventId> {
+        self.note(actor, EventKind::Answered, answer)
+    }
+
+    /// Record `note` of the run itself, which bears on no node.
+    fn note(&self, actor: &AgentId, kind: EventKind, note: &Text) -> Result<EventId> {
+        self.write(|db| {
+            audit(db, actor, kind, Some(note), |event| {
+                Ok((event, Marks::default()))
+            })
+        })
+    }
+
     /// Record the run as its session first opens, with `options`, and as it opens each time,
     /// what its modes can work.
     pub(crate) fn open_run(&self, options: Option<RunOptions>, workable: &Workable) -> Result<()> {
         let phases = json_list(&Vec::from_iter(&workable.phases))?;
-        let probes = json_list(&Vec::from_iter(&workable.probes))?;
+        let locations = json_list(&Vec::from_iter(&workable.locations))?;
         self.write(|db| {
             if let Some(options) = options {
                 db.execute(
@@ -172,27 +227,27 @@ impl Store {
                     params![now(), options.threshold, options.workers.get()],
                 )?;
             }
-            let probed = |db: &Db| {
+            let examined = |db: &Db| {
                 rows(
                     db,
-                    "SELECT kind FROM run_probe ORDER BY kind",
+                    "SELECT kind FROM run_location ORDER BY kind",
                     Vec::new(),
                     |row| Ok(row.get::<String>(0)?),
                 )
             };
-            let before = probed(db)?;
+            let before = examined(db)?;
             db.execute("DELETE FROM run_phase", Vec::new())?;
-            db.execute("DELETE FROM run_probe", Vec::new())?;
+            db.execute("DELETE FROM run_location", Vec::new())?;
             db.execute(
                 "INSERT INTO run_phase(phase) SELECT value FROM json_each(?1)",
                 params![phases],
             )?;
             db.execute(
-                "INSERT INTO run_probe(kind) SELECT value FROM json_each(?1)",
-                params![probes],
+                "INSERT INTO run_location(kind) SELECT value FROM json_each(?1)",
+                params![locations],
             )?;
-            if probed(db)? != before {
-                crate::store::ledger::fold::probes(db)?;
+            if examined(db)? != before {
+                crate::store::ledger::fold::reopened(db)?;
             }
             Ok(())
         })
@@ -200,37 +255,37 @@ impl Store {
 }
 
 /// The work a session's modes can do: each phase whose mode its root is offered, and the
-/// kinds of location its probe mode can read, a binary with `exec`, an interface with live work
-/// and `network`.
+/// kinds of location its sweeps can examine: code by reading, a binary with `exec`, an interface
+/// with live work and `network`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Workable {
     phases: BTreeSet<Phase>,
-    probes: BTreeSet<LocationKind>,
+    locations: BTreeSet<LocationKind>,
 }
 
 impl Workable {
     pub(crate) fn of(modes: &IndexMap<ModeName, Mode<Instructions>>) -> Self {
         let root = modes.get(&crate::modes::root());
-        let offered = |phase: Phase| {
-            let mode = modes.get(&phase.mode());
-            mode.filter(|mode| root.is_some_and(|root| mode.offered_to(root.capabilities.set())))
+        let offered = |mode: ModeName| {
+            let mode = modes.get(&mode)?;
+            (mode.offered_to(root?.capabilities.set())).then(|| mode.capabilities.set())
         };
         let phases = Phase::ALL
             .into_iter()
-            .filter(|phase| offered(*phase).is_some());
-        let probe = offered(Phase::Probe).map(|probe| probe.capabilities.set());
+            .filter(|phase| offered(phase.mode()).is_some());
         let live = crate::capabilities::SecurityCapability::Live.capability();
-        let probes = probe.into_iter().flat_map(|held| {
-            let holds = |capabilities: &[Capability]| capabilities.iter().all(|c| held.contains(c));
-            let binary = holds(&[Capability::Exec]).then_some(LocationKind::Binary);
-            let interface = holds(&[live.clone(), Capability::Network]);
-            binary
-                .into_iter()
-                .chain(interface.then_some(LocationKind::Interface))
+        let probe = offered(crate::modes::probe());
+        let probes = |capabilities: &[Capability]| {
+            probe.is_some_and(|held| capabilities.iter().all(|c| held.contains(c)))
+        };
+        let locations = LocationKind::ALL.into_iter().filter(|kind| match kind {
+            LocationKind::Code => offered(Phase::Sweep.mode()).is_some(),
+            LocationKind::Binary => probes(&[Capability::Exec]),
+            LocationKind::Interface => probes(&[live.clone(), Capability::Network]),
         });
         Self {
             phases: phases.collect(),
-            probes: probes.collect(),
+            locations: locations.collect(),
         }
     }
 }

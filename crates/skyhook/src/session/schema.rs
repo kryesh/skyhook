@@ -25,7 +25,7 @@ type Migration = fn(&Db) -> DbResult<()>;
 /// Each owner converts its rows, dictionaries, projections, triggers and persistent
 /// views as part of the step that changes them.
 const JOURNAL: [Option<Migration>; (VERSION - BASELINE) as usize] =
-    [Some(|db| db.batch(RECORDINGS))];
+    [Some(|db| db.batch(RECORDINGS)), Some(|db| db.batch(STATES))];
 
 /// One product's tables and how its sessions are presented in lists.
 #[derive(Clone, Copy, Debug)]

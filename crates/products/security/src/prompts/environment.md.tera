@@ -17,10 +17,10 @@ privileged test identities, and leave production state alone. Verify readiness w
 non-exploitative checks, recording what was observed versus still assumed.
 
 Record it with `research_environment`: instructions covering the revision and build, the
-container or target, startup and readiness checks, endpoints, configuration, resource ownership
+container or machine, startup and readiness checks, endpoints, configuration, resource ownership
 and stop procedure, and in `serves` each interface at its address. For a deployment, the
 instructions are its rules of engagement, never broader: addresses,
 identities by reference, rate, the operations and resources live work may change, what it must
-leave alone, and the window. Name the candidate your brief says it is for; one for probing is
-for none. Finish with the environment's id,
+leave alone, and the window. Name the candidate your brief says it is for, none
+when it is for any. Finish with the environment's id,
 readiness limitations, and what the work still needs, both also in its instructions.

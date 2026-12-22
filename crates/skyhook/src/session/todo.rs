@@ -161,7 +161,6 @@ mod tests {
                 time: chrono::DateTime::UNIX_EPOCH,
                 jobs: Vec::new(),
                 todos,
-                location: skyhook_tools::target::ExecutionLocation::root("/".into()),
                 host: None,
             };
             let event = crate::session::tests::committed(Message::State(state));

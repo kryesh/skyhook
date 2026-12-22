@@ -1,6 +1,6 @@
 //! Work each phase owes, derived from the graph: components owing an inventory look, paths a
-//! sweep or a probe, states a check across calls, premises a settling look, flaws a chain,
-//! candidates a review or a test, and root flaws a report.
+//! sweep, states a check across calls, premises a settling look, flaws a chain, candidates a
+//! review or a test, and root flaws a report.
 //! A subject is offered while it owes the phase, no task of it is live, and fewer than two of
 //! its tasks began at its current basis, the latest event of the phase's `bearing` on it; once
 //! two did and none is live it is exhausted until the basis moves, as is work the scheduler
@@ -14,6 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use skyhook::db::{Db, enum_column, params};
 use skyhook_base::job::JobId;
+use skyhook_display::config::mode::ModeName;
 
 use crate::store::*;
 
@@ -137,17 +138,9 @@ macro_rules! workable {
     };
 }
 
-/// The session's probes can read the locations of kind `$kind`.
-macro_rules! probes {
-    ($kind:literal) => {
-        concat!("EXISTS (SELECT 1 FROM run_probe WHERE kind='", $kind, "')")
-    };
-}
-pub(in crate::store) use probes;
-
 /// A phase derives its kept subjects with `$owed`, and reads them with the journal and
 /// scheduler's inputs: every subject without a live task, flagged when exhausted; or just
-/// those offered and `$ready`, past `?1` in key order or ranked highest first, then by key.
+/// those offered and `$ready`, in key order or ranked highest first, then by key.
 /// For bundled phases `$naming` selects at least the subjects about a node bound in `?1`,
 /// `$bundle` the bundle of the head bound in `?1`. An `inventoried` phase's paths are ready
 /// once no component they step through owes a pending look.
@@ -158,26 +151,24 @@ macro_rules! phase_sql {
             ..phase_sql!($phase, $kind, $owed, inventoried!("n.id"), $naming, $bundle)
         }
     };
-    (ranked $rank:expr, $after:expr; $phase:tt, $kind:literal, $owed:expr, $ready:expr,
+    (ranked $rank:expr; $phase:tt, $kind:literal, $owed:expr, $ready:expr,
         $naming:expr, $bundle:expr) => {
         Sql {
-            // The result and both retry checks use the same basis. Rank each offered node
-            // once, using the cursor's rank or computing it separately if no longer offered.
+            // The result and both retry checks use the same basis.
             page: concat!(
                 relations!(), ",subjects AS MATERIALIZED (SELECT w.node AS id,",
                 basis!($phase, "w.node"), " AS basis FROM work_owed w WHERE ", phase_sql!(@owed $phase),
                 "),ranked AS MATERIALIZED (SELECT n.id,n.basis,", $rank, " AS rank FROM subjects n \
                  WHERE ", retryable!($phase, "n.id", "n.basis"), " AND ", $ready,
                 ") SELECT r.id,n.title,r.basis FROM ranked r CROSS JOIN node n ON n.id=r.id \
-                 WHERE ?1=0 OR (-r.rank,r.id)>(-coalesce((SELECT rank FROM ranked WHERE id=?1),",
-                $after, "),?1) ORDER BY r.rank DESC,r.id"),
+                 ORDER BY r.rank DESC,r.id"),
             ..phase_sql!($phase, $kind, $owed, $ready, $naming, $bundle)
         }
     };
     ($phase:tt, $kind:literal, $owed:expr, $ready:expr, $naming:expr, $bundle:expr) => {
         Sql {
             predicate: raw!($kind, $owed),
-            page: phase_sql!(@entries $phase, $ready, relations!($phase, window), "w.node>?1"),
+            page: phase_sql!(@entries $phase, $ready, relations!($phase, offered), "true"),
             // Count every subject but only derive the basis of work tried or spent. Keep an
             // exhausted subject even when the scheduler spent it before any task began.
             owed: concat!(relations!($phase, all),
@@ -221,8 +212,9 @@ macro_rules! phase_sql {
 
 /// The relations a phase statement reads once, each when it first reads it: the [`Spent`] work
 /// bound as `?2`, which [`retryable`] lists by phase, the components whose pending looks hold
-/// back the work on the paths stepping through them, bound as `?3` by [`Ready`], the subjects
-/// of live tasks, which [`task_live`] lists by phase. Only tests and reports read group facts.
+/// back the work on the paths stepping through them and the looks owed only for leftovers, bound
+/// as `?3` by [`Ready`], the subjects of live tasks, which [`task_live`] lists by phase. Only
+/// tests and reports read group facts.
 macro_rules! relations {
     () => {
         concat!(
@@ -233,14 +225,7 @@ macro_rules! relations {
             ") "
         )
     };
-    // A test's statements read the groups of the candidates one may be owed for, a page's of
-    // those past its cursor.
-    ("test", window) => {
-        relations!(
-            "test",
-            "SELECT node FROM work_owed WHERE phase='test' AND node>?1"
-        )
-    };
+    // A test's statements read the groups of the candidates one may be owed for.
     ("test", $listing:ident) => {
         relations!("test", "SELECT node FROM work_owed WHERE phase='test'")
     };
@@ -256,11 +241,11 @@ macro_rules! relations {
             " "
         )
     };
-    ("report", window) => {
+    ("report", offered) => {
         concat!(
             relations!(),
             ",",
-            tested!("SELECT node AS root FROM work_owed WHERE phase='report' AND node>?1"),
+            tested!("SELECT node AS root FROM work_owed WHERE phase='report'"),
             " "
         )
     };
@@ -292,9 +277,9 @@ pub(crate) use self::inventory::{SubjectLeftover, SubjectOwned};
 use self::{candidates::*, inventory::*, questions::*, reports::*, sweeps::*};
 pub(in crate::store) use self::{
     candidates::{behind, unproven},
-    inventory::{leftover, owned},
+    inventory::{leftover, owned, unlooked},
     reports::{current_finding, reported},
-    sweeps::{check_stale, probed, served, uncovered},
+    sweeps::{check_stale, examinable, mode, unexaminable, unswept},
 };
 
 /// Derive again whether `phase` owes each of `nodes`, and keep it.
@@ -312,7 +297,6 @@ const fn sql(phase: Phase) -> Sql {
     match phase {
         Phase::Inventory => INVENTORY,
         Phase::Sweep => SWEEP,
-        Phase::Probe => PROBE,
         Phase::Check => CHECK,
         Phase::Settle => SETTLE,
         Phase::Chain => CHAIN,
@@ -346,7 +330,7 @@ pub(crate) struct SpentWork {
 }
 
 /// The scheduler's spent work bound as `[phase, node, basis]` rows at `?2`. The first
-/// parameter is the statement's own cursor or subjects, if any. Statements that never
+/// parameter is the statement's own subjects, if any. Statements that never
 /// read scheduler input leave these parameters unbound (NULL).
 #[derive(Default)]
 pub(in crate::store) struct Spent(Option<String>);
@@ -431,6 +415,18 @@ pub(in crate::store) fn possible(db: &Db) -> Result<Vec<Phase>> {
     )
 }
 
+/// The phases the run works whose results decide the status of `node`, and which it owes,
+/// tried or not. A flaw can owe a report too, which decides none.
+pub(in crate::store) fn undecided(db: &Db, node: NodeId) -> Result<Vec<Phase>> {
+    rows(
+        db,
+        "SELECT r.phase FROM run_phase r CROSS JOIN work_owed w ON w.phase=r.phase AND w.node=?1 \
+         WHERE r.phase!='report'",
+        params![node],
+        |row| Ok(enum_column(row, 0)?),
+    )
+}
+
 /// The count still offered by a phase and its exhausted subjects with their last jobs.
 #[derive(Default)]
 pub(in crate::store) struct Owed {
@@ -476,20 +472,30 @@ pub(in crate::store) fn summary(db: &Db, phase: Phase) -> Result<Vec<(NodeId, bo
     })
 }
 
-/// Read the offered and ready entries past the cursor in one scan, so even a long run of
-/// waiting entries never repeats the ranking. Start with the requested page size and double
-/// the batch while work waits to avoid a relationship query per waiting entry.
+/// Whether the root's question to the user is open.
+pub(in crate::store) fn asking(db: &Db) -> Result<bool> {
+    stored(
+        db,
+        "SELECT EXISTS (SELECT 1 FROM job_status s CROSS JOIN job j ON j.id=s.job JOIN agent a ON \
+         a.id=j.agent WHERE NOT s.terminal AND a.parent IS NULL AND j.tool='ask')",
+        Vec::new(),
+        |row| Ok(row.get(0)?),
+    )
+}
+
+/// Read the offered and ready entries in one scan, so even a long run of waiting entries never
+/// repeats the ranking. Start with a batch of `width` and double it while work waits to avoid a
+/// relationship query per waiting entry.
 pub(in crate::store) fn scan(
     db: &Db,
     phase: Phase,
-    page: Page,
+    mut width: usize,
     ready: &Ready,
     mut visit: impl FnMut(Vec<QueueEntry>) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
     let sql = &sql(phase);
-    let params = ready.bound(db, sql, page.after)?;
+    let params = ready.bound(db, sql, libsql::Value::Null)?;
     let mut submit = |entries| visit(with_records(db, phase.subject(), entries)?);
-    let mut width = page.limit();
     let mut batch = Vec::new();
     db.scan(sql.page, params, |row| -> Result<_> {
         batch.push(entry_row(row)?);
@@ -632,13 +638,13 @@ pub(in crate::store) mod tests {
         review_at, reword, scenario, sweep, text,
     };
 
-    /// Everything `phase` owes that can start now, in the order its pages list them.
+    /// Everything `phase` owes that can start now, in the order it is offered.
     pub(in crate::store) fn queued(store: &Store, phase: Phase) -> Vec<NodeId> {
         let spent = &Spent::default();
         store
             .read(|db| {
                 let mut nodes = Vec::new();
-                scan(db, phase, Page::default(), &Ready::new(spent), |entries| {
+                scan(db, phase, 100, &Ready::new(spent), |entries| {
                     nodes.extend(entries.into_iter().map(|entry| entry.node));
                     Ok(ControlFlow::Continue(()))
                 })?;
@@ -682,9 +688,7 @@ pub(in crate::store) mod tests {
         let (_session, store, actor) = fixture();
         let scenario = scenario(&store, &actor, "decoder");
         let started = |spent: &[SpentWork]| {
-            let page = store
-                .startable(&[], spent, None, Bounded::new::<10>())
-                .unwrap();
+            let page = store.startable(&[], spent, Bounded::new::<10>()).unwrap();
             (page.items.into_iter())
                 .map(|item| SpentWork {
                     phase: item.phase,

@@ -499,7 +499,7 @@ mod tests {
     use crate::store::tests::{
         HIGH, access, assess, begun, check, child_agent, component, decide, fixture, last_event,
         location, marks, path, premise, restep, review_at, scenario, state, sweep, test, text,
-        validated,
+        validated, write_up,
     };
 
     /// A write's effects flow premise → flaw/path and state → path → candidate: a flaw edit
@@ -737,9 +737,7 @@ mod tests {
         decide(&store, held, PremiseStatus::Holds);
         let settle = || {
             review_at(&store, first.candidate, HIGH, Verdict::Validated);
-            store
-                .report(&actor, first.flaw, &text("overflow"), &text("report"))
-                .unwrap()
+            write_up(&store, &actor, first.flaw, "overflow")
         };
         let standing = |finding: FindingId| {
             let view = view();
@@ -788,7 +786,10 @@ mod tests {
             .unwrap();
         let page = Page::new(0, skyhook_base::bounded::Bounded::new::<1>());
         let first = store.history(Some(candidate.into()), page).unwrap();
-        assert_eq!(first.items[0].kind, EventKind::Created);
+        assert_eq!(
+            (first.items[0].kind, &first.items[0].agent),
+            (EventKind::Created, &actor)
+        );
         assert!(first.items[0].nodes.contains(&Mark {
             node: flaw.into(),
             effect: EventEffect::Standing
@@ -815,9 +816,5 @@ mod tests {
         );
         let all = crate::store::tests::drain(|page| store.history(None, page)).unwrap();
         assert_eq!(all.last().unwrap().id, assessed.id);
-        assert!(
-            all.iter()
-                .all(|event| event.agent == actor || event.agent == child)
-        );
     }
 }

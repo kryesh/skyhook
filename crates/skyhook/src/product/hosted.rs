@@ -71,14 +71,8 @@ pub trait Hosted: Send + Sync + 'static {
         open: Disclosed,
     ) -> HookFuture<'a, Page>;
 
-    /// [`Product::inspect`].
-    fn inspect<'a>(
-        &'a self,
-        view: usize,
-        sessions: &'a Path,
-        session: SessionId,
-        open: Disclosed,
-    ) -> HookFuture<'a, Page>;
+    /// [`Product::report`].
+    fn report<'a>(&'a self, sessions: &'a Path, session: SessionId) -> HookFuture<'a, String>;
 }
 
 impl<P: Product> Hosted for P
@@ -139,14 +133,8 @@ where
         Box::pin(Product::survey(self, sessions, ids, open))
     }
 
-    fn inspect<'a>(
-        &'a self,
-        view: usize,
-        sessions: &'a Path,
-        session: SessionId,
-        open: Disclosed,
-    ) -> HookFuture<'a, Page> {
-        Box::pin(Product::inspect(self, view, sessions, session, open))
+    fn report<'a>(&'a self, sessions: &'a Path, session: SessionId) -> HookFuture<'a, String> {
+        Box::pin(Product::report(self, sessions, session))
     }
 }
 

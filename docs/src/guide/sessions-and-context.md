@@ -17,16 +17,16 @@ for saved sessions only in `<workspace>/.skyhook/sessions`, where `--workspace` 
 workspace (default: the current directory). It does not search parent or sibling workspaces. A
 [tethered or attached](tethering.md) command line's sessions are kept by its server.
 
-Each product lists and opens only its own sessions. `/sessions` can find a session in a
-supported older format without changing it. Reopening upgrades the session in place, even if a
-later check stops it from starting. To keep a copy for the older build, back up the session
-before reopening it. [Statistics](../reference/cli.md#stats) and other inspections never
-upgrade a session.
+Each product lists and opens only its own sessions. A session from before the
+[first supported format](../development/architecture.md#database-formats-and-upgrades) can't be
+resumed or upgraded. For any unsupported format, use the build that wrote the session. The local
+session list omits unsupported sessions, but a [server](server.md#where-sessions-are-kept) can
+still list them from its own records.
 
-An unsupported session, including one from before the
-[first supported format](../development/architecture.md#database-formats-and-upgrades),
-cannot be resumed. Use the build that wrote it. The local list omits it; a
-[server](server.md#where-sessions-are-kept) can still list it from its own records.
+When a build supports an older format, `/sessions` can list those sessions without changing
+them. Reopening upgrades the session in place, even if a later check stops it from starting.
+To keep a copy for the older build, back up the session before reopening it.
+[Statistics](../reference/cli.md#stats) and other inspections never upgrade a session.
 
 Skyhook's file tools never open a database this process holds open: searches skip an open
 session's `session.db` and its `-wal`, `-shm` and `-journal` files, and reading, replacing or
@@ -106,7 +106,8 @@ pending results to the root without sending a new message. See
 
 After reopening, the next request uses the current workspace instructions and tool definitions,
 including the [MCP tools](../configuration/mcp.md#servers-a-session-gets) available under the
-agent's permissions. Previous requests retain the exact prompts and tools they were sent with.
+agent's permissions. Previous requests keep their original instructions and tool definitions.
+After a session upgrade, Skyhook renders their saved state in the new format.
 Switching back to a session that is still open does not reload the workspace.
 
 ## Conversation compaction

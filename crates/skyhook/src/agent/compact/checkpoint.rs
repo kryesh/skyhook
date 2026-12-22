@@ -84,7 +84,7 @@ fn summary_request(
     let model = ModelContext {
         purpose: ModelPurpose::Compaction,
         profile,
-        system: context.surface().system.clone(),
+        system: context.system(),
         tools: Vec::new(),
         response_schema: Some(schema),
     };

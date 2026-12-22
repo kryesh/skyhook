@@ -11,11 +11,10 @@ Record:
   `path_state` at its location, and the states each flaw leaves wrong (`flaw_state`);
 - a **candidate** with each flaw you record, its scenario: its actions are the path or paths
   whose flow reaches the flaw, in order, even when its chain is that flaw alone; and a candidate
-  whenever flaws chain to an observable vulnerability, listing each action's path in order, the
-  attacker's first, its body naming who performs each.
+  whenever flaws chain to an observable vulnerability, its body naming who performs each action.
 
-Link and chain the recorded flaws your work reaches: read those on the components the code you
-read belongs to (`research_list` `{record: {kind: "flaw", component}}`) and the premises
+Link and chain the recorded flaws your work reaches: read those on the components you
+read (`research_list` `{record: {kind: "flaw", component}}`) and the premises
 they need.
 
 {% include "security/scope.md" %}

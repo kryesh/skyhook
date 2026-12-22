@@ -7,32 +7,21 @@
 use skyhook_base::job::JobId;
 use skyhook_display::session::{StateJob, StateJobKind};
 
-/// Children follow agent ownership, not job parentage: scripts may launch agent
-/// jobs on their owner's behalf. Only active agent jobs appear below the root list.
+/// Unfinished job `id` as the state of the agent it belongs to shows it, which runs on `own`.
 pub(super) fn active_job(
     id: JobId,
     jobs: &super::Jobs,
     capabilities: &skyhook_display::tool::policy::CapabilitySet,
+    own: &skyhook_config::target::TargetRef,
     now_millis: i64,
 ) -> StateJob {
     let entry = jobs.get(id).expect("an active job is held");
-    let child = entry.child();
-    let launched = child.and_then(|child| child.agent.as_ref());
-    let mut children = Vec::new();
-    if let Some(agent) = launched {
-        let child_ids = (jobs.unfinished(agent))
-            .filter(|(_, child)| child.child().is_some())
-            .map(|(job, _)| job)
-            .collect::<Vec<_>>();
-        for child in child_ids {
-            children.push(active_job(child, jobs, capabilities, now_millis));
-        }
-    }
     StateJob {
         job: id,
-        kind: match child {
+        kind: match entry.child() {
             Some(child) => StateJobKind::Agent {
                 progress: child.progress,
+                agents: agents_under(child, jobs),
             },
             None => StateJobKind::Tool {
                 tool: entry.spec.tool.clone(),
@@ -42,17 +31,27 @@ pub(super) fn active_job(
         state: entry.state().presented(),
         target: capabilities
             .visible_target(&entry.spec.location.target)
+            .filter(|target| *target != own)
             .cloned(),
-        workspace: entry.spec.location.workspace.clone(),
         age_seconds: u64::try_from(now_millis.saturating_sub(entry.created_at_millis)).unwrap_or(0)
             / 1_000,
-        children,
     }
+}
+
+/// How many unfinished agents work under `child`, at any depth. They follow agent ownership,
+/// not job parentage: a script launches agents on its owner's behalf.
+fn agents_under(child: &super::entry::Child, jobs: &super::Jobs) -> u64 {
+    let owned = child.agent.iter().flat_map(|agent| jobs.unfinished(agent));
+    owned
+        .filter_map(|(_, entry)| entry.child())
+        .map(|child| 1 + agents_under(child, jobs))
+        .sum()
 }
 
 #[cfg(test)]
 mod tests {
     use crate::job::*;
+    use skyhook_config::target::TargetRef;
     use skyhook_display::provider::protocol::AssistantItem;
     use skyhook_display::session::{Message, StateJob, StateJobKind};
     use skyhook_display::tool::policy::Capability;
@@ -60,7 +59,7 @@ mod tests {
 
     fn progress_of(job: &StateJob) -> Option<AgentProgress> {
         match job.kind {
-            StateJobKind::Agent { progress } => Some(progress),
+            StateJobKind::Agent { progress, .. } => Some(progress),
             StateJobKind::Tool { .. } => None,
         }
     }
@@ -80,12 +79,9 @@ mod tests {
             .await;
     }
 
-    fn snapshot(jobs: &JobManager, owner: &AgentId, targets: bool) -> Vec<StateJob> {
-        let mut capabilities = CapabilitySet::default();
-        if targets {
-            capabilities.insert(Capability::Targets);
-        }
-        jobs.active_states(owner, &capabilities, i64::MAX)
+    fn snapshot(jobs: &JobManager, owner: &AgentId) -> Vec<StateJob> {
+        let capabilities = [Capability::Targets].into_iter().collect();
+        jobs.active_states(owner, &capabilities, &TargetRef::Root, i64::MAX)
     }
 
     fn agent_spec(parent: Option<JobId>, target: &str) -> JobSpec {
@@ -101,8 +97,13 @@ mod tests {
         Some(AgentProgress { turns, tool_calls })
     }
 
+    fn agent(turns: u64, tool_calls: u64, agents: u64) -> StateJobKind {
+        let progress = AgentProgress { turns, tool_calls };
+        StateJobKind::Agent { progress, agents }
+    }
+
     #[tokio::test]
-    async fn active_progress_is_recursive_exclusive_and_location_filtered() {
+    async fn active_progress_is_exclusive_beside_the_count_of_agents_under_it() {
         let session = crate::tests::TestRuntime::new().await;
         let (jobs, root) = (session.jobs.clone(), session.agent.clone());
         let child = root.child(1);
@@ -113,9 +114,8 @@ mod tests {
             .test_lease(&root, crate::tests::job_spec("agent"))
             .await;
         // Even queued agents without AgentStarted have zero counters; tools do not.
-        let initial = snapshot(&jobs, &root, false);
-        assert_eq!(progress_of(&initial[0]), progress(0, 0));
-        assert!(initial[0].children.is_empty());
+        let initial = snapshot(&jobs, &root);
+        assert_eq!(initial[0].kind, agent(0, 0, 0));
         assert_eq!(progress_of(&initial[1]), None);
         started(&jobs, &child, delegated.id(), "child").await;
         committed(&jobs, &child).await;
@@ -146,44 +146,35 @@ mod tests {
         let terminal = jobs.test_lease(&child, agent_spec(None, "child")).await;
         jobs.test_finish(terminal.id(), Value::Null).await;
 
-        let state = snapshot(&jobs, &root, false);
+        // Agents under it are counted at any depth, and only its own turns and calls: a
+        // script, a nested exec, and two agent jobs.
+        let state = snapshot(&jobs, &root);
         assert_eq!(state.len(), 2);
         assert_eq!(
             (state[0].job, state[1].job),
             (delegated.id(), ordinary.id())
         );
-        // Script, nested exec, and two agent jobs.
-        assert_eq!(progress_of(&state[0]), progress(2, 4));
-        assert_eq!(state[0].children.len(), 1);
-        let grand = &state[0].children[0];
-        assert_eq!(grand.job, delegated_again.id());
-        assert_eq!(grand.state, JobState::Queued); // Approval stays host-only.
-        assert_eq!(progress_of(grand), progress(1, 1));
-        assert_eq!(grand.workspace, "/grandchild/work".into());
-        let deepest_state = &grand.children[0];
-        assert_eq!(deepest_state.job, deepest.id());
-        assert_eq!(progress_of(deepest_state), progress(1, 1));
-        assert!(deepest_state.children.is_empty());
-        let visible = snapshot(&jobs, &root, true);
-        let mut visible = visible.first();
-        for (entry, target) in [
-            (&state[0], "child"),
-            (grand, "grandchild"),
-            (deepest_state, "deepest"),
+        assert_eq!(state[0].kind, agent(2, 4, 2));
+        assert_eq!(state[1].target, None);
+        // An agent a script launched is its owner's own job.
+        let under = snapshot(&jobs, &child);
+        assert_eq!(
+            under.iter().map(|job| job.job).collect::<Vec<_>>(),
+            [script.id(), delegated_again.id()]
+        );
+        assert_eq!(under[1].kind, agent(1, 1, 1));
+        assert_eq!(under[1].state, JobState::Queued); // Approval stays host-only.
+        // A target shows only to an agent that sees targets, and only another than its own.
+        let named: TargetRef = "child".parse().unwrap();
+        assert_eq!(state[0].target.as_ref(), Some(&named));
+        let targets = [Capability::Targets].into_iter().collect();
+        for (capabilities, own) in [
+            (targets, &named),
+            (CapabilitySet::default(), &TargetRef::Root),
         ] {
-            assert!(entry.target.is_none());
-            let shown = visible.expect("a visible job at every depth");
-            assert_eq!(
-                shown
-                    .target
-                    .as_ref()
-                    .map(skyhook_config::target::TargetRef::as_str),
-                Some(target)
-            );
-            visible = shown.children.first();
+            let shown = jobs.active_states(&root, &capabilities, own, 0);
+            assert_eq!((&shown[0].target, shown[0].age_seconds), (&None, 0));
         }
-        let future = jobs.active_states(&root, &CapabilitySet::default(), 0);
-        assert_eq!(future[0].age_seconds, 0);
     }
 
     #[tokio::test]
@@ -223,12 +214,12 @@ mod tests {
         });
         jobs.test_resume_with(delegated.id(), handler);
         let turns = |jobs: &[StateJob]| progress_of(&jobs[0]).map(|progress| progress.turns);
-        assert_eq!(turns(&snapshot(&jobs, &root, false)), Some(1));
+        assert_eq!(turns(&snapshot(&jobs, &root)), Some(1));
         jobs.test_finish(delegated.id(), Value::Null).await;
-        assert!(snapshot(&jobs, &root, false).is_empty());
+        assert!(snapshot(&jobs, &root).is_empty());
         jobs.send(delegated.id(), Value::Null).await.unwrap();
         crate::tests::bounded(turned.notified()).await;
-        let resumed = progress_of(&snapshot(&jobs, &root, false)[0]);
+        let resumed = progress_of(&snapshot(&jobs, &root)[0]);
         assert_eq!(resumed, progress(2, 2));
         release.add_permits(1);
         crate::tests::bounded(jobs.wait(delegated.id(), true))
@@ -237,7 +228,7 @@ mod tests {
 
         let restored = jobs.test_replay();
         // Completed agents remain omitted after replay, but retain progress for resumption.
-        assert!(snapshot(&restored, &root, false).is_empty());
+        assert!(snapshot(&restored, &root).is_empty());
         let retained = restored.facts(|jobs| jobs.get(delegated.id())?.child().map(|c| c.progress));
         assert_eq!(retained, progress(2, 2));
     }

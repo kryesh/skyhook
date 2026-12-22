@@ -112,15 +112,11 @@ impl Encoder {
         if state.todos.is_empty() != todos.is_none() {
             return Err(rejected("state todos do not match their edition reference"));
         }
-        let target = self.target(db, &state.location.target)?;
         db.execute(
-            "INSERT INTO message_state (message, time, location_target, location_workspace, host, todos) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO message_state (message, time, host, todos) VALUES (?1, ?2, ?3, ?4)",
             params![
                 message,
                 state.time.timestamp_millis(),
-                target,
-                state.location.workspace.as_str(),
                 state
                     .host
                     .as_ref()
@@ -128,50 +124,34 @@ impl Encoder {
                 todos
             ],
         )?;
-        self.state_jobs(db, message, &state.jobs, None, &mut 0)
-    }
-
-    /// Jobs in pre-order, each child naming its parent's position.
-    fn state_jobs(
-        &mut self,
-        db: &Db,
-        message: i64,
-        jobs: &[StateJob],
-        parent: Option<u64>,
-        next: &mut u64,
-    ) -> DbResult<()> {
-        for job in jobs {
-            let position = *next;
-            *next += 1;
+        for (position, job) in state.jobs.iter().enumerate() {
             let target = job
                 .target
                 .as_ref()
                 .map(|target| self.target(db, target))
                 .transpose()?;
-            let (tool, progress) = match &job.kind {
-                StateJobKind::Agent { progress } => (None, Some(*progress)),
+            let (tool, agent) = match &job.kind {
+                StateJobKind::Agent { progress, agents } => (None, Some((progress, agents))),
                 StateJobKind::Tool { tool } => (Some(tool), None),
             };
             db.execute(
-                "INSERT INTO message_state_job (message, position, parent_position, job, tool, \
-                 name, state, target, workspace, age_seconds, turns, tool_calls) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO message_state_job (message, position, job, tool, name, state, \
+                 target, age_seconds, turns, tool_calls, agents) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     message,
                     position,
-                    parent,
                     job.job.get(),
                     tool,
                     job.name.as_ref(),
                     job.state,
                     target,
-                    job.workspace.as_str(),
                     job.age_seconds,
-                    progress.map(|progress| progress.turns),
-                    progress.map(|progress| progress.tool_calls),
+                    agent.map(|(progress, _)| progress.turns),
+                    agent.map(|(progress, _)| progress.tool_calls),
+                    agent.map(|(_, agents)| *agents),
                 ],
             )?;
-            self.state_jobs(db, message, &job.children, Some(position), next)?;
         }
         Ok(())
     }
@@ -341,9 +321,6 @@ pub(super) fn editions(db: &Db, scope: &Scope<String>, owner: Owner) -> DbResult
     })
 }
 
-/// A state job row before its children are attached: position, parent position, job.
-type StateJobRow = (u64, Option<u64>, StateJob);
-
 #[derive(Default)]
 pub(super) struct Messages(HashMap<i64, Message>);
 
@@ -369,44 +346,24 @@ pub(super) fn position(value: i64) -> DbResult<Position> {
         .map_err(|_| corrupt("position does not fit"))
 }
 
-/// The jobs under `parent` from pre-order `rows`, each followed by its descendants.
-fn state_tree(
-    rows: &mut std::iter::Peekable<impl Iterator<Item = StateJobRow>>,
-    parent: Option<u64>,
-) -> Vec<StateJob> {
-    let mut jobs = Vec::new();
-    while let Some((position, _, job)) = rows.next_if(|(_, above, _)| *above == parent) {
-        jobs.push(StateJob {
-            children: state_tree(rows, Some(position)),
-            ..job
-        });
-    }
-    jobs
-}
-
-fn state_job(row: &Row) -> DbResult<StateJobRow> {
-    let progress = (row.get::<Option<u64>>(10)?, row.get::<Option<u64>>(11)?);
-    let kind = match (row.get::<Option<String>>(4)?, progress) {
-        (None, (Some(turns), Some(tool_calls))) => StateJobKind::Agent {
+fn state_job(row: &Row) -> DbResult<StateJob> {
+    let agent = (row.get(7)?, row.get(8)?, row.get(9)?);
+    let kind = match (row.get::<Option<String>>(2)?, agent) {
+        (None, (Some(turns), Some(tool_calls), Some(agents))) => StateJobKind::Agent {
             progress: AgentProgress { turns, tool_calls },
+            agents,
         },
-        (Some(tool), (None, None)) => StateJobKind::Tool { tool },
+        (Some(tool), (None, None, None)) => StateJobKind::Tool { tool },
         _ => return Err(corrupt("state job progress does not match its tool")),
     };
-    Ok((
-        row.get::<u64>(1)?,
-        row.get::<Option<u64>>(2)?,
-        StateJob {
-            job: job(row.get(3)?)?,
-            kind,
-            name: parsed_at(row, 5)?,
-            state: enum_column(row, 6)?,
-            target: parsed_at(row, 7)?,
-            workspace: row.get::<String>(8)?.into(),
-            age_seconds: row.get(9)?,
-            children: Vec::new(),
-        },
-    ))
+    Ok(StateJob {
+        job: job(row.get(1)?)?,
+        kind,
+        name: parsed_at(row, 3)?,
+        state: enum_column(row, 4)?,
+        target: parsed_at(row, 5)?,
+        age_seconds: row.get(6)?,
+    })
 }
 
 /// The event a row of `user_part_job_event` holds, an edited one with its paths, which
@@ -700,8 +657,8 @@ fn states(
     let mut jobs = grouped(
         db,
         scope.query(
-            "SELECT j.message, j.position, j.parent_position, j.job, j.tool, j.name, \
-                     j.state, t.name, j.workspace, j.age_seconds, j.turns, j.tool_calls \
+            "SELECT j.message, j.job, j.tool, j.name, j.state, t.name, j.age_seconds, \
+                     j.turns, j.tool_calls, j.agents \
                      FROM message_state_job j LEFT JOIN target t ON t.id = j.target \
                      {scope} ORDER BY j.message, j.position",
             Owner::Column("j.message"),
@@ -722,30 +679,23 @@ fn states(
     keyed(
         db,
         scope.query(
-            "SELECT s.message, s.time, t.name, s.location_workspace, s.host, s.todos \
-                     FROM message_state s JOIN target t ON t.id = s.location_target {scope}",
-            Owner::Column("s.message"),
+            "SELECT message, time, host, todos FROM message_state {scope}",
+            Owner::Column("message"),
         ),
         |row| {
             let id = row.get(0)?;
-            let mut rows = take(&mut jobs, id).into_iter().peekable();
-            let children = state_tree(&mut rows, None);
-            if rows.next().is_some() {
-                return Err(corrupt("state jobs are not in pre-order"));
-            }
             Ok(RuntimeState {
                 time: chrono::DateTime::from_timestamp_millis(row.get(1)?)
                     .ok_or_else(|| corrupt("state time is out of range"))?,
-                jobs: children,
-                todos: match row.get::<Option<i64>>(5)? {
+                jobs: take(&mut jobs, id),
+                todos: match row.get::<Option<i64>>(3)? {
                     Some(entry) => todos
                         .get(&entry)
                         .ok_or_else(|| corrupt("state todo edition is missing"))?
                         .clone(),
                     None => Vec::new(),
                 },
-                location: location(row.get(2)?, row.get(3)?)?,
-                host: parsed_at(row, 4)?,
+                host: parsed_at(row, 2)?,
             })
         },
     )

@@ -11,7 +11,7 @@ path after the flaw's action; a reader you rule out may get `context` evidence o
 why, where worth noting. A flaw in a reader starting outside the run's scope goes in the chain of
 the candidate starting in scope that performs the reader's path.
 {%- if capability_security_live and (capability_exec or capability_network) %}
-Where no code is available, observe the effect in an environment serving it.
+Observe an effect you cannot read in an environment serving it.
 {%- endif %}
 Where a flaw's finder recorded its scenario, extend that candidate, or chain the flaw into the
 candidates it continues, rather than restating it.
@@ -20,6 +20,9 @@ outcomes. For each condition a flaw's effect needs, look for every way it arises
 one that led you to the flaw, and record a candidate for each route that rests on fewer premises
 or a less-privileged actor. A chain may cross actions: the candidate lists each action's path in
 order, the attacker's first, its body names who performs each, and what a later action relies on
-is a premise on the flaw needing it. Refute a flaw that is not a defect, with evidence; mark it
-`confirmed` when it is real but no path leads it to an observable consequence. Record what a
-chain needs as premises on its flaws or paths as you find them.
+is a premise on the flaw needing it. A candidate resting on a deployment premise that fails is
+excluded: look for a route that works without that premise, and where a path carries it though
+only some uses of the path need it, move it to the flaws needing it. Refute a flaw that is not a
+defect, with evidence; mark it `confirmed` when it is real but no path leads it to an observable
+consequence, or only excluded candidates hold it. Record what a chain needs as premises on its
+flaws, or on a path when every use of it needs them, as you find them.

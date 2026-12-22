@@ -10,7 +10,6 @@ mod exchange;
 mod file;
 mod find;
 mod git;
-mod publish;
 pub mod script;
 mod service;
 mod spilled;
@@ -27,7 +26,6 @@ pub use crate::{
     file::RootFile,
     find::Find,
     git::LIMIT,
-    publish::{Publish, Stage},
     script::{Attach, Script},
     service::{Service, Stdio},
     spilled::{ForgetSnapshots, Sample, Selection, SpillAddress, SpillLines, Spilled},
@@ -48,7 +46,7 @@ use std::sync::Arc;
 /// the handshake, to an operation of the worker's or anything one carries, each of
 /// which bumps the worker's own version too, and to an operation only a root serves
 /// or anything one carries. Adding an operation to the set is such a change.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// The operations a root's connection carries: the worker's, and those only a root
 /// serves.
@@ -57,7 +55,7 @@ pub enum Operations {}
 
 skyhook_worker::extend_operations! {
     Operations on Root, version VERSION;
-    Service, Exchange, Agent, Digest, RootFile, Tree, Diff, Find, Spilled, Stage, Publish, Script, Sample, Attach, SpillLines, ForgetSnapshots
+    Service, Exchange, Agent, Digest, RootFile, Tree, Diff, Find, Spilled, Script, Sample, Attach, SpillLines, ForgetSnapshots
 }
 
 /// An operation only a root performs, with its wire form on a root's connection.

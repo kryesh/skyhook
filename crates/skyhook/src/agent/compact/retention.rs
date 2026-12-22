@@ -242,7 +242,6 @@ mod tests {
             time: chrono::DateTime::UNIX_EPOCH,
             jobs: vec![],
             todos: vec![],
-            location: skyhook_tools::target::ExecutionLocation::root("/".into()),
             host: None,
         };
         let projected = history([(1, user("look".into())), (2, Message::State(state))]);

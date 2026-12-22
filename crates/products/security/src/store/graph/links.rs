@@ -523,6 +523,7 @@ mod tests {
     use crate::store::tests::{
         HIGH, begun, candidate, component, daemon, decide, edit, end_job, fixture, flaw,
         last_event, marks, path, path_from, premise, restep, review_at, scenario, text, upserted,
+        write_up,
     };
     use crate::store::work::queues::tests::queued;
 
@@ -670,9 +671,7 @@ mod tests {
         store.relink(&actor, &links, &[]).unwrap();
         let between = flaw(&store, &actor, two.component);
         let both = candidate(&store, &actor, two.path, &[one.flaw, between, two.flaw]);
-        let rekeyed = store
-            .report(&actor, one.flaw, &text("finding"), &text("report"))
-            .unwrap();
+        let rekeyed = write_up(&store, &actor, one.flaw, "finding");
         let environment = NewEnvironment {
             instructions: text("start it"),
             candidate: Some(one.candidate),
@@ -721,9 +720,7 @@ mod tests {
             [two.path.into(), one.path.into(), one.path.into()]
         );
         let third = flaw(&store, &actor, two.component);
-        let kept = store
-            .report(&actor, third, &text("finding"), &text("report"))
-            .unwrap();
+        let kept = write_up(&store, &actor, third, "finding");
         merge(Merge {
             node: two.flaw.into(),
             into: third.into(),
@@ -987,7 +984,7 @@ mod tests {
     /// survivor, keeping its steps; a merged input state its accesses and the flaws leaving it
     /// wrong, freeing its location, which no other input state takes until then, for the
     /// survivor; and a merged component its files, interfaces, steps and flaws. Each leaves the
-    /// sweep and probe queues and every coverage count, a merged path reaching no component and
+    /// sweep queue and every coverage count, a merged path reaching no component and
     /// listed by none.
     #[test]
     fn a_merged_path_state_or_component_leaves_its_queues_and_counts() {
@@ -996,7 +993,7 @@ mod tests {
             scenario(&store, &actor, "one"),
             scenario(&store, &actor, "two"),
         );
-        let probes = [0x10, 0x100]
+        let daemons = [0x10, 0x100]
             .map(|at| path_from(&store, &actor, "daemon", &[two.component], daemon(at)));
         let relied = premise(&store, &actor, PremiseScope::Code);
         let link = Edge::PathPremise {
@@ -1020,12 +1017,14 @@ mod tests {
             note: note.clone(),
         });
         merge(Merge {
-            node: probes[1].into(),
-            into: probes[0].into(),
+            node: daemons[1].into(),
+            into: daemons[0].into(),
             note: note.clone(),
         });
-        assert_eq!(queued(&store, Phase::Sweep), [NodeId::from(two.path)]);
-        assert_eq!(queued(&store, Phase::Probe), [NodeId::from(probes[0])]);
+        assert_eq!(
+            queued(&store, Phase::Sweep),
+            [NodeId::from(two.path), daemons[0].into()]
+        );
         assert_eq!(counts(), ((4, 2, 2), 1, vec![one.component]));
         assert_eq!(actions(&store, one.candidate), [two.path.into()]);
         assert_eq!(steps(&store, one.path), [(0, one.component)]);
@@ -1114,7 +1113,7 @@ mod tests {
         );
         assert_eq!(
             (component.paths.iter().map(|path| path.id)).collect::<Vec<_>>(),
-            [NodeId::from(two.path), probes[0].into()],
+            [NodeId::from(two.path), daemons[0].into()],
             "a merged path's steps are history"
         );
         assert_eq!(

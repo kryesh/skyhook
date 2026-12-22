@@ -1582,9 +1582,11 @@ account's own has its name, which is then the target of that name. Its agents se
 `{"name": "build-1", "type": "daemon", "os": "linux", "source": "server", "workspace": "."}`:
 nothing of how it is reached. A call on one runs on the machine as its daemon's user, in its
 user's home directory unless the machine sets another workspace, and the machine serves only what any
-target is sent. The built-in `general` mode grants [`targets`](permissions.md#capabilities), so
-a session in it is given the machines as targets. A deployment that withholds them declares a
-`general` of its own without `targets`, or makes such a mode the `default_mode`.
+target is sent. The built-in `general` mode and the [security modes](security.md#configuration)
+grant [`targets`](permissions.md#capabilities), so a session in them is given the machines as
+targets. A deployment that withholds them declares a `general` of its own without `targets`, or
+makes such a mode the `default_mode`, and for `skyhook-security` declares an `orchestrate`
+without it.
 
 One name is one machine in a session. A target that any layer, the file of the machine the
 session is rooted on, or the session itself defines takes a machine's name in its place, and an

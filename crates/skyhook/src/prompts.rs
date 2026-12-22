@@ -21,6 +21,7 @@ use skyhook_base::{
 use skyhook_config::target::TargetRef;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::product::Rooting;
+use skyhook_display::provider::model::StateMode;
 use skyhook_display::tool::policy::{Capability, CapabilitySet, HostCapabilityDeclaration};
 use skyhook_display::{
     config::mode::{Edition, Mode},
@@ -100,13 +101,14 @@ impl Templates {
             facts: None,
             rooting: Rooting::Workspace,
         };
-        let system = System::new(PromptContext::new(&agent, &keys), false, None, None, &[]);
+        let context = PromptContext::new(&agent, &keys);
+        let system = System::new(context, false, None, None, &[]);
         let agent = tera::Context::from_serialize(&system.agent)?;
         let system = tera::Context::from_serialize(&system)?;
         let tera = registered(
             LIBRARY.into_iter().chain(sources),
             |template, read| match template {
-                SYSTEM => system.contains_key(read),
+                SYSTEM | INSTRUCTIONS => system.contains_key(read),
                 _ => agent.contains_key(read),
             },
         )?;
@@ -210,8 +212,9 @@ impl Keys {
     }
 }
 
-const LIBRARY: [(&str, Source); 9] = crate::templates!["skyhook":
+const LIBRARY: [(&str, Source); 10] = crate::templates!["skyhook":
     Template "system.md",
+    Template "instructions.md",
     Template "root.md",
     Template "child.md",
     Template "workspace.md",
@@ -223,6 +226,22 @@ const LIBRARY: [(&str, Source); 9] = crate::templates!["skyhook":
 ];
 
 const SYSTEM: &str = "skyhook/system.md";
+const INSTRUCTIONS: &str = "skyhook/instructions.md";
+const STATE: &str = concat!("\n\n", include_str!("prompts/state.md")).trim_ascii_end();
+
+/// Rendered once for an agent's mode. Only the state explanation depends on the model.
+#[derive(Clone)]
+pub(crate) struct SystemPrompt {
+    before_state: String,
+    after_state: String,
+}
+
+impl SystemPrompt {
+    pub(crate) fn text(&self, mode: StateMode) -> String {
+        let state = if mode.is_sent() { STATE } else { "" };
+        [self.before_state.as_str(), state, &self.after_state].concat()
+    }
+}
 
 /// The global holding every verbatim source's text by name.
 const VERBATIM: &str = "verbatim";
@@ -288,16 +307,20 @@ impl Prompts {
         agent: &Agent<'_>,
         instructions: Option<&Prose>,
         files: &[String],
-    ) -> Result<String, TemplateError> {
+    ) -> Result<SystemPrompt, TemplateError> {
         let child = agent.depth != 0;
         let agent = PromptContext::new(agent, &self.keys);
         let persona = self.persona.as_ref();
         let persona = persona
             .map(|name| self.rendered(name.as_str(), &agent))
             .transpose()?;
-        let system = System::new(agent, child, persona.as_deref(), instructions, files);
+        let persona = persona.as_deref();
+        let system = System::new(agent, child, persona, instructions, files);
         let context = tera::Context::from_serialize(&system)?;
-        Ok(self.tera.render(SYSTEM, &context)?)
+        Ok(SystemPrompt {
+            before_state: self.tera.render(SYSTEM, &context)?,
+            after_state: self.tera.render(INSTRUCTIONS, &context)?,
+        })
     }
 
     /// Template `name` rendered from `agent`'s context.
@@ -506,7 +529,10 @@ mod tests {
         let read = [Capability::Read].into_iter().collect();
         let bare = root(&read);
         let library = Prompts::default();
-        let text = library.system(&bare, None, &[]).unwrap();
+        let text = library
+            .system(&bare, None, &[])
+            .unwrap()
+            .text(StateMode::Dynamic);
         let fragments = gated.map(|name| library.render(name, &bare).unwrap());
         for absent in &fragments {
             assert!(!text.contains(absent), "{absent}");
@@ -519,7 +545,10 @@ mod tests {
             .into_iter()
             .collect();
         let asking = root(&interactive);
-        let text = library.system(&asking, None, &[]).unwrap();
+        let text = library
+            .system(&asking, None, &[])
+            .unwrap()
+            .text(StateMode::Dynamic);
         let role = "Report jobs you leave running.";
         assert!(after_role(&text, role).is_some(), "{text}");
         assert!(!text.contains(&task));
@@ -555,7 +584,10 @@ mod tests {
         let named: Vec<_> = modes.keys().cloned().collect();
         let templates = Templates::with(sources, &declared, &named).unwrap();
         let prompts = Prompts::host(&templates, "host/persona.md".parse().unwrap());
-        let unattended = prompts.system(&bare, None, &[]).unwrap();
+        let unattended = prompts
+            .system(&bare, None, &[])
+            .unwrap()
+            .text(StateMode::Dynamic);
         assert!(unattended.contains("Persona text. child"));
         let target = TargetDefinition {
             name: "box".parse().unwrap(),
@@ -599,7 +631,8 @@ mod tests {
         let files = ["Instruction file.".to_owned()];
         let text = prompts
             .system(&child, edition.instructions.as_ref(), &files)
-            .unwrap();
+            .unwrap()
+            .text(StateMode::Dynamic);
         let role = format!("{task} You cannot complete while owned work is active.");
         assert!(after_role(&text, &role).is_some(), "{text}");
         for name in gated {
@@ -644,7 +677,10 @@ mod tests {
             capabilities: &running,
             ..child
         };
-        let text = prompts.system(&runs, None, &[]).unwrap();
+        let text = prompts
+            .system(&runs, None, &[])
+            .unwrap()
+            .text(StateMode::Dynamic);
         assert!(text.ends_with(&block(&remote("os:windows shell=powershell-5.1"))));
         // A machine its host links is reached by no host of its own.
         let daemon = crate::target::tests::daemon("build-1", 7);
@@ -654,10 +690,16 @@ mod tests {
             facts: None,
             ..child
         };
-        let text = prompts.system(&on_daemon, None, &[]).unwrap();
+        let text = prompts
+            .system(&on_daemon, None, &[])
+            .unwrap()
+            .text(StateMode::Dynamic);
         let context = "workspace:/remote/work\ntarget:build-1\navailable_depth:2";
         assert!(text.ends_with(&block(context)), "{text}");
-        let bare = library.system(&bare, None, &[]).unwrap();
+        let bare = library
+            .system(&bare, None, &[])
+            .unwrap()
+            .text(StateMode::Dynamic);
         assert!(bare.ends_with(&block("workspace:/workspace")));
     }
 
@@ -676,7 +718,10 @@ mod tests {
                 rooting,
                 ..root(&capabilities)
             };
-            let text = library.system(&agent, None, &[]).unwrap();
+            let text = library
+                .system(&agent, None, &[])
+                .unwrap()
+                .text(StateMode::Dynamic);
             let role = library.render("skyhook/root.md", &agent).unwrap();
             let rooted = after_role(&text, &role).unwrap_or_else(|| panic!("{text}"));
             let given = library.render(fragment, &agent).unwrap();

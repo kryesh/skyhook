@@ -13,6 +13,11 @@ pub(crate) fn root() -> ModeName {
     name("orchestrate")
 }
 
+/// The sweep mode that can run and observe the target too.
+pub(crate) fn probe() -> ModeName {
+    name("probe")
+}
+
 pub(crate) fn name(value: &str) -> ModeName {
     value.parse().expect("embedded mode name is nonblank")
 }
@@ -21,7 +26,12 @@ pub(crate) fn name(value: &str) -> ModeName {
 /// to the modes whose work needs them, and to the parents that launch those modes. Delegation is
 /// bounded by each launch's depth, not by mode. A mode without a hint is never offered to
 /// a child: only the root orchestrates.
-const BASE: [Capability; 3] = [Capability::Read, Capability::Mcp, Capability::Agents];
+const BASE: [Capability; 4] = [
+    Capability::Read,
+    Capability::Mcp,
+    Capability::Agents,
+    Capability::Targets,
+];
 
 /// The mode `name`, instructed by its template, with what it cannot work without.
 fn mode(
@@ -116,8 +126,8 @@ fn embedded() -> IndexMap<ModeName, (Mode<Instructions>, Requires)> {
         mode("orchestrate", &[Write, Exec, Network], &SecurityCapability::ALL, None,
             needs(&[Agents, Write], &[Scheduled, Coordinate, Verdict, Test]),
         ),
-        mode("target", &[Network], &[Research],
-            Some("Select the research target, record its deployment premises, and map the code into components"),
+        mode("target", &[Exec, Network], &[Research],
+            Some("Select the research target, record its deployment premises, and map the target into components"),
             reads(),
         ),
         mode("inventory", &[Exec, Network], &[Research, Scheduled, Live],
@@ -141,11 +151,11 @@ fn embedded() -> IndexMap<ModeName, (Mode<Instructions>, Requires)> {
             reads(),
         ),
         mode("probe", &[Write, Exec, Network], &[Research, Scheduled, Live],
-            Some("Sweep one path without code once, by disassembly or observation: its flaws, premises and candidates"),
+            Some("Sweep paths once as `sweep` does, running and observing the target where there is no code to read"),
             scheduled().any([Exec, live.clone()]).any([Exec, Network]),
         ),
         mode("settle", &[Exec, Network], &[Research, Scheduled, Live],
-            Some("Settle premises from the code, or review the loose ends of undecided ones"),
+            Some("Settle premises, or review the loose ends of undecided ones"),
             scheduled(),
         ),
         mode("chain", &[Exec, Network], &[Research, Scheduled, Live],
@@ -157,7 +167,7 @@ fn embedded() -> IndexMap<ModeName, (Mode<Instructions>, Requires)> {
             needs(&[], &[Scheduled, Verdict]),
         ),
         mode("trace", &[Exec, Network], &[Research],
-            Some("Trace one candidate through the source from the attacker's entry to its effect, recording where the input stops"),
+            Some("Trace one candidate through its code from the attacker's entry to its effect, recording where the input stops"),
             reads(),
         ),
         mode("environment", &[Write, Exec, Network], &[Research, Live],
@@ -169,7 +179,7 @@ fn embedded() -> IndexMap<ModeName, (Mode<Instructions>, Requires)> {
             needs(&[], &[Scheduled, Test, Live]).any([Exec, Network]),
         ),
         mode("report", &[Write, Exec, Network], &[Research, Scheduled, Verdict],
-            Some("Write one root flaw's evidence-based report, covering its group's scenarios, citing its tests"),
+            Some("Write up one root flaw for the software's owner: what it lets an attacker do, what is affected, its cause, how to reproduce it, its fix and what was not shown"),
             needs(&[Write], &[Scheduled, Verdict]),
         ),
     ]

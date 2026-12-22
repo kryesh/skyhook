@@ -54,7 +54,7 @@ pub use ops::list::{
 pub use ops::logins::{
     Attempt, AttemptId, Authorizing, Checked, DeviceCode, Kept, ProviderLogin, Settle,
 };
-pub use ops::pages::{Inspect, Supplied, Survey};
+pub use ops::pages::{Report, Supplied, Survey};
 pub use ops::preferences::{
     Preferences, PreferencesFor, RecentPush, Selection, SetSidebar, Sidebar,
 };

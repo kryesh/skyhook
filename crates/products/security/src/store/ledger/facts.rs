@@ -1,39 +1,25 @@
-//! Facts the queues and views share: settling tests, the premises a chain rests on, and
-//! the inputs no path reads.
+//! Facts the queues and views share: where a path runs, settling tests, the premises a chain
+//! rests on, and the inputs no path reads.
 
-/// Path `$p`'s reads of recorded states its caller supplies, input or handed back, as `$a` rows
-/// of `path_state`, to follow a `FROM`; a `JOIN` may follow.
-macro_rules! driven_reads {
-    ($a:literal, $p:expr) => {
+/// Where path `$p` runs, as a statement selecting each `location`: its steps' and those of its
+/// accesses of recorded states.
+macro_rules! sites {
+    ($p:expr) => {
         concat!(
-            "path_state ",
-            $a,
-            " JOIN state ",
-            $a,
-            "s ON ",
-            $a,
-            "s.node=",
-            $a,
-            ".state AND ",
-            $a,
-            ".path=",
+            "SELECT wp.location FROM path_step wp WHERE wp.path=",
             $p,
-            " AND ",
-            $a,
-            ".access='read' AND ",
-            $a,
-            "s.scope IN ('input','handed') AND ",
-            $a,
-            "s.status='recorded'"
+            " AND wp.location IS NOT NULL UNION ALL SELECT wa.location FROM path_state wa JOIN \
+             state ws ON ws.node=wa.state AND ws.status='recorded' WHERE wa.path=",
+            $p
         )
     };
 }
-pub(in crate::store) use driven_reads;
+pub(in crate::store) use sites;
 
-/// State row `$s`, of any state, is a live, recorded input that no unretracted path reads: an
-/// input its component's inventory leaves unlinked. A live input is one holding its
-/// `input_state` row, which a merge deletes. A write is no read of it. A merge repoints its
-/// paths' accesses to the survivor, so every access a path holds is a live path's.
+/// State row `$s`, of any state, is a live, recorded input that no unretracted path reads. A
+/// live input is one holding its `input_state` row, which a merge deletes. A write is no read
+/// of it. A merge repoints its paths' accesses to the survivor, so every access a path holds is
+/// a live path's.
 macro_rules! unread_input {
     ($s:literal) => {
         concat!(

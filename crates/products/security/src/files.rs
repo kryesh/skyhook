@@ -1,6 +1,5 @@
-//! The run's files, which its session's root keeps with the workspace's sessions: the
-//! artifacts the run's agents put there, and the reports generated from the store.
-//! Each is reached through the root's files alone, wherever the root is.
+//! The run's files, the artifacts its agents put there, which its session's root keeps with the
+//! workspace's sessions. They are reached through the root's files alone, wherever the root is.
 
 use skyhook::tool::{RootFiles, ToolError};
 use skyhook_base::failure::Failure;
@@ -10,29 +9,21 @@ use skyhook_worker::op::PathKind;
 
 use crate::store::TestArtifact;
 
-/// Where the run of `session` keeps `folder`, from its root's workspace.
-fn place(session: SessionId, folder: &str) -> String {
-    format!(".skyhook/sessions/{session}/{folder}")
-}
-
-/// Where the run's test artifacts live; test records reference files below it.
+/// Where the run's test artifacts live, from its root's workspace; test records reference files
+/// below it.
 pub(crate) fn artifacts(session: SessionId) -> String {
-    place(session, "artifacts")
+    format!(".skyhook/sessions/{session}/artifacts")
 }
 
-/// Where the run's current reports are written, a folder per root flaw.
-pub(crate) fn reports(session: SessionId) -> String {
-    place(session, "reports")
-}
-
-/// The run's artifacts directory as its root spells it, for the agents that work
-/// there.
+/// The run's artifacts directory as its root spells it, made there if it is missing, for
+/// the agents that work in it.
 pub(crate) async fn artifact_root(
     root: &RootFiles,
     session: SessionId,
 ) -> Result<TargetPath, ToolError> {
-    let paths = [(artifacts(session).into(), PathKind::Existing)];
+    let paths = [(artifacts(session).into(), PathKind::Writable)];
     let [resolved] = root.resolve_each(paths).await?;
+    root.create_dirs(resolved.found?.path).await??;
     Ok(resolved.spelled)
 }
 

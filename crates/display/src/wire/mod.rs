@@ -38,7 +38,7 @@ use std::fmt;
 
 /// The display protocol's version. It changes with anything that crosses, session
 /// records included, that an end of another version would read differently.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// A terminal sends its display version and product first. A server of another
 /// version answers with its own for that product and ends the connection.
@@ -394,7 +394,7 @@ operations!(
     Stats => crate::session::stats::SessionStats,
     StatsList => Vec<crate::session::stats::StatsRow>,
     Survey => crate::product::page::Page,
-    Inspect => crate::product::page::Page,
+    Report => String,
     Account => super::Accounted,
     Directories => skyhook_base::files::DirectoryNames,
 );

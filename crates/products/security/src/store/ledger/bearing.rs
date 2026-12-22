@@ -96,22 +96,25 @@ macro_rules! bearing {
                 ")"
             ); owned)
     };
+    // A sweep also rests on the environments that may show what one of its path's sites does: a
+    // new one gives an unfinished sweep fresh tries, and one of code alone none.
     (@arms "sweep", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "sweep", $n)
+        $crate::store::ledger::bearing::bearing!(@$then "sweep", $n,
+            environment $crate::store::ledger::bearing::bearing!(@shows
+                $crate::store::ledger::facts::sites!($n)))
     };
-    // A probe also rests on the environments for any candidate serving an interface its reads of
-    // recorded caller-supplied states sit on, or any such one when they sit on none, but not one recorded
-    // within a probe: a new one gives an unfinished probe fresh tries.
-    (@arms "probe", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "probe", $n,
-            environment concat!(
-                "ev.candidate IS NULL AND NOT ",
-                $crate::store::ledger::standing::work!(any "'probe'", "ev.event"),
-                " AND coalesce((SELECT max(EXISTS (SELECT 1 FROM environment_interface ei WHERE ei.environment=ev.id AND \
-                 ei.interface=pi.interface)) FROM ",
-                $crate::store::ledger::facts::driven_reads!("ps", $n),
-                " JOIN interface_location pi ON pi.location=ps.location),1)"
-            ))
+    // Environment `ev` is for any candidate, and may show what one of the locations `$locations`
+    // selects does: an interface it serves, or a binary, which may run in it. One recorded within
+    // scheduled work, such as an agent's own copy of another, is for that work alone.
+    (@shows $locations:expr) => {
+        concat!(
+            "ev.candidate IS NULL AND NOT EXISTS (SELECT 1 FROM event_task et WHERE \
+             et.event=ev.event) AND EXISTS (SELECT 1 FROM (",
+            $locations,
+            ") es CROSS JOIN location el ON el.id=es.location WHERE el.kind='binary' OR EXISTS \
+             (SELECT 1 FROM interface_location ei CROSS JOIN environment_interface ee ON \
+             ee.environment=ev.id AND ee.interface=ei.interface WHERE ei.location=el.id))"
+        )
     };
     // A check also rests on the premises its clearing relies on, each with the premises merged
     // into it, whose evidence it carries: one decided failing, or contradicting evidence on one,
@@ -130,36 +133,33 @@ macro_rules! bearing {
          FROM premise_decision ef WHERE ef.event=en.event AND ef.premise=en.node AND \
          ef.status='fails')))"
     };
-    // A settle also rests on the decisions and disputes of the premises it rests on.
+    // A settle also rests on the decisions and disputes of the premises it rests on, and on the
+    // environments that may show what its own location does: a new one gives a premise left
+    // undecided there fresh tries.
     (@arms "settle", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "settle", $n;
+        $crate::store::ledger::bearing::bearing!(@$then "settle", $n,
+            environment $crate::store::ledger::bearing::bearing!(@shows
+                concat!("SELECT location FROM premise WHERE node=", $n));
             each "en.effect='changed' AND en.kind IN ('status','evidence')",
                 "SELECT premise AS subject,rests_on AS node FROM premise_basis")
     };
     // A chain also rests on the verdicts of the candidates holding its flaw, a disproval or a
-    // leave releasing it with fresh tries, and on the accesses recorded or removed of the states
-    // it leaves wrong.
+    // leave releasing it with fresh tries, on a premise of their chains failing, which may exclude
+    // them, and on the accesses recorded or removed of the states it leaves wrong.
     (@arms "chain", $n:expr, $then:ident) => {
         $crate::store::ledger::bearing::bearing!(@$then "chain", $n;
-            each "en.effect='standing' AND en.kind='verdict'",
+            each "en.effect='standing' AND (en.kind='verdict' OR (en.kind='status' AND EXISTS \
+                  (SELECT 1 FROM premise_decision ef WHERE ef.event=en.event AND \
+                  ef.status='fails')))",
                 "SELECT flaw AS subject,candidate AS node FROM candidate_flaw";
             each $crate::store::ledger::bearing::bearing!(@accesses),
                 "SELECT flaw AS subject,state AS node FROM flaw_state")
     };
-    // A review also rests on the accesses recorded or removed of the states its flaws touch:
-    // those they leave wrong, and those its paths read where one sits, in its function, or at its
-    // location when it names none. An access of any other state on its paths does not bear on it.
+    // A review rests on what its candidate's chain and actions claim, whose links name the
+    // candidate. An access of a state they touch changes neither: a flaw owes its chain a new
+    // reader of the state it leaves wrong.
     (@arms "review", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "review", $n;
-            each $crate::store::ledger::bearing::bearing!(@accesses),
-                "SELECT rf.candidate AS subject,fs.state AS node FROM candidate_flaw rf JOIN \
-                 flaw_state fs ON fs.flaw=rf.flaw",
-                "SELECT rf.candidate AS subject,ps.state AS node FROM candidate_flaw rf JOIN \
-                 flaw rl ON rl.node=rf.flaw JOIN candidate_action ra ON ra.candidate=rf.candidate \
-                 JOIN path_state ps ON ps.path=ra.path AND ps.access='read' LEFT JOIN \
-                 code_location fc ON fc.location=rl.location LEFT JOIN code_location pc ON \
-                 pc.location=ps.location WHERE ps.location=rl.location OR \
-                 (pc.file=fc.file AND pc.function=fc.function)")
+        $crate::store::ledger::bearing::bearing!(@$then "review", $n)
     };
     (@accesses) => {
         "en.effect='standing' AND en.kind IN ('linked','unlinked')"
@@ -192,7 +192,7 @@ macro_rules! bearing {
         )
     };
     // Walk each relation in the other direction, starting at the nodes named by the event.
-    (@hits $phase:tt, $n:expr $(; each $cond:expr, $($relation:expr),+)+) => {
+    (@hits $phase:tt, $n:expr $(, environment $env:expr)* $(; each $cond:expr, $($relation:expr),+)+) => {
         concat!($($(
             " UNION ALL SELECT '", $phase, "',s.id,'rests' FROM named en CROSS JOIN node s ON s.id IN \
              (SELECT m.subject FROM (", $relation, ") m WHERE m.node=en.node) WHERE ", $cond,
@@ -295,7 +295,7 @@ macro_rules! bearing {
             "))"
         )
     };
-    (@last $phase:tt, $n:expr; each $cond:expr, $($members:expr),+) => {
+    (@last $phase:tt, $n:expr $(, environment $env:expr)*; each $cond:expr, $($members:expr),+) => {
         concat!(
             "SELECT max((SELECT en.event FROM event_node en WHERE en.node=m.node AND \
              en.kind!='tested' AND ",
@@ -384,8 +384,8 @@ pub(in crate::store) fn record_scenarios(
 /// The basis of `$phase`'s work on node `$n`: the latest event of its bearing, or the node's
 /// latest event while its bearing holds none, as an untested candidate's test, so that work
 /// owed always rests on one. `rested` leaves out its `disputes`: what a standing result is
-/// current against, which no inventory, probe or test has. The kept row holds the latest but
-/// for the environments the phase reads, which only those three do.
+/// current against, which no inventory, sweep or test has. The kept row holds the latest but
+/// for the environments the phase reads, which only those and a settle do.
 macro_rules! basis {
     ($phase:tt, $n:expr) => {
         $crate::store::ledger::bearing::basis!(latest $phase, $n)
@@ -452,7 +452,6 @@ const HITS: &str = concat!(
     bearing!(@arms "check", _, hits),
     bearing!(@arms "settle", _, hits),
     bearing!(@arms "chain", _, hits),
-    bearing!(@arms "review", _, hits),
     bearing!(@hits "report", _; each "en.effect IN ('standing','changed')", bearing!(@group)),
     ") h WHERE NOT ",
     owns!(@ "h.phase", "?1", "h.node")

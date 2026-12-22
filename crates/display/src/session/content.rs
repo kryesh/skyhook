@@ -17,7 +17,6 @@ use skyhook_base::enums::{Kinds, NamedEnum};
 use skyhook_base::job::JobId;
 use skyhook_config::target::TargetRef;
 use skyhook_media::AttachmentRef;
-use skyhook_tools::target::ExecutionLocation;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Kinds)]
 #[serde(tag = "role", content = "content", rename_all = "snake_case")]
@@ -198,8 +197,6 @@ pub struct RuntimeState {
     pub jobs: Vec<StateJob>,
     /// The entire list in the order used for positional status updates.
     pub todos: Vec<TodoItem>,
-    /// The agent's own location; a job shows a target or workspace only where it differs.
-    pub location: ExecutionLocation,
     /// The host's section, rendered by the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<skyhook_base::newtype::Prose>,
@@ -212,36 +209,36 @@ impl RuntimeState {
             time: _,
             jobs,
             todos,
-            location,
             host,
         } = self;
-        *jobs == other.jobs
-            && *todos == other.todos
-            && *location == other.location
-            && *host == other.host
+        *jobs == other.jobs && *todos == other.todos && *host == other.host
     }
 }
 
-/// A live job in the state, with the active agent jobs it owns beneath it.
+/// An unfinished job of the agent's own.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct StateJob {
     pub job: JobId,
     pub kind: StateJobKind,
     pub name: Option<JobName>,
     pub state: JobState,
-    /// None when the agent may not see targets.
+    /// Where it runs, unless that is its agent's own target or the agent may not see targets.
     pub target: Option<TargetRef>,
-    pub workspace: skyhook_base::path::TargetPath,
     pub age_seconds: u64,
-    pub children: Vec<StateJob>,
 }
 
-/// What a live job runs: a child agent, which reports its progress, or a tool.
+/// What an unfinished job runs: a child agent, with its progress and how many unfinished
+/// agents work under it at any depth, or a tool.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StateJobKind {
-    Agent { progress: AgentProgress },
-    Tool { tool: String },
+    Agent {
+        progress: AgentProgress,
+        agents: u64,
+    },
+    Tool {
+        tool: String,
+    },
 }
 
 impl StateJobKind {
@@ -453,7 +450,11 @@ fn job_events_text(events: &[JobEvent]) -> String {
 }
 
 /// The line that begins the state's job table.
-const JOB_COLUMNS: &str = "job parent tool name state age_s turns tool_calls";
+const JOB_COLUMNS: &str = "job tool name state age_s turns tool_calls agents";
+
+/// The line in the table's place when there is no job, which spares the agent a call to
+/// make sure.
+const NO_JOBS: &str = "jobs:none";
 
 /// This presentation is independent of the JSON used by tools and the journal.
 impl fmt::Display for RuntimeState {
@@ -468,9 +469,13 @@ impl fmt::Display for RuntimeState {
             }
             writeln!(f, "  {}", line(item.text.as_str()))?;
         }
-        if !self.jobs.is_empty() {
-            writeln!(f, "{JOB_COLUMNS}")?;
-            render_jobs(f, &self.jobs, None, &self.location)?;
+        let heading = match self.jobs.is_empty() {
+            true => NO_JOBS,
+            false => JOB_COLUMNS,
+        };
+        writeln!(f, "{heading}")?;
+        for job in &self.jobs {
+            writeln!(f, "{job}")?;
         }
         if let Some(host) = &self.host {
             writeln!(f, "host:\n{}", host.as_str())?;
@@ -479,42 +484,29 @@ impl fmt::Display for RuntimeState {
     }
 }
 
-fn render_jobs(
-    f: &mut fmt::Formatter<'_>,
-    jobs: &[StateJob],
-    parent: Option<JobId>,
-    location: &ExecutionLocation,
-) -> fmt::Result {
-    for job in jobs {
+/// The job's row in the table.
+impl fmt::Display for StateJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} {} {} {} {} {}",
-            job.job,
-            parent.map_or_else(|| "-".to_owned(), |id| id.to_string()),
-            cell(job.kind.tool()),
-            job.name.as_ref().map_or("-", JobName::as_str),
-            job.state,
-            job.age_seconds,
+            "{} {} {} {} {}",
+            self.job,
+            cell(self.kind.tool()),
+            self.name.as_ref().map_or("-", JobName::as_str),
+            self.state,
+            self.age_seconds,
         )?;
-        match &job.kind {
-            StateJobKind::Agent { progress } => {
-                write!(f, " {} {}", progress.turns, progress.tool_calls)?;
+        match &self.kind {
+            StateJobKind::Agent { progress, agents } => {
+                write!(f, " {} {} {agents}", progress.turns, progress.tool_calls)?;
             }
-            StateJobKind::Tool { .. } => f.write_str(" - -")?,
+            StateJobKind::Tool { .. } => f.write_str(" - - -")?,
         }
-        // Every row compares against the snapshot context, never its parent row.
-        if let Some(target) = &job.target
-            && target != &location.target
-        {
-            write!(f, " target={}", quoted(target.as_str()))?;
+        match &self.target {
+            Some(target) => write!(f, " target={}", quoted(target.as_str())),
+            None => Ok(()),
         }
-        if job.workspace != location.workspace {
-            write!(f, " workspace={}", quoted(job.workspace.as_str()))?;
-        }
-        f.write_str("\n")?;
-        render_jobs(f, &job.children, Some(job.job), location)?;
     }
-    Ok(())
 }
 
 fn quoted(value: &str) -> String {
@@ -549,13 +541,13 @@ pub fn path_cell(value: &str) -> String {
 }
 
 /// Keep a line's text bare, but escape text that could end the line or the block, read
-/// as a heading, the job table's columns or a quoted value, or hide its edges.
+/// as a heading, the job section's own line or a quoted value, or hide its edges.
 fn line(value: &str) -> String {
     let bare = !value.is_empty()
         && value.trim() == value
         && !value.starts_with('"')
         && !value.ends_with(':')
-        && value != JOB_COLUMNS
+        && ![JOB_COLUMNS, NO_JOBS].contains(&value)
         && !value.contains(&STATE.close())
         && !value.chars().any(char::is_control);
     shown(value, bare)
@@ -647,47 +639,38 @@ mod tests {
         assert_eq!(partial.description(), "Completed · Partial result");
     }
 
-    fn location() -> ExecutionLocation {
-        ExecutionLocation::root("/project".into())
-    }
-
-    fn state(jobs: Vec<StateJob>, todos: Vec<TodoItem>, location: ExecutionLocation) -> String {
+    fn state(jobs: Vec<StateJob>, todos: Vec<TodoItem>) -> String {
         RuntimeState {
             time: "2026-09-10T02:00:00.750Z".parse().unwrap(),
             jobs,
             todos,
-            location,
             host: None,
         }
         .to_string()
     }
 
-    fn job(id: u64, tool: &str, workspace: &str) -> StateJob {
+    fn job(id: u64, kind: StateJobKind) -> StateJob {
         StateJob {
             job: JobId::new(id).unwrap(),
-            kind: if tool == crate::tool::names::AGENT {
-                StateJobKind::Agent {
-                    progress: AgentProgress::default(),
-                }
-            } else {
-                StateJobKind::Tool {
-                    tool: tool.to_owned(),
-                }
-            },
+            kind,
             name: None,
             state: JobState::Running,
-            target: Some(TargetRef::Root),
-            workspace: workspace.into(),
+            target: None,
             age_seconds: 12,
-            children: Vec::new(),
+        }
+    }
+
+    fn tool(name: &str) -> StateJobKind {
+        StateJobKind::Tool {
+            tool: name.to_owned(),
         }
     }
 
     #[test]
     fn todos_group_only_consecutive_statuses_and_escape_text() {
         assert_eq!(
-            state(vec![], vec![], location()),
-            "<state>\ntime:2026-09-10T02:00:00Z\n</state>"
+            state(vec![], vec![]),
+            "<state>\ntime:2026-09-10T02:00:00Z\njobs:none\n</state>"
         );
         let todos = [
             (TodoStatus::InProgress, "Design"),
@@ -698,105 +681,63 @@ mod tests {
             // Text that reads as a heading is quoted, as is text that breaks a line.
             (TodoStatus::Pending, "pending:"),
             (TodoStatus::Pending, JOB_COLUMNS),
+            (TodoStatus::Pending, NO_JOBS),
         ]
         .map(|(status, text)| TodoItem {
             status,
             text: text.parse().unwrap(),
         });
         assert_eq!(
-            state(vec![], todos.to_vec(), location()),
+            state(vec![], todos.to_vec()),
             concat!(
                 "<state>\ntime:2026-09-10T02:00:00Z\n",
                 "in_progress:\n  Design\n  Run the test suite\n",
                 "pending:\n  Implement\n  \"Test\\n\\\"quoted\\\" \\\\ Unicode: λ\"\n",
                 "in_progress:\n  Inspect\npending:\n  \"pending:\"\n",
-                "  \"job parent tool name state age_s turns tool_calls\"\n",
-                "</state>"
+                "  \"job tool name state age_s turns tool_calls agents\"\n",
+                "  \"jobs:none\"\njobs:none\n</state>"
             )
         );
         // Todos come before the job table.
-        let both = state(
-            vec![job(3, "exec", "/project")],
-            todos[..1].to_vec(),
-            location(),
-        );
+        let both = state(vec![job(3, tool("exec"))], todos[..1].to_vec());
         assert_eq!(
             both,
             format!(
                 "<state>\ntime:2026-09-10T02:00:00Z\nin_progress:\n  Design\n\
-                 {JOB_COLUMNS}\n3 - exec - running 12 - -\n</state>"
+                 {JOB_COLUMNS}\n3 exec - running 12 - - -\n</state>"
             )
         );
     }
 
     #[test]
-    fn job_rows_keep_snapshot_locations_exact_counters_and_row_structure() {
-        // Nested jobs use their own snapshot location, not the parent's.
-        let mut parent = job(7, "agent", "/other");
-        parent.name = Some("runtime-review".parse().unwrap());
-        parent.target = Some("remote".parse().unwrap());
-        parent.kind = StateJobKind::Agent {
-            progress: AgentProgress {
-                turns: 3,
-                tool_calls: 8,
+    fn job_rows_keep_exact_counters_and_row_structure() {
+        let mut agent = job(
+            7,
+            StateJobKind::Agent {
+                progress: AgentProgress {
+                    turns: 3,
+                    tool_calls: 8,
+                },
+                agents: 2,
             },
-        };
-        let mut child = job(9, "agent", "/project");
-        child.state = JobState::WaitingInput;
-        let mut grandchild = job(12, "agent", "/other");
-        grandchild.target = Some("remote".parse().unwrap());
-        child.children.push(grandchild);
-        parent.children.push(child);
-        // Target and workspace overrides are independent; hidden targets stay hidden.
-        let mut target_only = job(1, "agent", "/project");
-        target_only.target = Some("remote".parse().unwrap());
-        let mut hidden_target = job(3, "exec", "/project");
-        hidden_target.target = None;
-        // A remote snapshot uses its own context as the default.
-        let mut same = job(1, "agent", "/remote-project");
-        same.target = Some("remote".parse().unwrap());
-        let remote = ExecutionLocation::named("remote".parse().unwrap(), "/remote-project".into());
+        );
+        agent.name = Some("runtime-review".parse().unwrap());
+        agent.state = JobState::WaitingInput;
+        let mut elsewhere = job(9, tool("exec"));
+        elsewhere.target = Some("remote".parse().unwrap());
         // Arbitrary strings cannot change row structure.
-        let item = job(1, "custom\n\"tool\"", "/other\n\"dir\"");
-        let cases = [
-            (
-                location(),
-                vec![parent, job(18, "exec", "/project")],
+        let odd = job(18, tool("custom\n\"tool\""));
+        assert_eq!(
+            state(vec![agent, elsewhere, odd], vec![]),
+            format!(
+                "<state>\ntime:2026-09-10T02:00:00Z\n{JOB_COLUMNS}\n{}</state>",
                 concat!(
-                    "7 - agent runtime-review running 12 3 8 target=\"remote\" workspace=\"/other\"\n",
-                    "9 7 agent - waiting_input 12 0 0\n",
-                    "12 9 agent - running 12 0 0 target=\"remote\" workspace=\"/other\"\n",
-                    "18 - exec - running 12 - -\n",
-                ),
-            ),
-            (
-                location(),
-                vec![target_only, job(2, "exec", "/other"), hidden_target],
-                concat!(
-                    "1 - agent - running 12 0 0 target=\"remote\"\n",
-                    "2 - exec - running 12 - - workspace=\"/other\"\n",
-                    "3 - exec - running 12 - -\n",
-                ),
-            ),
-            (
-                remote,
-                vec![same, job(2, "exec", "/project")],
-                concat!(
-                    "1 - agent - running 12 0 0\n",
-                    "2 - exec - running 12 - - target=\"root\" workspace=\"/project\"\n",
-                ),
-            ),
-            (
-                location(),
-                vec![item],
-                "1 - \"custom\\n\\\"tool\\\"\" - running 12 - - workspace=\"/other\\n\\\"dir\\\"\"\n",
-            ),
-        ];
-        for (context, jobs, rows) in cases {
-            let header = JOB_COLUMNS;
-            let expected = format!("<state>\ntime:2026-09-10T02:00:00Z\n{header}\n{rows}</state>");
-            assert_eq!(state(jobs, vec![], context), expected);
-        }
+                    "7 agent runtime-review waiting_input 12 3 8 2\n",
+                    "9 exec - running 12 - - - target=\"remote\"\n",
+                    "18 \"custom\\n\\\"tool\\\"\" - running 12 - - -\n",
+                )
+            )
+        );
         assert_eq!(cell("run-tests"), "run-tests");
         assert_eq!(cell("-"), "\"-\"");
         assert_eq!(cell(""), "\"\"");

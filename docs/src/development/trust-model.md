@@ -375,11 +375,11 @@ Limits
   the capabilities it had when saved. A new draft uses its current definition. Standalone,
   whoever can write the user's preferences database can make the same choices. Batch jobs
   ignore preferences.
-- Treat the entire `reports/` directory as disposable. The exporter checks staged artifact
-  copies against the digests recorded for the run, but trusts the session's root to keep
-  the staged tree intact. It does not exclude other writers. Once preparation succeeds,
-  installation removes the old directory, including unrelated files and edits, before
-  renaming the new one. An interruption can leave a partial directory or none.
+- An exported security report includes the agents' descriptions of the target and its exploits.
+  The HTML pages display those descriptions as text. Their content security policy allows only
+  the report's own scripts, styles and other resources. Test files stay with the run. The report
+  names the models used and shows workspace paths relative to the workspace root. Text recorded
+  by agents can still reveal other paths on the machine where the run took place.
 - What an account's sessions left on machines stays when the account is deleted.
 - A central MCP server withdrawn or changed stays connected to open sessions until each reopens.
   Reopening takes the current workspace instructions and all MCP servers now available to the

@@ -1,61 +1,40 @@
-//! A product's pages of a workspace's saved sessions, printed whole.
-use crate::args::{ProductArgs, SourceArgs};
+//! What a product tells of a workspace's saved sessions: its page of them all, printed whole,
+//! and its report of one. Neither opens a session or needs a configuration to run one with.
 use crate::tether::{self, Mode};
-use skyhook::display::Sessions;
-use skyhook::launch::request::ExecutionRequest;
-use skyhook::launch::{Approvals, startup::Startup};
-use skyhook::product::Product;
+use skyhook::product::{Error, Product};
+use skyhook::session::SessionStore;
 use skyhook_display::identity::SessionId;
-use skyhook_display::product::page::{Disclosed, Page};
-use skyhook_display::{Inspect, Survey};
+use skyhook_display::product::page::Disclosed;
+use skyhook_display::{Report, Survey};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 
-pub enum Shown {
-    /// The product's page of them all.
-    Survey,
-    /// One of them as the product's view `view` of it shows it.
-    Inspect { session: SessionId, view: usize },
-}
-
-type Error = Box<dyn std::error::Error>;
-
-/// Print `shown` whole, of the sessions `product` keeps in `workspace`, configured with
-/// `options` from the configuration files a session there is; tethered, of those the
-/// server keeps of a terminal serving `workspace`.
-pub async fn print<P: Product<Launch: Default + Sync> + Clone>(
-    product: &P,
-    options: impl ProductArgs<P::Launch>,
-    workspace: PathBuf,
-    shown: Shown,
+/// Print `product`'s page of the sessions it keeps in `workspace`; tethered, of those the
+/// server keeps of a terminal serving it.
+pub async fn survey(
+    product: &impl Product,
+    workspace: &Path,
     mode: &Mode,
     output: &mut impl Write,
 ) -> Result<(), Error> {
-    let profile = product.profile();
+    let (profile, open) = (product.profile(), Disclosed::whole());
     let page = match mode.served() {
         Some(served) => {
-            let through = tether::through(served, &profile, &workspace, async |at| {
-                read(at, &profile, shown).await
-            });
-            through.await?
+            let survey = Survey {
+                product: profile.host.clone(),
+                open,
+            };
+            let asked = async |sessions: &skyhook::display::Sessions| {
+                Ok::<_, Error>(sessions.call(survey).await?)
+            };
+            tether::through(served, &profile, workspace, asked).await?
         }
         None => {
-            let config = SourceArgs {
-                workspace,
-                config: None,
-            };
-            let request = ExecutionRequest { resume: None };
-            let configured = crate::config::configure(product, options, &config, &request);
-            // What the configuration warns of concerns the sessions it runs; this opens none.
-            let (host, workspace, _warnings) = configured.await?;
-            let hosting = crate::workspace::hosting(workspace, crate::shims::catalog()?).await?;
-            let startup = Startup {
-                host,
-                approvals: Approvals::Mode,
-                workspace: Default::default(),
-            };
-            let sessions = Sessions::own(std::sync::Arc::new(product.clone()), startup, hosting);
-            read(&sessions, &profile, shown).await?
+            let workspace = crate::workspace::resolve(workspace).await?;
+            let sessions = crate::workspace::sessions(&workspace);
+            let ids = SessionStore::ids(&sessions).await;
+            let ids = ids.map_err(|error| format!("{}: {error}", sessions.display()))?;
+            product.survey(&sessions, ids, open).await?
         }
     };
     let mut text = String::new();
@@ -63,24 +42,21 @@ pub async fn print<P: Product<Launch: Default + Sync> + Clone>(
     Ok(output.write_all(text.as_bytes())?)
 }
 
-async fn read(
-    sessions: &Sessions,
-    profile: &skyhook_display::product::Profile,
-    shown: Shown,
-) -> Result<Page, Error> {
-    let open = Disclosed::whole();
-    Ok(match shown {
-        Shown::Survey => {
-            let product = profile.host.clone();
-            sessions.call(Survey { product, open }).await?
-        }
-        Shown::Inspect { session, view } => {
-            let inspect = Inspect {
-                session,
-                view,
-                open,
-            };
-            sessions.call(inspect).await?
-        }
-    })
+/// The document `product` makes of the session `session` it keeps in `workspace`, where
+/// [`survey`] lists it.
+pub async fn report(
+    product: &impl Product,
+    workspace: &Path,
+    session: SessionId,
+    mode: &Mode,
+) -> Result<String, Error> {
+    let Some(served) = mode.served() else {
+        let workspace = crate::workspace::resolve(workspace).await?;
+        let sessions = crate::workspace::sessions(&workspace);
+        return product.report(&sessions, session).await;
+    };
+    let asked = async |sessions: &skyhook::display::Sessions| {
+        Ok::<_, Error>(sessions.call(Report { session }).await?)
+    };
+    tether::through(served, &product.profile(), workspace, asked).await
 }

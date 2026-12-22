@@ -1,61 +1,66 @@
 # Entries and states
 
-A path is one scenario on the target's public interface: one route, operation, event, message
-or signal handler, timer, background job, exported function, callback, configuration load or
-CI job. It runs from the target's first code that touches the input (its own normalisation,
-framing or routing included) through every stage that handles it (authentication, decoding,
-validation, the logic behind them) until nothing the input influences is used further: the
-response, side effects, and state written for later readers. A stage an entry calls, such as
-an auth check, a validator or a helper, is a step of that entry's path, not an entry of its own,
-unless an actor reaches it directly too. Never record a trust class or ingress family as one
-path: "all authenticated requests" hides every scenario behind it.
+A path is one scenario on the target's public interface, what the target as deployed exposes to
+an actor: one route, command, operation, event, message or signal handler, timer, background
+job, exported function, callback, hook, configuration load or CI job. It runs from where the
+target first touches the input (its own normalisation, framing or routing included) through
+every stage that handles it (authentication, decoding, validation, the logic behind them). Never
+record a trust class or ingress family as one path: "all authenticated requests" hides every
+scenario behind it.
 
-An input state is one input an actor controls, defined at the stage that takes it in, trusted as
-the least-privileged actor able to supply it there: a credential read by authentication, a body
-read by a deserializer, a parameter read by a handler. It is read on every path whose flow reaches
-that stage. Consider network input, stdin or another process's output, files, environment
+An input state is one input an actor controls, defined where the target first takes it in, such
+as its entry's own reads, trusted as the least-privileged actor able to supply it there: a
+credential read by authentication, a body read by a deserializer, a parameter read by a handler.
+A value the target itself passes on stays that input state, never a new one at a callee's
+parameters. Consider network input, stdin or another process's output, files, environment
 variables, IPC, arguments, plugins, queues, configuration read at startup and CI jobs others can
-trigger; a trusted-looking file or upstream service is not necessarily a trusted origin. State
-an attacker-driven flow writes for other flows to read is a stored state, not an input. Do not
+trigger; a trusted-looking file or upstream service is not necessarily a trusted origin. State an
+attacker-driven flow writes for other flows to read is a stored state, not an input. Do not
 filter entries or states because they look low impact.
 
-Record what an actor can drive in the code you were given and the state its code keeps:
+Record what an actor can drive in the files and interfaces you were given and the state kept
+there:
 
-- each **entry** defined there (each route, operation, event, message or signal handler, timer,
-  background job, exported function, callback, hook, configuration load or CI job) as a path of
-  its own, its `ahead` steps through the target's code that reaches the entry and its `steps`
-  from the entry through each component the input is handed to, in order, each with its location
-  and how. A function reached only through
-  another entry, such as an auth check, a validator or a helper, is a stage of that entry's path,
-  not an entry, unless an actor reaches it directly too.
-- each **input** a stage there takes in from an actor as an `input` state: the location where it
-  is taken in, its trust, and a body describing the input, who controls it and the checks it has
-  passed by then. Configuration read at startup is trusted as the operator, and a CI job's input
-  as whoever can trigger it.
-- each `instance`, `handed` or `stored` **state** the code there reads or writes: an object's
-  fields kept across its calls, a status or cursor the caller carries into later calls, or a
-  session, row, file or queue other flows read. One state is the storage one invariant relates,
-  its body that invariant and its writers and readers; fields kept to different invariants (a
-  state machine, its cached results, its error) are different states, and a per-call temporary
-  is not a state.
+- each **entry** located there as a path of its own, its `ahead` steps through what reaches the
+  entry and its `steps` from the entry, in order, each with its location and how, as far as what
+  you read shows them, its hand-off to each component that takes the input next included; a
+  sweep follows them on from there. An entry is the first code or operation particular to its
+  scenario: not the router, dispatcher, receive loop or `main` selecting it, nor the checks and
+  middleware ahead of it. What its handling runs (a service it calls, a callback, an override, a
+  consumer of an event it raises) is a stage of its path: never record a path whose `ahead`
+  passes through another entry, even one in another component or not recorded yet, except for a
+  job, timer or queued message that entry starts, or a later message on its connection. A
+  function or interface is exported only when the target as deployed exposes it to its users, as
+  a library's API is; one visible only to the target's own code is not.
+- each **input** an actor supplies that is first taken in there, as an `input` state, its body
+  the input, who controls it and the checks it has passed by then. Configuration read at startup
+  is trusted as the operator, and a CI job's input as whoever can trigger it.
+- each `instance`, `handed` or `stored` **state** read or written there, its body its
+  invariant and its writers and readers; fields kept to different invariants (a state machine,
+  its cached results, its error) are different states.
 - each **access**: link with `path_state` each recorded path (`research_list` `{record:
   {kind: "path", component}}` lists those stepping through a component) whose flow reads or
-  writes one of these states here, an entry here or one recorded elsewhere, with `read` or
-  `write` at the access's location.
+  writes one of these states here, with `read` or `write` at the access's location.
 
 {% include "security/scope.md" %} An entry that a failing deployment premise excludes is not
-recorded.
+recorded, nor is an input only such entries read. A path belongs to the component owning its
+entry's location or, when that one is outside the scope, to the first component in the scope
+whose locations or state its flow reaches. Record only the paths belonging to what you were
+given, which may be none: its inputs and states are then the whole record, only the inputs
+linked, since the sweeps of the paths through it record its other accesses. An input state that
+only paths not yet recorded read is left over for their recorders to link.
 
 Reuse an existing path or state (`research_list` `{record: {kind: "path", file}}`, and
 `{record: {kind: "state", path}}` for a path's states) rather than recording a duplicate, and
 retract one recorded in error with `research_set_status` `retracted`.
 
-An entry, input or state with code is recorded at its definition, not a declaration. An
-interface description, capture or documentation yields an entry per operation it shows, at that
-operation, with the inputs it takes as its input states there.
+An entry, input or state is located at its definition, whichever component's file holds it, not
+at a declaration or an interface in front of it. An interface description, capture or
+documentation yields an entry per operation it shows that no file defines, at that operation,
+with the inputs it takes as its input states there.
 {%- if capability_exec %} A binary image yields its
-exported and registered handlers as entries and its argument, environment, file and socket reads
-as input states, at their addresses, found by disassembly.
+commands, exports and registered handlers as entries and its argument, environment, file and
+socket reads as input states, at their addresses, found by disassembly.
 {%- endif %}
 {%- if capability_security_live and capability_network %}
 An interface you were given that an environment serves is enumerated there: its published

@@ -101,7 +101,6 @@ pub fn page(page: &Page, output: &mut String) {
                             StageState::Active => "active",
                             StageState::Waiting => "waiting",
                             StageState::Pending => "pending",
-                            StageState::Incomplete => "incomplete",
                         };
                         format!("{} {} ({state})", stage.label, stage.value)
                     })

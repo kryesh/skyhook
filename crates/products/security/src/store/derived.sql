@@ -52,8 +52,8 @@ CREATE TABLE candidate_held(
     -- Unmerged, and not judged disproved or excluded at its current review.
     live INTEGER NOT NULL,
     state TEXT NOT NULL REFERENCES candidate_status(name),
-    -- Its standing as its results last left it, current or not, and whether one no longer
-    -- stands.
+    -- Its standing as its results last left it, current or not, until what they rest on
+    -- contradicts them, and whether one no longer stands.
     standing TEXT NOT NULL REFERENCES candidate_status(name),
     stale INTEGER NOT NULL,
     confidence TEXT REFERENCES confidence_tier(name)
@@ -61,8 +61,8 @@ CREATE TABLE candidate_held(
 CREATE INDEX candidate_held_state ON candidate_held(state);
 
 -- What a synthesis reports of single nodes beside the work owed, as the research records
--- leave it: a path or a candidate outside the scope, a path with a read on an interface no
--- environment serves, a deployment premise for the user to answer. A row exists exactly while
+-- leave it: a path or a candidate outside the scope, a path waiting for something a sweep can
+-- examine, a deployment premise for the user to answer. A row exists exactly while
 -- the fact holds of the live node.
 CREATE TABLE fact_kind(name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 CREATE TABLE node_fact(

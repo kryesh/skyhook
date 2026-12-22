@@ -1,10 +1,12 @@
-//! Inventory work: components in scope receiving external input owing a look at their entries,
-//! which the sweeps and probes of the paths stepping through them wait on.
+//! Inventory work: components in scope owing a look at their entries, which the sweeps of the
+//! paths stepping through them wait on.
 
 use super::*;
 
 /// An input state at a location component `$c` owns is unread: in the code of one of its files,
-/// in one of its files as a binary image, or on one of its interfaces. `states` lists them.
+/// in one of its files as a binary image, or on one of its interfaces. One a sweep recorded stays
+/// that work's, even once it ends: it records an input with its read on the path it sweeps,
+/// having read the flow from there. `states` lists them.
 macro_rules! unread_at {
     (states $c:expr) => {
         concat!(
@@ -44,64 +46,53 @@ macro_rules! unread_at {
              WHERE uf.component=",
             $c,
             " AND ",
-            $crate::store::ledger::facts::unread_input!("us")
-        )
-    };
-}
-
-/// An unswept live path enters component `$c` in its one step, created or edited since `$c`'s
-/// latest look by work other than its own sweep or probe: one the look recorded stands as the
-/// look left it, and one its sweep corrects is that sweep's to finish. `paths` lists them.
-macro_rules! lone_step {
-    (paths $c:expr) => {
-        concat!(
-            "SELECT os.path FROM path_step os JOIN path op ON op.node=os.path AND \
-             op.status='unswept' JOIN node oo ON oo.id=os.path AND oo.merged_into IS NULL WHERE \
-             os.component=",
-            $c,
-            " AND os.position=0 AND NOT EXISTS (SELECT 1 FROM path_step ot WHERE ot.path=os.path \
-             AND ot.position=1) AND EXISTS (SELECT 1 FROM event_node oe WHERE oe.node=os.path AND \
-             oe.effect='changed' AND oe.kind!='tested' AND oe.kind IN ('created','edited') AND \
-             oe.event>ifnull((SELECT oi.event FROM component_inventory oi WHERE oi.component=",
-            $c,
-            "),0) AND NOT ",
-            $crate::store::ledger::standing::owns!("sweep", "oe.event", "os.path"),
-            " AND NOT ",
-            $crate::store::ledger::standing::owns!("probe", "oe.event", "os.path"),
+            $crate::store::ledger::facts::unread_input!("us"),
+            " AND NOT EXISTS (SELECT 1 FROM event_node uc WHERE uc.node=us.node AND \
+             uc.kind='created' AND ",
+            $crate::store::ledger::standing::work!(any "'sweep'", "uc.event"),
             ")"
         )
     };
-    ($c:expr) => {
-        concat!("EXISTS (", lone_step!(paths $c), ")")
-    };
 }
 
-/// Component `$c` owes an inventory look: a recorded component in scope receiving external input
-/// with no look recorded, or whose look is stale, or that holds a leftover no look settled, an
-/// unlinked input state at its locations or a lone step newer than its look. A look recorded
-/// outside one of its own stands on nothing. The leftovers move no basis, so two looks that
-/// leave one exhaust it.
+/// No look of component `$c` stands on what its looks rest on now: none marked it, or its basis
+/// moved past the one the look marking it began on. A mark recorded outside one of its looks
+/// stands on nothing.
+macro_rules! unlooked {
+    ($c:expr) => {
+        concat!(
+            "ifnull(",
+            $crate::store::ledger::bearing::basis!("inventory", $c),
+            ">(SELECT ",
+            $crate::store::ledger::standing::stamp!("inventory", "ci.event", $c),
+            " FROM component_inventory ci WHERE ci.component=",
+            $c,
+            "),1)"
+        )
+    };
+}
+pub(in crate::store) use unlooked;
+
+/// Component `$c` owes an inventory look: a recorded component in scope that is [`unlooked`], or
+/// that holds a leftover: an unread input state at its locations. A leftover is a condition of
+/// the records, not an event, so it moves no basis: the two tries at the basis its last look
+/// rested on bound the looks it owes.
 macro_rules! inventory_owed {
     ($c:expr) => {
         concat!(
-            "EXISTS (SELECT 1 FROM component co LEFT JOIN component_inventory ci ON \
-             ci.component=co.node WHERE co.node=",
+            "EXISTS (SELECT 1 FROM component co WHERE co.node=",
             $c,
-            " AND co.status='recorded' AND co.input AND co.in_scope AND (ifnull(",
-            $crate::store::ledger::bearing::basis!("inventory", "co.node"),
-            ">",
-            $crate::store::ledger::standing::stamp!("inventory", "ci.event", "co.node"),
-            ",1) OR ",
-            unread_at!("co.node"),
+            " AND co.status='recorded' AND co.in_scope AND (",
+            unlooked!("co.node"),
             " OR ",
-            lone_step!("co.node"),
+            unread_at!("co.node"),
             "))"
         )
     };
 }
 
 /// No component path `$p` steps through owes a pending look, one of those [`Ready`] read as
-/// `held`: its sweep or probe waits for them.
+/// `held`: its sweep waits for them.
 macro_rules! inventoried {
     ($p:expr) => {
         concat!(
@@ -135,16 +126,28 @@ macro_rules! waiting {
     };
 }
 
-/// One look per component, the most waited-on first, then in map order.
-pub(super) const INVENTORY: Sql = phase_sql!(
-    ranked waiting!("n.id"), waiting!("?1");
-    "inventory",
-    "component",
-    inventory_owed!("n.id"),
-    "1",
-    "NULL",
-    "NULL"
-);
+/// One look per component, the most waited-on first, then in map order. A look owed only for a
+/// leftover waits while another component's [`unlooked`] look is pending, one of those [`Ready`]
+/// binds as `held`: that look records the paths an input left over here may be read on. Looks
+/// owed only for leftovers hold no look back, so none waits on another.
+pub(super) const INVENTORY: Sql = Sql {
+    held: true,
+    ..phase_sql!(
+        ranked waiting!("n.id");
+        "inventory",
+        "component",
+        inventory_owed!("n.id"),
+        concat!(
+            "(",
+            unlooked!("n.id"),
+            " OR NOT EXISTS (SELECT 1 FROM held h WHERE ",
+            unlooked!("h.node"),
+            "))"
+        ),
+        "NULL",
+        "NULL"
+    )
+};
 
 /// The files and interfaces given to a component since its standing look: none listed when it
 /// was given nothing.
@@ -163,12 +166,7 @@ pub(crate) struct SubjectOwned {
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub(crate) struct SubjectLeftover {
     pub(crate) node: NodeId,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(transform = skyhook_tools::schema::Absence::List)]
     pub(crate) inputs: Vec<StateId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(transform = skyhook_tools::schema::Absence::List)]
-    pub(crate) paths: Vec<PathId>,
 }
 
 /// What is left over at component `node`; none when nothing is.
@@ -179,19 +177,7 @@ pub(in crate::store) fn leftover(db: &Db, node: NodeId) -> Result<Option<Subject
         params![node],
         |row| Ok(StateId(row.get(0)?)),
     )?;
-    let paths = rows(
-        db,
-        concat!(lone_step!(paths "?1"), " ORDER BY 1"),
-        params![node],
-        |row| Ok(PathId(row.get(0)?)),
-    )?;
-    Ok(
-        (!inputs.is_empty() || !paths.is_empty()).then_some(SubjectLeftover {
-            node,
-            inputs,
-            paths,
-        }),
-    )
+    Ok((!inputs.is_empty()).then_some(SubjectLeftover { node, inputs }))
 }
 
 /// What component `node` was given outside its looks since the basis its standing look rested
@@ -239,43 +225,16 @@ pub(in crate::store) fn owned(db: &Db, node: NodeId) -> Result<Option<SubjectOwn
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use serde_json::json;
-    use skyhook_base::bounded::Bounded;
     use skyhook_display::job::JobState;
 
     use super::*;
     use crate::store::tests::{
-        access, begun, child_agent, edit, end_job, fixture, location, path, serve, sweep, text,
-        upserted, within,
+        access, begun, child_agent, component_at, edit, end_job, fixture, location, look, path,
+        serve, text, unlooked, upserted, within,
     };
     use crate::store::work::queues::tests::queued;
-
-    /// A component in scope owning `<name>/lib.c` and the interface `<name>-api` that receives
-    /// external input.
-    pub(in crate::store) fn entered(store: &Store, actor: &AgentId, name: &str) -> ComponentId {
-        let new = NewComponent {
-            title: text(name),
-            body: text("fixture"),
-            input: true,
-            in_scope: true,
-            files: Listed::of([text(&format!("{name}/lib.c"))]),
-            interfaces: Listed::of([format!("{name}-api").parse().unwrap()]),
-        };
-        let created = store.upsert(actor, &Upsert::Create(NewNode::Component(new)));
-        upserted(created.unwrap())
-    }
-
-    /// Mark `component` inventoried within a look of it.
-    pub(in crate::store) fn look(store: &Store, component: ComponentId) {
-        within(store, &Begin::Inventory(Listed::of([component])), |agent| {
-            let marked = StatusChange::Component {
-                id: component,
-                status: ComponentMark::Inventoried,
-            };
-            store.set_status(agent, marked, &text("looked")).unwrap();
-        });
-    }
 
     /// An input state read at `at`, on no path.
     fn input_at(store: &Store, actor: &AgentId, at: Location) -> StateId {
@@ -289,21 +248,19 @@ pub(super) mod tests {
         upserted(created.unwrap())
     }
 
-    /// A component in scope receiving external input owes a look, and one that receives none or
-    /// is retracted does not. A look recorded outside one of its own leaves it owed, and one
-    /// recorded within it settles it: a restated status, an edit of its title or body and a file
-    /// it loses, even to a new component, owe nothing; setting a component's input owes it a look
-    /// and putting it outside the scope owes none; a file another agent gives it
-    /// owes the look again, the next look beginning with what it was given since the look that
-    /// stands, past one that marked nothing, a file the look takes itself does not, and an
-    /// environment serving one of its interfaces owes it again, the next look told of that and
-    /// given nothing, its own take left out.
+    /// A component in scope owes a look, and one outside it or retracted does not. A look
+    /// recorded outside one of its own leaves it owed, and one recorded within it settles it: a
+    /// restated status, an edit of its title or body and a file it loses, even to a new
+    /// component, owe nothing; a file another agent gives it owes the look again, the next look
+    /// beginning with what it was given since the look that stands, past one that marked
+    /// nothing, a file the look takes itself does not, and an environment serving one of its
+    /// interfaces owes it again, the next look told of that and given nothing, its own take left
+    /// out. The component shows its latest mark, and whether it settles the look.
     #[test]
     fn a_component_owes_its_look_until_one_is_recorded() {
         let (_session, store, actor) = fixture();
         let [gateway, retracted] =
-            ["gateway", "retracted"].map(|name| entered(&store, &actor, name));
-        let internal = crate::store::tests::component(&store, &actor, "internal");
+            ["gateway", "retracted"].map(|name| unlooked(&store, &actor, name));
         let retract = StatusChange::Component {
             id: retracted,
             status: ComponentMark::Retracted,
@@ -312,18 +269,31 @@ pub(super) mod tests {
             .set_status(&actor, retract, &text("in error"))
             .unwrap();
         let owed = || queued(&store, Phase::Inventory);
+        let looked = || match store.node(gateway.into()).unwrap() {
+            NodeView::Component(view) => view.inventoried.map(|look| look.current),
+            _ => panic!("a component"),
+        };
         assert_eq!(owed(), [NodeId::from(gateway)]);
+        assert_eq!(looked(), None);
 
         let marked = StatusChange::Component {
             id: gateway,
             status: ComponentMark::Inventoried,
         };
-        store
-            .set_status(&actor, marked.clone(), &text("looked"))
-            .unwrap();
-        assert_eq!(owed(), [NodeId::from(gateway)], "a look outside its task");
+        let mark = |agent: &AgentId| {
+            json!(
+                store
+                    .set_status(agent, marked.clone(), &text("looked"))
+                    .unwrap()
+            )
+        };
+        let unheld = json!({"status": "recorded", "owed": ["inventory"]});
+        assert_eq!(mark(&actor), unheld, "a look outside its task");
+        assert_eq!(owed(), [NodeId::from(gateway)]);
+        assert_eq!(looked(), Some(false));
         look(&store, gateway);
         assert!(owed().is_empty());
+        assert_eq!(looked(), Some(true));
         let restated = StatusChange::Component {
             id: gateway,
             status: ComponentMark::Recorded,
@@ -335,25 +305,18 @@ pub(super) mod tests {
         let renamed = json!({"title": "edge gateway", "body": "terminates TLS"});
         edit(&store, &actor, gateway, renamed).unwrap();
         assert!(owed().is_empty(), "a title and body edit");
-        let taker = NewComponent {
-            title: text("listener"),
-            body: text("fixture"),
-            input: false,
-            in_scope: true,
-            files: Listed::of([text("gateway/lib.c")]),
-            interfaces: Listed::default(),
-        };
-        store
-            .upsert(&actor, &Upsert::Create(NewNode::Component(taker)))
-            .unwrap();
-        assert!(owed().is_empty(), "a file lost to a new component");
-        edit(&store, &actor, internal, json!({"input": true})).unwrap();
-        assert_eq!(owed(), [NodeId::from(internal)], "input set");
-        edit(&store, &actor, internal, json!({"in_scope": false})).unwrap();
+        let taker = component_at(&store, &actor, "listener", "gateway/lib.c", "listener-api");
+        assert_eq!(
+            owed(),
+            [NodeId::from(taker)],
+            "a file lost to a new component"
+        );
+        edit(&store, &actor, taker, json!({"in_scope": false})).unwrap();
         assert!(owed().is_empty(), "outside the scope");
 
         edit(&store, &actor, gateway, json!({"files": ["gateway/tls.c"]})).unwrap();
         assert_eq!(owed(), [NodeId::from(gateway)], "a file given");
+        assert_eq!(looked(), Some(false));
         let looking = Begin::Inventory(Listed::of([gateway]));
         end_job(&store, crate::store::tests::begun(&store, &looking).1);
         let (agent, job) = child_agent(&store, JobState::Running);
@@ -374,9 +337,10 @@ pub(super) mod tests {
             json!({"files": ["retracted/lib.c"]}),
         )
         .unwrap();
-        store.set_status(&agent, marked, &text("looked")).unwrap();
+        let held = json!({"status": "inventoried", "owed": []});
+        assert_eq!(mark(&agent), held, "a file the look takes");
         end_job(&store, job);
-        assert!(owed().is_empty(), "a file the look takes");
+        assert!(owed().is_empty());
         serve(&store, &actor, &["gateway-api"]).unwrap();
         assert_eq!(owed(), [NodeId::from(gateway)], "a served interface");
         let (agent, _) = child_agent(&store, JobState::Running);
@@ -405,28 +369,31 @@ pub(super) mod tests {
     }
 
     /// A look leaves a leftover only while one is recorded: an input state read nowhere at its
-    /// component's locations, or an unswept path of one step into it created or edited since its
-    /// latest look by work other than its own sweep. A leftover owes the component one more look
-    /// at the basis its last look rested on, two exhausting it, until it is given a new file; a
+    /// component's locations that no sweep recorded. A leftover owes the component one
+    /// more look at the basis its last look rested on, two exhausting it, until it is given a
+    /// new file, offered once no other component's look owed for anything else is pending; a
     /// path reading the input, or its merge into another, settles it. A look begins with the
     /// leftovers of its component by id.
     #[test]
     fn a_leftover_is_offered_to_its_component_twice_per_basis() {
         let (_session, store, actor) = fixture();
-        let [gateway, backend] = ["gateway", "backend"].map(|name| entered(&store, &actor, name));
-        let lone = path(&store, &actor, "lone", &[backend]);
+        let [gateway, backend] = ["gateway", "backend"].map(|name| unlooked(&store, &actor, name));
+        let call = path(&store, &actor, "call", &[backend]);
         for component in [gateway, backend] {
             look(&store, component);
         }
         let owed = || queued(&store, Phase::Inventory);
-        assert!(owed().is_empty(), "a path of one step its look left");
-        within(&store, &Begin::Sweep(Listed::of([lone])), |sweeper| {
-            edit(&store, sweeper, lone, json!({"body": "one call"})).unwrap();
-            assert!(owed().is_empty(), "its own sweep's edit");
+        within(&store, &Begin::Sweep(Listed::of([call])), |sweeper| {
+            input_at(&store, sweeper, location("backend/lib.c", 4));
+            assert!(owed().is_empty(), "its own sweep's input");
         });
+        assert!(owed().is_empty(), "an input a sweep left unread");
 
+        let edge = unlooked(&store, &actor, "edge");
         let header = location("gateway/lib.c", 12);
         let unread = input_at(&store, &actor, header.clone());
+        assert_eq!(owed(), [NodeId::from(edge)], "a leftover waits on a look");
+        look(&store, edge);
         assert_eq!(owed(), [NodeId::from(gateway)], "an input read nowhere");
         let route = path(&store, &actor, "route", &[gateway, backend]);
         let read = access(route, unread, Access::Read, header);
@@ -444,21 +411,25 @@ pub(super) mod tests {
 
         let header = input_at(&store, &actor, location("gateway/lib.c", 30));
         assert_eq!(owed(), [NodeId::from(gateway)]);
-        let leftover = |component: ComponentId| {
-            let (agent, job) = child_agent(&store, JobState::Running);
-            let work = Begin::Inventory(Listed::of([component]));
-            let begun = store.begin(&agent, &work).unwrap();
-            end_job(&store, job);
-            (begun.task, begun.leftover)
+        let (agent, job) = child_agent(&store, JobState::Running);
+        let work = Begin::Inventory(Listed::of([gateway]));
+        let second = store.begin(&agent, &work).unwrap();
+        let marked = StatusChange::Component {
+            id: gateway,
+            status: ComponentMark::Inventoried,
         };
-        let (second, left) = leftover(gateway);
-        let inputs = vec![header];
-        let held = SubjectLeftover {
+        let marked = store.set_status(&agent, marked, &text("looked")).unwrap();
+        assert_eq!(
+            json!(marked),
+            json!({"status": "inventoried", "owed": ["inventory"], "leftover": [header]}),
+            "a look that stands, with an input still read nowhere"
+        );
+        end_job(&store, job);
+        let left = SubjectLeftover {
             node: gateway.into(),
-            inputs,
-            paths: Vec::new(),
+            inputs: vec![header],
         };
-        assert_eq!(left, [held], "the look begins with it");
+        assert_eq!(second.leftover, [left], "the look begins with it");
         assert!(owed().is_empty(), "two looks at one basis");
         let exhausted = store.synthesis(&[]).unwrap().exhausted;
         assert_eq!(
@@ -467,7 +438,8 @@ pub(super) mod tests {
                 .collect::<Vec<_>>(),
             [(Phase::Inventory, gateway.into(), 2)]
         );
-        assert_eq!(exhausted[0].tasks.last(), Some(&second));
+        assert_eq!(exhausted[0].tasks.last(), Some(&second.task));
+
         edit(
             &store,
             &actor,
@@ -476,21 +448,6 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!(owed(), [NodeId::from(gateway)], "a new file");
-
-        edit(&store, &actor, lone, json!({"body": "still one call"})).unwrap();
-        assert_eq!(
-            owed(),
-            [NodeId::from(backend), gateway.into()],
-            "a path of one step edited since the look"
-        );
-        let held = SubjectLeftover {
-            node: backend.into(),
-            inputs: Vec::new(),
-            paths: vec![lone],
-        };
-        assert_eq!(leftover(backend).1, [held]);
-        sweep(&store, lone);
-        assert_eq!(owed(), [NodeId::from(gateway)], "a swept one");
     }
 
     /// Looks are offered most waited-on first, by the unswept paths stepping through each
@@ -500,29 +457,16 @@ pub(super) mod tests {
     fn looks_go_to_the_most_waited_on_component_first() {
         let (_session, store, actor) = fixture();
         let [gateway, parser, store_] =
-            ["gateway", "parser", "store"].map(|name| entered(&store, &actor, name));
+            ["gateway", "parser", "store"].map(|name| unlooked(&store, &actor, name));
         path(&store, &actor, "write", &[gateway, store_]);
         path(&store, &actor, "read", &[parser, store_]);
         path(&store, &actor, "keep", &[store_]);
         let [gateway, parser, store_] = [gateway, parser, store_].map(NodeId::from);
         assert_eq!(queued(&store, Phase::Inventory), [store_, gateway, parser]);
-        let page = |after| {
-            let page = store
-                .startable(&[], &[], after, Bounded::new::<1>())
-                .unwrap();
-            let [item] = &page.items[..] else {
-                panic!("one look")
-            };
-            (item.entry.node, page.next)
-        };
-        let (first, next) = page(None);
-        assert_eq!(first, store_);
         begun(
             &store,
             &Begin::Inventory(Listed::of([ComponentId::of(store_)])),
         );
-        let (second, next) = page(next);
-        assert_eq!(second, gateway);
-        assert_eq!(page(next).0, parser);
+        assert_eq!(queued(&store, Phase::Inventory), [gateway, parser]);
     }
 }

@@ -4,7 +4,7 @@ use crate::display::local::{Open, Sessions, Viewer};
 use crate::display::subscription;
 use skyhook_display::product::page::{Disclosed, Page};
 use skyhook_display::session::{ObservedEvent, RuntimeEvent};
-use skyhook_display::{Closure, Inspect, Missed, Survey};
+use skyhook_display::{Closure, Missed, Report, Survey};
 use skyhook_display::{Perform, Refusal, Supplied};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -29,11 +29,10 @@ impl Perform<Sessions> for Survey {
     }
 }
 
-impl Perform<Sessions> for Inspect {
-    async fn perform(self, on: &Sessions) -> Result<Page, Refusal> {
+impl Perform<Sessions> for Report {
+    async fn perform(self, on: &Sessions) -> Result<String, Refusal> {
         let held = on.product(&on.kept(self.session).await?.product)?;
-        let read = held.inspect(self.view, on.host().sessions(), self.session, self.open);
-        Ok(read.await?)
+        Ok(held.report(on.host().sessions(), self.session).await?)
     }
 }
 

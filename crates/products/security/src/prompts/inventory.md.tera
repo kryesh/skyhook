@@ -2,12 +2,12 @@
 
 # One component's entries
 
-Your brief names a component that receives external input: the code you were given is its
-code. Within the component map, record each entry an actor can drive there as a path and the
-states its stages read and write, so each scenario is swept once with every stage that handles
-it. Begin with `research_begin` `{phase: "inventory", subjects: [component]}`. A component the
-result's `owned` lists was looked at before: work only what owes it again, the files and
-interfaces `owned` names, what `changes` names
+Your brief names a component: what you were given is its files and interfaces. Within the
+component map, record any entry an actor can drive there as a path and the states read and
+written there, so each scenario is swept once with every stage that handles it. Begin with
+`research_begin` `{phase: "inventory", subjects: [component]}`. A component the result's `owned`
+lists was looked at before: work only what owes it again, the files and interfaces `owned`
+names, what `changes` names
 {%- if capability_security_live and capability_network %}, an environment serving one of its
 interfaces among them{% endif %}, and what is left over below.
 The rest stands as its last look left it.
@@ -17,43 +17,40 @@ taking work from it, enough to tell an entry from a stage.
 {%- if mode_entries %}
 When the component is more than you can hold in one context, give
 `entries` children groups of its files or interfaces, each a coherent piece you choose, briefed
-with them and the IDs of the paths and states already recorded there, launched with `depth: 1`;
-on a component `owned` lists, give them only the files `owned` names.
+with them, `research_begin`'s scope and the IDs of the paths and states already recorded there,
+launched with `depth: 1`; on a component `owned` lists, give them only what `owned` names.
 {%- endif %}
 
 Then reconcile what you{% if mode_entries %} and your children{% endif %} recorded into
-scenarios. The paths of an entry group share their entry's definition: they are one entry
-recorded more than once (an alias or a thin wrapper of one route, say) only when the handling
-ahead of it is the same too, the same routing, checks and input states at the same trust.
-`research_merge` each such path into the one you keep, which takes its accesses, premises and
-place in candidates' actions. Routes that reach one definition through different handling are
-distinct entries: keep them apart, and when in doubt that the handling matches, keep them apart.
-A function recorded as an entry that only other entries reach is a stage: retract its path and
-link its accesses to theirs, since a stage swept without its scenario loses the chains that cross
-it. Then complete each path's steps in a `research_upsert`: its `ahead` steps through the
-target's code that reaches its entry, and its `steps` past the entry through each component the
-input is handed to, in order, each with its location and how.
+scenarios. Paths sharing their entry's definition are one entry recorded more than once (an
+alias, a thin wrapper or another trigger of it, say) only when the handling ahead of it is the
+same too, the same routing, checks and input states at the same trust. `research_merge` each
+such path into the one you keep, which takes its accesses, premises and place in candidates'
+actions, and name each trigger in that one's body. Routes that reach one definition through
+different handling, or different instances of it, are distinct entries: keep them apart, also
+when in doubt. Retract a path recorded for a stage: swept without its scenario, it loses the
+chains that cross it.
+{%- if mode_entries %} Then add to each path a child recorded the steps that child could not see.
+{%- endif %}
 
 {% if mode_entries %}Children recording files apart record the same storage more than once:
 `research_merge` each state into the one it duplicates{% else %}`research_merge` each state
 recorded more than once into the one it duplicates{% endif %}, one state per storage one
 invariant relates. A state relating several invariants is several states: record one per
-invariant, move its accesses to them and retract it. Link each unlinked input state with
-`path_state` to every path whose steps reach the stage reading it{% if mode_entries %}, and record
-a path for an entry no child placed{% endif %}.
-Every input state is read on a path, and every input has an outcome. Retract a state or path
-recorded in error with `research_set_status` `retracted`.
+invariant, move its accesses to them and retract it. Link each input state with `path_state` to
+every path whose steps reach the stage reading it{% if mode_entries %}, and record a path for an
+entry no child placed{% endif %}.
 
-Record no component: a file that belongs with this one is given to it with `research_upsert`,
-and a file no component owns is named in your reply. What is left over at this component
-is yours: the result's `leftover` names the input states at its locations that no path reads and
-the unswept paths of one step into it recorded or changed since its last look. Link, extend,
-merge or retract each.
+Give this component each file that belongs with it, with `research_upsert`. What is left over
+there is yours: link, merge or retract each input state the result's `leftover` names.
 
 Mark the component with `research_set_status` `{record: {kind: "component", id, status:
-"inventoried"}, note}`. A look you cannot finish leaves the component unmarked, the reason
-recorded as context evidence on it and in your reply. Do not wait for further instructions.
-Return the path IDs, the inputs that had no entries, the unserved interfaces, the files no
-component owns, and what you could not resolve, such as dynamic registration or generated
-dispatch, also recorded as context evidence on its component.
+"inventoried"}, note}` once its entries, if any, are recorded as paths, reconciled and their
+accesses linked, its input states each read on a path and the files belonging with it given to
+it. Steps a sweep follows on, inputs left over for paths not yet recorded and what you could not
+resolve do not hold the mark; a look that cannot finish the rest leaves the component unmarked,
+the reason recorded as context evidence on it and in your reply. Do not wait for further
+instructions. Return the path IDs or that there are none, the inputs that had no entries, the
+unserved interfaces, the files no component owns, and what you could not resolve, such as
+dynamic registration or generated dispatch, also recorded as context evidence on its component.
 An enumerated inventory is not proven exhaustive coverage.

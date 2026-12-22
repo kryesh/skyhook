@@ -282,6 +282,27 @@ fn depths([eq1, eq2, eq3, eq4, _, eq6]: Macrovector) -> [u8; 4] {
 }
 
 impl Cvss40 {
+    /// Who can carry the attack out: from where, with what account, and whether it needs a
+    /// victim's part.
+    pub(crate) fn attacker(&self) -> String {
+        let from = match self.attack_vector {
+            Av::Network => "Remote",
+            Av::Adjacent => "Same network",
+            Av::Local => "Local",
+            Av::Physical => "Physical access",
+        };
+        let account = match self.privileges_required {
+            Pr::None => "no account",
+            Pr::Low => "ordinary account",
+            Pr::High => "privileged account",
+        };
+        let victim = match self.user_interaction {
+            Ui::None => "",
+            Ui::Passive | Ui::Active => ", user interaction",
+        };
+        format!("{from}, {account}{victim}")
+    }
+
     fn macrovector(&self) -> Macrovector {
         let (av, pr, ui) = (
             self.attack_vector,

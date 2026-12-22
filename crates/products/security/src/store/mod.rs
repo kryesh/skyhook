@@ -276,6 +276,7 @@ pub(crate) mod tests {
         provider::{Provider, ProviderContext, ResponseStream},
     };
     use skyhook_display::identity::{AgentId, SessionId};
+    use skyhook_display::session::EntryKind;
     use skyhook_display::tool::policy::{Capability, CapabilitySet};
     use skyhook_display::{
         job::JobState,
@@ -298,6 +299,17 @@ pub(crate) mod tests {
                 Some(after) => page.after = after,
                 None => return Ok(items),
             }
+        }
+    }
+
+    impl Store {
+        /// The run as the Research page first shows it.
+        pub(crate) fn run_state(&self) -> Result<RunState> {
+            self.page_state(Arc::new(self.run_facts()?), None)
+        }
+
+        pub(crate) fn coverage(&self) -> Result<Coverage> {
+            Ok(Coverage::clone(&self.run_state()?.coverage))
         }
     }
 
@@ -424,7 +436,7 @@ pub(crate) mod tests {
     pub(crate) struct Session {
         handle: SessionHandle,
         runtime: tokio::runtime::Runtime,
-        directory: tempfile::TempDir,
+        pub(crate) directory: tempfile::TempDir,
     }
 
     impl Session {
@@ -533,24 +545,34 @@ pub(crate) mod tests {
         }
     }
 
-    /// A component in scope owning `<name>/lib.c` and the interface `<name>-api`, receiving no
-    /// external input.
+    /// A component in scope owning `<name>/lib.c` and the interface `<name>-api`, its look done.
     pub(crate) fn component(store: &Store, actor: &AgentId, name: &str) -> ComponentId {
-        component_at(
-            store,
-            actor,
-            name,
-            false,
-            &format!("{name}/lib.c"),
-            &format!("{name}-api"),
-        )
+        let component = unlooked(store, actor, name);
+        look(store, component);
+        component
+    }
+
+    /// A component as [`component`]'s, owing its look.
+    pub(crate) fn unlooked(store: &Store, actor: &AgentId, name: &str) -> ComponentId {
+        let [file, interface] = [format!("{name}/lib.c"), format!("{name}-api")];
+        component_at(store, actor, name, &file, &interface)
+    }
+
+    /// Mark `component` inventoried within a look of it.
+    pub(in crate::store) fn look(store: &Store, component: ComponentId) {
+        within(store, &Begin::Inventory(Listed::of([component])), |agent| {
+            let marked = StatusChange::Component {
+                id: component,
+                status: ComponentMark::Inventoried,
+            };
+            store.set_status(agent, marked, &text("looked")).unwrap();
+        });
     }
 
     pub(in crate::store) fn component_at(
         store: &Store,
         actor: &AgentId,
         name: &str,
-        input: bool,
         file: &str,
         interface: &str,
     ) -> ComponentId {
@@ -558,7 +580,6 @@ pub(crate) mod tests {
         let new = NewComponent {
             title,
             body,
-            input,
             in_scope: true,
             files: Listed::of([text(file)]),
             interfaces: Listed::of([interface.parse().unwrap()]),
@@ -888,6 +909,21 @@ pub(crate) mod tests {
         scenario
     }
 
+    /// Write up root flaw `root`, titled `title`.
+    pub(crate) fn write_up(store: &Store, actor: &AgentId, root: FlawId, title: &str) -> FindingId {
+        let new = NewFinding {
+            root,
+            title: text(title),
+            summary: text("anyone can overrun the buffer"),
+            fix: text("check the length"),
+            affected: text("every version"),
+            cause: text("the length is copied unchecked"),
+            reproduction: text("send a long request"),
+            not_shown: text("other platforms"),
+        };
+        store.report(actor, &new).unwrap()
+    }
+
     /// `result` for a test of `id`, with the artifacts a confirmed one needs, each
     /// recorded as holding its own name.
     pub(crate) fn test(
@@ -935,20 +971,19 @@ pub(crate) mod tests {
     }
 
     /// A child of `parent` with an agent job in `state`, as [`child_agent`] is of the root.
-    /// The entry standing in for its launch is numbered past any the session journals, in
-    /// the journal and among `parent`'s entries, so records the session journals later
-    /// take numbers it has not.
+    /// It, its job and the entry standing in for its launch, in the journal and among
+    /// `parent`'s entries, are numbered past any the session journals, so records the session
+    /// journals later take numbers they have not.
     pub(crate) fn child_of(store: &Store, parent: &AgentId, state: JobState) -> (AgentId, i64) {
+        const PAST: i64 = 1 << 31;
         let (index, job) = store
             .write(|db| {
                 let parent = agent_row(db, parent)?;
                 db.execute(
                     "INSERT INTO entry(seq,agent,agent_ordinal,created_millis,kind) VALUES \
                      ((SELECT max(max(seq),?2)+1 FROM entry),?1,(SELECT \
-                     max(coalesce(max(agent_ordinal),-1),?2)+1 FROM entry WHERE agent=?1),0,\
-                     (SELECT name FROM entry_kind WHERE name!='agent_started' \
-                     ORDER BY name LIMIT 1))",
-                    params![parent, 1_i64 << 32],
+                     max(coalesce(max(agent_ordinal),-1),?2)+1 FROM entry WHERE agent=?1),0,?3)",
+                    params![parent, PAST, EntryKind::JobCreated],
                 )?;
                 db.execute(
                     "INSERT INTO target(name) VALUES ('local') ON CONFLICT DO NOTHING",
@@ -956,15 +991,16 @@ pub(crate) mod tests {
                 )?;
                 let job = db.insert(
                     "INSERT INTO job(id,created,agent,tool,role,arguments,accepts_input,background,\
-                     location_target,location_workspace) VALUES ((SELECT coalesce(max(id),0)+1 FROM \
-                     job),(SELECT max(seq) FROM entry),?1,'agent','agent','{\"prompt\":\"brief\"}',\
-                     0,0,(SELECT id FROM target WHERE name='local'),'')",
-                    params![parent],
+                     location_target,location_workspace) VALUES ((SELECT \
+                     max(coalesce(max(id),0),?2)+1 FROM job),(SELECT max(seq) FROM entry),?1,\
+                     'agent','agent','{\"prompt\":\"brief\"}',0,0,(SELECT id FROM target WHERE \
+                     name='local'),'')",
+                    params![parent, PAST],
                 )?;
                 let index = stored(
                     db,
-                    "SELECT coalesce(max(child_index),-1)+1 FROM agent WHERE parent=?1",
-                    params![parent],
+                    "SELECT max(coalesce(max(child_index),-1),?2)+1 FROM agent WHERE parent=?1",
+                    params![parent, PAST],
                     |row| Ok(row.get::<i64>(0)?),
                 )?;
                 db.execute(
@@ -998,8 +1034,24 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    pub(crate) fn end_job(store: &Store, job: i64) {
+    /// Complete `job` as the journal would, returning the entry that records it.
+    pub(crate) fn end_job(store: &Store, job: i64) -> i64 {
         job_state(store, job, JobState::Completed);
+        store
+            .write(|db| {
+                let entry = db.insert(
+                    "INSERT INTO entry(agent,agent_ordinal,created_millis,kind) \
+                     SELECT j.agent,(SELECT max(agent_ordinal)+1 FROM entry WHERE agent=j.agent),0,?2 \
+                     FROM job j WHERE j.id=?1",
+                    params![job, EntryKind::JobFinished],
+                )?;
+                db.execute(
+                    "INSERT INTO job_finish(entry,job,state) VALUES (?1,?2,?3)",
+                    params![entry, job, JobState::Completed.as_str()],
+                )?;
+                Ok(entry)
+            })
+            .unwrap()
     }
 
     /// Mark `path` swept.

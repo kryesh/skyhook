@@ -7,7 +7,7 @@ pub(crate) enum SecurityCapability {
     Test,
     /// Begin the work the scheduler assigns: the modes it launches.
     Scheduled,
-    /// Schedule the run and write its reports out: the root's alone.
+    /// Schedule the run: the root's alone.
     Coordinate,
     Live,
 }

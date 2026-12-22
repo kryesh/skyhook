@@ -2,9 +2,9 @@
 
 # Sweep rules
 
-Walk the path's steps through the components they enter, recording what they show. Trace every
-step yourself even where its flaws are recorded, its input states, their trust and how its stages
-combine included.
+Walk the path's steps through the components they enter and on past the last recorded one to
+the path's end, recording what they show. Trace every step yourself even where its flaws are
+recorded, its input states, their trust and how its stages combine included.
 
 Each stage relies on what earlier ones established: an identity, a canonical form, a decoded
 type, a validated bound. Name what each relies on and check that the value it uses is the one
@@ -40,6 +40,5 @@ bound for what interprets it (a query, command, template or file name); its leng
 computed without overflow or truncation before they size an allocation, a copy or a loop; its
 type fixed before a deserializer builds objects from it. A use where one fails is a flaw there.
 
-An unrecorded input a stage takes in is an input state to record with its read on this path.
 Correct the path's steps and accesses and the components' files and concurrency as you find
 them.

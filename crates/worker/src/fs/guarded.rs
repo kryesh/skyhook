@@ -271,19 +271,11 @@ pub fn remove_file_unless_live(path: &Path) -> Result<(), FsError> {
     Ok(fs::remove_file(path)?)
 }
 
-/// Keep databases out of a tree while removing or moving it. Refuse the
-/// reservation if a live database already lives there.
-pub fn reserve_tree(path: &Path) -> Result<super::live::Reservation, FsError> {
-    let tree = fs::canonicalize(path)?;
-    crate::fs::live::lock()
-        .reserve(tree)
-        .ok_or(LiveDatabase.into())
-}
-
 /// Remove the directory `path` with everything below it unless a live database lives
-/// there; nothing is removed when one does.
+/// there; nothing is removed when one does, and none opens there meanwhile.
 pub fn remove_tree_unless_live(path: &Path) -> Result<(), FsError> {
-    let _reservation = reserve_tree(path)?;
+    let tree = fs::canonicalize(path)?;
+    let _reservation = (super::live::lock().reserve(tree)).ok_or(LiveDatabase)?;
     Ok(fs::remove_dir_all(path)?)
 }
 

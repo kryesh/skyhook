@@ -3,12 +3,11 @@
 # Part of one component
 
 Your parent records one component's entries and assigned you a group of its files or interfaces,
-with the IDs already recorded there: the code you were given is that group. Your parent's task
+with the IDs already recorded there: what you were given is that group. Your parent's task
 covers it: never mark the component. An input state no path you see reaches stays unlinked, its
 body naming the entries you see reaching it, for your parent to link.
 
-Record nothing else, except a candidate if you see one and context evidence on a component for
-what you could not resolve there, such as dynamic registration or generated dispatch. Reply with
-the path and state IDs, the input states you left unlinked, the files no component owns, then
-what you could not resolve. A
+Record nothing else, except context evidence on a component for what you could not resolve
+there, such as dynamic registration or generated dispatch. Reply with the path and state IDs, the
+input states you left unlinked, the files no component owns, then what you could not resolve. A
 group without entries or states replies `none`.

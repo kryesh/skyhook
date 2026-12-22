@@ -173,9 +173,8 @@ impl PreparedAgentLaunch {
                     .system_prompt(
                         &id,
                         &location,
-                        available_depth,
+                        (available_depth, &capabilities),
                         mode.as_ref(),
-                        &capabilities,
                         facts,
                     )
                     .await?;

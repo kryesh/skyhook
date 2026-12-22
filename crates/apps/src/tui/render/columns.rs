@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 /// Measure all agents, including off-screen rows, to keep columns stable on scroll.
 pub(super) struct AgentStatsColumns {
     widths: [usize; 4],
-    /// The first field shown; a narrow column gives up fields leftmost first.
+    /// The first field shown: a column beside a page shows the time alone.
     first: usize,
     /// Between fields; headed columns need no delimiter.
     separator: &'static str,
@@ -141,16 +141,15 @@ impl AgentColumns {
         }
     }
 
-    /// A column has no status label, its glyph's colour carrying the state: statistics
-    /// give way leftmost first, so the time stays longest.
+    /// A column has no status label, its glyph's colour carrying the state, and shows the time
+    /// alone: what its rows show must not depend on how wide the counts have grown.
     fn narrow(width: u16, minimum_identity_width: u16, mut stats: AgentStatsColumns) -> Self {
-        while stats.first < stats.widths.len()
-            && usize::from(width)
-                < usize::from(stats.width()) + usize::from(minimum_identity_width) + 2
-        {
-            stats.first += 1;
-        }
-        let stats_width = stats.width();
+        stats.first = stats.widths.len() - 1;
+        let stats_width = if width >= stats.width() + minimum_identity_width + 2 {
+            stats.width()
+        } else {
+            0
+        };
         let stats_reserved = if stats_width > 0 { stats_width + 2 } else { 0 };
         Self {
             plane: TreePlane::Column,
@@ -512,16 +511,19 @@ mod tests {
 
     /// At every width the columns fill it exactly, keep the identity's minimum beside
     /// anything else, and only grow with it: a band gives statistics up before the
-    /// status, and a column, which has no status label, gives statistics up leftmost
-    /// first, so the time stays longest.
+    /// status, and a column, which has no status label, shows the time alone, however
+    /// little room the other statistics need.
     #[test]
     fn agent_columns_hide_optional_fields_at_width_boundaries() {
         // The time column keeps room for an hour's counter.
-        let values = ["x".repeat(10), "x".repeat(10), "x".repeat(8), "4.2s".into()];
+        let values = ["0".into(), "0 (0)".into(), "—".into(), "4.2s".into()];
         let stats = || AgentStatsColumns::new([&values]);
         let reserved = |width: u16| if width > 0 { width + 2 } else { 0 };
-        let full = stats().width();
-        for plane in [TreePlane::Band, TreePlane::Column] {
+        let time = AGENT_TIME_WIDTH as u16;
+        for (plane, widest) in [
+            (TreePlane::Band, stats().width()),
+            (TreePlane::Column, time),
+        ] {
             let mut last = (0, 0);
             for width in 0..=120 {
                 let columns = match plane {
@@ -544,11 +546,10 @@ mod tests {
                 assert!(stats >= last.0 && status >= last.1, "width {width}");
                 last = (stats, status);
             }
-            assert_eq!(last.0, full, "the widest shows every statistic");
+            assert_eq!(last.0, widest);
         }
-        let narrow = AgentColumns::narrow(25, 16, stats());
-        assert!(narrow.stats_width > 0 && narrow.stats_width < full);
-        assert_eq!(narrow.stats.first, 3, "the time stays longest");
+        let narrow = AgentColumns::narrow(16 + 2 + time, 16, stats());
+        assert_eq!(narrow.stats.format(&values).trim_start(), "4.2s");
     }
 
     #[test]

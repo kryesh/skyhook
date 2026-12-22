@@ -1,4 +1,3 @@
-{#- An agent's whole system prompt: its parts are separated by blank lines. -#}
 You are an agent running in Skyhook. Use scripts to structure your logic and clean up results.
 {% if role == "root" -%}
 {% include "skyhook/root.md" %}
@@ -18,19 +17,3 @@ You are an agent running in Skyhook. Use scripts to structure your logic and cle
 {% include "skyhook/todo.md" %}
 
 {% include "skyhook/lifecycle.md" %}
-{%- if capability_targets %}
-
-{% include "skyhook/targets.md" %}
-{%- endif %}
-{%- if capability_agents %}
-
-{% include "skyhook/agents.md" %}
-{%- endif %}
-{%- for text in instructions %}
-
-{{ text }}
-{%- endfor %}
-
-<context>
-{{ context }}
-</context>

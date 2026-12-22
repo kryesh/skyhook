@@ -1,4 +1,8 @@
 //! The plain coding-agent harness in the terminal.
+
+// As the library's: the terminal is built here for one product.
+#![recursion_limit = "256"]
+
 use skyhook::product::{Product, Skyhook};
 use skyhook_apps::args::{self, Invocation, Invoked, NoArgs, NoCommand};
 use skyhook_apps::tether::{self, Mode};

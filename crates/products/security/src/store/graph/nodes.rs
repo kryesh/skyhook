@@ -7,7 +7,8 @@ use libsql::Row;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::double_option;
-use skyhook::db::{Db, Sql, enum_column, params};
+use skyhook::db::{Db, Sql, enum_column, optional_enum_column, params};
+use skyhook_base::enums::{Kinds, NamedEnum};
 
 use crate::store::*;
 
@@ -17,9 +18,6 @@ use crate::store::*;
 pub(crate) struct NewComponent {
     pub(crate) title: Text,
     pub(crate) body: Text,
-    /// Whether it receives external input: operator configuration, CI jobs others can trigger
-    /// and reading state an attacker-driven flow writes count
-    pub(crate) input: bool,
     /// Whether the run's scope includes it: only paths entering such a component owe work
     pub(crate) in_scope: bool,
     #[serde(default)]
@@ -33,7 +31,6 @@ pub(crate) struct ComponentEdit {
     pub(crate) id: ComponentId,
     pub(crate) title: Option<Text>,
     pub(crate) body: Option<Text>,
-    pub(crate) input: Option<bool>,
     pub(crate) in_scope: Option<bool>,
     #[serde(default)]
     pub(crate) files: Listed<Text>,
@@ -387,8 +384,8 @@ impl Detail for NewComponent {
     const KIND: NodeKind = NodeKind::Component;
     fn create(&self, db: &Db, node: NodeId, event: EventId, marks: &mut Marks) -> Result<()> {
         db.execute(
-            "INSERT INTO component(node,input,in_scope) VALUES (?1,?2,?3)",
-            params![node, self.input, self.in_scope],
+            "INSERT INTO component(node,in_scope) VALUES (?1,?2)",
+            params![node, self.in_scope],
         )?;
         FILES.own(db, node, event, &self.files, marks)?;
         INTERFACES.own(db, node, event, &self.interfaces, marks)?;
@@ -397,14 +394,12 @@ impl Detail for NewComponent {
 }
 impl DetailEdit for ComponentEdit {
     fn edit(&self, db: &Db, node: NodeId, event: EventId, marks: &mut Marks) -> Result<bool> {
-        let input = "UPDATE component SET input=?2 WHERE node=?1 AND input!=?2";
         let in_scope = "UPDATE component SET in_scope=?2 WHERE node=?1 AND in_scope!=?2";
         let rescoped = set(db, in_scope, node, self.in_scope.map(Sql::sql))?;
         if rescoped {
             marks.rescoped(node);
         }
-        Ok(set(db, input, node, self.input.map(Sql::sql))?
-            | rescoped
+        Ok(rescoped
             | FILES.own(db, node, event, &self.files, marks)?
             | INTERFACES.own(db, node, event, &self.interfaces, marks)?)
     }
@@ -937,7 +932,7 @@ pub(crate) enum StatusChange {
 }
 
 // A component's inventory look done, or its record status. Inlined like the statuses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, NamedEnum, Serialize)]
 #[schemars(inline)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ComponentMark {
@@ -946,10 +941,63 @@ pub(crate) enum ComponentMark {
     Retracted,
 }
 
+/// The status a mark leaves its node at, spelt as the mark that sets it: a state is `checked`
+/// and a component `inventoried` only while that check or look stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Stands {
+    Premise(PremiseStatus),
+    Flaw(FlawStatus),
+    Path(PathStatus),
+    State(StateStatus),
+    Component(ComponentMark),
+}
+
+/// What a mark leaves of its node, as the graph derives it once the mark is recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub(crate) struct Marked {
+    pub(crate) status: Stands,
+    /// A premise's or flaw's status recorded outside the work owning it, which that work has
+    /// yet to decide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) proposed: Option<Stands>,
+    /// The phases whose work decides its status and which it still owes.
+    pub(crate) owed: Vec<Phase>,
+    /// The unread input states at a component's locations, while it owes a look.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(transform = skyhook_tools::schema::Absence::List)]
+    pub(crate) leftover: Vec<StateId>,
+}
+
+/// Node `node` as [`Marked`] shows it: `sql` selects its status and one proposed for it.
+fn marked<T: NamedEnum>(
+    db: &Db,
+    node: impl Into<NodeId>,
+    sql: &'static str,
+    stands: fn(T) -> Stands,
+) -> Result<Marked> {
+    let node = node.into();
+    let (status, proposed) = stored(db, sql, params![node], |row| {
+        Ok((enum_column(row, 0)?, optional_enum_column(row, 1)?))
+    })?;
+    let owed = queues::undecided(db, node)?;
+    let leftover = match owed.contains(&Phase::Inventory) {
+        true => queues::leftover(db, node)?,
+        false => None,
+    };
+    Ok(Marked {
+        status: stands(status),
+        proposed: proposed.map(stands),
+        owed,
+        leftover: leftover.map(|left| left.inputs).unwrap_or_default(),
+    })
+}
+
 /// A state marked by its `status`: its check across calls done, resting on the premises its
 /// clearing relies on, or its record status.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema, Kinds)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[kinds(name = StateStatus, derive(JsonSchema))]
 pub(crate) enum StateMark {
     Checked {
         id: StateId,
@@ -972,6 +1020,53 @@ pub(crate) enum StateMark {
 #[schemars(extend("minItems" = 1, "maxItems" = MAX_ATTACHMENTS))]
 pub(crate) struct Premises(Listed<PremiseId, 1>);
 
+impl StateMark {
+    fn id(&self) -> StateId {
+        match self {
+            Self::Checked { id, .. } | Self::Recorded { id } | Self::Retracted { id } => *id,
+        }
+    }
+}
+
+impl StatusChange {
+    /// The node it marks as it stands now.
+    fn marked(&self, db: &Db) -> Result<Marked> {
+        match self {
+            Self::Premise { id, .. } => {
+                let sql = "SELECT s.status,(SELECT r.status FROM premise_decision r WHERE \
+                           r.event=s.proposed) FROM premise_standing s WHERE s.node=?1";
+                marked(db, live(db, *id)?, sql, Stands::Premise)
+            }
+            Self::Flaw { id, .. } => {
+                let sql = "SELECT s.status,(SELECT r.status FROM flaw_judgement r WHERE \
+                           r.event=s.proposed) FROM flaw_standing s WHERE s.node=?1";
+                marked(db, live(db, *id)?, sql, Stands::Flaw)
+            }
+            Self::Path { id, .. } => {
+                let sql = "SELECT status,NULL FROM path WHERE node=?1";
+                marked(db, live(db, *id)?, sql, Stands::Path)
+            }
+            Self::State(mark) => {
+                let sql = concat!(
+                    "SELECT CASE WHEN s.status='recorded' AND EXISTS (SELECT 1 FROM state_check c \
+                     WHERE c.state=s.node AND NOT ifnull(",
+                    queues::check_stale!("c.state", "c.event"),
+                    ",1)) THEN 'checked' ELSE s.status END,NULL FROM state s WHERE s.node=?1"
+                );
+                marked(db, live(db, mark.id())?, sql, Stands::State)
+            }
+            Self::Component { id, .. } => {
+                let sql = concat!(
+                    "SELECT CASE WHEN c.status='recorded' AND NOT ",
+                    queues::unlooked!("c.node"),
+                    " THEN 'inventoried' ELSE c.status END,NULL FROM component c WHERE c.node=?1"
+                );
+                marked(db, live(db, *id)?, sql, Stands::Component)
+            }
+        }
+    }
+}
+
 impl TryFrom<Option<Vec<PremiseId>>> for Premises {
     type Error = Error;
 
@@ -980,15 +1075,6 @@ impl TryFrom<Option<Vec<PremiseId>>> for Premises {
             Err(Error::Empty(_)) => Err(Error::Unrested),
             listed => listed.map(Self),
         }
-    }
-}
-
-impl IntoIterator for Premises {
-    type Item = PremiseId;
-    type IntoIter = std::vec::IntoIter<PremiseId>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
     }
 }
 
@@ -1065,12 +1151,13 @@ impl Store {
     /// states it accesses, which gain or lose its accesses. A state marked checked records this
     /// event as its check, kept only by an instance or handed state, beside the premises it rests
     /// on, which it only concerns; a component marked inventoried records this event as its look.
+    /// Returns what the mark leaves of its node.
     pub(crate) fn set_status(
         &self,
         actor: &AgentId,
         change: StatusChange,
         note: &Text,
-    ) -> Result<()> {
+    ) -> Result<Marked> {
         self.write(|db| {
             audit(db, actor, EventKind::Status, Some(note), |event| {
                 let mut marks = Marks::default();
@@ -1106,7 +1193,7 @@ impl Store {
                             false => marks.alone(node),
                         }
                     }
-                    StatusChange::State(StateMark::Checked { id, rests_on }) => {
+                    StatusChange::State(StateMark::Checked { id, ref rests_on }) => {
                         let node = live(db, id)?;
                         let sql = "INSERT INTO state_check(state,scope,event) SELECT node,scope,?2 FROM state \
                                    WHERE node=?1 AND scope IN ('instance','handed') ON \
@@ -1116,7 +1203,7 @@ impl Store {
                         // belongs in the live graph, even if it omits an earlier premise.
                         marks.releases(db, node)?;
                         db.execute("DELETE FROM state_premise WHERE state=?1", params![node])?;
-                        for premise in rests_on {
+                        for &premise in rests_on.0.iter() {
                             let premise = live(db, premise)?;
                             let sql = "INSERT INTO state_premise(state,premise) SELECT state,?2 \
                                        FROM state_check WHERE state=?1 ON CONFLICT DO NOTHING";
@@ -1156,7 +1243,8 @@ impl Store {
                     }
                 }
                 Ok(((), marks))
-            })
+            })?;
+            change.marked(db)
         })
     }
 }
@@ -1211,11 +1299,11 @@ mod tests {
         };
         let at = json!({"code": {"file": "inflate.c", "start_line": 3, "end_line": 4}});
         let decoder = upsert(
-            json!({"kind": "component", "title": "decoder", "body": "inflate", "input": true,
+            json!({"kind": "component", "title": "decoder", "body": "inflate",
             "in_scope": true, "files": ["inflate.c"], "interfaces": ["inflate-api"]}),
         );
         let tables = upsert(
-            json!({"kind": "component", "title": "tables", "body": "huffman", "input": false,
+            json!({"kind": "component", "title": "tables", "body": "huffman",
             "in_scope": false, "files": ["tables.c"]}),
         );
         let input = upsert(json!({"kind": "state", "title": "socket", "body": "reads",
@@ -1449,9 +1537,10 @@ mod tests {
         assert_eq!(history.last().unwrap().id, first);
     }
 
-    /// Any agent marks a path swept, retracted or unswept: its view and listing show the
-    /// status. Marking it swept or unswept moves the path alone; retracting or restoring it
-    /// also moves the candidates performing it and the states it accesses.
+    /// Any agent marks a path swept, retracted or unswept: its view, its listing and the mark's
+    /// result show the status, and the result the sweep an unswept one owes. Marking it swept or
+    /// unswept moves the path alone; retracting or restoring it also moves the candidates
+    /// performing it and the states it accesses.
     #[test]
     fn any_agent_marks_a_paths_status() {
         let (_session, store, actor) = fixture();
@@ -1468,15 +1557,16 @@ mod tests {
             (state.into(), EventEffect::Standing),
             (candidate.into(), EventEffect::Standing),
         ];
-        for (status, moved) in [
-            (PathStatus::Swept, alone),
-            (PathStatus::Retracted, carried.clone()),
-            (PathStatus::Unswept, carried),
+        for (status, moved, owed) in [
+            (PathStatus::Swept, alone, &[][..]),
+            (PathStatus::Retracted, carried.clone(), &[]),
+            (PathStatus::Unswept, carried, &[Phase::Sweep]),
         ] {
             let change = StatusChange::Path { id: path, status };
-            store
+            let marked = store
                 .set_status(&stranger, change, &text("marked"))
                 .unwrap();
+            assert_eq!(json!(marked), json!({"status": status, "owed": owed}));
             let NodeView::Path(view) = store.node(path.into()).unwrap() else {
                 panic!("a path")
             };

@@ -1,6 +1,6 @@
 # Target and component map
 
-Define what this run will analyze and leave a coarse map of the code for every later phase to
+Define what this run will analyze and leave a coarse map of it for every later phase to
 navigate by. Start from the user's requested component, entry points and focus; do not expand a
 narrow request to unrelated services or products.
 
@@ -15,20 +15,23 @@ Establish:
 - The deployment premises later reviews rest on, each a `research_upsert` record
   `{kind: "premise", scope: "deployment"}`, one statement each: one per option the inventory finds in build and
   configuration files and per platform the code branches on (OS, architecture, runtime and its
-  version), actor (each role, tenant or other identity: what it may do and reach), caller
+  version), actor (each role, tenant or other identity: what it can do and reach), caller
   behaviour (how an embedding application, client or front proxy calls the code and what it
   limits or checks), concurrency (workers, instances) and input bound (sizes,
   counts, lengths the deployment allows), and each obligation the target's documentation places
   on a trusted caller of an interface in scope, such as an embedding application (call order,
   concurrency, lifetimes, input it must check first, configuration), phrased as the condition a chain would rest on, with evidence at
-  its source. Set each one the user's request settles with `research_set_status`: `holds` when it admits
-  the condition, `fails` when it excludes it. A broad request ("any caller", "any configuration")
-  admits what the target's documented interface contract permits a trusted caller to do, stated
+  its source. Set each one the user's request or the inspected deployment settles with
+  `research_set_status`: `holds` when it admits the condition, `fails` when it excludes it. A
+  broad request ("any caller", "any configuration") admits what the target's documented interface contract permits a trusted caller to do, stated
   one by one, and anything an untrusted client or peer can send: breaking a trusted caller's
   documented obligation fails unless the user includes it, and what the documentation leaves
-  unsaid stays undecided unless the user names it. Leave undecided only what the user has not said.
-- The revision and dirty-state context, available dependencies, and any inaccessible or
-  generated code that limits inspection.
+  unsaid stays undecided unless the user names it. Leave undecided only what neither settles.
+  What the user lets this run do, such as logging in, sending requests at some rate or changing
+  nothing, limits you, not an attacker: hand it off, and never record it as a premise.
+- The revision examined: the release the target declares, and its commit with whether it holds
+  uncommitted changes or that you cannot tell, or whatever else identifies it. Also the
+  available dependencies, and any inaccessible or generated code that limits inspection.
 
 Start from a mechanical inventory of the repository rather than a tour: top-level directories,
 file counts by extension, and the build, dependency and deployment manifests, binaries,
@@ -50,13 +53,13 @@ documented default is not proof of the deployed setting, so a non-default option
 deployment premise. Record as deployment premises how target-specific policies affect what
 counts as a reportable finding (say denial of service, or which data each actor may see).
 
-Then map the code into components: a module, a subsystem, a parser or a state machine each,
+Then map the target into components: a module, a subsystem, a parser or a state machine each,
 with code that shares state or a contract kept together. A component's body states its
 responsibility, which components it hands work to or takes it from, its concurrency (what runs
 its code: threads, tasks, signal handlers, other processes or instances; the state it shares with
 other flows or keeps across requests; what serialises access to it), and what about its boundary
-is uncertain; its `input` says whether it receives external input, and its `in_scope` whether
-the run's scope includes it. Map code outside the scope coarsely, as components not in scope.
+is uncertain; its `in_scope` says whether the run's scope includes it. Map code outside the
+scope coarsely, as components not in scope.
 Assign files mechanically by directory or module patterns, build and test code's first so that
 a broad pattern after them cannot take those files in:
 
@@ -65,11 +68,11 @@ a broad pattern after them cannot take those files in:
 ```
 
 Map what you cannot read (a binary, a deployed service) by what its material shows (route
-prefixes, services), one component per binary image, each
-body saying what its boundary was inferred from. Code left unassigned belongs in a component,
-in the scope or outside it. The components in scope are the run's scope: work is scheduled on the
-paths entering them, and each is followed into any code. The map is navigation, not coverage:
-sweeps move files between components as they find them.
+prefixes, services), each such part under an interface name of its own, one component per binary
+image, each body saying what its boundary was inferred from. Code left unassigned belongs in a
+component, in the scope or outside it. The components in scope are the run's scope: work is
+scheduled on the paths entering them, and each is followed into any code. The map is navigation,
+not coverage: sweeps move files between components as they find them.
 {%- if capability_agents %} Delegate
 only a scope question, whether a boundary is in or out, to a child launched without a mode,
 which records its answer as a deployment premise rather than only replying.
@@ -84,7 +87,7 @@ functions, and state in the manifest's component body that a call into that depe
 into it.
 {%- endif %}
 
-Hand off the component and deployment premise IDs, the interfaces, and exclusions with reasons.
-Record each open question as an undecided premise and hand off its ID too. This phase defines
-the search boundary; it does not certify that every entry point has been found or authorize live
-testing.
+Hand off the revision, the component and deployment premise IDs, the interfaces, and exclusions
+with reasons. Record each open question as an undecided premise and hand off its ID too. This
+phase defines the search boundary; it does not certify that every entry point has been found or
+authorize live testing.

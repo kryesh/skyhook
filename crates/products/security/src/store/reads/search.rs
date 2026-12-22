@@ -931,7 +931,7 @@ mod tests {
         match dice.below(12) {
             0..5 => {
                 let mut record = match kind {
-                    Component => json!({"input": false, "in_scope": true,
+                    Component => json!({"in_scope": true,
                         "files": named(dice, &FILES),
                         "interfaces": named(dice, &["api-0", "api-1"])}),
                     Path => json!({"steps": steps(dice)}),
@@ -973,12 +973,19 @@ mod tests {
             8 => drop(store.relink(actor, &[edge(dice), edge(dice)], &[])),
             9 => drop(store.relink(actor, &[], &[edge(dice)])),
             10 => drop(store.merge(actor, &merge(node(dice, kind), node(dice, kind)))),
-            _ => drop(store.report(
-                actor,
-                FlawId::of(node(dice, Flaw)),
-                &text(&title),
-                &text(&body),
-            )),
+            _ => {
+                let new = NewFinding {
+                    root: FlawId::of(node(dice, Flaw)),
+                    title: text(&title),
+                    summary: text(&body),
+                    affected: text("a"),
+                    cause: text("c"),
+                    reproduction: text("r"),
+                    fix: text("f"),
+                    not_shown: text("n"),
+                };
+                drop(store.report(actor, &new));
+            }
         }
     }
 

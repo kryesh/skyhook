@@ -372,6 +372,9 @@ mod tests {
         let (read, first) = summary(&journal.db, Presentation::Workbench, true).unwrap();
         assert_eq!(first.as_ref().unwrap().as_str(), "first prompt");
         assert_eq!(read.title.unwrap().text.as_ref(), "first prompt");
+        journal.one(root.clone(), committed(text_message("second")));
+        let every = crate::session::prompts(&journal.db).unwrap();
+        assert_eq!(every, [prompt, "second"]);
 
         let expected = SessionTitle {
             text: "a\0title".into(),

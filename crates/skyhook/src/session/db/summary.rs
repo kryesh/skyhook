@@ -20,14 +20,14 @@ use skyhook_display::session::{
 use skyhook_display::session::{EntryKind, MessageRole, UserPartKind, requests::PhaseKind};
 use skyhook_display::tool::policy::{CapabilitySet, ModeCapabilities};
 
-/// The first text part the user sent the root agent, which [`root_prompt_params`] binds.
-const ROOT_PROMPT: &str = "\
+/// The text parts the user sent the root agent, in order, which [`root_prompt_params`] binds.
+const ROOT_PROMPTS: &str = "\
     SELECT CAST(p.text AS BLOB) AS text FROM entry e
       JOIN message_commit mc ON mc.entry = e.seq
       JOIN message m ON m.id = mc.message AND m.role = ?2
       JOIN user_part p ON p.message = mc.message AND p.kind = ?3
      WHERE e.agent = (SELECT id FROM agent WHERE parent IS NULL) AND e.kind = ?1
-     ORDER BY e.seq, p.position LIMIT 1";
+     ORDER BY e.seq, p.position";
 
 /// The user's newest title since the root's last clear, else the newest automatic
 /// one. Read the first prompt only for a fallback title or when requested (`?6`).
@@ -47,7 +47,7 @@ static TITLE: LazyLock<String> = LazyLock::new(|| {
                  0)),
              (SELECT max(a.entry) FROM titles a WHERE a.source <> 'user'))),
          prompt AS (
-           SELECT text, ?6 AS requested FROM chosen CROSS JOIN ({ROOT_PROMPT})
+           SELECT text, ?6 AS requested FROM chosen CROSS JOIN ({ROOT_PROMPTS} LIMIT 1)
            WHERE chosen.entry IS NULL OR ?6)
          SELECT CAST(t.text AS BLOB), t.source, p.text, coalesce(p.requested, 0)
            FROM chosen LEFT JOIN title t ON t.entry = chosen.entry
@@ -65,9 +65,17 @@ fn root_prompt_params() -> Vec<libsql::Value> {
 
 /// The first text the user sent the root agent.
 pub(in crate::session) fn root_prompt(db: &Db) -> DbResult<Option<String>> {
-    db.query_row(ROOT_PROMPT, root_prompt_params(), |row| {
-        utf8(row.get(0)?, "the root prompt")
-    })
+    let first = format!("{ROOT_PROMPTS} LIMIT 1");
+    db.query_row(first, root_prompt_params(), prompt_at)
+}
+
+/// Each text the user sent the session's root agent, in order.
+pub fn prompts(db: &Db) -> DbResult<Vec<String>> {
+    db.query_as(ROOT_PROMPTS, root_prompt_params(), prompt_at)
+}
+
+fn prompt_at(row: &Row) -> DbResult<String> {
+    utf8(row.get(0)?, "the root prompt")
 }
 
 /// The parameters of [`TITLE`].

@@ -65,28 +65,31 @@ compute in UTC.
 
 ## Per-request state snapshot
 
-The model profile's [`state_mode`](../configuration/providers-and-models.md#context-and-output-budgets)
-controls whether and how the model receives a fresh `<state>` snapshot with each request.
+The active model's [`state_mode`](../configuration/providers-and-models.md#context-and-output-budgets)
+controls how Skyhook sends `<state>` snapshots. With `dynamic` or `persist`, the system prompt
+explains that Skyhook writes these blocks, since some servers show them as user text after
+a tool result. Switch to a model with `state_mode: none` and the next ordinary request omits
+both the snapshot and the explanation. Switch back and both return. A compaction summary
+always receives the current snapshot so it can reconcile the todo list.
 
-The snapshot shows the current time in UTC, to the second, active jobs, and the caller's todo
-list.
-Empty job and todo sections are omitted. This is a compact model-facing view, not the JSON
-returned by job or todo tools; scripts should use those tools to inspect state.
-Dynamic snapshots are still recorded with model requests; this mode is not a data-retention
-control. It does affect prompt caching: see `state_mode` for when `persist` keeps more of the
-history cached.
+The snapshot shows the current time in UTC, to the second, the agent's todo list and its own
+unfinished jobs. An empty todo section is omitted; an agent with no unfinished job reads
+`jobs:none`. This is a compact model-facing view, not the JSON returned by job or todo tools;
+scripts should use those tools to inspect state.
+
+Skyhook records dynamic snapshots with model requests. Choosing `dynamic` rather than
+`persist` affects prompt caching, not data retention. See `state_mode` for when `persist`
+keeps more of the history cached.
 
 ### Reading job progress
 
-Job rows identify the job, parent, tool, optional name, state, age, and child-agent progress.
-Directly visible jobs have `-` as their parent; nested active child agents identify their
-immediate parent job. Ordinary tool jobs are not shown as nested children.
+Job rows identify the job, tool, optional name, state and age, and a child agent's progress. Each
+row is a job of the agent's own, including the agents its scripts launched. An agent's children
+work under it: `agents` counts the unfinished ones at any depth, which have no row here.
 
-`age_s` is elapsed whole seconds since creation, including time queued or waiting for input.
-Child-agent jobs report the child's selected target and workspace once initialized. Location
-overrides are shown only when they differ from the snapshot's current execution location.
-Omitted locations refer to that current location, not to the parent row's overrides. Targets
-are omitted when target capabilities are unavailable.
+`age_s` is elapsed whole seconds since creation, including time queued or waiting for input. A
+job on another target than the agent's own shows it as `target="name"`, unless the agent may not
+see targets. `jobs({job})` gives a job's workspace.
 
 Child-agent `turns` and `tool_calls` counters describe that agent alone, not its subtree:
 
@@ -108,13 +111,11 @@ in_progress:
   Make the change
 pending:
   Run relevant checks
-job parent tool name state age_s turns tool_calls
-7 - exec run-tests running 12 - -
-8 - agent review running 9 2 3 workspace="/home/user/review"
-9 8 agent - waiting_input 4 1 0
+job tool name state age_s turns tool_calls agents
+7 exec run-tests running 12 - - - target="build-1"
+8 agent review running 9 2 3 1
 </state>
 ```
 
-Here, job 9 uses the snapshot's current location, not job 8's workspace override. A todo's text
-is shown as written unless it would break a line or read as a heading or the job table's column
-line, when it is quoted as a JSON string.
+A todo's text is shown as written unless it would break a line or read as a heading, the job
+table's column line or `jobs:none`, when it is quoted as a JSON string.

@@ -23,7 +23,7 @@ pub(crate) use db::{
     CaptureBytes, CaptureExtent, CaptureRow, JobRow, OutputRows, Product, Reads, SavedRows,
     SharedDb, StagedBytes, StagedCapture, Stored, TargetFile, WrittenCapture,
 };
-pub use db::{agent_job_briefs, agent_row};
+pub use db::{ModelUse, agent_job_briefs, agent_row, models, prompts};
 pub(crate) use error::JOURNAL_FAILED;
 pub use error::{Foreign, SessionError};
 pub use extension::{AgentJobTexts, ExtensionDb, Unconfirmed};
@@ -1245,8 +1245,8 @@ pub(crate) mod tests {
     /// changes it, through a restart, and the next open holds only the jobs it names.
     #[tokio::test]
     async fn status_rows_name_the_jobs_reopening_holds() {
-        use skyhook_display::job::JobRole;
-        use skyhook_display::job::{JobEnd, JobTransition};
+        use skyhook_display::job::{AgentProgress, JobEnd, JobRole, JobState, JobTransition};
+        use skyhook_display::session::{RuntimeState, StateJob, StateJobKind};
         let (root, store, id, agent) = fresh().await;
         let resident = |store: &SessionStore| {
             let sql = "SELECT job FROM job_status WHERE resident ORDER BY job";
@@ -1279,12 +1279,41 @@ pub(crate) mod tests {
         append(SessionEvent::JobClaimed { job }).await;
         let running = JobId::new(2).unwrap();
         append(job_created(running, JobRole::Tool)).await;
+        let listed = |job, kind| StateJob {
+            job,
+            kind,
+            name: None,
+            state: JobState::Running,
+            target: None,
+            age_seconds: 12,
+        };
+        let progress = AgentProgress {
+            turns: 3,
+            tool_calls: 8,
+        };
+        let tool = "exec".to_owned();
+        append(committed(Message::State(RuntimeState {
+            time: chrono::DateTime::UNIX_EPOCH,
+            jobs: vec![
+                listed(
+                    job,
+                    StateJobKind::Agent {
+                        progress,
+                        agents: 2,
+                    },
+                ),
+                listed(running, StateJobKind::Tool { tool }),
+            ],
+            todos: Vec::new(),
+            host: None,
+        })))
+        .await;
         store.close().await.unwrap();
         let records = store.records();
         drop(store);
 
-        // The same history in a format 2 journal, with a claimed finish and a
-        // resident creation. Only the session and agent starts use the current encoder.
+        // The same history in a format 2 journal, with a claimed finish, a resident
+        // creation, and a state nesting two agents under the first job. Only the session and agent starts use the current encoder.
         use crate::db::{Db, DbError, OpenMode, Seeding};
         let sessions = root.path().join("old");
         let directory = sessions.join(id.to_string());
@@ -1309,9 +1338,9 @@ pub(crate) mod tests {
             .unwrap();
         }
         db.batch(
-            "INSERT INTO agent_state (agent, profiled, granted, awaiting, input_tokens,
-                 cached_input_tokens, cache_write_input_tokens, output_tokens, roots, tools)
-             VALUES (1, 2, 2, 0, 0, 0, 0, 0, 2, 2);
+            "INSERT INTO agent_state (agent, profiled, granted, awaiting, last, last_entry,
+                 input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens, roots, tools)
+             VALUES (1, 2, 2, 1, 'awaiting', 12, 0, 0, 0, 0, 2, 2);
              INSERT INTO job VALUES
                  (1, 3, 1, NULL, NULL, 'tool', NULL, 'tool', 'null', NULL, 0, 0, 1, '.'),
                  (2, 11, 1, NULL, NULL, 'tool', NULL, 'tool', 'null', NULL, 0, 0, 1, '.');
@@ -1324,15 +1353,25 @@ pub(crate) mod tests {
              FROM entry a, entry b WHERE a.seq = 8 AND b.seq = 9;
              INSERT INTO job_status (job, agent, root, state, terminal, invocation, background,
                  cancel_recorded, pending, resident) VALUES (2, 1, 1, 'queued', 0, 0, 0, 0, 11, 1);
+             INSERT INTO message (id, role) VALUES (1, 'state');
+             INSERT INTO message_commit (entry, message) VALUES (12, 1);
+             INSERT INTO message_state VALUES (1, 0, 1, '.', NULL, NULL);
+             INSERT INTO message_state_job VALUES
+                 (1, 0, NULL, 1, NULL, NULL, 'running', 1, '.', 12, 3, 8),
+                 (1, 1, 0, 2, NULL, NULL, 'running', 1, '.', 12, 0, 0),
+                 (1, 2, 1, 2, NULL, NULL, 'running', 1, '.', 12, 0, 0),
+                 (1, 3, NULL, 2, 'exec', NULL, 'running', 1, '.', 12, NULL, NULL);
              INSERT INTO todo_status VALUES ('obsolete');",
         ).unwrap();
         db.commit().unwrap();
         drop(db);
         let schema = Schema::JOURNAL;
         let listings = async |dir: &Path| {
-            let row = SessionStore::discover(dir, id, &host(), schema, true)
+            let mut row = SessionStore::discover(dir, id, &host(), schema, true)
                 .await
                 .unwrap();
+            // An earlier format's row does not say how the turn was left.
+            row.0.turn = skyhook_display::session::RootTurn::Idle;
             let stats = SessionStore::stats_row(dir, id, &host(), schema)
                 .await
                 .unwrap();

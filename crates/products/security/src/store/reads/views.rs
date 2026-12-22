@@ -1,7 +1,7 @@
 //! What node reads return: each kind's view of a node and its neighbourhood.
 
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::super::*;
 use crate::cvss::Severity;
@@ -58,7 +58,7 @@ pub(crate) struct Ref {
     pub(crate) title: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct PremiseRef {
     pub(crate) id: PremiseId,
     pub(crate) title: String,
@@ -135,13 +135,22 @@ pub(crate) struct AccessRef {
     pub(crate) location: Location,
 }
 
+/// The event that last marked a component inventoried, and whether that look stands: it marked it
+/// within its task, and nothing its looks rest on came since it began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub(crate) struct LookView {
+    pub(crate) event: EventId,
+    pub(crate) current: bool,
+}
+
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub(crate) struct ComponentView {
     #[serde(flatten)]
     pub(crate) head: Head,
     pub(crate) status: RecordStatus,
-    /// It receives external input.
-    pub(crate) input: bool,
+    /// Its latest inventory look; none until one marks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) inventoried: Option<LookView>,
     /// It is in the run's scope.
     pub(crate) in_scope: bool,
     pub(crate) files: Vec<String>,
@@ -164,7 +173,7 @@ pub(crate) struct PathView {
     pub(crate) states: Vec<AccessRef>,
     pub(crate) premises: Vec<PremiseRef>,
     pub(crate) candidates: Vec<CandidateRef>,
-    /// While unswept and it reads a recorded input or handed state, it owes a sweep.
+    /// While unswept and entering within the scope, it is still to be swept.
     pub(crate) status: PathStatus,
 }
 
@@ -368,11 +377,17 @@ pub(crate) struct Scenario {
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub(crate) struct FindingView {
+    /// Its body is its summary.
     #[serde(flatten)]
     pub(crate) head: Head,
+    pub(crate) affected: String,
+    pub(crate) cause: String,
+    pub(crate) reproduction: String,
+    pub(crate) fix: String,
+    pub(crate) not_shown: String,
     pub(crate) root: Ref,
     pub(crate) scenarios: Vec<Scenario>,
-    /// It reports some scenarios, as they stand: `generate` publishes it.
+    /// It reports some scenarios, as they stand.
     pub(crate) current: bool,
 }
 

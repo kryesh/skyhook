@@ -34,8 +34,8 @@ CREATE TABLE run(
 -- What the session's modes can work, recorded each time it opens: the phases whose mode its
 -- root is offered,
 CREATE TABLE run_phase(phase TEXT PRIMARY KEY REFERENCES task_phase(name)) STRICT, WITHOUT ROWID;
--- and the kinds of location its probes can read.
-CREATE TABLE run_probe(kind TEXT PRIMARY KEY REFERENCES location_kind(name)) STRICT, WITHOUT ROWID;
+-- and the kinds of location its sweeps can examine.
+CREATE TABLE run_location(kind TEXT PRIMARY KEY REFERENCES location_kind(name)) STRICT, WITHOUT ROWID;
 
 -- A site in the target; per-kind detail tables share its id.
 CREATE TABLE location(
@@ -90,6 +90,7 @@ CREATE TABLE event(
     UNIQUE(id,kind)
 ) STRICT;
 CREATE INDEX event_agent ON event(agent);
+CREATE INDEX event_examined ON event(id) WHERE kind='examined';
 
 -- Every graph object; per-kind detail tables share its id. A merged node points at the live
 -- one it was merged into, one hop.
@@ -137,13 +138,12 @@ CREATE TABLE node_merge(
 CREATE INDEX node_merge_survivor ON node_merge(survivor,event);
 
 -- States, paths and components recorded in error are retracted, and stand in nothing derived.
--- The components in scope are the run's scope: work is owed on the paths entering one of them.
--- One in scope that receives external input owes inventory looks.
+-- The components in scope are the run's scope: each owes inventory looks, and work is owed on
+-- the paths entering one of them.
 CREATE TABLE component(
     node INTEGER PRIMARY KEY,
     kind TEXT NOT NULL DEFAULT 'component' CHECK(kind='component'),
     status TEXT NOT NULL DEFAULT 'recorded' REFERENCES record_status(name),
-    input INTEGER NOT NULL CHECK(input IN (0,1)),
     in_scope INTEGER NOT NULL CHECK(in_scope IN (0,1)),
     FOREIGN KEY(node,kind) REFERENCES node(id,kind)
 ) STRICT;
@@ -358,12 +358,16 @@ CREATE TABLE candidate_flaw(
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX candidate_flaw_flaw ON candidate_flaw(flaw,position,candidate);
 
--- One report per root flaw. The node's title and body are the report, last written by
--- `reported`.
+-- One write-up per root flaw, last written by `reported`. The node's body is its summary.
 CREATE TABLE finding(
     node INTEGER PRIMARY KEY,
     kind TEXT NOT NULL DEFAULT 'finding' CHECK(kind='finding'),
     root INTEGER NOT NULL UNIQUE REFERENCES flaw(node),
+    affected TEXT NOT NULL,
+    cause TEXT NOT NULL,
+    reproduction TEXT NOT NULL,
+    fix TEXT NOT NULL,
+    not_shown TEXT NOT NULL,
     reported INTEGER NOT NULL REFERENCES event(id),
     FOREIGN KEY(node,kind) REFERENCES node(id,kind)
 ) STRICT;

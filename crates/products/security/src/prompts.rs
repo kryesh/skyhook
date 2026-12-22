@@ -122,6 +122,7 @@ mod tests {
                     Capability::Network,
                     Capability::Agents,
                     Capability::Mcp,
+                    Capability::Targets,
                     Capability::Interactive,
                 ]
                 .into_iter()
@@ -173,7 +174,7 @@ mod tests {
         let group = r#"
             const research = async (action, args) => (await tool['research_' + action](args)).unwrap();
             const at = (file, line) => ({code: {file, start_line: line, end_line: line}});
-            const [component] = await research('upsert', {records:[{kind:'component',title:'parser',body:'request parser',input:false,in_scope:true,files:['input.c']}]});
+            const [component] = await research('upsert', {records:[{kind:'component',title:'parser',body:'request parser',in_scope:true,files:['input.c']}]});
             const [input] = await research('upsert', {records:[{kind:'state',scope:'input',title:'request',body:'raw request bytes',location:at('input.c',1),trust:'untrusted'}]});
             const [path] = await research('upsert', {records:[{kind:'path',title:'request parsing',body:'raw request parsing',steps:[{component,note:'parse is called on every request'}]}]});
             await research('link', {add:[{path_state:{path,state:input,access:'read',location:at('input.c',1)}}]});
@@ -203,11 +204,13 @@ mod tests {
         assert_eq!(scenarios[1]["id"], ids["sibling"]);
         assert_eq!(scenarios[1]["status"], "unproven");
         assert_eq!(
-            scenarios[0]["test"]["id"], ids["settling"],
-            "the test the report states: {first}"
+            scenarios[0]["tests"][1]["id"], ids["settling"],
+            "every test of the scenario: {first}"
         );
         assert_eq!(first["previous"], Value::Null, "{first}");
-        let report = json!({"root":ids["flaw"],"title":"Unchecked copy","body":"## Summary\n\nAny request overflows."});
+        let report = json!({"root":ids["flaw"],"title":"Unchecked copy",
+            "summary":"Any request overflows.","affected":"Every version.","cause":"No bound.",
+            "reproduction":"Send 65 bytes.","fix":"Check it.","not_shown":"None."});
         let finding = fixture.success("research_report", report).await;
         let again = fixture.script(script).await;
         assert_eq!(again["scenarios"], first["scenarios"]);
@@ -216,6 +219,7 @@ mod tests {
             (&finding, &json!(true)),
             "{again}"
         );
+        assert_eq!(again["previous"]["cause"], "No bound.", "{again}");
         fixture.close().await;
     }
 
@@ -270,9 +274,9 @@ mod tests {
         fixture.close().await;
     }
 
-    /// The target's mapping script records a component per entry of the map, receiving
-    /// external input and in the scope as the entry says, with the files its patterns match
-    /// that no earlier entry took.
+    /// The target's mapping script records a component per entry of the map, in the scope as the
+    /// entry says, with the files its patterns match that no earlier entry took and the
+    /// interfaces it names, one naming only interfaces among them.
     #[tokio::test]
     async fn the_mapping_script_assigns_each_file_once() {
         let fixture = Fixture::new(all_capabilities()).await;
@@ -282,23 +286,23 @@ mod tests {
             std::fs::write(path, "int x;\n").unwrap();
         }
         let body = script("target-map.js");
-        let map = r#"[{title: "net", body: "network input", input: true, in_scope: false, patterns: ["src/net/**"]}, {title: "core", body: "the rest", input: false, in_scope: true, patterns: ["src/**"]}]"#;
+        let map = r#"[{title: "net", body: "network input", in_scope: false, patterns: ["src/net/**"]}, {title: "core", body: "the rest", in_scope: true, patterns: ["src/**"], interfaces: ["core-api"]}, {title: "gateway", body: "fronts it", in_scope: true, interfaces: ["gateway-http"]}, {title: "absent", body: "matches nothing", in_scope: false, patterns: ["lib/**"]}]"#;
         let result = fixture.script(format!("const map = {map};\n{body}")).await;
         let mut files = Vec::new();
         for id in result["components"].as_array().unwrap() {
             let nodes = fixture.success("research_node", json!({"ids":[id]})).await;
-            let node = &nodes[0];
-            let flags = [&node["input"], &node["in_scope"]].map(Value::clone);
-            files.push((flags, node["files"].clone()));
+            files.push(["in_scope", "files", "interfaces"].map(|field| nodes[0][field].clone()));
         }
         assert_eq!(
             files,
             [
-                (
-                    [json!(true), json!(false)],
-                    json!(["src/net/a.c", "src/net/b.c"])
-                ),
-                ([json!(false), json!(true)], json!(["src/parse.c"]))
+                [
+                    json!(false),
+                    json!(["src/net/a.c", "src/net/b.c"]),
+                    json!([])
+                ],
+                [json!(true), json!(["src/parse.c"]), json!(["core-api"])],
+                [json!(true), json!([]), json!(["gateway-http"])],
             ],
             "{result}"
         );
@@ -323,14 +327,15 @@ mod tests {
         let path = fixture.script(r#"
             const research = async (action, args) => (await tool['research_' + action](args)).unwrap();
             const [parser, main] = await research('upsert', {records:[
-                {kind:'component',title:'parser',body:'parses',input:false,in_scope:true,files:['src/a.c','src/b.c']},
-                {kind:'component',title:'main',body:'starts',input:false,in_scope:true,files:['main.c']}]});
+                {kind:'component',title:'parser',body:'parses',in_scope:true,files:['src/a.c','src/b.c']},
+                {kind:'component',title:'main',body:'starts',in_scope:true,files:['main.c']}]});
             const [path] = await research('upsert', {records:[{kind:'path',title:'request',body:'request',steps:[{component:main,note:'reads'},{component:parser,note:'parses'}]}]});
             return path;
         "#).await;
         let body = script("sweep-measure.js");
+        let source = json!(fixture.root.path());
         let result = fixture
-            .script(format!("const path = {path};\n{body}"))
+            .script(format!("const path = {path}, source = {source};\n{body}"))
             .await;
         assert_eq!(
             result,
@@ -519,13 +524,12 @@ mod tests {
     const HEADS: &str = "started.map(p => p.split('. ')[0])";
 
     /// The scheduler launches what the store starts, briefing each child with its work's phase
-    /// and node ids. A pool wider than the largest page reads its work a page at a time, and a
-    /// launch still waiting to begin holds its node: it is not launched again. With one worker
+    /// and node ids. A launch still waiting to begin holds its node: it is not launched again. With one worker
     /// and a long queue, the rows it reads grow with the work, not with its square. Every child
     /// fails, so each node is tried twice, a child that never began counting as a try, then
     /// exhausted with its last reply, which releases the chain a sweep held back.
     #[tokio::test]
-    async fn the_scheduler_launches_a_page_of_briefed_work_at_a_time() {
+    async fn the_scheduler_launches_and_briefs_what_can_start() {
         let unbegun = Arc::new(std::sync::OnceLock::<String>::new());
         let briefed = unbegun.clone();
         let fixture = Fixture::with_children(move |brief| {
@@ -559,7 +563,7 @@ mod tests {
                 },
             };
             const receive = () => new Promise(() => {});
-            const workers = 1001, artifacts = 'artifacts', source = '.';";
+            const workers = 4, artifacts = 'artifacts', source = '.';";
         let returned = "{launched, held, exhausted: outcome.synthesis.exhausted.length}";
         let result = run_template(&fixture, stubs, &scheduler, returned).await;
         assert_eq!(result["launched"], json!(4), "{result}");

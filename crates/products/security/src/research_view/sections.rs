@@ -13,7 +13,7 @@ use skyhook_display::product::page::{
 use super::words;
 use crate::cvss::Severity;
 use crate::store::{
-    Assessed, Behind, CandidateView, ConfidenceTier, Currency, EvidenceView, FlawStatus,
+    Assessed, Behind, CandidateView, ConfidenceTier, Currency, EventId, EvidenceView, FlawStatus,
     GroupMember, LastTask, ListedTask, LiveInput, NodeId, NodeKind, NodeOrder, NodeStatus,
     NodeView, OpenTest, Owing, PathStatus, PremiseRef, PremiseStatus, Proposal, RecordStatus,
     RunState, ShelfRow, StateScoped, Status, Store, TaskDetail, TaskId, TaskOrder,
@@ -135,17 +135,17 @@ type NodeColumn = ColumnOf<NodeRow, NodeOrder>;
 
 /// A task's columns; a live task's are pinned above those that ended, whatever the order.
 const TASK_FIELDS: &[TaskColumn] = &[
-    ("id", 0, Some(TaskOrder::Id), |listed| id(listed.task.id)),
-    ("phase", 0, None, |listed| words(listed.task.phase).into()),
-    ("status", 0, Some(TaskOrder::Status), |listed| {
+    ("ID", 0, Some(TaskOrder::Id), |listed| id(listed.task.id)),
+    ("Phase", 0, None, |listed| words(listed.task.phase).into()),
+    ("Status", 0, Some(TaskOrder::Status), |listed| {
         job_state(listed.task.state)
     }),
-    ("when", 1, Some(TaskOrder::When), |listed| {
+    ("Start/end (UTC)", 1, Some(TaskOrder::When), |listed| {
         at(listed.task.ended.unwrap_or(listed.task.began))
     }),
     // The first few subjects and how many more there are: the opened record lists them all,
     // and a cell as long as a bundle's list would cost every row its column.
-    ("subjects", 3, None, |listed| {
+    ("Item IDs", 3, None, |listed| {
         let subjects = &listed.task.subjects;
         let shown = ids(subjects.iter().take(3));
         match subjects.len().saturating_sub(3) {
@@ -155,7 +155,7 @@ const TASK_FIELDS: &[TaskColumn] = &[
     }),
     // The brief's first line; the brief runs long, so it comes last, where the row's remaining
     // width clips it.
-    ("brief", 0, None, |listed| {
+    ("Brief", 0, None, |listed| {
         listed.brief.take().map_or_else(dash, Cell::from)
     }),
 ];
@@ -168,8 +168,8 @@ struct NodeRow {
     behind: Option<Behind>,
 }
 
-const NODE_ID: NodeColumn = ("id", 0, Some(NodeOrder::Id), |node| id(node.row.node.id));
-const NODE_STATUS: NodeColumn = ("status", 0, Some(NodeOrder::Status), |node| {
+const NODE_ID: NodeColumn = ("ID", 0, Some(NodeOrder::Id), |node| id(node.row.node.id));
+const NODE_STATUS: NodeColumn = ("Status", 0, Some(NodeOrder::Status), |node| {
     let currency = node
         .assessed
         .map_or(Currency::Current, |assessed| assessed.currency);
@@ -180,7 +180,7 @@ const NODE_STATUS: NodeColumn = ("status", 0, Some(NodeOrder::Status), |node| {
         _ => cell,
     }
 });
-const NODE_OWES: NodeColumn = ("owes", 1, Some(NodeOrder::Owes), |node| {
+const NODE_OWES: NodeColumn = ("Work left", 1, Some(NodeOrder::Owes), |node| {
     let cell = owing(&node.row.owing);
     let lead = match node.behind {
         Some(Behind::Test { lead } | Behind::PremiseTest { lead, .. }) => lead,
@@ -192,13 +192,13 @@ const NODE_OWES: NodeColumn = ("owes", 1, Some(NodeOrder::Owes), |node| {
         false => Cell::new(format!("{}, {waiting}", cell.text), cell.tone),
     }
 });
-const NODE_LAST: NodeColumn = ("last task", 2, Some(NodeOrder::LastTask), |node| {
+const NODE_LAST: NodeColumn = ("Last task", 2, Some(NodeOrder::LastTask), |node| {
     last_task(node.row.last)
 });
-const NODE_TITLE: NodeColumn = ("title", 0, Some(NodeOrder::Title), |node| {
+const NODE_TITLE: NodeColumn = ("Title", 0, Some(NodeOrder::Title), |node| {
     std::mem::take(&mut node.row.node.title).into()
 });
-const NODE_SCORE: NodeColumn = ("cvss", 0, Some(NodeOrder::Score), |node| {
+const NODE_SCORE: NodeColumn = ("CVSS", 0, Some(NodeOrder::Score), |node| {
     (node.assessed).map_or_else(dash, |assessed| {
         score(assessed.vector.severity(), assessed.vector.score())
     })
@@ -275,7 +275,7 @@ pub(crate) fn sections(
             ShelfKind::Nodes(kind) => work.owing(kind),
             ShelfKind::Tasks => None,
         };
-        let summary = summary.map(|owed| Cell::new(format!("{owed} owed"), Tone::Muted));
+        let summary = summary.map(|owed| Cell::new(format!("{owed} pending"), Tone::Muted));
         let (total, records) = match (shelf, open.limit(&key)) {
             (ShelfKind::Tasks, limit) => (
                 state.coverage.tasks.values().sum(),
@@ -396,11 +396,11 @@ fn task_detail(store: &Store, task: TaskId, events: usize) -> Result<RecordDetai
         ..
     } = store.task(task, events)?;
     let mut lines = vec![
-        line("subjects", vec![ids(task.subjects.iter()).into()]),
+        line("item IDs", vec![ids(task.subjects.iter()).into()]),
         line("brief", vec![brief.map_or_else(dash, Cell::from)]),
         line(
             "reply",
-            vec![reply.map_or_else(|| Cell::new("none yet", Tone::Muted), Cell::from)],
+            vec![reply.map_or_else(|| Cell::new("none", Tone::Muted), Cell::from)],
         ),
     ];
     lines.extend(listed(
@@ -422,7 +422,7 @@ fn task_detail(store: &Store, task: TaskId, events: usize) -> Result<RecordDetai
 /// A node's body, its own fields and its neighbours.
 fn node_detail(view: &NodeView) -> Vec<Detail> {
     let head = view.head();
-    let mut lines = vec![line("body", vec![head.body.clone().into()])];
+    let mut lines = vec![line("description", vec![head.body.clone().into()])];
     if let Some(into) = head.merged_into {
         lines.push(line("merged into", vec![id(into)]));
     }
@@ -438,6 +438,9 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
                     },
                 ],
             ));
+            lines.extend(
+                (component.inventoried).map(|look| stands("inventoried", look.event, look.current)),
+            );
             lines.push(line("files", vec![component.files.join(" ").into()]));
             lines.push(line(
                 "paths",
@@ -450,7 +453,7 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
         }
         NodeView::Path(path) => {
             lines.push(line("status", vec![path_status(path.status)]));
-            for (label, steps) in [("ahead", &path.ahead), ("steps", &path.steps)] {
+            for (label, steps) in [("before entry", &path.ahead), ("steps", &path.steps)] {
                 lines.extend(listed(
                     label,
                     (steps.iter().enumerate()).map(|(index, step)| {
@@ -504,21 +507,12 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
                 }),
             ));
             lines.extend(listed(
-                "left wrong by",
+                "affected by",
                 (state.flaws.iter()).map(|flaw| vec![id(flaw.id), flaw_status(flaw.status)]),
             ));
-            if let Some(check) = &state.check {
-                lines.push(line(
-                    "checked",
-                    vec![
-                        id(check.event),
-                        match check.current {
-                            true => Cell::new("current", Tone::Success),
-                            false => Cell::new("stale", Tone::Warning),
-                        },
-                    ],
-                ));
-            }
+            lines.extend(
+                (state.check.as_ref()).map(|check| stands("checked", check.event, check.current)),
+            );
         }
         NodeView::Premise(premise) => {
             lines.push(line(
@@ -534,7 +528,7 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
             ));
             lines.extend((premise.proposed.as_ref()).map(|p| proposed(premise_status(p.value), p)));
             if let Some(location) = &premise.location {
-                lines.push(line("at", vec![location.to_string().into()]));
+                lines.push(line("location", vec![location.to_string().into()]));
             }
             lines.push(line(
                 "flaws",
@@ -547,7 +541,7 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
         }
         NodeView::Flaw(flaw) => {
             lines.push(line(
-                "at",
+                "location",
                 vec![id(flaw.component.id), flaw.location.to_string().into()],
             ));
             lines.push(line(
@@ -561,7 +555,7 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
             lines.extend((flaw.proposed.as_ref()).map(|p| proposed(flaw_status(p.value), p)));
             lines.extend(premises("premises", &flaw.premises));
             lines.push(line(
-                "leaves wrong",
+                "affected states",
                 vec![ids(flaw.states.iter().map(|s| s.id)).into()],
             ));
             lines.push(line(
@@ -577,11 +571,11 @@ fn node_detail(view: &NodeView) -> Vec<Detail> {
             lines.push(line(
                 "report",
                 vec![match finding.current {
-                    true => Cell::new(format!("reports/{}/", finding.root.id), Tone::Success),
+                    true => Cell::new("current", Tone::Success),
                     false => Cell::new("stale", Tone::Warning),
                 }],
             ));
-            lines.push(line("root", vec![id(finding.root.id)]));
+            lines.push(line("root flaw", vec![id(finding.root.id)]));
             lines.extend(listed(
                 "scenarios",
                 (finding.scenarios.iter()).map(|scenario| {
@@ -628,14 +622,14 @@ fn group_detail(members: &[GroupMember], behind: Option<Behind>) -> Vec<Detail> 
         ],
     )];
     let waiting = match behind {
-        Some(Behind::Noted { lead }) => Some(format!("#{lead} reports this root")),
-        Some(Behind::Test { lead }) => Some(format!("#{lead}'s test, its group's first")),
+        Some(Behind::Noted { lead }) => Some(format!("#{lead} reports this root flaw")),
+        Some(Behind::Test { lead }) => Some(format!("#{lead} is tested first in this group")),
         Some(Behind::PremiseTest { lead, premise }) => {
-            Some(format!("#{lead}'s test of premise #{premise}"))
+            Some(format!("#{lead} is tested first for premise #{premise}"))
         }
         None => None,
     };
-    lines.extend(waiting.map(|text| line("waiting on", vec![text.into()])));
+    lines.extend(waiting.map(|text| line("priority", vec![text.into()])));
     lines
 }
 
@@ -768,6 +762,20 @@ fn listed(label: &str, items: impl Iterator<Item = Vec<Cell>>) -> Vec<Detail> {
         .collect()
 }
 
+/// A result recorded by `event`, and whether it stands.
+fn stands(label: &str, event: EventId, current: bool) -> Detail {
+    line(
+        label,
+        vec![
+            id(event),
+            match current {
+                true => Cell::new("current", Tone::Success),
+                false => Cell::new("stale", Tone::Warning),
+            },
+        ],
+    )
+}
+
 fn dash() -> Cell {
     Cell::new("—", Tone::Muted)
 }
@@ -795,7 +803,7 @@ fn owing(owing: &[Owing]) -> Cell {
     }
     let text: Vec<String> = (owing.iter())
         .map(|owing| match owing.exhausted {
-            true => format!("{} (exhausted)", owing.phase),
+            true => format!("{} (out of retries)", owing.phase),
             false => owing.phase.to_string(),
         })
         .collect();
@@ -834,8 +842,8 @@ fn standing(status: NodeStatus, test: Option<OpenTest>, currency: Currency) -> C
     match (status, test) {
         (NodeStatus::Candidate(status), Some(test)) => {
             let (note, tone) = match test.live {
-                true => ("proving", Tone::Accent),
-                false => ("test abandoned", Tone::Warning),
+                true => ("under test", Tone::Accent),
+                false => ("unfinished test", Tone::Warning),
             };
             Cell::new(format!("{} ({note})", words(status)), tone)
         }
@@ -910,7 +918,7 @@ mod tests {
         Begin, Edge, Listed, PremiseScope, Verdict,
         tests::{
             HIGH, assess, begun, component, edit, fixture, job_state as set_job, path, premise,
-            review_at, scenario, sweep, text,
+            review_at, scenario, sweep, unlooked, write_up,
         },
     };
 
@@ -977,7 +985,7 @@ mod tests {
             _ => true,
         });
         assert_eq!(listing.count(), 1, "only the open section lists records");
-        assert_eq!(section_of_candidates.columns[1].title, "cvss");
+        assert_eq!(section_of_candidates.columns[1].title, "CVSS");
         let records = &section_of_candidates.records;
         let scores: Vec<&Cell> = records.iter().map(|record| &record.cells[1]).collect();
         assert_eq!(scores, [&Cell::new("9.3", Tone::Error).strong(), &dash()]);
@@ -1026,7 +1034,7 @@ mod tests {
     fn records_fill_their_sections_columns() {
         let (_session, store, actor) = fixture();
         let scenario = scenario(&store, &actor, "decoder");
-        (store.report(&actor, scenario.flaw, &text("overflow"), &text("report"))).unwrap();
+        write_up(&store, &actor, scenario.flaw, "overflow");
         let sweep = Begin::Sweep(Listed::of([scenario.path]));
         let (_, ended, _) = begun(&store, &sweep);
         set_job(&store, ended, JobState::Completed);
@@ -1056,7 +1064,7 @@ mod tests {
         for key in ["components", "states"] {
             let section = section(&blocks, key);
             let title = (section.columns.iter())
-                .position(|column| column.title == "title")
+                .position(|column| column.title == "Title")
                 .unwrap();
             assert_eq!(section.records[0].cells[title].text, "decoder");
         }
@@ -1074,7 +1082,7 @@ mod tests {
         assess(&store, severe.candidate, HIGH);
         let key = SectionKey::new("candidates");
         let score = (node_fields(NodeKind::Candidate).iter())
-            .position(|(title, ..)| *title == "cvss")
+            .position(|(title, ..)| *title == "CVSS")
             .unwrap();
         let mut open = Disclosed::default();
         open.apply(&Toggle::Section(key.clone()));
@@ -1094,18 +1102,19 @@ mod tests {
     }
 
     #[test]
-    fn component_detail_tracks_scope_edits() {
+    fn component_detail_tracks_its_scope_and_look() {
         let (_session, store, actor) = fixture();
         let id = component(&store, &actor, "decoder");
-        let shows = |scope: &str| {
+        let shows = |text: &str| {
             let lines = node_detail(&store.node(id.into()).unwrap());
             lines
                 .iter()
-                .any(|line| line.cells.iter().any(|cell| cell.text == scope))
+                .any(|line| line.cells.iter().any(|cell| cell.text == text))
         };
-        assert!(shows("in scope"));
-        edit(&store, &actor, id, serde_json::json!({"in_scope": false})).unwrap();
-        assert!(shows("outside scope"));
+        assert!(shows("in scope") && shows("current"));
+        let given = serde_json::json!({"in_scope": false, "files": ["decoder/new.c"]});
+        edit(&store, &actor, id, given).unwrap();
+        assert!(shows("outside scope") && shows("stale"));
     }
 
     /// Paths list unswept first, each with the work it owes and its latest task; the section
@@ -1122,7 +1131,7 @@ mod tests {
         open.apply(&Toggle::Section(SectionKey::new("paths")));
         let blocks = opened(&store, &open);
         let paths = section(&blocks, "paths");
-        assert_eq!(paths.summary, Some(Cell::new("1 owed", Tone::Muted)));
+        assert_eq!(paths.summary, Some(Cell::new("1 pending", Tone::Muted)));
         let rows: Vec<Vec<String>> = (paths.records.iter())
             .map(|record| record.cells.iter().map(|cell| cell.text.clone()).collect())
             .collect();
@@ -1155,9 +1164,9 @@ mod tests {
 
         for (title, kind, [a, b, c]) in [
             // Only the path counted as owed leads, not the one with a sweep in progress.
-            ("owes", SortKind::Number, [third, first, second]),
-            ("status", SortKind::Text, [first, second, third]),
-            ("last task", SortKind::Number, [first, third, second]),
+            ("Work left", SortKind::Number, [third, first, second]),
+            ("Status", SortKind::Text, [first, second, third]),
+            ("Last task", SortKind::Number, [first, third, second]),
         ] {
             let column = paths
                 .columns
@@ -1184,7 +1193,7 @@ mod tests {
     #[test]
     fn live_tasks_list_above_ended_ones_newest_first() {
         let (_session, store, actor) = fixture();
-        let decoder = component(&store, &actor, "decoder");
+        let decoder = unlooked(&store, &actor, "decoder");
         let stream = path(&store, &actor, "stream", &[decoder]);
         let more = ["open", "read", "close"].map(|title| path(&store, &actor, title, &[decoder]));
         let bundle = Begin::Sweep(Listed::of([stream, more[0], more[1], more[2]]));
@@ -1216,7 +1225,7 @@ mod tests {
         let labels: Vec<_> = (detail.lines.iter())
             .filter_map(|line| line.label.as_deref())
             .collect();
-        assert_eq!(labels, ["subjects", "brief", "reply", "records"]);
+        assert_eq!(labels, ["item IDs", "brief", "reply", "records"]);
 
         // Both jobs ended at the same instant, so task ids break the tie in either direction.
         for kind in [SortKind::Number, SortKind::Time] {
@@ -1238,7 +1247,7 @@ mod tests {
         let status = tasks
             .columns
             .iter()
-            .position(|column| column.title == "status")
+            .position(|column| column.title == "Status")
             .unwrap();
         assert_eq!(tasks.columns[status].sort, Some(SortKind::Text));
         let sort = Toggle::Sort(key.clone(), status);

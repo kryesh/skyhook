@@ -1,5 +1,7 @@
 /* Skyhook role tokens. Every colour, font, radius and control size a component uses is one of these.
-   Dark is the default; a root with data-theme="light" switches everything under it. */
+   Dark is the default; a root with data-theme="light" switches everything under it.
+   A security report's pages are drawn with this file, fonts.css and base.css as well, their light theme
+   the block below that the attribute selects (crates/products/security/src/reporting/export.rs). */
 
 :root,
 [data-theme="dark"] {

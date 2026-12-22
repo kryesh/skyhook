@@ -45,26 +45,6 @@ const HOLDING: &str = "SELECT cf.candidate FROM json_each(?1) j CROSS JOIN candi
 /// The candidates performing a path of those bound, merged ones included.
 const PERFORMING: &str = "SELECT ca.candidate FROM json_each(?1) j CROSS JOIN candidate_action \
     ca ON ca.path=j.value";
-/// The candidates `$through` leads to from the nodes bound whose review rests on an event
-/// naming a state the event bound as `?2` names: what taking that state from what the review
-/// reads can lower. The event's states lead, so one that names none finds nothing to look up.
-macro_rules! rested_at {
-    ($c:literal, $through:literal) => {
-        concat!(
-            "SELECT ",
-            $c,
-            " FROM event_node un CROSS JOIN state us ON us.node=un.node CROSS JOIN json_each(?1) \
-             j CROSS JOIN ",
-            $through,
-            " CROSS JOIN subject_basis sb ON sb.node=",
-            $c,
-            " AND sb.phase='review' WHERE un.event=?2 AND EXISTS (SELECT 1 FROM event_node at \
-             WHERE at.node=un.node AND at.event IN (sb.latest,sb.rested))"
-        )
-    };
-}
-const HOLDING_AT: &str = rested_at!("cf.candidate", "candidate_flaw cf ON cf.flaw=j.value");
-const PERFORMING_AT: &str = rested_at!("ca.candidate", "candidate_action ca ON ca.path=j.value");
 /// The candidates whose chain rests on a premise of those bound.
 const RESTING: &str = "SELECT cf.candidate FROM json_each(?1) j CROSS JOIN flaw_premise fp ON \
     fp.premise=j.value CROSS JOIN candidate_flaw cf ON cf.flaw=fp.flaw UNION SELECT \
@@ -157,19 +137,16 @@ const LOCATED: &str = "SELECT cf.component FROM json_each(?1) j CROSS JOIN input
     ci.component FROM json_each(?1) j CROSS JOIN input_state i ON i.state=j.value CROSS JOIN \
     interface_location l ON l.location=i.location CROSS JOIN component_interface ci ON \
     ci.interface=l.interface";
-/// The components a path of those bound enters in its only step: those whose look reads it.
-const ENTERED: &str = "SELECT s.component FROM json_each(?1) j CROSS JOIN path_step s ON \
-    s.path=j.value AND s.position=0 WHERE NOT EXISTS (SELECT 1 FROM path_step t WHERE \
-    t.path=s.path AND t.position=1)";
 /// The components owning an interface the environment the event recorded serves.
 const SERVING: &str = "SELECT ci.component FROM environment ev CROSS JOIN \
     environment_interface ei ON ei.environment=ev.id CROSS JOIN component_interface ci ON \
     ci.interface=ei.interface WHERE ev.event=?1";
-/// The paths accessing a state at a location on an interface the environment the event
-/// recorded serves.
-const SERVED: &str = "SELECT ps.path FROM environment ev CROSS JOIN environment_interface ei \
-    ON ei.environment=ev.id CROSS JOIN interface_location il ON il.interface=ei.interface \
-    CROSS JOIN path_state ps ON ps.location=il.location WHERE ev.event=?1";
+/// The paths running through an interface the environment the event recorded serves.
+const SERVED: &str = "WITH shown(location) AS (SELECT il.location FROM environment ev CROSS JOIN \
+    environment_interface ei ON ei.environment=ev.id CROSS JOIN interface_location il ON \
+    il.interface=ei.interface WHERE ev.event=?1) SELECT ps.path FROM shown CROSS JOIN path_state \
+    ps ON ps.location=shown.location UNION SELECT s.path FROM shown CROSS JOIN path_step s ON \
+    s.location=shown.location";
 /// The premises the chain of a candidate of those bound rests on.
 const CHAINED: &str = "SELECT fp.premise FROM json_each(?1) j CROSS JOIN candidate_flaw cf ON \
     cf.candidate=j.value CROSS JOIN flaw_premise fp ON fp.flaw=cf.flaw UNION SELECT pp.premise \
@@ -207,18 +184,36 @@ fn related<T: serde::Serialize>(
     select(db, sql, params![bound, event])
 }
 
-/// The session reopened with different probe capabilities, which no event records.
-pub(in crate::store) fn probes(db: &Db) -> Result<()> {
+/// The session reopened with its sweeps able to examine other kinds of location, which no event
+/// records.
+pub(in crate::store) fn reopened(db: &Db) -> Result<()> {
     let paths = rows(db, "SELECT node FROM path", Vec::new(), |row| {
         Ok(NodeId(row.get(0)?))
     })?;
-    queues::keep(db, Phase::Probe, &paths)?;
-    synthesis::keep(db, Fact::Waiting, &paths)
+    sweeps(db, &paths)
 }
 
-/// Check the incremental dependencies independently by deriving every subject from its records.
-#[cfg(test)]
-fn rebuild(db: &Db) -> Result<()> {
+/// Keep again whether a sweep of each of `paths` is owed, or waits for something to examine.
+fn sweeps(db: &Db, paths: &[NodeId]) -> Result<()> {
+    queues::keep(db, Phase::Sweep, paths)?;
+    synthesis::keep(db, Fact::Waiting, paths)
+}
+
+/// The tables of kept rows.
+const KEPT: [&str; 6] = [
+    "subject_basis",
+    "premise_held",
+    "flaw_held",
+    "candidate_held",
+    "work_owed",
+    "node_fact",
+];
+
+/// Derive every kept row from the records, whatever the tables held.
+pub(in crate::store) fn rebuild(db: &Db) -> Result<()> {
+    for table in KEPT {
+        db.execute(format!("DELETE FROM {table}"), Vec::new())?;
+    }
     let mut subjects = BTreeMap::<_, Vec<_>>::new();
     let all = rows(db, "SELECT id,kind FROM node", Vec::new(), |row| {
         let node = NodeId(row.get(0)?);
@@ -319,28 +314,12 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     };
     let chained = basis(Chain, chain)?;
 
-    // A review reads states through its candidate's flaws and paths, a merged candidate's
-    // too. An unlink affects the whole chain but can lower a review basis only where it
-    // rested on an event of the lost state.
-    let moved_flaws = standing(NodeKind::Flaw);
-    let moved_paths = standing(NodeKind::Path);
+    // A link moves the chains of merged candidates too, which its event does not name.
     let mut regroup = Nodes::new();
     if edges || kind == Merged {
-        regroup.extend(through(HOLDING, moved_flaws)?);
-        regroup.extend(through(PERFORMING, moved_paths)?);
+        regroup.extend(through(HOLDING, standing(NodeKind::Flaw))?);
+        regroup.extend(through(PERFORMING, standing(NodeKind::Path))?);
     }
-    let reviewed = match kind {
-        Edited => {
-            let holders = through(HOLDING, moved_flaws)?;
-            basis(Review, &(candidates | &holders))?
-        }
-        Unlinked => {
-            let mut lost = through(HOLDING_AT, moved_flaws)?;
-            lost.extend(through(PERFORMING_AT, moved_paths)?);
-            basis(Review, &lost)?
-        }
-        _ => basis(Review, &regroup)?,
-    };
 
     // A review counts its candidate's own edits alone: those changing no flaw or path.
     for (&phase, subjects) in &roles {
@@ -363,7 +342,6 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     let groups = batch(flaws);
     let changed_flaws = Nodes::from_iter(keep(db, FLAW, &groups)?);
     regroup.extend(candidates);
-    regroup.extend(&reviewed);
     regroup.extend(through(RESTING, &changed_premises)?);
     regroup.extend(through(HOLDING, &changed_flaws)?);
     // A retracted path stands in no chain, a merged candidate's included.
@@ -404,8 +382,8 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     relied.extend(through(HELD, &holders)?);
     relied.extend(through(SITED, &stepping)?);
 
-    // A look reads its component, the input states at its locations, the paths entering it
-    // alone and the environments serving its interfaces.
+    // A look reads its component, the input states at its locations and the environments
+    // serving its interfaces.
     let environment = |sql| {
         if kind == EventKind::Environment {
             select(db, sql, params![event])
@@ -416,15 +394,13 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     let owed = |phase, nodes: Nodes| queues::keep(db, phase, &Vec::from_iter(nodes));
     let mut inventory = environment(SERVING)?;
     inventory.extend(components);
-    inventory.extend(&altered.stepped);
     inventory.extend(related(db, event, OWNING, &altered.vacated)?);
     inventory.extend(through(LOCATED, states)?);
-    inventory.extend(through(ENTERED, paths)?);
     owed(Inventory, inventory)?;
 
-    let waiting = paths | &environment(SERVED)?;
-    owed(Sweep, paths | &entering)?;
-    owed(Probe, &waiting | &entering)?;
+    let mut sweeping = paths | &environment(SERVED)?;
+    sweeping.extend(&entering);
+    sweeps(db, &batch(&sweeping))?;
     let checks = states | &reached;
     owed(Check, &checks | &checked)?;
 
@@ -445,10 +421,9 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     chains.extend(through(WRONGING, states)?);
     owed(Chain, chains)?;
 
-    // A changed standing affects tests and reports. A change of review basis can also
-    // change which premises are asked, even when the candidate's standing stays put.
+    // A changed standing affects tests and reports.
     let affected = candidates | &entrants;
-    owed(Review, &affected | &reviewed)?;
+    owed(Review, affected.clone())?;
     let members = &affected | &changed;
     owed(Test, &members | &environment(TESTED)?)?;
     owed(Report, flaws | &through(ROOTS, &members)?)?;
@@ -456,13 +431,11 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     let mut outside = paths | &reaching;
     outside.extend(affected);
     synthesis::keep(db, Fact::Outside, &batch(&outside))?;
-    synthesis::keep(db, Fact::Waiting, &batch(&waiting))?;
 
     let mut asked = premises | &relied_on;
     asked.extend(through(DEPENDED, flaws)?);
     asked.extend(through(RELIED, paths)?);
-    let asking = &members | &reviewed;
-    asked.extend(through(CHAINED, &asking)?);
+    asked.extend(through(CHAINED, &members)?);
     synthesis::keep(db, Fact::Asked, &batch(&asked))
 }
 
@@ -656,20 +629,22 @@ impl Candidate {
             && match verdict {
                 Some(Verdict::Validated) => !(undecided || contradicted),
                 Some(Verdict::Disproved) => refuted || code_fails,
-                Some(Verdict::Excluded) => deployment_fails,
                 Some(Verdict::Unproven) => undecided,
                 None => false,
             };
-        let dismissed = matches!(verdict, Some(Verdict::Disproved | Verdict::Excluded));
-        let live = !merged && !(dismissed && reviewed_current);
+        let disproved = verdict == Some(Verdict::Disproved) && reviewed_current;
+        // The deployment rules it out whatever a review would find.
+        let excluded = deployment_fails && !disproved;
+        let live = !merged && !disproved && !excluded;
         let current = assessed_current && reviewed_current;
         let upheld = current && verdict == Some(Verdict::Validated);
         // An unproven verdict on left-open premises alone is reported and tested as validated.
-        let conditional = current
-            && verdict == Some(Verdict::Unproven)
+        let left_open = verdict == Some(Verdict::Unproven)
             && shortlisted == Some(true)
+            && undecided
             && !contradicted
             && !blocked;
+        let conditional = current && left_open;
         let demonstrated = confirmed && !contradicted;
         let confidence = if merged || !assessed_current {
             None
@@ -685,9 +660,12 @@ impl Candidate {
             Some(ConfidenceTier::Established)
         };
 
-        // Display keeps the standing the results last left, even when they go stale.
+        // The standing the results last left outlives a change to what they rest on, until one
+        // contradicts them.
         let standing = if merged {
             Status::Merged
+        } else if excluded {
+            Status::Excluded
         } else if rank.is_none() {
             Status::Identified
         } else if shortlisted == Some(false) {
@@ -696,13 +674,14 @@ impl Candidate {
             match verdict {
                 None => Status::Shortlisted,
                 Some(Verdict::Disproved) => Status::Disproved,
-                Some(Verdict::Excluded) => Status::Excluded,
-                Some(Verdict::Unproven) if conditional => Status::Conditional,
+                Some(_) if contradicted && !reviewed_current => Status::Shortlisted,
+                Some(Verdict::Unproven) if left_open => Status::Conditional,
                 Some(Verdict::Unproven) => Status::Unproven,
                 Some(Verdict::Validated) => Status::Validated,
             }
         };
         let stale = !merged
+            && !excluded
             && rank.is_some()
             && (!assessed_current || (verdict.is_some() && !reviewed_current));
         let state = if stale && !assessed_current {
@@ -831,15 +810,6 @@ mod tests {
         PremiseStatus::{Fails, Holds},
     };
 
-    const KEPT: [&str; 6] = [
-        "subject_basis",
-        "premise_held",
-        "flaw_held",
-        "candidate_held",
-        "work_owed",
-        "node_fact",
-    ];
-
     /// Every kept row, by table.
     fn kept(db: &Db) -> Result<Vec<BTreeSet<String>>> {
         let row = |row: &Columns| {
@@ -861,10 +831,6 @@ mod tests {
         let (before, after) = store
             .write(|db| {
                 let before = kept(db)?;
-                // Start empty so an update that skips a changed column cannot mask itself.
-                for table in KEPT {
-                    db.execute(format!("DELETE FROM {table}"), Vec::new())?;
-                }
                 rebuild(db)?;
                 Ok((before, kept(db)?))
             })
@@ -885,7 +851,7 @@ mod tests {
         file: &str,
         lines: [u32; F],
     ) -> ([PathId; P], [FlawId; F]) {
-        let c = component_at(store, root, file, true, file, "api");
+        let c = component_at(store, root, file, file, "api");
         let paths = std::array::from_fn(|_| route(store, root, file, &[c], None));
         let flaws = lines.map(|line| flaw_at(store, root, c, location(file, line)));
         (paths, flaws)
@@ -995,7 +961,7 @@ mod tests {
     /// its chain still follows the premise as it fails, changes scope and merges into an
     /// undecided one, and the path as it is retracted.
     fn retracted_performed(store: &Store, root: &AgentId) {
-        let c = component_at(store, root, "lib.c", true, "lib.c", "api");
+        let c = component_at(store, root, "lib.c", "lib.c", "api");
         let path = route(store, root, "entry", &[c], Some(at(3)));
         let p = premise(store, root, Code);
         link(store, root, &[relies(path, p)]);
@@ -1033,7 +999,7 @@ mod tests {
     /// A premise resting on a contradicted one until unlinked, then failed by its settle, which
     /// also rescopes it; a refuted flaw edited.
     fn rescoped(store: &Store, root: &AgentId) {
-        let c = component_at(store, root, "lib.c", true, "lib.c", "api");
+        let c = component_at(store, root, "lib.c", "lib.c", "api");
         let f = flaw_at(store, root, c, at(4));
         let [p, q] = code_premises(store, root);
         let dependency = [basis(p, q)];
@@ -1047,17 +1013,26 @@ mod tests {
         rebuilt(store);
     }
 
-    /// The session opened again, its probes reading what they could not, or the reverse; the
-    /// interface a probe reads served, and the probe's path swept.
+    /// The session opened again, its sweeps able to examine what they could not, or the reverse;
+    /// an interface only a step of one path lies on served, with a premise there proposed twice,
+    /// then a path swept and another placed nowhere.
     fn reopened(store: &Store, root: &AgentId) {
-        let c = component_at(store, root, "daemon", true, "bin/daemon", "probed");
-        let sites = [daemon(0), operation("probed")];
-        let paths = sites
-            .each_ref()
-            .map(|at| route(store, root, "entry", &[c], Some(at.clone())));
-        for (path, at) in paths.into_iter().zip(sites) {
+        let c = component_at(store, root, "daemon", "bin/daemon", "front");
+        component_at(store, root, "backend", "backend.c", "back");
+        let p = premise(store, root, Code);
+        edit(store, root, p, json!({"location": operation("back")})).unwrap();
+        for _ in 0..2 {
+            premise_status(store, root, p, Fails);
+            decide(store, p, Holds);
+        }
+        premise_status(store, root, p, Fails);
+        let entries = [daemon(0), operation("front")];
+        let paths =
+            [daemon(0), operation("back")].map(|at| route(store, root, "entry", &[c], Some(at)));
+        let unread = route(store, root, "entry", &[c], Some(operation("front")));
+        for (path, at) in paths.into_iter().zip(entries) {
             let s = input_state(store, root, "input", at.clone(), Trust::Local);
-            link(store, root, &[reads(path, s, at)]);
+            link(store, root, &[reads(path, s, at), relies(path, p)]);
         }
         let live = crate::capabilities::SecurityCapability::Live.capability();
         for blocked in [vec![Capability::Exec], vec![live], vec![]] {
@@ -1065,28 +1040,21 @@ mod tests {
             store.open_run(None, &setup).unwrap();
             rebuilt(store);
         }
-        serve(store, root, &["probed"]).unwrap();
+        serve(store, root, &["back"]).unwrap();
         rebuilt(store);
         sweep(store, paths[0]);
         rebuilt(store);
+        restep(store, root, unread, &[(c, "calls")]);
+        rebuilt(store);
     }
 
-    /// Revisit inventoried components by changing input, sweeping or rerouting a path,
-    /// moving and merging unread inputs, then serving their interface.
+    /// Revisit an inventoried component by moving and merging unread inputs, then serving its
+    /// interface.
     fn looks(store: &Store, root: &AgentId) {
-        let [c, d, e] = [(false, "c.c"), (true, "d.c"), (true, "e.c")].map(|(input, file)| {
-            let id = component_at(store, root, file, input, file, "api");
-            let (worker, _, _) = begun(store, &Begin::Inventory(Listed::of([id])));
-            let status = ComponentMark::Inventoried;
-            mark(store, &worker, StatusChange::Component { id, status });
-            id
-        });
-        edit(store, root, c, json!({"input": true})).unwrap();
-        let lone = route(store, root, "lone", &[d], None);
-        sweep(store, lone);
-        let path = route(store, root, "steps", &[e], None);
-        rebuilt(store);
-        restep(store, root, path, &[(d, "calls"), (e, "calls")]);
+        let id = component_at(store, root, "e.c", "e.c", "api");
+        let (worker, _, _) = begun(store, &Begin::Inventory(Listed::of([id])));
+        let status = ComponentMark::Inventoried;
+        mark(store, &worker, StatusChange::Component { id, status });
         rebuilt(store);
         let input =
             |file, line| input_state(store, root, "input", location(file, line), Trust::Local);
@@ -1107,7 +1075,7 @@ mod tests {
     /// components. Edits move candidates and a flaw across the same boundary, and a candidate
     /// starting within it performs a path entering outside it.
     fn scoped(store: &Store, root: &AgentId) {
-        let component = |file| component_at(store, root, file, true, file, "api");
+        let component = |file| component_at(store, root, file, file, "api");
         let [m, u, w, d, e, h, i] =
             ["m.c", "u.c", "w.c", "d.c", "e.c", "h.c", "i.c"].map(component);
         let entry = location("u.c", 1);
@@ -1171,10 +1139,10 @@ mod tests {
         edit(store, root, k, json!({"component": e})).unwrap();
         merge(store, root, merged, path).unwrap();
         rebuilt(store);
-        let probed = route(store, root, "probe", &[w], None);
+        let entering = route(store, root, "daemon", &[w], None);
         let at = daemon(0x400);
         let input = input_state(store, root, "input", at.clone(), Trust::Local);
-        link(store, root, &[reads(probed, input, at)]);
+        link(store, root, &[reads(entering, input, at)]);
         merge(store, root, component("n.c"), w).unwrap();
         rebuilt(store);
         sweep(store, path);
@@ -1195,9 +1163,9 @@ mod tests {
         rebuilt(store);
     }
 
-    /// A candidate dismissed on failing premises of its path and its flaw, its flaw confirmed
-    /// again since, then excluded: still dismissed, though its verdict moves what its flaw's
-    /// chain rests on; then merged, so another flaw only it held is live again.
+    /// A candidate disproved on a failing code premise of its path, and excluded by its flaw's
+    /// deployment premise, its flaw confirmed again since; then merged, so another flaw only it
+    /// held is live again.
     fn dismissed(store: &Store, root: &AgentId) {
         let ([path], [f, x]) = site(store, root, "dismissed.c", [2, 3]);
         let [p, d, z] = [Code, Deployment, Code].map(|scope| premise(store, root, scope));
@@ -1209,31 +1177,24 @@ mod tests {
         judge(store, f, FlawStatus::Confirmed);
         review_at(store, k, HIGH, Verdict::Disproved);
         judge(store, f, FlawStatus::Confirmed);
-        exclude(store, k);
         rebuilt(store);
         merge(store, root, k, candidate(store, root, path, &[f])).unwrap();
         rebuilt(store);
     }
 
-    fn exclude(store: &Store, id: CandidateId) {
-        let (actor, _, _) = begun(store, &Begin::Review(Listed::of([id])));
-        store
-            .verdict(&actor, id, Verdict::Excluded, &text("excluded"))
-            .unwrap();
-    }
-
-    /// A candidate disproved on a failing premise of its path, then excluded: no deployment
-    /// premise of its chain fails, so that verdict does not stand, it is live again, and the
-    /// premise its flaw depends on is owed a settle once more.
+    /// A candidate a failing deployment premise of its path excludes, reviewed or not: live again
+    /// once the user decides otherwise, and the premise its flaw depends on is owed a settle once
+    /// more.
     fn revived(store: &Store, root: &AgentId) {
         let ([path], [f]) = site(store, root, "revived.c", [2]);
-        let [p, z] = code_premises(store, root);
-        link(store, root, &[relies(path, p), depends(f, z)]);
+        let [d, z] = [Deployment, Code].map(|scope| premise(store, root, scope));
+        link(store, root, &[relies(path, d), depends(f, z)]);
         let k = candidate(store, root, path, &[f]);
-        decide(store, p, Fails);
-        review_at(store, k, HIGH, Verdict::Disproved);
+        premise_status(store, root, d, Fails);
         rebuilt(store);
-        exclude(store, k);
+        review_at(store, k, HIGH, Verdict::Validated);
+        rebuilt(store);
+        premise_status(store, root, d, Holds);
         rebuilt(store);
     }
 
@@ -1319,9 +1280,7 @@ mod tests {
         reword(store, root, l, "rewritten");
         edit(store, &reporter, l, json!({"flaws": [h, x]})).unwrap();
         rebuilt(store);
-        store
-            .report(root, f, &text("report"), &text("noted"))
-            .unwrap();
+        write_up(store, root, f, "report");
         rebuilt(store);
     }
 
@@ -1356,7 +1315,7 @@ mod tests {
     /// premises and flaws as they are decided, judged, linked, unlinked, edited and merged
     /// into, and its review's basis follows the states they touch.
     fn merged_candidate(store: &Store, root: &AgentId) {
-        let c = component_at(store, root, "merged.c", true, "merged.c", "api");
+        let c = component_at(store, root, "merged.c", "merged.c", "api");
         let [path, other, elsewhere] =
             std::array::from_fn(|_| route(store, root, "entry", &[c], None));
         let at = |line| location("merged.c", line);
@@ -1450,7 +1409,8 @@ mod tests {
             let result = match step % 7 {
                 0 => {
                     let change = json!({"kind": kind, "id": node, "status": status});
-                    store.set_status(actor, from_value(change).unwrap(), &note)
+                    let marked = store.set_status(actor, from_value(change).unwrap(), &note);
+                    marked.map(drop)
                 }
                 1 => store.relink(actor, &[edge(step)], &[]),
                 2 => store.relink(actor, &[], &[edge(step + 1)]),
@@ -1519,5 +1479,58 @@ mod tests {
         relived(&store, &root);
         undermined(&store, &root);
         walk(&store, &root);
+    }
+
+    /// Records in the tables of format 3, some of a probe's work and of a review that found an
+    /// exclusion, upgraded to those that keep what they hold now.
+    #[test]
+    fn an_upgrade_keeps_what_the_records_hold() {
+        let (_session, store, root) = fixture();
+        let ([path], [f]) = site(&store, &root, "probed.c", [1]);
+        let k = candidate(&store, &root, path, &[f]);
+        route(
+            &store,
+            &root,
+            "unswept",
+            &[component(&store, &root, "read.c")],
+            Some(location("read.c", 1)),
+        );
+        let (sweeper, _, task) = begun(&store, &Begin::Sweep(Listed::of([path])));
+        let swept = json!({"kind": "path", "id": path, "status": "swept"});
+        store
+            .set_status(&sweeper, from_value(swept).unwrap(), &text("walked it"))
+            .unwrap();
+        review_at(&store, k, HIGH, Verdict::Unproven);
+        review_at(&store, k, HIGH, Verdict::Validated);
+        write_up(&store, &root, f, "report");
+        let old = "PRAGMA defer_foreign_keys = 1;
+            DELETE FROM run_location WHERE kind='code';
+            ALTER TABLE run_location RENAME TO run_probe;
+            DROP INDEX event_examined;
+            ALTER TABLE component ADD COLUMN input INTEGER NOT NULL DEFAULT 1 CHECK(input IN (0,1));
+            ALTER TABLE finding DROP COLUMN affected;
+            ALTER TABLE finding DROP COLUMN cause;
+            ALTER TABLE finding DROP COLUMN reproduction;
+            ALTER TABLE finding DROP COLUMN fix;
+            ALTER TABLE finding DROP COLUMN not_shown;
+            INSERT INTO task_phase(name,subject) VALUES ('probe','path');
+            INSERT INTO run_phase(phase) VALUES ('probe');
+            INSERT INTO verdict_kind(name) VALUES ('excluded');
+            DELETE FROM event_kind WHERE name IN ('examined','answered');
+            UPDATE task SET phase='probe' WHERE phase='sweep';
+            UPDATE task_node SET phase='probe' WHERE phase='sweep';
+            UPDATE candidate_verdict SET verdict='excluded' WHERE verdict='unproven';
+            UPDATE bearing_rule SET phase='probe' WHERE phase='sweep';
+            DELETE FROM work_owed;";
+        let (before, after) = store
+            .write(|db| {
+                let before = kept(db)?;
+                db.batch(old)?;
+                merge_probes(db)?;
+                Ok((before, kept(db)?))
+            })
+            .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(store.task(task, 1).unwrap().task.phase, Phase::Sweep);
     }
 }

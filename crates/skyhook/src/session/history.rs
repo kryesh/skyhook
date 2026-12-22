@@ -721,7 +721,6 @@ mod tests {
             time: chrono::DateTime::from_timestamp(marker, 0).unwrap(),
             jobs: Vec::new(),
             todos: Vec::new(),
-            location: skyhook_tools::target::ExecutionLocation::root("/".into()),
             host: None,
         };
         // The runtime ends a request with its state; a state followed by anything was

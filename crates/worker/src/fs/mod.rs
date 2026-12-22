@@ -21,7 +21,7 @@ pub use guarded::{
 };
 pub use guarded::{admit_regular, open_regular, read_to_limit};
 pub use guarded::{open_as_looked, unlinked_directory};
-pub use guarded::{remove_file_unless_live, remove_tree_unless_live, reserve_tree};
+pub use guarded::{remove_file_unless_live, remove_tree_unless_live};
 
 /// The SHA-256 of `file` read to its end, failing as a broken pipe once `stopped`, as a
 /// read nobody waits for does.

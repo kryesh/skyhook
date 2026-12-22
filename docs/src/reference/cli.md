@@ -180,6 +180,35 @@ session it did not root there is refused, and `--list` lists those it can read. 
 [attached to a daemon's server](../guide/tethering.md#attached-to-a-daemons-server) it reports
 on the product's sessions rooted on the daemon's machine.
 
+## Security runs
+
+`skyhook-security runs` lists [security runs](../guide/security.md#runs-and-sessions) in the
+selected workspace, oldest first. Each row shows the session ID, creation time and finding count.
+`skyhook-security runs SESSION` prints the [report](../guide/security.md#the-report) for that
+session. Neither command needs a configured model. Both can read sessions that another process
+has open.
+
+| Option | Meaning |
+| --- | --- |
+| `-w, --workspace PATH` | Select the workspace (default `.`). |
+| `-f, --format markdown\|json` | Print the report as Markdown (default) or JSON. |
+| `-o, --output DIR` | [Export the report](../guide/security.md#sharing-it) as HTML, Markdown and JSON in a new or empty directory. Prints the path to `index.html`. Cannot be combined with `--format`. |
+
+```sh
+skyhook-security runs
+skyhook-security runs 94e934f0ee9c1e314c27d91977919462 > report.md
+skyhook-security runs 94e934f0ee9c1e314c27d91977919462 -f json | jq '.findings[].title'
+skyhook-security runs 94e934f0ee9c1e314c27d91977919462 -o report && tar czf report.tar.gz report
+```
+
+`runs` omits sessions awaiting upgrade as well as those in unsupported formats. The local
+`/sessions` list still shows sessions awaiting upgrade.
+[Reopen the session](../guide/sessions-and-context.md#session-lifecycle) to upgrade it.
+`runs SESSION` requires the current format and never upgrades a session.
+
+If Skyhook can't read a run in a current-format session, it lists the session at the end as
+**Run unavailable**, with the reason. Requesting the report returns an error explaining why.
+
 ## Authentication commands
 
 ```sh

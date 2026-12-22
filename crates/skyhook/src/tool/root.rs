@@ -3,8 +3,8 @@
 //! job and ask nobody, so a host's tool runs them on its caller's authority.
 
 use skyhook_base::{
-    failure::{Effects, Failure, Operation, Subject},
-    files::{Expected, ReadFrom},
+    failure::{Effects, Failure},
+    files::{Directories, Expected, ReadFrom},
     path::TargetPath,
     workspace::{Diffed, Found, Listing, MAX_LINES, Refusal},
 };
@@ -15,6 +15,7 @@ use skyhook_display::tool::policy::Capability;
 use skyhook_display::{FileRead, PageEnd, WorkspaceEdit};
 use skyhook_root::{Base, Diff, Digest, Find, Tree};
 use skyhook_worker::{
+    fs::PermissionPolicy,
     op::{self, Answer, Content, Input, PathKind, RemoveKind, Written},
     target::Target as _,
 };
@@ -36,7 +37,7 @@ pub use crate::target::files::Sought;
 /// The files of a session's root, in the session's own process or where its host's
 /// connector reaches it. Each operation reaches the root anew, so one whose connection
 /// failed runs over the next, and only dropping it stops its wait for a connection.
-/// What a write, copy, publication or removal may have changed is journaled as the host's, and what a
+/// What a write, copy or removal may have changed is journaled as the host's, and what a
 /// viewer's edit may have changed as the viewer's, in the journal of the agent the files
 /// were handed for, once the root answers, unless its answer proves the path unchanged.
 #[derive(Clone)]
@@ -124,6 +125,20 @@ impl RootFiles {
         written.map_err(ToolError::from)
     }
 
+    /// Create the directory `path` and its missing parents, unless it is there.
+    pub async fn create_dirs(&self, path: TargetPath) -> Answer<Directories, Failure, ToolError> {
+        let create = op::CreateDirs {
+            path: path.clone(),
+            mode: PermissionPolicy::Inherit,
+        };
+        let made = self.0.root.machine().call(create).await;
+        if !matches!(made, Ok(Ok(Directories::Existed))) {
+            self.changed(&made, ChangeAuthor::Host, [(path, ChangeKind::Written)])
+                .await?;
+        }
+        made.map_err(ToolError::from)
+    }
+
     /// Remove the file, link or directory at `path`, a tree only when `recursive`.
     pub async fn remove(
         &self,
@@ -168,47 +183,6 @@ impl RootFiles {
         };
         self.0.store.append(self.0.agent.clone(), changed).await?;
         Ok(())
-    }
-
-    /// Make a new staging directory beside `path` for a tree to publish.
-    pub async fn stage(&self, path: TargetPath) -> Answer<TargetPath, Failure, ToolError> {
-        let stage = skyhook_root::Stage { path };
-        Ok(self.0.root.run(stage, Caller::Session).await?.end().await?)
-    }
-
-    /// Replace the entire destination with the staged tree. The root disposes
-    /// of the stage once it knows the outcome. A journal failure stops
-    /// the session, not a publication the root has already confirmed.
-    pub async fn publish(
-        &self,
-        path: TargetPath,
-        staged: TargetPath,
-    ) -> Answer<(), Failure, ToolError> {
-        let publish = skyhook_root::Publish {
-            path: path.clone(),
-            staged,
-        };
-        let published = self.0.root.run(publish, Caller::Session).await?.end().await;
-        // On a confirmed failure only the removal could have changed the destination.
-        let kind = match published {
-            Ok(Err(_)) => ChangeKind::Removed,
-            _ => ChangeKind::Written,
-        };
-        let recorded = self
-            .changed(&published, ChangeAuthor::Host, [(path, kind)])
-            .await;
-        match (published, recorded) {
-            // The core has already stopped the session and reported its journal
-            // failure to observers. The root's commit is not in that transaction.
-            (Ok(Ok(())), Err(SessionError::JournalFailed(_))) => Ok(Ok(())),
-            // A refused append need not stop the session. Report what failed
-            // and what the root confirmed, not a failed installation.
-            (Ok(Ok(())), Err(error)) => Err(ToolError::from(error)
-                .operation(Operation::Save, Subject::Label("publication record".into()))
-                .effects(Effects::DestinationReplaced)),
-            (_, Err(error)) => Err(error.into()),
-            (answer, Ok(())) => answer.map_err(ToolError::from),
-        }
     }
 
     /// The SHA-256 of each of the regular files `files`, in their order, taken on the
@@ -605,10 +579,10 @@ pub(crate) mod tests {
         journaled
     }
 
-    /// What the host writes, copies or removes on the root is journaled as its own, at
-    /// the path it named, among the records of the agent its files were handed for, a
-    /// child here, and so is a removal that stops partway; one the root refuses, leaving
-    /// its path unchanged, journals nothing.
+    /// What the host writes, copies, makes or removes on the root is journaled as its own,
+    /// at the path it named, among the records of the agent its files were handed for, a
+    /// child here, and so is a removal that stops partway; one the root refuses, or a
+    /// directory already there, leaving its path unchanged, journals nothing.
     #[tokio::test]
     async fn the_hosts_changes_are_journaled_as_its_own() {
         let runtime = crate::tests::TestRuntime::new().await;
@@ -627,6 +601,9 @@ pub(crate) mod tests {
         files.copy(path("a"), path("b")).await.unwrap().unwrap();
         files.remove(path("a"), false).await.unwrap().unwrap();
         assert!(files.remove(path("a"), false).await.unwrap().is_err());
+        for made in [Directories::Created, Directories::Existed] {
+            assert_eq!(files.create_dirs(path("c/d")).await.unwrap(), Ok(made));
+        }
         let tree = crate::tests::LockedTree::new(runtime.root.path());
         if tree.is_some() {
             assert!(files.remove(path("tree"), true).await.unwrap().is_err());
@@ -635,91 +612,10 @@ pub(crate) mod tests {
             (path("a"), ChangeKind::Written),
             (path("b"), ChangeKind::Written),
             (path("a"), ChangeKind::Removed),
+            (path("c/d"), ChangeKind::Written),
         ];
         expected.extend(tree.map(|_| (path("tree"), ChangeKind::Removed)));
         assert_eq!(journaled(store, &child, ChangeAuthor::Host), expected);
-    }
-
-    /// Publication journals a write on success and a removal if installation
-    /// failed after starting to delete the previous tree. A refusal before
-    /// then leaves the tree alone and journals nothing.
-    #[tokio::test]
-    async fn publication_journals_what_installation_changed() {
-        use Effects::{PartialChange, Unchanged};
-        use Operation::{Remove, Rename};
-
-        let runtime = crate::tests::TestRuntime::new().await;
-        let policy = std::sync::Arc::new(crate::tool::policy::AllowAll);
-        let router = crate::target::TargetRouter::over(&runtime.jobs, runtime.root.path(), policy);
-        let files = router.root_files(&runtime.agent);
-        let path = |name: &str| crate::tests::text(runtime.root.path().join(name));
-        let stage = async |name: &str| files.stage(path(name)).await.unwrap().unwrap();
-        let failed = async |name: &str, staged, step, effects| {
-            let published = files.publish(path(name), staged).await.unwrap();
-            let failure = published.unwrap_err();
-            assert_eq!(failure.operation.as_ref().unwrap().0, step);
-            assert_eq!(failure.effects, Some(effects));
-        };
-        let mut expected = Vec::new();
-        if let Some(_locked) = crate::tests::LockedTree::new(runtime.root.path()) {
-            let staged = stage("tree").await;
-            failed("tree", staged.clone(), Remove, PartialChange).await;
-            assert!(!staged.native().exists());
-            assert!(path("tree/locked/entry").native().exists());
-            expected.push((path("tree"), ChangeKind::Removed));
-        }
-
-        // No destination parent: the first rename fails without changing anything.
-        failed("absent/export", stage("export").await, Rename, Unchanged).await;
-        let staged = stage("export").await;
-        files
-            .publish(path("export"), staged)
-            .await
-            .unwrap()
-            .unwrap();
-        expected.push((path("export"), ChangeKind::Written));
-        let staged = stage("export").await;
-        let db = staged.native().join("live.db");
-        let live = skyhook_worker::fs::live::Held::new(&db, std::time::Duration::ZERO).unwrap();
-        failed("export", staged, Rename, Unchanged).await;
-        assert!(path("export").native().is_dir());
-        drop(live);
-
-        // Nest the stage in the old tree so it disappears just before the rename.
-        failed("export", stage("export/page").await, Rename, PartialChange).await;
-        assert!(!path("export").native().exists());
-        expected.push((path("export"), ChangeKind::Removed));
-        assert_eq!(
-            journaled(&runtime.store, &runtime.agent, ChangeAuthor::Host),
-            expected
-        );
-    }
-
-    /// A refused change record names the committed effect. If the append instead
-    /// fails the journal, observers see that failure and the publisher still sees
-    /// the confirmed publication.
-    #[tokio::test]
-    async fn a_confirmed_publication_survives_a_failed_journal() {
-        let runtime = crate::tests::TestRuntime::new().await;
-        let policy = std::sync::Arc::new(crate::tool::policy::AllowAll);
-        let router = crate::target::TargetRouter::over(&runtime.jobs, runtime.root.path(), policy);
-        let files = router.root_files(&runtime.agent);
-        let path = crate::tests::text(runtime.root.path().join("published"));
-        let publish = async |publisher: RootFiles, bytes: &[u8]| {
-            let stage = files.stage(path.clone()).await.unwrap().unwrap();
-            std::fs::write(stage.native().join("page"), bytes).unwrap();
-            publisher.publish(path.clone(), stage).await
-        };
-        let read = || std::fs::read(path.native().join("page")).unwrap();
-        let unknown = router.root_files(&runtime.agent.child(0));
-        let refused = publish(unknown, b"first").await.unwrap_err().diagnostic();
-        assert_eq!(refused.context.operation, Operation::Save);
-        assert_eq!(refused.context.effects, Effects::DestinationReplaced);
-        assert_eq!(read(), b"first");
-        let _fault = crate::session::tests::refuse(&runtime.store, "BEFORE INSERT ON entry");
-        publish(files.clone(), b"second").await.unwrap().unwrap();
-        assert!(runtime.store.observe().snapshot.phase.failure().is_some());
-        assert_eq!(read(), b"second");
     }
 
     /// A host change the root never answers is journaled unless it was never sent: one

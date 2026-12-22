@@ -1,17 +1,15 @@
-//! Authored text set into a generated page, read as CommonMark parses it so it never
-//! reshapes the page around it: its headings sit below the page's, raw HTML shows as
-//! written, a code block it leaves open is closed before the page goes on, text set
-//! within a line pairs no delimiter with the line around it, and a link's text holds no
-//! link of its own.
+//! Text the run recorded set into a Markdown document, read as CommonMark parses it. The run's
+//! agents wrote it from what the target holds, so it never reshapes the document around it or
+//! leads its reader anywhere: its headings sit below the document's, raw HTML, links and
+//! images show as written, a code block it leaves open is closed before the document goes on,
+//! and text set within a line pairs no delimiter with the line around it.
 
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Tag, TagEnd};
 
 fn events(text: &str) -> Vec<(Event<'_>, Range<usize>)> {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    Parser::new_ext(text, options).into_offset_iter().collect()
+    skyhook_markdown::events(text).collect()
 }
 
 /// Whether the character at byte `at` is backslash-escaped.
@@ -19,15 +17,13 @@ fn escaped(text: &str, at: usize) -> bool {
     text[..at].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
 }
 
-/// Where authored text is set in a generated page.
+/// Where recorded text is set.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Setting {
     /// As blocks of its own.
     Blocks,
     /// Within a line.
     Line,
-    /// Within a line, as a link's text.
-    Label,
 }
 
 fn autolink(event: &Event) -> bool {
@@ -40,46 +36,42 @@ fn autolink(event: &Event) -> bool {
     )
 }
 
-/// The bytes of `text` from `from` that read as markup the text around them can reshape:
-/// every ASCII punctuation character of raw HTML, so it shows as written; within a line,
-/// each backtick outside code and each emphasis delimiter forming no emphasis of its own, so
-/// it pairs with nothing around it; and as a link's text, each bracket outside code and each
-/// autolink's opening, so it holds no link of its own.
+/// The bytes of `text` from `from` that read as markup its document must not take from it:
+/// every ASCII punctuation character of raw HTML, so it shows as written; outside code, each
+/// bracket and each autolink's opening, so it holds no link, image or definition of one; and
+/// within a line, each backtick outside code and each emphasis delimiter forming no emphasis of
+/// its own, so it pairs with nothing around it.
 fn exposed(text: &str, from: usize, setting: Setting) -> Vec<usize> {
     let events = events(text);
     let bytes = text.as_bytes();
-    let mut marks: Vec<usize> = (events.iter())
+    // Code and autolinks read their contents verbatim, escapes included. They never nest or
+    // overlap, so in document order their ranges are ordered by start.
+    let verbatim: Vec<&Range<usize>> = (events.iter())
+        .filter(|(event, _)| {
+            matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) || autolink(event)
+        })
+        .map(|(_, range)| range)
+        .collect();
+    let shielded = |at: &usize| {
+        let after = verbatim.partition_point(|range| range.start <= *at);
+        after > 0 && verbatim[after - 1].contains(at)
+    };
+    let html = (events.iter())
         .filter(|(event, _)| matches!(event, Event::Html(_) | Event::InlineHtml(_)))
         .flat_map(|(_, range)| range.clone())
-        .filter(|at| bytes[*at].is_ascii_punctuation())
-        .collect();
-    if setting != Setting::Blocks {
-        // Code spans and autolinks read their contents verbatim, escapes included. They never
-        // nest or overlap, so in document order their ranges are ordered by start.
-        let verbatim: Vec<&Range<usize>> = (events.iter())
-            .filter(|(event, _)| matches!(event, Event::Code(_)) || autolink(event))
-            .map(|(_, range)| range)
-            .collect();
+        .filter(|at| bytes[*at].is_ascii_punctuation());
+    let opened = (events.iter().filter(|(event, _)| autolink(event))).map(|(_, range)| range.start);
+    let brackets = text.match_indices(['[', ']']).map(|(at, _)| at);
+    let mut open: Vec<usize> = brackets.collect();
+    if setting == Setting::Line {
+        open.extend(text.match_indices('`').map(|(at, _)| at));
         let delimiters = (events.iter())
             .filter(|(event, _)| matches!(event, Event::Text(_)))
-            .flat_map(|(_, range)| range.clone())
-            .filter(|at| matches!(bytes[*at], b'*' | b'_' | b'~'));
-        let shielded = |at: &usize| {
-            let after = verbatim.partition_point(|range| range.start <= *at);
-            after > 0 && verbatim[after - 1].contains(at)
-        };
-        let ticks = text.match_indices('`').map(|(at, _)| at);
-        let brackets = (text.match_indices(['[', ']']).map(|(at, _)| at))
-            .filter(|_| setting == Setting::Label);
-        marks.extend(
-            (ticks.chain(delimiters).chain(brackets))
-                .filter(|at| !escaped(text, *at) && !shielded(at)),
-        );
-        if setting == Setting::Label {
-            let opened = events.iter().filter(|(event, _)| autolink(event));
-            marks.extend(opened.map(|(_, range)| range.start));
-        }
+            .flat_map(|(_, range)| range.clone());
+        open.extend(delimiters.filter(|at| matches!(bytes[*at], b'*' | b'_' | b'~')));
     }
+    open.retain(|at| !escaped(text, *at) && !shielded(at));
+    let mut marks: Vec<usize> = html.chain(opened).chain(open).collect();
     marks.retain(|at| *at >= from);
     marks.sort_unstable();
     marks.dedup();
@@ -174,9 +166,24 @@ fn close(mut text: String) -> String {
     text
 }
 
-/// Authored text as blocks below a heading of `level`, ending in one line break.
+/// `text` with line ends as line breaks and every other control but a tab as its escape, so it
+/// drives no terminal it is printed on.
+fn plain(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' | '\t' => shown.push(character),
+            control if control.is_control() => shown.extend(control.escape_default()),
+            character => shown.push(character),
+        }
+    }
+    shown
+}
+
+/// Recorded text as blocks below a heading of `level`, ending in one line break.
 pub(super) fn block(text: &str, level: usize) -> String {
-    let text = text.replace("\r\n", "\n");
+    let text = plain(text);
     if text.trim_end().is_empty() {
         return String::new();
     }
@@ -187,36 +194,110 @@ pub(super) fn block(text: &str, level: usize) -> String {
     text
 }
 
-/// Authored text set within a line of generated text: its line breaks become spaces, a
-/// backtick or emphasis delimiter that pairs with nothing of its own is escaped so it pairs
-/// with nothing else in the line either, and a trailing backslash is escaped so it escapes
-/// nothing generated after it.
+/// [`block`] as a quotation.
+pub(super) fn quote(text: &str, level: usize) -> String {
+    let mut quoted = String::new();
+    for line in block(text, level).lines() {
+        quoted.push_str(if line.is_empty() { ">" } else { "> " });
+        quoted.push_str(line);
+        quoted.push('\n');
+    }
+    quoted
+}
+
+/// Recorded text set within a line: its line breaks become spaces, a backtick or emphasis
+/// delimiter that pairs with nothing of its own is escaped so it pairs with nothing else in the
+/// line either, and a trailing backslash is escaped so it escapes nothing after it.
 pub(super) fn line(text: &str) -> String {
-    inline(text, Setting::Line)
-}
-
-/// Authored text set as a link's text within a line: as [`line`], with every bracket and
-/// autolink escaped so it holds no link of its own and closes nothing early.
-pub(super) fn label(text: &str) -> String {
-    inline(text, Setting::Label)
-}
-
-/// `text` on one line: each run of line breaks becomes a space.
-pub(super) fn flat(text: &str) -> String {
-    let lines: Vec<&str> = (text.split(['\r', '\n']))
-        .filter(|line| !line.is_empty())
-        .collect();
-    lines.join(" ")
-}
-
-fn inline(text: &str, setting: Setting) -> String {
-    // A leading word keeps the text inline, as it is within the page's line.
+    // A leading word keeps the text inline, as it is within the document's line.
     const LEAD: &str = "x ";
-    let mut text = escape(format!("{LEAD}{}", flat(text)), LEAD.len(), setting);
+    let text = format!("{LEAD}{}", flat(text));
+    let mut text = escape(text, LEAD.len(), Setting::Line);
     if escaped(&text, text.len()) {
         text.push('\\');
     }
     text.split_off(LEAD.len())
+}
+
+/// `text` as an inline code span on one line, fenced by more backticks than any run inside it.
+pub(super) fn code(text: &str) -> String {
+    let text = &flat(text);
+    let longest = (text.split(|c| c != '`').map(str::len).max()).unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+/// `text` on one line: each run of line breaks becomes a space.
+fn flat(text: &str) -> String {
+    let text = plain(text);
+    let lines: Vec<&str> = (text.split('\n')).filter(|line| !line.is_empty()).collect();
+    lines.join(" ")
+}
+
+/// Recorded text as HTML blocks holding nothing but text: raw HTML shows as written, a link or an
+/// image as its words and its address, and a heading as a line of its own in bold.
+pub(super) fn html(text: &str) -> String {
+    let text = plain(text);
+    let (mut shown, mut addresses) = (Vec::new(), Vec::new());
+    for (event, _) in skyhook_markdown::events(&text) {
+        match event {
+            Event::Html(markup) | Event::InlineHtml(markup) => shown.push(Event::Text(markup)),
+            Event::Start(Tag::HtmlBlock) => shown.push(Event::Start(Tag::Paragraph)),
+            Event::End(TagEnd::HtmlBlock) => shown.push(Event::End(TagEnd::Paragraph)),
+            Event::Start(Tag::Heading { .. }) => {
+                shown.extend([Event::Start(Tag::Paragraph), Event::Start(Tag::Strong)]);
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                shown.extend([Event::End(TagEnd::Strong), Event::End(TagEnd::Paragraph)]);
+            }
+            Event::Start(
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                }
+                | Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                },
+            ) => addresses.push((link_type, dest_url)),
+            Event::End(TagEnd::Link | TagEnd::Image) => match addresses.pop() {
+                None | Some((LinkType::Autolink | LinkType::Email, _)) => {}
+                Some((_, address)) => shown.push(Event::Text(format!(" ({address})").into())),
+            },
+            event => shown.push(event),
+        }
+    }
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, shown.into_iter());
+    html
+}
+
+/// Recorded text as it is written, on one line, for an element or an attribute.
+pub(super) fn escaped_html(text: &str) -> String {
+    escaped_pre(&flat(text))
+}
+
+/// Recorded text as it is written, its line breaks kept.
+pub(super) fn escaped_pre(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for character in plain(text).chars() {
+        match character {
+            '&' => shown.push_str("&amp;"),
+            '<' => shown.push_str("&lt;"),
+            '>' => shown.push_str("&gt;"),
+            '"' => shown.push_str("&quot;"),
+            '\'' => shown.push_str("&#39;"),
+            character => shown.push(character),
+        }
+    }
+    shown
 }
 
 #[cfg(test)]
@@ -304,7 +385,7 @@ mod tests {
             ("two\n```\nlines", "two ``` lines"),
             ("a*b and x_ _y, a~~b", "a*b and x_ _y, a~~b"),
             ("**own** _own_ ~~own~~ ***a*", "{own} {own} {own} **{a}"),
-            ("<http://a_b*c>", "http://a_b*c"),
+            ("<http://a_b*c>", "<http://a_b*c>"),
             ("<b title='`*'> `<i>`", "<b title='`*'> <i>"),
         ] {
             let page = format!(
@@ -322,35 +403,46 @@ mod tests {
         }
     }
 
-    /// A link's text holds no link of its own and closes nothing early: each link it
-    /// sets stays one link around the authored text, read as written.
+    /// Nothing recorded links, loads or defines anything, in blocks or within a line, and it
+    /// shows as written; code keeps its brackets, and a control shows as its escape.
     #[test]
-    fn authored_labels_hold_no_link() {
-        for (authored, text) in [
-            ("[x](y)", "[x](y)"),
-            ("a ] b", "a ] b"),
-            ("[a [b", "[a [b"),
-            ("![i](j)", "![i](j)"),
-            ("<http://a_b> and `]`", "<http://a_b> and ]"),
-            ("a \\", "a \\"),
+    fn recorded_text_holds_no_link() {
+        for (recorded, text) in [
+            ("[x](javascript:y)", "[x](javascript:y)"),
+            ("![i](http://t/i.png)", "![i](http://t/i.png)"),
+            ("a ] b [", "a ] b ["),
+            ("[7]: http://t/x", "[7]: http://t/x"),
+            ("<javascript:y> and `[a](b)`", "<javascript:y> and [a](b)"),
             ("`a \\", "`a \\"),
+            ("\u{1b}[2J", "\\u{1b}[2J"),
         ] {
-            let page = format!("[{}](u) and [{}](v)\n", label(authored), label(authored));
-            let (mut depth, mut links, mut rendered) = (0, Vec::new(), String::new());
-            for (event, _) in events(&page) {
-                match event {
-                    Event::Start(Tag::Link { dest_url, .. }) => {
-                        depth += 1;
-                        links.push((depth, dest_url.to_string()));
+            for set in [block(recorded, 1), format!("{} (x)\n", line(recorded))] {
+                let document = format!("See [7].\n\n{set}\n[7]\n");
+                let mut rendered = String::new();
+                for (event, _) in events(&document) {
+                    match event {
+                        Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                            panic!("{recorded:?} leads somewhere: {document}")
+                        }
+                        Event::Text(value) | Event::Code(value) => rendered.push_str(&value),
+                        _ => {}
                     }
-                    Event::End(TagEnd::Link) => depth -= 1,
-                    Event::Text(value) | Event::Code(value) => rendered.push_str(&value),
-                    _ => {}
                 }
+                let rendered = rendered.replace(" (x)", "");
+                assert_eq!(rendered, format!("See [7].{text}[7]"), "{document}");
             }
-            let expected = [(1, "u".to_owned()), (1, "v".to_owned())];
-            assert_eq!(links, expected, "{page}");
-            assert_eq!(rendered, format!("{text} and {text}"), "{page}");
         }
+        let shown =
+            html("<script>x</script>\n\n[a](javascript:y) ![i](http://t/i) `<b>` <javascript:z>");
+        let expected = "<p>&lt;script&gt;x&lt;/script&gt;\n</p>\n<p>a (javascript:y) i (http://t/i) \
+                        <code>&lt;b&gt;</code> javascript:z</p>\n";
+        assert_eq!(shown, expected);
+        let fenced = block("```\n[a](b)\n```", 1);
+        assert_eq!(fenced, "```\n[a](b)\n```\n");
+    }
+
+    #[test]
+    fn code_spans_outrun_the_backticks_they_hold() {
+        assert_eq!(code("a `b`"), "`` a `b` ``");
     }
 }

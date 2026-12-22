@@ -2,9 +2,10 @@
 
 use super::*;
 
-/// Candidate `$c` owes a review: it starts within the scope, and no assessment stands, or it is
-/// assessed at or above the threshold with no verdict standing; or a result recorded since
-/// outside its review proposes another. One assessed below the threshold needs no verdict.
+/// Candidate `$c` owes a review: it starts within the scope, no failing deployment premise
+/// excludes it, and no assessment stands, or it is assessed at or above the threshold with no
+/// verdict standing; or a result recorded since outside its review proposes another. One
+/// assessed below the threshold needs no verdict.
 /// In a WHERE clause SQLite can skip the expensive verdict check in that case.
 macro_rules! review_owed {
     ($c:expr) => {
@@ -13,8 +14,8 @@ macro_rules! review_owed {
             $crate::store::work::scope::candidate_outside!($c),
             " AND EXISTS (SELECT 1 FROM candidate_state vk WHERE vk.candidate=",
             $c,
-            " AND (NOT vk.assessed_current OR vk.assessment_proposed IS NOT NULL OR \
-             (vk.shortlisted AND (NOT vk.reviewed_current OR vk.verdict_proposed IS NOT NULL)))))"
+            " AND vk.state!='excluded' AND (NOT vk.assessed_current OR \
+             vk.assessment_proposed IS NOT NULL OR (vk.shortlisted AND (NOT vk.reviewed_current OR vk.verdict_proposed IS NOT NULL)))))"
         )
     };
 }
@@ -151,20 +152,20 @@ macro_rules! test_open {
     };
 }
 
-/// The sweep or probe of no path candidate `$c` performs is pending.
+/// The sweep of no path candidate `$c` performs is pending.
 macro_rules! structure_settled {
     ($c:expr) => {
         concat!(
             "NOT EXISTS (SELECT 1 FROM candidate_action ra WHERE ra.candidate=",
             $c,
             " AND ",
-            structure_pending!("ra.path"),
+            pending!("sweep", "ra.path"),
             ")"
         )
     };
 }
 
-/// Ready once the sweep or probe of no path it performs is pending, and no premise of its chain
+/// Ready once the sweep of no path it performs is pending, and no premise of its chain
 /// is undecided while the user is asked it, unless they left it open, or a settling look at it
 /// is pending. Bundled by root group: a candidate goes with every ready one sharing its root
 /// flaw.
@@ -310,12 +311,11 @@ mod tests {
     const LOCAL: &str = "CVSS:4.0/AV:L/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N";
 
     /// A review stands until what it judges changes: an edit of its flaw, its path or a state
-    /// that path accesses, or a premise linked to its flaw or decided owes it, as does an access
-    /// of a state its flaw leaves wrong or its path reads where the flaw sits, but not another
-    /// access on its path or of a state it shares. Only the candidate's own edit owes its
-    /// assessment; the rest owe its verdict alone. It
-    /// waits on a pending settling look at its chain's premises, released once that look is
-    /// exhausted, and on an undecided deployment premise, which the user is asked.
+    /// that path accesses, or a state or premise linked to its flaw or a premise decided owes it,
+    /// but no access of a state does. Only the candidate's own edit owes its assessment; the rest
+    /// owe its verdict alone. It waits on a pending settling look at its chain's premises,
+    /// released once that look is exhausted, and on an undecided deployment premise, which the
+    /// user is asked.
     #[test]
     fn reviews_follow_what_they_judge() {
         let (_session, store, actor) = fixture();
@@ -341,13 +341,6 @@ mod tests {
             0,
             "another path's access of a state it shares"
         );
-        let untouched = state(&store, &actor, NewState::Instance);
-        let read = access(scenario.path, untouched, Access::Read, at.clone());
-        store.relink(&actor, &[read], &[]).unwrap();
-        assert!(
-            !owed(),
-            "its path's access of a state its flaw does not touch"
-        );
         let wrong = Edge::FlawState {
             flaw: scenario.flaw,
             state: window,
@@ -358,16 +351,10 @@ mod tests {
         let write = access(other, window, Access::Write, at);
         store.relink(&actor, &[write], &[]).unwrap();
         assert_eq!(
-            (owed(), status(&store, id)),
-            (true, Status::Shortlisted),
-            "an access of a state its flaw leaves wrong owes its verdict alone"
+            store.run_facts().unwrap().summary.owed(Phase::Review),
+            0,
+            "an access of a state its flaw leaves wrong"
         );
-        verdict(&store, id, Verdict::Validated);
-        let sits = state(&store, &actor, NewState::Instance);
-        let read = access(scenario.path, sits, Access::Read, location("lib.c", 7));
-        store.relink(&actor, &[read], &[]).unwrap();
-        assert!(owed(), "its path's read where its flaw sits");
-        verdict(&store, id, Verdict::Validated);
 
         let code = premise(&store, &actor, PremiseScope::Code);
         let rests = |premise| Edge::FlawPremise {
@@ -714,8 +701,9 @@ mod tests {
     /// A candidate held only by a deployment premise the user left open is reviewed, and left
     /// unproven on it stands conditional and confirmed before any test, leading its group's
     /// test as a validated one would; once demonstrated it notes the group's less severe
-    /// validated scenarios, and is reported. The user's later answer sends it back to review:
-    /// failing, it leaves the report, and validated it owes a test of its own.
+    /// validated scenarios, and is reported. The user's later answer that the premise fails
+    /// excludes it, owing no review; one that it holds sends it back to review, and validated it
+    /// owes a test of its own.
     #[test]
     fn a_candidate_held_only_by_a_premise_left_open_is_tested_and_reported_conditional() {
         let (_session, store, actor) = fixture();
@@ -775,13 +763,14 @@ mod tests {
         answer(PremiseStatus::Fails, "not deployed");
         assert_eq!(
             [severe, lesser].map(|id| status(&store, id)),
-            [Status::Shortlisted, Status::Validated]
+            [Status::Excluded, Status::Validated]
         );
+        assert!(queued(&store, Phase::Review).is_empty());
+        answer(PremiseStatus::Holds, "deployed after all");
         assert_eq!(
             queued(&store, Phase::Review),
             [severe, conditional].map(NodeId::from)
         );
-        answer(PremiseStatus::Holds, "deployed after all");
         verdict(&store, severe, Verdict::Validated);
         assert_eq!(queued(&store, Phase::Test), [NodeId::from(severe)]);
     }

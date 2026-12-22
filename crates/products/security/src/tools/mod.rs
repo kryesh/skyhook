@@ -137,108 +137,7 @@ pub(crate) mod tests {
             .expect("test deadline")
     }
 
-    /// Serves a session's root in a directory with this process's own worker, as a
-    /// host's connector hands one over, with a cache directory of its own; its serving
-    /// ends with its connection. What the root is asked passes its tap.
-    struct Served {
-        directory: std::path::PathBuf,
-        cache: tempfile::TempDir,
-        tap: Arc<Tap>,
-    }
-
-    /// Can hold the next publication on a served root.
-    #[derive(Default)]
-    pub(crate) struct Tap {
-        holding: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-        held: tokio::sync::Notify,
-    }
-
-    impl Tap {
-        /// Keep the next publication, and all asked after it, from the root until the sender
-        /// returned is sent to or dropped.
-        pub(crate) fn hold_publication(&self) -> tokio::sync::oneshot::Sender<()> {
-            let (release, released) = tokio::sync::oneshot::channel();
-            *self.holding.lock().unwrap() = Some(released);
-            release
-        }
-
-        /// Once a publication is held.
-        pub(crate) async fn publication_held(&self) {
-            bounded(self.held.notified()).await;
-        }
-
-        /// Pass `sent`'s frames on to `forwarded`, holding as asked.
-        async fn pass(
-            &self,
-            mut sent: impl tokio::io::AsyncRead + Unpin,
-            mut forwarded: impl tokio::io::AsyncWrite + Unpin,
-        ) {
-            use skyhook_worker::protocol::{Calls, ClientFrame, FrameReader, write_frame};
-            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-            // The client's version precedes its frames.
-            let Ok(version) = sent.read_u32().await else {
-                return;
-            };
-            if forwarded.write_u32(version).await.is_err() {
-                return;
-            }
-            let mut sent = FrameReader::new(sent, Calls::Peer);
-            type Frame = ClientFrame<skyhook_root::Operations>;
-            while let Ok(Some(frame)) = sent.next::<Frame>().await {
-                if let ClientFrame::Call { op, .. } = &frame
-                    && matches!(op.as_ref(), skyhook_root::Op::Publish(_))
-                {
-                    let held = self.holding.lock().unwrap().take();
-                    if let Some(released) = held {
-                        self.held.notify_one();
-                        let _ = released.await;
-                    }
-                }
-                if write_frame(&mut forwarded, &frame).await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-
-    impl skyhook::remote::RootConnector for Served {
-        fn connect(
-            &self,
-            _: skyhook::remote::Caller,
-        ) -> futures_util::future::BoxFuture<
-            '_,
-            Result<skyhook::remote::Lent, skyhook::remote::ConnectorError>,
-        > {
-            let settings = skyhook_worker::target::Settings {
-                authorization_root: self.directory.to_str().unwrap().to_owned(),
-            };
-            let (client, tapped) = tokio::io::duplex(64 * 1024);
-            let (near, worker) = tokio::io::duplex(64 * 1024);
-            let (input, output) = tokio::io::split(worker);
-            let cache = Some(self.cache.path().to_owned());
-            let root = |local: skyhook_worker::local::Local| {
-                skyhook_root::Root::from(local.caching_in(cache))
-            };
-            let serve = skyhook_worker::protocol::serve::serve::<skyhook_root::Operations>;
-            tokio::spawn(serve(input, output, settings, root));
-            let ((sent, mut answers), (mut answered, forwarded)) =
-                (tokio::io::split(tapped), tokio::io::split(near));
-            let tap = self.tap.clone();
-            tokio::spawn(async move { tap.pass(sent, forwarded).await });
-            tokio::spawn(async move { tokio::io::copy(&mut answered, &mut answers).await });
-            let (output, input) = tokio::io::split(client);
-            Box::pin(std::future::ready(Ok(
-                skyhook_worker::origin::transport::Transport {
-                    input: Box::new(input),
-                    output: Box::new(output),
-                    owner: Box::new(()),
-                }
-                .into(),
-            )))
-        }
-    }
-
-    /// The input of [`ROOT_FILES`].
+    /// The input of [`Fixture::with_files`]'s tool.
     #[derive(serde::Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     struct NoInput {}
@@ -257,24 +156,6 @@ pub(crate) mod tests {
                 crate::store::tests::harness,
             )
             .await
-        }
-
-        /// A session whose root a connector serves from `directory`, through `tap`.
-        pub(crate) async fn served(
-            directory: &std::path::Path,
-            tap: Arc<Tap>,
-        ) -> (Self, skyhook::tool::RootFiles) {
-            let served = Served {
-                directory: directory.to_owned(),
-                cache: tempfile::tempdir().unwrap(),
-                tap,
-            };
-            let root = skyhook::agent::Root::Remote(Arc::new(served));
-            let harness = |sessions: &std::path::Path| {
-                let provider = Arc::new(crate::store::tests::NoRequests);
-                crate::store::tests::harness_rooted(root, sessions, provider)
-            };
-            Self::with_files(capabilities([]), harness).await
         }
 
         /// Get the root's files as a tool of the session is handed them, before any records
@@ -412,19 +293,20 @@ pub(crate) mod tests {
             ),
             (capabilities([test.clone()]), &["test"]),
             (capabilities([scheduled]), &["begin"]),
-            (capabilities([coordinate]), &["generate", "startable"]),
+            (
+                capabilities([coordinate]),
+                &["answer", "revision", "startable"],
+            ),
         ] {
             assert_eq!(offered(&granted), with(writes));
         }
-        // Only the root mode schedules the run and writes its reports out, and only a mode
-        // the scheduler launches, whose instructions begin its work, can begin work.
+        // Only the root mode schedules the run and answers its request, and only a mode the scheduler launches, whose instructions begin its work, can begin work.
         for (mode, preset) in crate::modes::tests::editions() {
             let granted: CapabilitySet = preset.capabilities.into();
             let tools = offered(&granted);
             let offers = |tool: &str| tools.iter().any(|name| name == tool);
             let root = mode == crate::modes::root();
-            assert_eq!(offers("startable"), root, "{mode}");
-            assert_eq!(offers("generate"), root, "{mode}");
+            assert_eq!(offers("startable") && offers("answer"), root, "{mode}");
             let begins = (preset.instructions.unwrap().as_str()).contains("`research_begin`");
             assert_eq!(offers("begin"), root || begins, "{mode}");
         }
@@ -458,7 +340,7 @@ pub(crate) mod tests {
         let fixture = Fixture::built(researcher, registry, crate::store::tests::harness).await;
         let history = || fixture.success("research_history", json!({}));
         let before = history().await["items"].clone();
-        let component = json!({"records":[{"kind":"component","title":"parser","body":"parses","input":false,"in_scope":true}]});
+        let component = json!({"records":[{"kind":"component","title":"parser","body":"parses","in_scope":true}]});
         let mut unknown = component.clone();
         unknown["priority"] = json!("high");
         for (tool, call) in [

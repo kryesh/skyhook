@@ -284,7 +284,6 @@ pub(crate) enum RecordStatus {
 pub(crate) enum Verdict {
     Validated,
     Disproved,
-    Excluded,
     Unproven,
 }
 
@@ -306,11 +305,16 @@ pub(crate) enum EventKind {
     Environment,
     Began,
     Reported,
+    /// Its note is the revision of the target the run examines from then.
+    Examined,
+    /// Its note answers the user's request.
+    Answered,
 }
 
 /// A candidate's standing, derived from its results and what they rest on. A noted
 /// candidate is validated, and another of its root group stands demonstrated at its severity or
-/// above. A conditional candidate is unproven only on deployment premises left open
+/// above. A conditional candidate is unproven only on deployment premises left open. An excluded
+/// one rests on a deployment premise that fails, and owes no review
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema, NamedEnum,
 )]

@@ -17,6 +17,51 @@ const RECORDINGS: &str = "ALTER TABLE job ADD COLUMN recorded_start_millis INTEG
     ALTER TABLE job ADD COLUMN recorded_end_millis INTEGER
       CHECK ((recorded_start_millis IS NULL) = (recorded_end_millis IS NULL));";
 
+/// A state lists its agent's own jobs in one flat table, without its location: the agents
+/// under a job are counted on its row, and a target is one other than the agent's own.
+const STATES: &str = "ALTER TABLE message_state_job RENAME TO nested_job;
+    ALTER TABLE message_state RENAME TO located_state;
+    -- The agent's state as a request sent it: its time in Unix milliseconds, its unfinished
+    -- jobs and todos, and the host's own section when the host supplies one.
+    CREATE TABLE message_state (
+      message INTEGER PRIMARY KEY REFERENCES message(id),
+      time INTEGER NOT NULL,
+      host TEXT,
+      -- The replacement or checkpoint captured with this state; NULL for an empty list.
+      todos INTEGER REFERENCES entry(seq)
+    ) STRICT;
+    -- An agent job has turns/tool_calls, its progress, and agents, how many unfinished agents
+    -- work under it; any other job names its tool.
+    CREATE TABLE message_state_job (
+      message INTEGER NOT NULL REFERENCES message_state(message),
+      position INTEGER NOT NULL CHECK (position >= 0),
+      job INTEGER NOT NULL REFERENCES job(id),
+      tool TEXT,
+      name TEXT,
+      state TEXT NOT NULL REFERENCES job_state(name),
+      target INTEGER REFERENCES target(id),
+      age_seconds INTEGER NOT NULL CHECK (age_seconds >= 0),
+      turns INTEGER CHECK (turns >= 0),
+      tool_calls INTEGER CHECK (tool_calls >= 0),
+      agents INTEGER CHECK (agents >= 0),
+      PRIMARY KEY (message, position),
+      CHECK ((turns IS NULL) = (tool_calls IS NULL)),
+      CHECK ((turns IS NULL) = (agents IS NULL)),
+      CHECK ((tool IS NULL) = (turns IS NOT NULL))
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO message_state SELECT message, time, host, todos FROM located_state;
+    -- Nested jobs are in pre-order, so those under a job are the rows up to the next one's.
+    INSERT INTO message_state_job
+      SELECT j.message, row_number() OVER own - 1, j.job, j.tool, j.name, j.state,
+        nullif(j.target, s.location_target), j.age_seconds, j.turns, j.tool_calls,
+        CASE WHEN j.turns IS NOT NULL THEN lead(j.position, 1, j.jobs) OVER own - j.position - 1 END
+      FROM (SELECT *, count(*) OVER (PARTITION BY message) AS jobs FROM nested_job) j
+        JOIN located_state s ON s.message = j.message
+      WHERE j.parent_position IS NULL
+      WINDOW own AS (PARTITION BY j.message ORDER BY j.position);
+    DROP TABLE nested_job;
+    DROP TABLE located_state;";
+
 /// The current schema image and the same SQL for upgrading older journals.
 #[proc_macro]
 pub fn journal(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
@@ -26,6 +71,7 @@ pub fn journal(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             quote! {
                 const IMAGE: &[u8] = #image;
                 const RECORDINGS: &str = #RECORDINGS;
+                const STATES: &str = #STATES;
                 #[cfg(test)]
                 pub(super) const FORMAT_2: &str = #BASELINE;
             }
@@ -39,7 +85,8 @@ fn build() -> Result<Vec<u8>, String> {
     let db = Connection::open()?;
     db.execute(BASELINE)?;
     db.execute(RECORDINGS)?;
-    db.execute("PRAGMA user_version = 3")?;
+    db.execute(STATES)?;
+    db.execute("PRAGMA user_version = 4")?;
     // SQLite serializes in rollback mode. Set the write and read versions to WAL so
     // enabling WAL need not journal and sync a change to page one of every new file.
     let mut image = db.serialize()?;

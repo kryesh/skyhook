@@ -6,12 +6,12 @@
 use super::context::{Conversation, Surface};
 use super::queue::Input;
 use super::{AgentContext, Boundary, HarnessError, Runs, Selection, SessionRuntime, TurnContext};
+use crate::prompts::SystemPrompt;
 use crate::session::{Applied, AppliedDelegation, AppliedMode, Command, CoreState, Plan};
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::AgentId;
 use skyhook_display::provider::model::ModelRef;
-use skyhook_display::provider::protocol::SystemSegment;
 use skyhook_display::session::{ProfileSnapshot, SessionEvent};
 use skyhook_display::tool::policy::CapabilitySet;
 
@@ -383,27 +383,26 @@ impl SessionRuntime {
             rooting: self.harness.root.rooting(),
         })
     }
+    /// The system prompt of an agent holding `grants`.
     pub(super) async fn system_prompt(
         &self,
         agent: &AgentId,
         location: &skyhook_tools::target::ExecutionLocation,
-        available_depth: usize,
+        grants: (usize, &CapabilitySet),
         mode: Option<&AppliedMode>,
-        capabilities: &CapabilitySet,
         facts: Option<skyhook_worker::target::Facts>,
-    ) -> Result<Vec<SystemSegment>, HarnessError> {
+    ) -> Result<SystemPrompt, HarnessError> {
         let files = &self.tools().await?.instructions;
-        let grants = (available_depth, capabilities);
         let name = mode.map(|mode| &mode.name);
         let agent = self.prompt_agent(agent.depth(), location, grants, name, facts)?;
         let instructions = mode.and_then(|mode| mode.definition.instructions.as_ref());
-        let text = self.harness.prompts.system(&agent, instructions, files)?;
-        Ok(vec![SystemSegment { text, cache: true }])
+        let prompts = &self.harness.prompts;
+        Ok(prompts.system(&agent, instructions, files)?)
     }
     pub(super) async fn surface(
         &self,
         agent: &AgentId,
-        system: Vec<SystemSegment>,
+        system: SystemPrompt,
         capabilities: &CapabilitySet,
         delegation: Option<&AppliedDelegation>,
     ) -> Result<Surface, HarnessError> {
@@ -472,9 +471,8 @@ impl SessionRuntime {
                     let system = self.system_prompt(
                         agent,
                         turn.location,
-                        change.depth,
+                        (change.depth, &change.capabilities),
                         Some(&change.mode),
-                        &change.capabilities,
                         change.facts.clone(),
                     );
                     (system.await?, &change.capabilities)
@@ -487,9 +485,8 @@ impl SessionRuntime {
                     let system = self.system_prompt(
                         agent,
                         turn.location,
-                        depth,
+                        (depth, turn.capabilities),
                         mode.as_ref(),
-                        turn.capabilities,
                         facts,
                     );
                     (system.await?, &*turn.capabilities)
@@ -662,6 +659,44 @@ mod tests {
             assert!(request_runtime_state(request).ends_with(&format!("\nhost:\ndepth: {depth}")));
         }
         shutdown_session(session).await;
+    }
+
+    /// Switching models changes whether the prompt explains runtime state, without
+    /// changing the rest of the agent's instructions.
+    #[tokio::test]
+    async fn the_state_explanation_follows_model_switches() {
+        use skyhook_display::provider::{model::StateMode, protocol::StateLifetime};
+
+        let root = tempfile::tempdir().unwrap();
+        let requests = Requests::default();
+        let provider =
+            scripted_provider(&requests, [answer("one"), answer("two"), answer("three")]);
+        let mut quiet = crate::tests::profile("quiet", false);
+        quiet.state_mode = StateMode::None;
+        let harness = Harness::new(serving(root.path(), provider, [("quiet", quiet)]));
+        let session = open_session(&harness.await.unwrap()).await;
+        session.prompt("start").await.unwrap();
+        session.activate_on(&model_choice("quiet")).await.unwrap();
+        session.prompt("without state").await.unwrap();
+        let back = session
+            .selection(Some(&model_choice("test")), None)
+            .unwrap();
+        session
+            .prompt_with_options("with state", vec![], back)
+            .await
+            .unwrap();
+        shutdown_session(session).await;
+
+        let captured = requests.lock().unwrap();
+        let open = skyhook_display::session::STATE.open();
+        for (request, model) in captured.iter().zip(["test", "quiet", "test"]) {
+            assert_eq!(request.model.as_str(), model);
+            let current =
+                crate::tests::states(request).any(|s| s.lifetime == StateLifetime::Current);
+            assert_eq!(current, model != "quiet");
+            assert_eq!(request.system[0].text.contains(&open), current);
+        }
+        assert_eq!(captured[0].system, captured[2].system);
     }
 
     /// A host persona reading the agent's role.

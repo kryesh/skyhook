@@ -12,13 +12,14 @@ mod list;
 mod narrow;
 mod neighbours;
 mod page;
+mod references;
 mod reporting;
 mod search;
 mod shelf;
 mod views;
 
 pub(crate) use list::*;
-use neighbours::left_open;
+use neighbours::{chain_premises, premise_ref};
 pub(super) use neighbours::{decided_premises, proposed, undecided_premises};
 pub(crate) use page::*;
 pub(crate) use reporting::*;
@@ -96,6 +97,7 @@ mod tests {
     use super::*;
     use crate::store::tests::{
         access, check, component, fixture, location, path, premise, scenario, state, sweep, text,
+        write_up,
     };
 
     /// A state's check stands until an access, edit or merge comes after it, whether or not the
@@ -140,9 +142,7 @@ mod tests {
         let NodeView::Path(path) = store.node(scenario.path.into()).unwrap() else {
             panic!("a path")
         };
-        let finding = store
-            .report(&actor, scenario.flaw, &text("overflow"), &text("report"))
-            .unwrap();
+        let finding = write_up(&store, &actor, scenario.flaw, "overflow");
         let nodes: [NodeId; 7] = [
             scenario.component.into(),
             scenario.path.into(),

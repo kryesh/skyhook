@@ -152,6 +152,13 @@ pub enum StateMode {
     Persist,
 }
 
+impl StateMode {
+    /// Whether an agent's requests carry its state, committed to its history or not.
+    pub fn is_sent(self) -> bool {
+        self != Self::None
+    }
+}
+
 impl ModelProfile {
     pub fn new(
         model: WireModel,

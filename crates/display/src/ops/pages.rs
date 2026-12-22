@@ -22,11 +22,9 @@ pub struct Survey {
     pub open: Disclosed,
 }
 
-/// The saved session `session` as the product's view `view` of it shows it, with records
-/// and detail supplied for what `open` shows, read without opening it.
+/// The report its product makes of the saved session `session`, read without opening it: a
+/// JSON document of the product's own, which its front end reads and renders.
 #[derive(Serialize, Deserialize)]
-pub struct Inspect {
+pub struct Report {
     pub session: SessionId,
-    pub view: usize,
-    pub open: Disclosed,
 }

@@ -12,6 +12,7 @@ mod testing;
 
 pub(crate) use artifacts::*;
 pub(crate) use evidence::*;
+pub(crate) use findings::*;
 pub(crate) use links::*;
 pub(crate) use locations::*;
 pub(crate) use nodes::*;

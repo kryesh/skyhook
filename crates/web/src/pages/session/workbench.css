@@ -175,7 +175,6 @@ button.agent-job .agent-job-tool { color: var(--sk-link); }
 .product-stage-active { box-shadow: inset 0 -2px 0 var(--sk-accent); }
 .product-stage-active .product-stage-label { color: var(--sk-accent); }
 .product-stage-waiting .product-stage-label { color: var(--sk-ink-2); }
-.product-stage-incomplete .product-stage-label { color: var(--sk-warn); }
 .product-stage-pending .product-stage-value { color: var(--sk-ink-muted); }
 .product-panels {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); overflow: hidden;

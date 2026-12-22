@@ -958,7 +958,7 @@ mod tests {
             Denied,
             CancelledWithResult,
             Interrupted,
-            /// Nothing runs to stop: the cancellation settles at its grace.
+            /// Nothing runs to stop: the cancellation settles without its grace.
             InterruptedThenCancelled,
         }
         let (_root, jobs, agent) = crate::job::tests::runtime().await;
@@ -996,13 +996,8 @@ mod tests {
             };
             jobs.finish(id, outcome).await.unwrap();
             if let Case::InterruptedThenCancelled = case {
-                let (settled, _) = crate::tests::expire(
-                    jobs.wait_settled(id),
-                    async { jobs.cancel(id).await.unwrap() },
-                    crate::job::cancellation::CANCELLATION_GRACE,
-                )
-                .await;
-                settled.unwrap();
+                jobs.cancel(id).await.unwrap();
+                crate::tests::bounded(jobs.wait_settled(id)).await.unwrap();
             }
             let projection = stored_projection(&jobs, id).await;
             // Input resumes an agent job however it ended.

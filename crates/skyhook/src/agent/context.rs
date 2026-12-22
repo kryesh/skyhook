@@ -2,13 +2,14 @@
 
 use crate::{
     agent::HarnessError,
+    prompts::SystemPrompt,
     provider::{ProviderContext, ResponseStream},
     session::{OpenedHistory, Projection, Requested, SessionError, SessionStore},
 };
 use skyhook_display::identity::AgentId;
 use skyhook_display::{
     provider::{
-        model::{ModelProfile, StateMode},
+        model::ModelProfile,
         protocol::{ModelRequest, SystemSegment, Usage},
     },
     session::{
@@ -27,7 +28,7 @@ pub(super) struct Conversation {
 
 /// Rendered for this opening, never taken from a past request.
 pub(super) struct Surface {
-    pub(super) system: Vec<SystemSegment>,
+    pub(super) system: SystemPrompt,
     pub(super) tools: Vec<Arc<skyhook_display::tool::ToolDefinition>>,
 }
 
@@ -145,26 +146,25 @@ impl AgentContext {
         }))
     }
 
-    /// Whether the profile sends the runtime state. A persisting profile commits it to
-    /// history instead, before the request.
-    pub fn sends_state(&self) -> bool {
-        !matches!(self.profile.profile.state_mode, StateMode::None)
-    }
-
-    pub(super) fn surface(&self) -> &Surface {
+    fn surface(&self) -> &Surface {
         self.surface
             .as_ref()
             .expect("a selection precedes a request")
     }
 
+    /// Keep the whole prompt in one cached segment, including for compaction.
+    pub(super) fn system(&self) -> Vec<SystemSegment> {
+        let text = self.surface().system.text(self.profile.profile.state_mode);
+        vec![SystemSegment { text, cache: true }]
+    }
+
     /// The next request as the provider receives it, with the context to journal.
     pub fn request(&mut self, tail: Option<&Message>) -> (ModelContext, ModelRequest) {
-        let surface = self.surface();
         let model = ModelContext {
             purpose: ModelPurpose::Agent,
             profile: self.profile.clone(),
-            system: surface.system.clone(),
-            tools: surface.tools.clone(),
+            system: self.system(),
+            tools: self.surface().tools.clone(),
             response_schema: None,
         };
         let request = ModelRequest {

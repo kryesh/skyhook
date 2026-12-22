@@ -320,11 +320,12 @@ impl SessionRuntime {
         turn: &TurnContext<'_>,
         context: &mut AgentContext,
     ) -> Result<(Option<Message>, Option<RecordSeq>), HarnessError> {
-        if !context.sends_state() {
+        let mode = context.profile.profile.state_mode;
+        if !mode.is_sent() {
             return Ok((None, None));
         }
         let (state, todos) = self.runtime_state(turn).await?;
-        if context.profile.profile.state_mode != StateMode::Persist {
+        if mode != StateMode::Persist {
             return Ok((Some(Message::State(state)), todos));
         }
         // Persisted state joins history so later requests extend the conversation
@@ -507,11 +508,13 @@ impl SessionRuntime {
         let now = Utc::now().trunc_subsecs(3);
         let state = RuntimeState {
             time: now,
-            jobs: self
-                .jobs
-                .active_states(turn.agent, turn.capabilities, now.timestamp_millis()),
+            jobs: self.jobs.active_states(
+                turn.agent,
+                turn.capabilities,
+                &turn.location.target,
+                now.timestamp_millis(),
+            ),
             todos,
-            location: turn.location.clone(),
             host,
         };
         Ok((state, edition))
@@ -1330,7 +1333,8 @@ mod tests {
 
     /// Every mode leaves the next request extending the previous one unchanged: a
     /// persisted state is committed only when it changed, and a dynamic one is resent
-    /// superseded before the response it produced.
+    /// superseded before the response it produced. The prompt explains a state only where one
+    /// is sent.
     #[tokio::test]
     async fn state_mode_persists_supersedes_or_omits_runtime_state() {
         use skyhook_display::provider::{
@@ -1383,6 +1387,11 @@ mod tests {
                 expected.map(<[_]>::to_vec),
                 "{mode:?}"
             );
+            let open = skyhook_display::session::STATE.open();
+            for request in &captured {
+                let explained = request.system[0].text.contains(&open);
+                assert_eq!(explained, mode.is_sent(), "{mode:?}");
+            }
             for [earlier, later] in captured.array_windows() {
                 let mut extended = earlier.context.clone();
                 for entry in &mut extended {

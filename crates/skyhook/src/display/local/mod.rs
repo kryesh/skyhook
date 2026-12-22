@@ -583,8 +583,8 @@ pub(super) mod tests {
         Capability, CapabilitySet, ModeCapabilities, Requires, UnknownCapability,
     };
     use skyhook_display::{
-        Draft, DraftCatalog, DraftPlace, Inspect, List, ListPage, ListQuery, Missed, RowChange,
-        SessionRow, Shutdown, Title,
+        Draft, DraftCatalog, DraftPlace, List, ListPage, ListQuery, Missed, RowChange, SessionRow,
+        Shutdown, Title,
     };
     use std::path::Path;
     use tokio::sync::{Semaphore, mpsc};
@@ -1773,14 +1773,14 @@ pub(super) mod tests {
     }
 
     /// What is kept of a product's sessions is read without launching it: where its host
-    /// cannot launch it, its page of its sessions and its view of one still name the
+    /// cannot launch it, its page of its sessions and its report of one still name the
     /// session kept.
     #[tokio::test]
-    async fn a_products_saved_pages_are_read_where_it_cannot_launch() {
+    async fn a_products_saved_sessions_are_read_where_it_cannot_launch() {
         use crate::product::{Error, NoSettings, Product};
-        use skyhook_display::Survey;
         use skyhook_display::product::page::{Block, Cell, Disclosed, Fact};
-        /// The plain product, whose pages name the sessions they are of.
+        use skyhook_display::{Report, Survey};
+        /// The plain product, whose page and report name the sessions they are of.
         struct Naming;
         fn named(ids: Vec<SessionId>) -> Page {
             let named = ids.into_iter().map(|id| Fact {
@@ -1805,14 +1805,8 @@ pub(super) mod tests {
             ) -> Result<Page, Error> {
                 Ok(named(ids))
             }
-            async fn inspect(
-                &self,
-                _: usize,
-                _: &Path,
-                session: SessionId,
-                _: Disclosed,
-            ) -> Result<Page, Error> {
-                Ok(named(vec![session]))
+            async fn report(&self, _: &Path, session: SessionId) -> Result<String, Error> {
+                Ok(session.to_string())
             }
         }
         let root = tempfile::tempdir().unwrap();
@@ -1833,21 +1827,11 @@ pub(super) mod tests {
             blocked: ModeCapabilities::empty(),
         };
         assert!(bounded(sessions.call(draft)).await.is_err());
-        let open = Disclosed::whole;
-        let surveyed = bounded(sessions.call(Survey {
-            product,
-            open: open(),
-        }));
+        let open = Disclosed::whole();
+        let surveyed = bounded(sessions.call(Survey { product, open }));
         assert_eq!(surveyed.await.unwrap(), named(vec![kept]));
-        let inspect = Inspect {
-            session: kept,
-            view: 0,
-            open: open(),
-        };
-        assert_eq!(
-            bounded(sessions.call(inspect)).await.unwrap(),
-            named(vec![kept])
-        );
+        let reported = bounded(sessions.call(Report { session: kept }));
+        assert_eq!(reported.await.unwrap(), kept.to_string());
     }
 
     /// The list reads every saved session of the product as its journal leaves it, and

@@ -123,29 +123,23 @@ impl Product for Security {
         survey(sessions, ids, open).await
     }
 
-    /// Every session's one view is its Research page.
-    async fn inspect(
-        &self,
-        _view: usize,
-        sessions: &Path,
-        session: SessionId,
-        open: Disclosed,
-    ) -> Result<Page, Error> {
-        inspect(sessions, session, open).await
+    async fn report(&self, sessions: &Path, session: SessionId) -> Result<String, Error> {
+        let store = Store::inspect(sessions, session).await?;
+        let reader = store.clone();
+        let read = move || Ok(serde_json::to_string(&reader.document()?)?);
+        store.reading(read).await
     }
 }
 
 const RUNS: SectionKey = SectionKey::new("runs");
 
-/// The run of each of `ids` kept in `sessions`, oldest first, then the sessions of this
-/// product whose run cannot be read, each with why. Sessions that are not this product's
-/// are not runs.
+/// List this product's current-format runs oldest first, then the sessions whose run
+/// cannot be read, each with why.
 async fn survey(sessions: &Path, ids: Vec<SessionId>, open: Disclosed) -> Result<Page, Error> {
-    let host = &Security::host();
     let read = |id| async move {
-        let run = match SessionStore::summary(sessions, id, host, crate::store::SCHEMA).await {
+        let run = match Store::inspect(sessions, id).await {
             Err(SessionError::Unsupported(_)) => return None,
-            Ok(_) => read_run(sessions, id).await,
+            Ok(store) => read_run(store).await,
             Err(error) => Err(error.into()),
         };
         Some((id, run))
@@ -167,7 +161,7 @@ async fn survey(sessions: &Path, ids: Vec<SessionId>, open: Disclosed) -> Result
             Err(error) => vec![
                 Cell::from(id.to_string()),
                 Cell::new(
-                    format!("unavailable: {}", escape_controls(error.to_string())),
+                    format!("Run unavailable: {}", escape_controls(error.to_string())),
                     Tone::Error,
                 ),
                 Cell::from(""),
@@ -180,7 +174,7 @@ async fn survey(sessions: &Path, ids: Vec<SessionId>, open: Disclosed) -> Result
         }
     });
     let columns = [
-        ("Session", 0, Align::Left),
+        ("Session ID", 0, Align::Left),
         ("Created", 1, Align::Left),
         ("Findings", 0, Align::Right),
     ]
@@ -202,25 +196,16 @@ async fn survey(sessions: &Path, ids: Vec<SessionId>, open: Disclosed) -> Result
     })
 }
 
-/// Session `id`'s run, with how many findings it holds.
-async fn read_run(sessions: &Path, id: SessionId) -> Result<(Run, u64), Error> {
-    let store = Store::inspect(sessions, id).await?;
+/// The inspected session's run, with how many findings its report lists.
+async fn read_run(store: Store) -> Result<(Run, u64), Error> {
     let reader = store.clone();
     let read = move || {
         let run = reader.started()?.ok_or(crate::store::Error::NotFound {
             record: crate::store::Record::Run,
             id: None,
         })?;
-        Ok((run, reader.coverage()?.findings))
+        Ok((run, reader.findings()?))
     };
-    store.reading(read).await
-}
-
-/// Saved session `session`'s run as its Research page shows it, with what `open` shows.
-async fn inspect(sessions: &Path, session: SessionId, open: Disclosed) -> Result<Page, Error> {
-    let store = Store::inspect(sessions, session).await?;
-    let reader = store.clone();
-    let read = move || Ok(reader.run_state()?.page(&reader, &open, None)?);
     store.reading(read).await
 }
 
@@ -231,24 +216,15 @@ mod tests {
     use super::*;
     use crate::store::tests::{component, fixture, harness, prepared};
 
-    /// Inspecting a saved run reads its Research page with what is shown: every record of
-    /// each section, however many, when it is shown whole. A session not kept there is
-    /// refused as not found.
+    /// A saved run is reported from its records alone, and a session not kept there is refused
+    /// as not found.
     #[test]
-    fn inspecting_a_run_reads_its_page_and_refuses_an_unknown_one() {
+    fn a_saved_run_is_reported_and_an_unknown_one_refused() {
         let (session, store, actor) = fixture();
-        let count = Disclosed::PAGE + 1;
-        for index in 0..count {
-            component(&store, &actor, &format!("part{index}"));
-        }
-        let read = |id| session.block_on(inspect(session.sessions(), id, Disclosed::whole()));
-        let page = read(store.id()).unwrap();
-        let records = (page.blocks.iter()).flat_map(|block| match block {
-            Block::Section(section) => section.records.as_slice(),
-            _ => &[],
-        });
-        let named = |record: &&Record| record.cells.iter().any(|c| c.text.starts_with("part"));
-        assert_eq!(records.filter(named).count(), count, "{page:?}");
+        component(&store, &actor, "parser");
+        let read = |id| session.block_on(Security.report(session.sessions(), id));
+        let report: crate::Report = read(store.id()).unwrap().parse().unwrap();
+        assert!(report.markdown().contains("| parser | 0 | 0 |"));
         let unknown = SessionId::generate().unwrap();
         let refused = read(unknown).expect_err("an unknown run is refused");
         let refused = *refused.downcast::<SessionError>().unwrap();
@@ -275,16 +251,19 @@ mod tests {
         assert_eq!((empty.total, empty.records.len()), (0, 0));
         let first = start(workspace, first).await;
         let second = start(workspace, configure(workspace).await).await;
-        // A session whose setup never recorded its run.
-        let unstarted = skyhook::agent::Harness::new(harness(workspace))
-            .await
-            .unwrap();
-        let unstarted = unstarted
-            .new_session(SessionId::generate().unwrap())
-            .await
-            .unwrap();
-        unstarted.shutdown().await.unwrap();
-        unstarted.close().await.unwrap();
+        // Only our own session should be listed with a missing run.
+        let without_run = async |host| {
+            let mut config = harness(workspace);
+            config.host = host;
+            let harness = skyhook::agent::Harness::new(config).await.unwrap();
+            let id = SessionId::generate().unwrap();
+            let session = harness.new_session(id).await.unwrap();
+            session.shutdown().await.unwrap();
+            session.close().await.unwrap();
+            id
+        };
+        let unstarted = without_run(Security::host()).await;
+        without_run("other".parse().unwrap()).await;
         let section = listed().await;
         let keys: Vec<_> = (section.records.iter())
             .map(|record| &record.key.0)
@@ -292,9 +271,11 @@ mod tests {
         assert_eq!(section.total, 3);
         let runs = [first, second].map(|id| id.to_string());
         assert!(runs.iter().all(|run| keys[..2].contains(&run)), "{keys:?}");
-        assert_eq!(keys[2], &unstarted.id().to_string());
+        assert_eq!(keys[2], &unstarted.to_string());
         assert_eq!(section.records[0].cells[2].text, "0");
-        assert_eq!(section.records[2].cells[1].tone, Tone::Error);
+        let unavailable = &section.records[2].cells[1];
+        assert_eq!(unavailable.tone, Tone::Error);
+        assert!(unavailable.text.contains("no run"));
     }
 
     /// A new session of `workspace`, where the fixture's harness also keeps its sessions.

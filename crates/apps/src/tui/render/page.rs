@@ -186,7 +186,6 @@ fn stage(stage: &Stage) -> (Vec<Span<'static>>, Option<(usize, Painted)>) {
         StageState::Active => (spinner(0), Tone::Accent, Tone::Normal),
         StageState::Waiting => ("◷", Tone::Accent, Tone::Normal),
         StageState::Pending => ("·", Tone::Muted, Tone::Muted),
-        StageState::Incomplete => ("!", Tone::Warning, Tone::Warning),
     };
     let mut spans = vec![
         Span::styled(format!("{} {}", stage.label, stage.value), style(label)),
@@ -445,7 +444,7 @@ fn section_rows(block: usize, section: &Section, open: &Disclosed, width: usize)
         return lines;
     }
     if section.total == 0 {
-        let none = muted(format!("{}none", " ".repeat(RECORD_INDENT + 2)));
+        let none = muted(format!("{}No records.", " ".repeat(RECORD_INDENT + 2)));
         lines.push(toggled(Line::from(none), own()));
         return lines;
     }

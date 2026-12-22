@@ -43,7 +43,9 @@ impl ScopeField {
         match self {
             Self::Shortlist => Field {
                 name: "Shortlist".into(),
-                prompt: "The lowest conditional severity that sends a candidate to review; lower-rated candidates stay recorded".into(),
+                prompt:
+                    "Minimum severity for a full review. Lower-rated candidates stay on record."
+                        .into(),
                 kind: choice(
                     &Severity::ALL.map(|severity| severity.as_str()),
                     Severity::ALL
@@ -54,7 +56,7 @@ impl ScopeField {
             },
             Self::Workers => Field {
                 name: "Workers".into(),
-                prompt: "How many agents the orchestrator's scheduler runs at once".into(),
+                prompt: "How many agents should run at once?".into(),
                 kind: integer(options.workers),
             },
         }
@@ -222,7 +224,7 @@ impl Displayed {
             }
         };
         let reuse = same.map(|last| (&last.open, last.page.as_ref()));
-        let page = state.page_from(store, &open, Some(opened), reuse)?;
+        let page = state.page(store, &open, opened, reuse)?;
         Ok(Arc::new(Self {
             mark,
             open,
@@ -625,9 +627,6 @@ mod tests {
         }
     }
 
-    /// A root launched as the terminal launches it, from the product's configuration,
-    /// schedules the run and writes its reports out, from its own tool surface and from a
-    /// script it runs, new and reopened.
     /// A session blocking what some of its modes cannot work without offers exactly the
     /// modes that can still work, warning of each it leaves out.
     #[tokio::test]
@@ -644,6 +643,7 @@ mod tests {
         for (blocked, dropped) in [
             (vec![], &[][..]),
             (vec![Mcp], &[]),
+            (vec![Targets], &[]),
             (vec![Exec], &[]),
             (vec![Network], &[]),
             (vec![live.clone()], &unlive),
@@ -674,6 +674,9 @@ mod tests {
         }
     }
 
+    /// A root launched as the terminal launches it, from the product's configuration,
+    /// schedules the run, from its own tool surface and from a script it runs, new and
+    /// reopened.
     #[tokio::test]
     async fn the_launched_root_coordinates_the_run() {
         use skyhook::config::Config;
@@ -705,8 +708,9 @@ mod tests {
                 extension.opened(&session, context).await.unwrap();
             }
             assert!(session.prompt("start").await.is_err());
-            // Its state names the run's artifacts where its root keeps them.
+            // Its state names the run's artifacts where its root keeps them, made by then.
             let artifacts = workspace.join(files::artifacts(session.id()));
+            assert!(artifacts.is_dir());
             let named = format!("artifacts: {}", artifacts.display());
             let state = requests.0.lock().unwrap().last().unwrap().context.clone();
             let state = serde_json::to_string(&state).unwrap();
@@ -717,13 +721,11 @@ mod tests {
                 tools.iter().any(|offered| offered.name == tool)
             };
             assert!(offered("research_startable"));
-            assert!(offered("research_generate"));
-            let script = session.run_script(
-                "return [await tool.research_startable({limit: 1}), await tool.research_generate()].map(r => r.error);",
-            );
+            let script =
+                session.run_script("return (await tool.research_startable({limit: 1})).error;");
             assert_eq!(
                 script.await.unwrap().value["value"],
-                serde_json::json!([null, null])
+                serde_json::Value::Null
             );
             reopened = Some(session.id());
             session.shutdown().await.unwrap();
@@ -871,7 +873,7 @@ mod tests {
                 })?;
                 Ok(row.unwrap())
             };
-            let read = |db: &_| Ok((count(db, "run_phase")?, count(db, "run_probe")?));
+            let read = |db: &_| Ok((count(db, "run_phase")?, count(db, "run_location")?));
             store.read(read).unwrap()
         };
         // A block stands in for any change to what the configuration gives the modes.
@@ -955,7 +957,7 @@ mod tests {
             let fresh = store
                 .run_state()
                 .unwrap()
-                .page(&store, open, Some(host.opened))
+                .page(&store, open, host.opened, None)
                 .unwrap();
             assert_eq!(*page, fresh);
             let again = host
@@ -1028,7 +1030,7 @@ mod tests {
             let fresh = store
                 .run_state()
                 .unwrap()
-                .page(&store, &open, Some(host.opened))
+                .page(&store, &open, host.opened, None)
                 .unwrap();
             assert_eq!(*page, fresh);
             let plan = (page.blocks.iter())
@@ -1055,7 +1057,7 @@ mod tests {
                 .read(|db| {
                     crate::store::stored(
                         db,
-                        "SELECT child_index FROM agent WHERE owner_job IS NOT NULL",
+                        "SELECT child_index FROM agent ORDER BY id DESC LIMIT 1",
                         Vec::new(),
                         |row| Ok(row.get::<u32>(0)?),
                     )

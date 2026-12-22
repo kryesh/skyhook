@@ -238,7 +238,6 @@ fn pipeline(stages: &[Stage]) -> impl IntoView + use<> {
                     StageState::Active => (Glyph::Working, "product-stage product-stage-active"),
                     StageState::Waiting => (Glyph::Waiting, "product-stage product-stage-waiting"),
                     StageState::Pending => (Glyph::Pending, "product-stage product-stage-pending"),
-                    StageState::Incomplete => (Glyph::Incomplete, "product-stage product-stage-incomplete"),
                 };
                 view! {
                     <li class=class>
@@ -455,7 +454,7 @@ fn records(
             on_sort=on_sort
             more=more
             footer=move || view! {
-                {move || none.get().then(|| view! { <p class="product-none">"none"</p> })}
+                {move || none.get().then(|| view! { <p class="product-none">"No records."</p> })}
             }
         />
     }

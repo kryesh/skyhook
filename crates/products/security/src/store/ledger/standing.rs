@@ -109,7 +109,8 @@ pub(in crate::store) use owned;
 /// whose `$value` differs from the standing `$held`: a proposal recorded outside the work owning
 /// it, which that work decides. One that agrees restates the standing, and one repeating an
 /// earlier proposal was answered while the first result the work owning it recorded after that
-/// one stands on `$phase`'s current basis: anything moving the basis since asks it again.
+/// one stands on `$phase`'s kept basis: anything moving it since asks it again, as an environment,
+/// which reopens nothing decided, does not.
 macro_rules! proposed {
     ($table:literal, $column:literal, $n:expr, $event:expr, $value:literal, $held:expr,
         $phase:tt) => {
@@ -144,9 +145,10 @@ macro_rules! proposed {
             $column,
             "=",
             $n,
-            " AND x.owned AND x.event>z.event AND x.event<y.event ORDER BY x.event LIMIT 1)=",
-            $crate::store::ledger::bearing::basis!($phase, $n),
-            ") ORDER BY y.event DESC LIMIT 1)"
+            " AND x.owned AND x.event>z.event AND x.event<y.event ORDER BY x.event LIMIT 1)>=",
+            "(",
+            $crate::store::ledger::bearing::bearing!(@kept "latest", $phase, $n),
+            ")) ORDER BY y.event DESC LIMIT 1)"
         )
     };
 }

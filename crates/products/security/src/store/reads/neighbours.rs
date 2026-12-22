@@ -28,7 +28,7 @@ macro_rules! premise_refs {
     };
 }
 
-fn premise_ref(row: &Row) -> Result<PremiseRef> {
+pub(super) fn premise_ref(row: &Row) -> Result<PremiseRef> {
     Ok(PremiseRef {
         id: PremiseId(row.get(0)?),
         title: row.get(1)?,
@@ -221,15 +221,29 @@ pub(super) const INTERFACES: Members<InterfaceName> = Members {
 
 pub(super) fn component(db: &Db, head: Head) -> Result<ComponentView> {
     let id = head.id;
-    let (status, input, in_scope) = stored(
+    let (status, in_scope) = stored(
         db,
-        "SELECT status,input,in_scope FROM component WHERE node=?1",
+        "SELECT status,in_scope FROM component WHERE node=?1",
         params![id],
-        |row| Ok((enum_column(row, 0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((enum_column(row, 0)?, row.get(1)?)),
     )?;
     Ok(ComponentView {
         status,
-        input,
+        inventoried: optional(
+            db,
+            concat!(
+                "SELECT li.event,NOT ",
+                queues::unlooked!("?1"),
+                " FROM component_inventory li WHERE li.component=?1"
+            ),
+            params![id],
+            |row| {
+                Ok(LookView {
+                    event: EventId(row.get(0)?),
+                    current: row.get(1)?,
+                })
+            },
+        )?,
         in_scope,
         files: FILES.one(db, id)?,
         interfaces: INTERFACES.one(db, id)?,
@@ -464,12 +478,7 @@ pub(in crate::store) fn proposed(
                 Ok(Proposed::Verdict(enum_column(row, 3)?))
             })?,
         ],
-        Phase::Inventory
-        | Phase::Sweep
-        | Phase::Probe
-        | Phase::Check
-        | Phase::Test
-        | Phase::Report => Vec::new(),
+        Phase::Inventory | Phase::Sweep | Phase::Check | Phase::Test | Phase::Report => Vec::new(),
     };
     Ok(found.into_iter().flatten().collect())
 }
@@ -554,9 +563,39 @@ pub(super) fn flaw_premises(db: &Db, flaw: NodeId) -> Result<Vec<PremiseRef>> {
     )
 }
 
+/// The premises of the chains of the candidates bound as `?1`, where `$filter` holds of `p`.
+macro_rules! chained {
+    ($filter:literal) => {
+        concat!(
+            "SELECT p.node,n.title,p.scope,p.status,x.candidate FROM (",
+            crate::store::ledger::facts::chain_premises!(each),
+            ") x CROSS JOIN premise_standing p ON p.node=x.premise CROSS JOIN node n ON \
+             n.id=p.node WHERE ",
+            $filter,
+            " ORDER BY x.candidate,p.node"
+        )
+    };
+}
+
+/// Each candidate's chain premises, oldest first.
+pub(super) fn chain_premises(
+    db: &Db,
+    candidates: impl Iterator<Item = CandidateId>,
+) -> Result<BTreeMap<CandidateId, Vec<PremiseRef>>> {
+    chained(db, chained!("true"), candidates)
+}
+
 /// Each candidate's undecided chain premises, oldest first.
 pub(in crate::store) fn undecided_premises(
     db: &Db,
+    candidates: impl Iterator<Item = CandidateId>,
+) -> Result<BTreeMap<CandidateId, Vec<PremiseRef>>> {
+    chained(db, chained!("p.status='undecided'"), candidates)
+}
+
+fn chained(
+    db: &Db,
+    sql: &'static str,
     candidates: impl Iterator<Item = CandidateId>,
 ) -> Result<BTreeMap<CandidateId, Vec<PremiseRef>>> {
     let ids: Vec<_> = candidates.collect();
@@ -564,34 +603,14 @@ pub(in crate::store) fn undecided_premises(
     if ids.is_empty() {
         return Ok(premises);
     }
-    db.scan(
-        concat!(
-            "SELECT p.node,n.title,p.scope,p.status,x.candidate FROM (",
-            crate::store::ledger::facts::chain_premises!(each),
-            ") x CROSS JOIN premise_standing p ON p.node=x.premise CROSS JOIN node n ON \
-             n.id=p.node WHERE p.status='undecided' ORDER BY x.candidate,p.node"
-        ),
-        params![json_list(&ids)?],
-        |row| -> Result<_> {
-            premises
-                .entry(CandidateId(row.get(4)?))
-                .or_default()
-                .push(premise_ref(row)?);
-            Ok(ControlFlow::Continue(()))
-        },
-    )?;
+    db.scan(sql, params![json_list(&ids)?], |row| -> Result<_> {
+        premises
+            .entry(CandidateId(row.get(4)?))
+            .or_default()
+            .push(premise_ref(row)?);
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(premises)
-}
-
-/// The live deployment premises the user left open.
-pub(in crate::store) fn left_open(db: &Db) -> Result<Vec<PremiseRef>> {
-    rows(
-        db,
-        "SELECT p.node,n.title,p.scope,p.status FROM premise_standing p JOIN node n ON n.id=p.node \
-         WHERE p.left_open AND n.merged_into IS NULL ORDER BY p.node",
-        Vec::new(),
-        premise_ref,
-    )
 }
 
 pub(super) fn flaw(db: &Db, session: SessionId, head: Head) -> Result<FlawView> {
@@ -786,11 +805,21 @@ pub(super) fn candidate(db: &Db, session: SessionId, head: Head) -> Result<Candi
 
 pub(super) fn finding(db: &Db, head: Head) -> Result<FindingView> {
     let id = head.id;
-    let root = stored(
+    let (root, [affected, cause, reproduction, fix, not_shown]) = stored(
         db,
-        "SELECT n.id,n.title FROM finding f JOIN node n ON n.id=f.root WHERE f.node=?1",
+        "SELECT n.id,n.title,f.affected,f.cause,f.reproduction,f.fix,f.not_shown FROM finding f \
+         JOIN node n ON n.id=f.root WHERE f.node=?1",
         params![id],
-        ref_row,
+        |row| {
+            let written = [
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ];
+            Ok((ref_row(row)?, written))
+        },
     )?;
     let scenarios = rows(
         db,
@@ -814,6 +843,11 @@ pub(super) fn finding(db: &Db, head: Head) -> Result<FindingView> {
     )?;
     Ok(FindingView {
         root,
+        affected,
+        cause,
+        reproduction,
+        fix,
+        not_shown,
         scenarios,
         current,
         head,

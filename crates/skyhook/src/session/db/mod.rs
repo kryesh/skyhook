@@ -52,6 +52,8 @@ pub(crate) use reads::Reads;
 pub(super) use requests::requests;
 pub(crate) use resident::AgentRecords;
 pub(super) use resident::{Opening, agent, opening};
+pub use stats::{ModelUse, models};
+pub use summary::prompts;
 
 pub(super) use summary::{
     blocked, candidate, counters, host, origin, root_mode, root_prompt, summary, title,
@@ -601,8 +603,7 @@ mod tests {
                 EntryKind::MessageCommitted,
                 &[
                     "INSERT INTO message (id, role) VALUES (?1 + 1000, 'state')",
-                    "INSERT INTO message_state (message, time, location_target, location_workspace, todos) \
-                     VALUES (?1 + 1000, 0, (SELECT min(id) FROM target), '/w', ?1)",
+                    "INSERT INTO message_state (message, time, todos) VALUES (?1 + 1000, 0, ?1)",
                     commit,
                 ],
             ),

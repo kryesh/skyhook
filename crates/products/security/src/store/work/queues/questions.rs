@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// Candidate `$c` is live: unmerged, and not judged disproved or excluded at its current review.
-/// A flaw only such candidates hold is chained again, for a route resting on other premises.
+/// Candidate `$c` is live: unmerged, not disproved at its current review, and resting on no
+/// failing deployment premise. A flaw only such candidates hold is chained again, for a route resting on other premises.
 macro_rules! live_candidate {
     ($c:expr) => {
         concat!(
@@ -179,7 +179,7 @@ macro_rules! settle_rank {
 /// its flaws, and with what each of them rests on at any remove, so a premise and its sub-claims
 /// go together whichever heads.
 pub(super) const SETTLE: Sql = phase_sql!(
-    ranked settle_rank!("n.id"), settle_rank!("?1");
+    ranked settle_rank!("n.id");
     "settle",
     "premise",
     settle_owed!("n.id"),
@@ -205,7 +205,7 @@ pub(super) const SETTLE: Sql = phase_sql!(
 );
 
 /// Ready once its neighbourhood is settled: no path stepping through its component or reading a
-/// state it leaves wrong owes a sweep or a probe, and no such state a check. A reader recorded
+/// state it leaves wrong owes a sweep, and no such state a check. A reader recorded
 /// later owes it once more. Bundled by what links flaws: a flaw goes with every ready one a live
 /// candidate holds with it, sharing a code premise with it, or in a named unit with it.
 pub(super) const CHAIN: Sql = phase_sql!(
@@ -215,12 +215,12 @@ pub(super) const CHAIN: Sql = phase_sql!(
     concat!(
         "NOT EXISTS (SELECT 1 FROM flaw rf JOIN path_step rp ON rp.component=rf.component WHERE \
          rf.node=n.id AND ",
-        structure_pending!("rp.path"),
+        pending!("sweep", "rp.path"),
         ") AND NOT EXISTS (SELECT 1 FROM flaw_state rw WHERE rw.flaw=n.id AND (",
         pending!("check", "rw.state"),
         " OR EXISTS (SELECT 1 FROM path_state rr WHERE rr.state=rw.state AND rr.access='read' \
          AND ",
-        structure_pending!("rr.path"),
+        pending!("sweep", "rr.path"),
         ")))"
     ),
     "SELECT value FROM json_each(?1)",
@@ -236,14 +236,15 @@ pub(super) const CHAIN: Sql = phase_sql!(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use skyhook_base::bounded::Bounded;
     use skyhook_display::job::JobState;
 
     use super::*;
     use crate::store::tests::{
-        HIGH, access, assess, begun, candidate, check, child_agent, component, decide, end_job,
-        fixture, flaw, flaw_at, in_function, judge, last_event, location, marks, path, premise,
-        review_at, scenario, state, sweep, text, verdict, within,
+        HIGH, access, assess, begun, candidate, check, child_agent, component, decide, edit,
+        end_job, fixture, flaw, flaw_at, in_function, judge, last_event, location, marks,
+        operation, path, premise, review_at, scenario, serve, state, sweep, text, within,
     };
     use crate::store::work::queues::tests::{exhaust, queued};
 
@@ -523,23 +524,20 @@ mod tests {
         let paged = || queued(&store, Phase::Settle);
         let [beneath, pathed, flawed, waited] = [beneath, pathed, flawed, waited].map(NodeId::from);
         assert_eq!(paged(), [beneath, waited, flawed, pathed]);
-        let page = |running: &[NodeId], after| {
-            store
-                .startable(running, &[], after, Bounded::new::<1>())
-                .unwrap()
+        let started = |running: &[NodeId]| {
+            let started = store.startable(running, &[], Bounded::new::<10>()).unwrap();
+            (started.items.into_iter())
+                .filter(|item| item.phase == Phase::Settle)
+                .collect::<Vec<_>>()
         };
-        let start = Cursor {
-            phase: Phase::Settle,
-            after: 0,
-        };
-        let first = page(&[], Some(start));
-        assert_eq!(first.items[0].entry.node, beneath);
-        assert_eq!(first.items[0].bundle[0].node, waited);
-        let next = page(&[scenario.flaw.into(), loose.into()], first.next);
-        assert_eq!(
-            next.items[0].entry.node, pathed,
-            "both intervening premises wait on running flaws"
-        );
+        let first = &started(&[])[0];
+        assert_eq!(first.entry.node, beneath);
+        assert_eq!(first.bundle[0].node, waited);
+        let running = [beneath, waited, scenario.flaw.into(), loose.into()];
+        let next: Vec<_> = (started(&running).iter())
+            .map(|item| item.entry.node)
+            .collect();
+        assert_eq!(next, [pathed], "the premise of a running flaw waits on it");
         assess(&store, scenario.candidate, crate::store::tests::NONE);
         assert_eq!(paged(), [beneath, flawed, waited, pathed]);
     }
@@ -548,8 +546,9 @@ mod tests {
     /// restates it, concerning it alone and owing nothing; one that disagrees disputes it, moving
     /// its settle alone, whose next task is told of it and resolves it by deciding. Once a
     /// settle decided after it, repeating it only concerns the premise while that decision
-    /// stands on the settle's current basis: after an edit, a repeat answered before disputes it
-    /// again, as does a status not yet proposed.
+    /// stands on the settle's current basis, though an environment was recorded between them:
+    /// after an edit, a repeat answered before disputes it again, as does a status not yet
+    /// proposed.
     #[test]
     fn a_proposal_disputes_a_standing_only_when_it_disagrees() {
         let (_session, store, actor) = fixture();
@@ -560,6 +559,8 @@ mod tests {
             premise: code,
         };
         store.relink(&actor, &[rests], &[]).unwrap();
+        let served = json!({"location": operation("decoder-api")});
+        edit(&store, &actor, code, served).unwrap();
         decide(&store, code, PremiseStatus::Holds);
         let settle = || queued(&store, Phase::Settle);
         let view = || {
@@ -571,14 +572,16 @@ mod tests {
         let (proposer, job, _) = begun(&store, &Begin::Chain(Listed::of([scenario.flaw])));
         let propose = |status| {
             let change = StatusChange::Premise { id: code, status };
-            store
+            let marked = store
                 .set_status(&proposer, change, &text("reviewed"))
                 .unwrap();
-            marks(&store, last_event(&store))
+            (json!(marked), marks(&store, last_event(&store)))
         };
+        let concerns = vec![(code.into(), EventEffect::Concerns)];
+        let decided = json!({"status": "holds", "owed": []});
         assert_eq!(
             propose(PremiseStatus::Holds),
-            [(code.into(), EventEffect::Concerns)]
+            (decided.clone(), concerns.clone())
         );
         assert!(
             settle().is_empty() && view().proposed.is_none(),
@@ -586,7 +589,10 @@ mod tests {
         );
         assert_eq!(
             propose(PremiseStatus::Fails),
-            [(code.into(), EventEffect::Disputes)]
+            (
+                json!({"status": "holds", "proposed": "fails", "owed": ["settle"]}),
+                vec![(code.into(), EventEffect::Disputes)]
+            )
         );
         end_job(&store, job);
         assert_eq!(settle(), [NodeId::from(code)]);
@@ -602,6 +608,7 @@ mod tests {
             (PremiseStatus::Holds, true, PremiseStatus::Fails, &proposer)
         );
 
+        serve(&store, &actor, &["decoder-api"]).unwrap();
         let (settler, job) = child_agent(&store, JobState::Running);
         let begun = store
             .begin(&settler, &Begin::Settle(Listed::of([code])))
@@ -616,14 +623,12 @@ mod tests {
             id: code,
             status: PremiseStatus::Holds,
         };
-        store.set_status(&settler, holds, &text("traced")).unwrap();
+        let marked = store.set_status(&settler, holds, &text("traced")).unwrap();
+        assert_eq!(json!(marked), decided, "its settle decided it");
         end_job(&store, job);
-        assert!(settle().is_empty(), "its settle decided it");
+        assert!(settle().is_empty());
 
-        assert_eq!(
-            propose(PremiseStatus::Fails),
-            [(code.into(), EventEffect::Concerns)]
-        );
+        assert_eq!(propose(PremiseStatus::Fails), (decided, concerns));
         assert!(
             settle().is_empty() && view().proposed.is_none(),
             "an answered repeat"
@@ -648,12 +653,12 @@ mod tests {
         store.evidence(&actor, code.into(), &[dispute]).unwrap();
         decide(&store, code, PremiseStatus::Holds);
         assert_eq!(
-            propose(PremiseStatus::Fails),
+            propose(PremiseStatus::Fails).1,
             [(code.into(), EventEffect::Disputes)],
             "answered before the premise moved"
         );
         assert_eq!(
-            propose(PremiseStatus::Undecided),
+            propose(PremiseStatus::Undecided).1,
             [(code.into(), EventEffect::Disputes)]
         );
         assert_eq!(settle(), [NodeId::from(code)]);
@@ -767,14 +772,18 @@ mod tests {
             state: window,
         };
         store.relink(&actor, &[], &[unwrong]).unwrap();
-        let held = candidate(&store, &actor, scenario.path, &[loose]);
+        let route = path(&store, &actor, "route", &[scenario.component]);
+        sweep(&store, route);
+        let held = candidate(&store, &actor, route, &[loose]);
         assert!(chain().is_empty());
         let deployed = premise(&store, &actor, PremiseScope::Deployment);
-        let needs = Edge::FlawPremise {
-            flaw: loose,
+        let needs = Edge::PathPremise {
+            path: route,
             premise: deployed,
         };
         store.relink(&actor, &[needs], &[]).unwrap();
+        judge(&store, loose, FlawStatus::Confirmed);
+        assert!(chain().is_empty());
         let answered = StatusChange::Premise {
             id: deployed,
             status: PremiseStatus::Fails,
@@ -782,7 +791,6 @@ mod tests {
         store
             .set_status(&actor, answered, &text("not deployed"))
             .unwrap();
-        review_at(&store, held, HIGH, Verdict::Excluded);
         assert_eq!(
             chain(),
             [NodeId::from(loose)],
@@ -795,7 +803,7 @@ mod tests {
         };
         store.relink(&actor, &[needs], &[]).unwrap();
         decide(&store, gone, PremiseStatus::Fails);
-        verdict(&store, held, Verdict::Disproved);
+        review_at(&store, held, HIGH, Verdict::Disproved);
         assert_eq!(
             chain(),
             [NodeId::from(loose)],

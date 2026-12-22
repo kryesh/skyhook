@@ -17,3 +17,4 @@ mod tools;
 pub use config::{ModelAssignment, ModelRole, SecurityConfig};
 pub use cvss::Severity;
 pub use product::{RunRequest, Security};
+pub use reporting::{ExportError, Report};

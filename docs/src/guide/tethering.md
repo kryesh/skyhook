@@ -138,15 +138,16 @@ another. Joining an open session keeps its live policy.
 
 ## Reports and inspection
 
-These commands ask the server, about the sessions the terminal lists in the directory
-`--workspace` names (the current one by default): those of its product this command line
-rooted there.
+These commands ask the server about the sessions the terminal lists: sessions of the same
+product rooted by this registered command line in the selected workspace. `--workspace` selects
+the directory and defaults to the current one.
 
 - [`stats`](../reference/cli.md#stats) reports on them in the same formats as untethered,
   `--list` listing those the server can read without upgrading them. A session the terminal
   does not list is refused.
-- `skyhook-security runs` lists the security runs among them, and `skyhook-security runs <id>`
-  shows one as its Research page, as untethered.
+- [`skyhook-security runs`](../reference/cli.md#security-runs) lists the security runs in that
+  workspace. Pass a session ID to print the report. With `-o DIR`, the command writes the report
+  to a local directory, not to the server.
 - `dump config` prints the configuration a new session of the product launches with, as the
   server composes it from the system's layer and your account's, defaults included, with the
   modes and targets of the directory's `.skyhook/config.yaml` laid over it as a session there

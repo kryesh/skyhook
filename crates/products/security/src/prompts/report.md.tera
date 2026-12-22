@@ -1,56 +1,37 @@
-# One report per root flaw
+# One write-up per root flaw
 
-Begin with `research_begin` `{phase: "report", subjects: [root]}`, then write the assigned root
-flaw's report from the research as it stands. Every candidate of the root's group that stands
-validated, noted, conditional or unproven is one of its scenarios; the report renders a table of
-them with their paths, chains, vectors, scores, statuses, confidence and the test each stands on
-from the store, so you write the prose around it. Read the scenarios and the previous report:
+Begin with `research_begin` `{phase: "report", subjects: [root]}`, then write up the assigned root
+flaw from the research as it stands. Its scenarios are its group's candidates standing validated,
+noted, conditional or unproven. Read them and the previous write-up, then each with
+`research_node`:
 
 ```js
 {% include "security/scripts/report-scenarios.js" %}
 ```
 
-Read each scenario with `research_node` as you write. Record the report with `research_report`: a
-`title` naming the defect and its consequence in the project's own terms, and a markdown `body`
-with these sections:
+Record it with `research_report`. Your reader owns the software and has only this report: not the
+run, its records or this machine. From it they must be able to reproduce the bug, tell whether they
+are affected, fix it, and file an advisory or a CVE. Say what a record, test or environment shows;
+never cite its number, a path on this machine or a digest of the run's own copies, and write paths
+from the target's root. The revision in `research_begin`'s scope is the one shown to be affected:
+name its release and its commit, as far as it has them. The report sets beside your words the
+defect's location and weakness, each scenario with its score, attacker, entry and evidence, and
+each deployment premise it rests on with what it means: list none of that again.
 
-- **Summary**: who must control what for this to matter and what they get from it, the
-  configuration it needs, the affected versions, then the headline's vector and score.
-- **Analysis**: the root cause at its location, then a walkthrough: the input an attacker
-  supplies, where it travels, which check should have stopped it and why it does not, and the
-  harm that follows, for a reader who has never opened these files.
-- **Impact**: who is harmed and how, each premise the severity rests on named before the
-  severity it prices; then the limitations. A conditional scenario rests on deployment premises
-  left open: name each as open here and where the scenario is described.
-- **Remediation**: the concrete change at its location, or for a target without code the
-  behaviour to change and where it likely lies, written against the project's own constraints,
-  with an alternative when the primary is invasive; the regression tests that pin the defect;
-  interim mitigations.
-- **Reproduction**: prerequisites, steps and the observed outcome, for a nondeterministic one
-  the attack and control trials and successes, and what widened the window with the rate without
-  it, citing test ids and
-  their artifacts by path; unexecuted steps labelled proposed.
-- A section per other scenario: what it needs beyond the headline's conditions and what
-  distinguishes it, so a maintainer does not read one defect twice.
+Draw the reproduction from every test of the scenarios, their notes, environments and artifacts,
+and reduce what worked to code or input short enough to read in the report. Their files do not
+reach the reader.
 
-The headline is the most severe demonstrated scenario, otherwise the most severe standing
-validated, noted or conditional, otherwise the most severe. An unproven scenario is not
-established, since a premise its chain rests on is undecided: wherever the report describes one,
-say so first, name each undecided premise, what the review found for and against it and the
-check or observation that would settle it, and give its severity as the impact if those premises
-hold. Where every scenario stands unproven, the Summary opens by saying the report establishes no
-vulnerability, and Reproduction gives the steps that would settle the premises, labelled
-proposed.
+Cover every scenario of the group, saying what another needs or does beyond the first only where it
+changes the reader's answer. An unproven scenario is not established: say so wherever you mention
+it. Where every one is unproven, open the summary by saying that no vulnerability is established.
+Otherwise open it with what the defect does and whom it harms. A conditional scenario is
+established for whoever meets the deployment premises it rests on: state them as what makes
+someone affected, not as doubt that the defect is real. That no real deployment was tested belongs
+in `not_shown`.
 
-Cite node and test ids as written. Do not run a new test. When a scenario's scoring looks
-inconsistent with its evidence, write it as recorded, record the inconsistency as evidence on
-the candidate, and name it in your return. A previous report is revised against the scenarios as
-they stand rather than started over: keep what still holds, rewrite what changed evidence
-contradicts.
-
-Read the report back as its first reader: the project's maintainer, who did not sit in this
-review and will read Summary, Analysis, Impact and Remediation in that order, stopping when
-their question is answered. Where they would ask — is my deployment exposed, which versions,
-does this reproduce on my platform, what do you want me to change — the report answers it or
-names it open. Return the finding id, its scenarios' confidence, unresolved limitations, and the
-evidence ids of any scoring inconsistency you found.
+Do not run a new test. Where a scenario's scoring looks inconsistent with its evidence, write it up
+as recorded, record the inconsistency as evidence on the candidate, and name it in your return.
+Revise a previous write-up rather than start over: keep what still holds and rewrite what the
+records now contradict. Return the finding id, what stays unresolved, and the evidence ids of any
+scoring inconsistency.

@@ -764,29 +764,26 @@ mod tests {
             },
             name: Some("reader".parse().unwrap()),
             state: JobState::Queued,
-            target: None,
-            workspace: "/srv".into(),
+            target: Some(TargetRef::Root),
             age_seconds: 1,
-            children: Vec::new(),
         };
         let state = RuntimeState {
             time: "2026-09-23T08:15:30.250Z".parse().unwrap(),
-            // A sibling follows a job's children.
             jobs: vec![
                 StateJob {
                     job: owner,
-                    kind: StateJobKind::Agent { progress },
+                    kind: StateJobKind::Agent {
+                        progress,
+                        agents: 3,
+                    },
                     name: None,
                     state: JobState::Running,
-                    target: Some(TargetRef::Root),
-                    workspace: "/workspace".into(),
+                    target: None,
                     age_seconds: 4,
-                    children: vec![reader.clone()],
                 },
                 reader,
             ],
             todos: reconciled,
-            location: ExecutionLocation::root("/workspace".into()),
             host: None,
         };
         let events = vec![

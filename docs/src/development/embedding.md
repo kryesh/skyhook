@@ -301,17 +301,20 @@ The extension points are:
   a scope form another host of the product made, such as a server's catalog form: a tethered
   terminal fills it with its command line's options before showing or sending it. A product
   whose form is not made from its launch choices keeps the default, which fills nothing.
-- `Product::survey(&self, sessions: &Path, Vec<SessionId>, Disclosed)` and
-  `Product::inspect(&self, view, sessions: &Path, SessionId, Disclosed)` return the
-  product's `page::Page` of the given sessions kept in `sessions` (those its host keeps for
-  the front end, of which a session of another product is not among its own), and one saved
-  session as its extension's view `view` shows it, both read without opening a session or
-  configuring anything, so they are read where the product cannot be launched, and
-  supplying what the `Disclosed` shows (see
-  [Per-session views and actions](#per-session-views-and-actions)). A front end reads them
-  through the display interface's `Survey` and `Inspect`. The default refuses both: the plain
-  product has neither. The security product's survey lists its runs, and its inspection is a
-  run's Research page.
+- `Product::survey(&self, sessions: &Path, Vec<SessionId>, Disclosed)` returns a `page::Page`
+  for the product's own sessions among the supplied IDs. `Disclosed` specifies which records and
+  details to include (see [Per-session views and actions](#per-session-views-and-actions)).
+  The display interface's `Survey` filters IDs by product and by what the host lists for the
+  front end. In contrast, an untethered `skyhook-security runs` calls `survey` directly with
+  all workspace IDs from `SessionStore::ids`. The security product lists only its own sessions
+  in the current format.
+- `Product::report(&self, sessions: &Path, SessionId)` returns a JSON document for one session.
+  The product defines the format and its front end renders it. For example,
+  `skyhook-security runs SESSION` renders a single run's report. It calls `report` directly
+  when untethered and uses the display interface's `Report` otherwise.
+  Neither `survey` nor `report` needs configuration or opens a session, so both work even when
+  the product can't launch. The plain product uses the default implementations, which reject
+  both requests.
 - `SessionFactory::form(&self, SessionContext<'_>) -> Option<ScopeForm>` is the scope a new
   session's draft is written with (`skyhook_display::product::form`): choice and integer fields with defaults, and a
   message used when the draft is submitted empty. The terminal shows it at the top of the root's
@@ -392,26 +395,16 @@ connects:
 - `resolve(paths)` resolves each path in the root's workspace as its `PathKind` is used (an
   existing entry, a file to write, an entry to remove), and gives for each the path as asked,
   made absolute, and the entry found or why none was. The others take the paths it found.
+- `create_dirs(path)` creates a directory and its missing parents, unless it is there.
 - `write(path, bytes)` and `copy(source, path)` create or replace a file, its missing parents
   created; a copy's bytes never leave the root.
 - `remove(path, recursive)` removes a file, a link itself or a directory.
 - `digest(files)` takes the SHA-256 of regular files where the root holds them, so only
   digests cross to the host, and names the first it cannot read.
-- `stage(path)` creates a directory beside the destination. Fill it with `write` and `copy`,
-  verify the files you need with `digest`, then call `publish(path, staged)`. The root removes
-  the **entire destination**, including edits and unrelated files, then renames the staged
-  directory into place. This is not atomic: a failure can leave a partial directory or none.
-  The root disposes of the stage once it knows the outcome. Remove it yourself if you abandon
-  it before publication.
-
-Once the root confirms publication, a journal failure stops the session but does not turn
-that success into a publication error. An otherwise refused change record returns a host
-`Save` error with `DestinationReplaced`.
 
 None of them is a tool call: they create no job and ask nobody, so a product's tool runs them
 on the capabilities its caller was admitted with, and it is the product that keeps them to its
-own directories. Each write, copy, removal or publication that may have changed its path is
-journaled as the host's change to it, beside the records of the agent it was handed for. Each
+own directories. Each write, copy or removal that may have changed its path is journaled as the host's change to it, beside the records of the agent it was handed for. Each
 waits for a root that is being connected, and fails as a call on an unreachable target does.
 
 ### Per-session views and actions
@@ -602,13 +595,14 @@ file as its name.
 - `call(Stats { session })` returns the full `SessionStats` of one saved session.
   `call(StatsList)` returns a `StatsRow` for each saved session whose journal can be read:
   its ID, host, prompt preview, times and the totals `stats --list` shows.
-- `call(Survey { product, open })` and `call(Inspect { session, view, open })`, a product's
-  pages of the saved sessions, which its product's `survey` (of that product's sessions among
-  those listed) and `inspect` (of the product that created the session) read, with what
-  `open` discloses. Neither opens a session, and neither is bounded or revised: a front end
-  reads them when it shows them. `skyhook-security runs` prints the survey, or a run's
-  inspection with `Disclosed::whole()`, as plain text. Each of these reads only a session the
-  host lists for the front end, and refuses any other as one it does not keep.
+- `call(Survey { product, open })` returns a page of saved sessions for `product`. Its `survey`
+  method uses `open` to select the records and details to include.
+  `call(Report { session })` returns a JSON report from the product that created the session.
+  The front end renders it in the requested format.
+  Both calls read only sessions the host lists for the front end. A request for any other
+  session fails as if the host didn't keep it. Neither call opens a session, imposes a time
+  limit or tracks revisions. Request a fresh result when displaying it. `skyhook-security runs`
+  prints the survey or a single run's report.
 - `subscribe_hosts()`, the hosts kept current: every `Machine` the front end's account may
   use, or for an admin every one, with whether the account uses it (`uses`), since when it
   is connected, and whether a new session can be rooted on it now (`Machine::roots`, which
@@ -1655,8 +1649,10 @@ start SQLite before the library's first connection opens.
 
 ## Reconstructing model calls
 
-The journal records inputs at the shared `Provider` boundary, not codec-specific request bodies
-or authentication headers:
+Within one session format, reconstruction reproduces the exact inputs at the shared `Provider`
+boundary, not codec-specific request bodies or authentication headers. After a
+[format upgrade](architecture.md#database-formats-and-upgrades), saved state uses the current
+rendering, so the text of an earlier request can differ.
 
 - `model_context` stores a `ModelContext`: the purpose, named model-profile snapshot, assembled
   system segments (including harness instructions and location), tool descriptions and schemas,
@@ -1677,10 +1673,9 @@ or authentication headers:
   frontier, the summary attempt that produced it, the reported occupancy that triggered it (none
   after an overflow), and reconciled owner todos.
   History and todos become active together after persistence.
-- Runtime state and job-event content are stored structurally and rendered for the model on
-  reconstruction, so a request replays the text the model was sent. A reconstructed context
-  carries, before each response since its checkpoint or the agent's latest mode switch, the state
-  the request that produced it sent; codecs decide whether to send it.
+- The journal stores runtime state and job events as structured data. A reconstructed context
+  places the state recorded with each request before its response, back to the latest checkpoint
+  or mode switch. Codecs decide whether to send it.
 - Reconstruction resolves those references and inline values. It does not consult current
   configuration, live jobs, or the current compaction renderer. Runtime state and job events are
   rendered by the current state renderer and job-view serialization, which are therefore part of
@@ -1692,8 +1687,7 @@ Attachments and tool images reference content-addressed blobs by SHA-256;
 `SessionStore::load_blobs(&mut request, &mut cache)` loads their contents for provider
 encoding, reusing and then keeping exactly this request's blobs in `cache`. It needs an owning
 `SessionStore`; unlike `read_records`, opening a store acquires the session's writer lock.
-Reconstruction reproduces Skyhook's provider-neutral input, not an API-specific wire encoding or a
-replay of the external call.
+Reconstruction does not repeat the external call.
 
 The `ModelRequest` contract preserves the typed context entries and `history_lifetime` cache hints.
 See [history, transient state, and caching](architecture.md#history-transient-state-and-caching)

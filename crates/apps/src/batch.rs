@@ -674,12 +674,12 @@ mod tests {
             "live",
         ]
         .map(research);
-        let root = [Read, Write, Agents, Mcp]
+        let root = [Read, Write, Agents, Mcp, Targets]
             .into_iter()
             .chain(held)
             .collect::<Vec<_>>();
         // A child with no depth to give holds no `agents`.
-        let child = vec![Read, Mcp, research("research"), research("live")];
+        let child = vec![Read, Mcp, Targets, research("research"), research("live")];
         let sorted = |mut capabilities: Vec<Capability>| {
             capabilities.sort();
             capabilities

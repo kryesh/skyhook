@@ -5,15 +5,20 @@ use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write as _;
 use std::ops::ControlFlow::Continue;
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     agent_state::{PROFILED, outcome_at},
-    decode::{job_at, model_ref},
+    decode::{job_at, model_ref, parsed},
     requests::usage_at,
     *,
 };
 use skyhook_display::identity::{AgentId, HostName, SessionId};
 use skyhook_display::job::JobRole;
-use skyhook_display::provider::{model::ModelRef, protocol::UsageTotals};
+use skyhook_display::provider::{
+    model::{Effort, ModelRef},
+    protocol::{UsageTotals, WireModel},
+};
 use skyhook_display::session::{EntryKind, ModelPurpose, requests::PhaseKind, stats::*};
 
 // Start at the calls: scanning the journal for commits visits every other event too.
@@ -291,6 +296,36 @@ fn requests(
     Ok(models.into_values().collect())
 }
 
+/// A model at one reasoning effort, with the agents that ran on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUse {
+    /// The name its provider was asked for.
+    pub model: WireModel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Effort>,
+    /// An agent that changed models counts under each it made a request of.
+    pub agents: u64,
+}
+
+/// Each model the session's agents made requests of, the one of the most agents first.
+pub fn models(db: &Db) -> DbResult<Vec<ModelUse>> {
+    db.query(
+        "SELECT p.served, p.reasoning, count(DISTINCT s.agent) AS agents \
+         FROM request_state s JOIN model_request r ON r.entry = s.request \
+         JOIN model_context c ON c.entry = r.context AND c.purpose = ?1 \
+         JOIN model_profile p ON p.id = c.profile \
+         GROUP BY p.served, p.reasoning ORDER BY agents DESC, p.served, p.reasoning",
+        params![ModelPurpose::Agent],
+        |row| {
+            Ok(ModelUse {
+                model: parsed(row.get(0)?)?,
+                reasoning: optional_enum_column(row, 1)?,
+                agents: row.get(2)?,
+            })
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +509,44 @@ mod tests {
             assert_eq!(stats.models[&model].requests, stats.agents[index].requests);
             assert_eq!(stats.models[&model].usage, stats.agents[index].usage);
         }
+    }
+
+    /// Agents are counted once however many requests they made, under the name their provider was
+    /// asked for, and only for the requests of their own turns.
+    #[test]
+    fn models_are_counted_by_the_agents_that_ran_on_them() {
+        let mut f = Fixture::new();
+        assert_eq!(models(&f.db).unwrap(), []);
+        let of = |purpose, model: &str, reasoning| {
+            let mut profile = profile();
+            profile.profile.model = model.parse().unwrap();
+            profile.profile.reasoning = reasoning;
+            SessionEvent::ModelContext {
+                context: crate::tests::model_context(purpose, profile),
+            }
+        };
+        let root = f.start("/w");
+        let workers = [f.worker(&root, 1), f.worker(&root, 2)];
+        for agent in &workers {
+            let big = of(ModelPurpose::Agent, "big", Some(Effort::High));
+            let context = f.one(agent.clone(), big);
+            f.begin(agent, context);
+            f.begin(agent, context);
+        }
+        for (purpose, model) in [
+            (ModelPurpose::Compaction, "summary"),
+            (ModelPurpose::Agent, "big"),
+        ] {
+            let context = f.one(root.clone(), of(purpose, model, None));
+            f.begin(&root, context);
+        }
+        let ran = |reasoning, agents| ModelUse {
+            model: "big".parse().unwrap(),
+            reasoning,
+            agents,
+        };
+        let expected = [ran(Some(Effort::High), 2), ran(None, 1)];
+        assert_eq!(models(&f.db).unwrap(), expected);
     }
 
     #[test]

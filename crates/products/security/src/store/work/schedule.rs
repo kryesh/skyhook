@@ -1,26 +1,18 @@
 //! What the orchestrator's scheduler starts next: the offered queue entries in pipeline
 //! order, leaving out what is running, what running work holds back and later-stage work a
-//! ready earlier-stage bundled entry holds back, a page at a time. A bundled entry comes with
-//! the ready entries of its bundle, which go to one agent.
+//! ready earlier-stage bundled entry holds back. A bundled entry comes with the ready entries of
+//! its bundle, which go to one agent.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::ops::ControlFlow;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use skyhook::db::{Db, params};
 use skyhook_base::bounded::Bounded;
 use skyhook_display::config::mode::ModeName;
 
 use crate::store::*;
-
-/// Where a page of startable work continues: after key `after` of `phase`'s queue
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Cursor {
-    pub(crate) phase: Phase,
-    pub(crate) after: i64,
-}
 
 /// An entry to start now, with the ready entries its agent takes too.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -35,11 +27,14 @@ pub(crate) struct Startable {
     pub(crate) bundle: Vec<QueueEntry>,
 }
 
+/// How many agents the scheduler can start, up to the most `workers` a run takes.
+pub(crate) type Slots = Bounded<1, { u16::MAX as u64 }>;
+
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub(crate) struct Startables {
     pub(crate) items: Vec<Startable>,
-    /// Where the next page continues; none at the end.
-    pub(crate) next: Option<Cursor>,
+    /// A review could start but for your open question to the user
+    pub(crate) awaiting_answer: bool,
 }
 
 /// What holds other work back: the nodes running or about to start work, and the nodes that
@@ -174,24 +169,19 @@ impl Reading<'_> {
 }
 
 impl Store {
-    /// The next page of work that can start now, earliest pipeline stage first: what the
+    /// The first `limit` of the work that can start now, earliest pipeline stage first: what the
     /// queues offer (no live task, not exhausted, counting `spent` work exhausted while owed at
     /// its basis), none of `running` (launched, perhaps not yet begun) or held back by it or by
     /// live tasks, and nothing a ready earlier-stage bundled entry touches. A bundled entry
-    /// carries every other such entry of its bundle, and what one page starts holds back the
-    /// rest of it as running work would.
+    /// carries every other such entry of its bundle, and what is listed holds back the rest as
+    /// running work would. No review is listed while the root's question to the user is open: the
+    /// answer can change what it rests on.
     pub(crate) fn startable(
         &self,
         running: &[NodeId],
         spent: &[SpentWork],
-        after: Option<Cursor>,
-        limit: Bounded<1, 1000>,
+        limit: Slots,
     ) -> Result<Startables> {
-        let phases = Phase::ALL;
-        let first = match after {
-            Some(cursor) => phases.iter().position(|phase| *phase == cursor.phase),
-            None => Some(0),
-        };
         let wanted = u64::from(limit) as usize;
         let spent = &queues::Spent::of(spent)?;
         self.read(|db| {
@@ -204,18 +194,13 @@ impl Store {
             };
             let mut busy = None;
             let mut items = Vec::new();
-            let mut next = None;
-            for &phase in &phases[first.unwrap_or(phases.len())..] {
+            let mut awaiting_answer = false;
+            for phase in Phase::ALL {
                 if !reading.possible.contains(&phase) {
                     continue;
                 }
-                let page = Page::new(
-                    after
-                        .filter(|cursor| cursor.phase == phase)
-                        .map_or(0, |cursor| cursor.after),
-                    limit,
-                );
-                queues::scan(db, phase, page, ready, |entries| {
+                let asking = phase == Phase::Review && queues::asking(db)?;
+                queues::scan(db, phase, wanted, ready, |entries| {
                     let busy = match &mut busy {
                         Some(busy) => busy,
                         None => {
@@ -224,9 +209,12 @@ impl Store {
                     };
                     reading.touch(phase, &entries)?;
                     for entry in entries {
-                        let key = entry.node.0;
                         if reading.waits(phase, &entry, busy) {
                             continue;
+                        }
+                        if asking {
+                            awaiting_answer = true;
+                            return Ok(ControlFlow::Break(()));
                         }
                         let bundle = match phase.bundled() {
                             true => reading.partners(phase, &entry, busy)?,
@@ -236,24 +224,29 @@ impl Store {
                         for entry in &bundle {
                             busy.start(phase, entry);
                         }
+                        let nodes: Vec<_> = (std::iter::once(&entry).chain(&bundle))
+                            .map(|entry| entry.node)
+                            .collect();
                         items.push(Startable {
                             phase,
-                            mode: phase.mode(),
+                            mode: queues::mode(db, phase, &nodes)?,
                             entry,
                             bundle,
                         });
                         if items.len() == wanted {
-                            next = Some(Cursor { phase, after: key });
                             return Ok(ControlFlow::Break(()));
                         }
                     }
                     Ok(ControlFlow::Continue(()))
                 })?;
-                if next.is_some() {
+                if items.len() == wanted {
                     break;
                 }
             }
-            Ok(Startables { items, next })
+            Ok(Startables {
+                items,
+                awaiting_answer,
+            })
         })
     }
 }
@@ -263,7 +256,8 @@ mod tests {
     use super::*;
     use crate::store::tests::{
         HIGH, Scenario, access, assess, begun, candidate, check, component, decide, end_job,
-        fixture, flaw, location, path, premise, review_at, scenario, state, sweep, text, validated,
+        fixture, flaw, input_state, location, operation, path, premise, review_at, route, scenario,
+        serve, state, sweep, text, validated,
     };
     use crate::store::work::queues::tests::{exhaust, queued};
 
@@ -284,9 +278,7 @@ mod tests {
         store.relink(&actor, &links, &[]).unwrap();
         let [first, second] = premises.map(NodeId::from);
         let started = |running: &[NodeId]| {
-            let page = store
-                .startable(running, &[], None, Bounded::new::<10>())
-                .unwrap();
+            let page = store.startable(running, &[], Bounded::new::<10>()).unwrap();
             (page.items.into_iter())
                 .map(|item| {
                     let bundle = item.bundle.iter().map(|entry| entry.node).collect();
@@ -304,9 +296,7 @@ mod tests {
 
     /// The heads `startable` offers in `phase`, each with its bundle.
     fn bundles(store: &Store, phase: Phase) -> Vec<(NodeId, Vec<NodeId>)> {
-        let page = store
-            .startable(&[], &[], None, Bounded::new::<10>())
-            .unwrap();
+        let page = store.startable(&[], &[], Bounded::new::<10>()).unwrap();
         (page.items.into_iter())
             .filter(|item| item.phase == phase)
             .map(|item| {
@@ -348,9 +338,7 @@ mod tests {
         ];
         store.relink(&actor, &accesses, &[]).unwrap();
         let started = || {
-            let page = store
-                .startable(&[], &[], None, Bounded::new::<10>())
-                .unwrap();
+            let page = store.startable(&[], &[], Bounded::new::<10>()).unwrap();
             (page.items.into_iter())
                 .map(|item| {
                     let bundle = item.bundle.iter().map(|entry| entry.node).collect();
@@ -381,10 +369,49 @@ mod tests {
         );
     }
 
+    /// A handle one path is handed in code and another takes back at an interface bundles their
+    /// sweeps once an environment serves it, for one agent that can observe the target.
+    #[test]
+    fn a_bundle_with_an_interface_to_observe_goes_to_one_probe() {
+        let (_session, store, actor) = fixture();
+        component(&store, &actor, "gateway");
+        let handler = component(&store, &actor, "handler");
+        let [issue, redeem] =
+            ["issue", "redeem"].map(|name| path(&store, &actor, name, &[handler]));
+        let api = operation("gateway-api");
+        let input = input_state(&store, &actor, "ticket", api.clone(), Trust::Untrusted);
+        let token = state(&store, &actor, NewState::Handed);
+        let opaque = route(&store, &actor, "opaque", &[handler], None);
+        let accesses = [
+            access(issue, token, Access::Write, location("handler/lib.c", 3)),
+            access(redeem, token, Access::Read, location("handler/lib.c", 9)),
+            access(opaque, token, Access::Read, api.clone()),
+            access(opaque, input, Access::Read, api),
+        ];
+        store.relink(&actor, &accesses, &[]).unwrap();
+        let started = || {
+            let page = (store.startable(&[], &[], Bounded::new::<10>())).unwrap();
+            (page.items.into_iter())
+                .filter(|item| item.phase == Phase::Sweep)
+                .map(|item| {
+                    let bundle = item.bundle.iter().map(|entry| entry.node).collect();
+                    (item.mode.to_string(), item.entry.node, bundle)
+                })
+                .collect::<Vec<(String, NodeId, Vec<NodeId>)>>()
+        };
+        let [issue, redeem, opaque] = [issue, redeem, opaque].map(NodeId::from);
+        assert_eq!(started(), [("sweep".to_owned(), issue, vec![redeem])]);
+        serve(&store, &actor, &["gateway-api"]).unwrap();
+        assert_eq!(
+            started(),
+            [("probe".to_owned(), issue, vec![redeem, opaque])]
+        );
+    }
+
     /// Candidates go to review with the rest of their root group, not with another root's
     /// candidate that only shares a flaw, which waits for the group it shares it with. A
-    /// candidate whose flaw owes a ready chain waits for it as its group's partner too, from any
-    /// page: its group's review starts without it.
+    /// candidate whose flaw owes a ready chain waits for it as its group's partner too: its
+    /// group's review starts without it.
     #[test]
     fn reviews_bundle_by_root_group() {
         let (_session, store, actor) = fixture();
@@ -424,29 +451,11 @@ mod tests {
             state: window,
         };
         store.relink(&actor, &[wrong], &[]).unwrap();
-        let started = |after| {
-            let page = store
-                .startable(&[], &[], after, Bounded::new::<10>())
-                .unwrap();
-            (page.items.into_iter())
-                .map(|item| {
-                    let bundle = item.bundle.iter().map(|entry| entry.node).collect();
-                    (item.phase, item.entry.node, bundle)
-                })
-                .collect::<Vec<(Phase, NodeId, Vec<NodeId>)>>()
-        };
-        let reviews = [first.candidate, other.candidate]
-            .map(|candidate| (Phase::Review, candidate.into(), Vec::new()));
-        let chain = (Phase::Chain, next.into(), Vec::new());
+        assert_eq!(bundles(&store, Phase::Chain), [(next.into(), Vec::new())]);
         assert_eq!(
-            started(None),
-            [chain, reviews[0].clone(), reviews[1].clone()]
+            bundles(&store, Phase::Review),
+            [first.candidate, other.candidate].map(|candidate| (candidate.into(), Vec::new()))
         );
-        let after = Cursor {
-            phase: Phase::Review,
-            after: 0,
-        };
-        assert_eq!(started(Some(after)), reviews);
     }
 
     /// A candidate's work is about the premises of its chain still open to decision: the reviews
@@ -505,7 +514,7 @@ mod tests {
             note: text("seen otherwise"),
         };
         store.evidence(&actor, decided.into(), &[seen]).unwrap();
-        let page = (store.startable(&[], &[], None, Bounded::new::<10>())).unwrap();
+        let page = (store.startable(&[], &[], Bounded::new::<10>())).unwrap();
         let started: Vec<_> = (page.items.iter())
             .map(|item| (item.phase, item.entry.node))
             .collect();
@@ -537,7 +546,7 @@ mod tests {
         store.merge(&actor, &merge).unwrap();
         assert!(queued(&store, Phase::Review).is_empty());
         let started = |running: &[NodeId]| {
-            let page = (store.startable(running, &[], None, Bounded::new::<10>())).unwrap();
+            let page = (store.startable(running, &[], Bounded::new::<10>())).unwrap();
             (page.items.iter())
                 .map(|item| (item.phase, item.entry.node))
                 .collect::<Vec<_>>()
@@ -566,7 +575,7 @@ mod tests {
             sweep(&store, path);
         }
         let started = |spent: &[SpentWork]| {
-            let page = (store.startable(&[], spent, None, Bounded::new::<10>())).unwrap();
+            let page = (store.startable(&[], spent, Bounded::new::<10>())).unwrap();
             (page.items.into_iter())
                 .map(|item| SpentWork {
                     phase: item.phase,
@@ -585,21 +594,6 @@ mod tests {
             nodes(&[lead, beside]),
             [first.candidate, other.candidate].map(|test| (Phase::Test, test.into()))
         );
-        let next_after = |spent: &[SpentWork], phase, after: NodeId| {
-            let cursor = Cursor {
-                phase,
-                after: after.0,
-            };
-            let page = store
-                .startable(&[], spent, Some(cursor), Bounded::new::<1>())
-                .unwrap();
-            page.items.first().map(|item| (item.phase, item.entry.node))
-        };
-        assert_eq!(
-            next_after(&[], Phase::Test, lead.node),
-            Some((Phase::Test, beside.node)),
-            "the lead before the cursor still holds back its sibling"
-        );
         let [next, _] = started(&[lead])[..] else {
             panic!("the spent lead releases its group's next test")
         };
@@ -608,10 +602,6 @@ mod tests {
         assert_eq!(
             nodes(&started(&spent)),
             [first.flaw, other.flaw].map(|flaw| (Phase::Report, flaw.into()))
-        );
-        assert_eq!(
-            next_after(&spent, Phase::Report, first.flaw.into()),
-            Some((Phase::Report, other.flaw.into()))
         );
         let exhausted = store.synthesis(&spent).unwrap().exhausted;
         let mut exhausted: Vec<_> = (exhausted.iter())

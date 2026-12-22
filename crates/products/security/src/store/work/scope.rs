@@ -96,10 +96,14 @@ pub(crate) struct Outside {
     pub(crate) candidates: u64,
 }
 
-/// The run's scope as a task begins on it: the live components in it and their interfaces,
-/// and the deployment premises at their standing, those failing excluding what rests on them.
+/// The run's scope as a task begins on it: the revision of the target it examines, the live
+/// components in it and their interfaces, and the deployment premises at their standing, those
+/// failing excluding what rests on them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub(crate) struct Scope {
+    /// As last recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<String>,
     pub(crate) components: Vec<Ref>,
     pub(crate) interfaces: Vec<ScopedInterface>,
     pub(crate) excluded: Vec<Excluded>,
@@ -138,6 +142,12 @@ pub(in crate::store) use scoped_components;
 
 pub(in crate::store) fn scope(db: &Db) -> Result<Scope> {
     let mut scope = Scope {
+        revision: optional(
+            db,
+            "SELECT note FROM event WHERE kind='examined' ORDER BY id DESC LIMIT 1",
+            Vec::new(),
+            |row| Ok(row.get(0)?),
+        )?,
         components: rows(
             db,
             concat!(
@@ -334,8 +344,9 @@ mod tests {
         assert!(survivor.in_scope);
     }
 
-    /// A task begins with the run's scope: the components in it with their interfaces, and the
-    /// deployment premises at their standing, a failing one excluded and the rest assumed.
+    /// A task begins with the run's scope: the revision last recorded, the components in it with
+    /// their interfaces, and the deployment premises at their standing, a failing one excluded
+    /// and the rest assumed.
     #[test]
     fn begin_lists_the_components_in_scope_and_the_deployment_premises() {
         let (_session, store, actor) = fixture();
@@ -347,12 +358,16 @@ mod tests {
             status: PremiseStatus::Fails,
         };
         store.set_status(&actor, fails, &text("excluded")).unwrap();
+        for revision in ["1.0", "1.1"] {
+            store.examined(&actor, &text(revision)).unwrap();
+        }
         let (settler, _) = child_agent(&store, JobState::Running);
         let begun = store
             .begin(&settler, &Begin::Settle(Listed::of([open])))
             .unwrap();
         let title = "the length is checked".to_owned();
         let scope = Scope {
+            revision: Some("1.1".to_owned()),
             components: vec![Ref {
                 id: decoder.into(),
                 title: "decoder".to_owned(),

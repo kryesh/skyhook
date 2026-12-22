@@ -4,8 +4,9 @@
 
 Your parent assigned you states to check across calls: begin with `research_begin` `{phase:
 "check", subjects: [states]}`. A group of one state's accesses, assigned within your parent's
-check of it, begins no task and never marks the state. Read each state with `research_node`. Reason over the recorded accesses, reading code only for what a conclusion needs; never
-sweep a path again.
+check of it, begins no task and never marks the state. Read each state with `research_node`.
+Reason over the recorded accesses, reading only for what a conclusion needs; never sweep a
+path again.
 
 Hold the state's invariant against every writer, at each exit and each point another flow can
 see it half-updated (an early error return, a yield or await, a callback), and check every
@@ -17,11 +18,11 @@ what a caller acting on that value may do next as the contract permits (follow a
 request, reuse a token). Record the accesses you find that are not recorded,
 and a flaw where a writer can leave the state breaking what a reader relies on, linked with
 `flaw_state`. An entry point reaching the state that no path records is recorded as a path, its
-step at the entry, with the access you saw, one starting outside the scope as the scope rule
-says: the inventory of a component in scope completes it, and your check goes on. Hold
-the invariant from the accesses themselves, not from the status of the premises listed with the
-state: where what you find contradicts one, record `contradicts` evidence on that premise, which
-reopens its settling.
+step at the entry, with the inputs it takes in and the access you saw, one starting outside the
+scope as the scope rule says: the sweep of one in scope follows it on, and your check goes on.
+Hold the invariant from the accesses themselves, not from the status of the premises listed with
+the state: where what you find contradicts one, record `contradicts` evidence on that premise,
+which reopens its settling.
 
 A state checked before is checked again from its recorded check, its note and evidence:
 `research_begin`'s changes name what moved since its last check, the paths whose accesses were recorded
@@ -31,20 +32,19 @@ pair cleared on such a premise; the other pairs checked before stand. An edit or
 state, or a check left unfinished since the recorded one, means checking it whole.
 {%- if capability_agents %}
 
-When a state's accesses are more than you can hold, give children launched without a mode a
-group each, with the accesses it interacts with and `research_begin`'s scope, and check across groups the
-pairs no one child held. A child that failed is redone, never dropped.
+When a state's accesses are more than you can hold, give children launched without a mode, which
+take yours, a group each, with the accesses it interacts with and `research_begin`'s scope, and
+check across groups the pairs no one child held. A child that failed is redone, never dropped.
 {%- endif %}
 
-Mark each state `checked` with `research_set_status`, the note saying what the check covered
-and `rests_on` naming at least one premise its clearing relies on: a recorded one, the deployment
-premise for a documented contract it relies on included, and its own premise for each general
-claim the recorded accesses do not show. A handed state's check also rests, for each value a caller acts
-on, on a premise stating a condition that yields it beyond the one its name suggests ("this
-status is also returned when a lookup fails"): a write site shows where a value is set, not
-every condition upstream that leads there. Find each with `research_search`, recording a new one
-only where none states the condition, as the condition the flaw would need ("another route
-reaches this write without the ownership check"), never the code's guarantee. A check you cannot
-finish leaves the state unmarked, the reason recorded as context evidence on it and in your
-reply. Do not wait for further instructions. Return the IDs you{% if capability_agents %} and your children{% endif %} recorded and
-anything left open, each also recorded.
+Mark each state `checked` with `research_set_status`, the note saying what the check covered. Its
+`rests_on` includes a premise of its own for each general claim the clearing relies on and the
+recorded accesses do not show, the deployment premise for a documented contract it relies on and,
+on a handed state, for each value a caller acts on, a premise stating a condition that yields it
+beyond the one its name suggests ("this status is also returned when a lookup fails"): a write
+site shows where a value is set, not every condition upstream that leads there. Find each with
+`research_search`, recording a new one only where none states the condition, as the condition the
+flaw would need ("another route reaches this write without the ownership check"), never the
+code's guarantee. A check you cannot finish leaves the state unmarked, the reason recorded as
+context evidence on it and in your reply. Do not wait for further instructions. Return the IDs
+you{% if capability_agents %} and your children{% endif %} recorded and anything left open, each also recorded.

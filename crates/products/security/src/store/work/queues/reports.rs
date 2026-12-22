@@ -97,7 +97,7 @@ mod tests {
     use super::*;
     use crate::store::tests::{
         HIGH, begun, candidate, end_job, fixture, flaw, premise, revalidate, review_at, reword,
-        scenario, sweep, test, text, validated, verdict,
+        scenario, sweep, test, text, validated, verdict, write_up,
     };
     use crate::store::work::queues::tests::{exhaust, queued};
 
@@ -122,9 +122,14 @@ mod tests {
         assert_eq!(store.run_facts().unwrap().summary.owed(Phase::Report), 1);
         test(&store, &actor, id, TestResult::Confirmed);
         assert!(owed());
-        let finding = store
-            .report(&actor, root, &text("overflow"), &text("report"))
-            .unwrap();
+        let restated = StatusChange::Flaw {
+            id: root,
+            status: FlawStatus::Suspected,
+        };
+        let marked = store.set_status(&actor, restated, &text("as it was"));
+        let owes = marked.unwrap().owed;
+        assert_eq!(owes, [], "a report decides no status of the flaw");
+        let finding = write_up(&store, &actor, root, "overflow");
         let findings = || store.coverage().unwrap().findings;
         assert!(!owed() && current(&store, finding) && findings() == 1);
         revalidate(&store, id);
@@ -133,9 +138,7 @@ mod tests {
             "a new verdict makes it stale and waits on a test of its own"
         );
         let lone = flaw(&store, &actor, scenario.component);
-        let unreported = store
-            .report(&actor, lone, &text("nothing"), &text("report"))
-            .unwrap();
+        let unreported = write_up(&store, &actor, lone, "nothing");
         assert!(
             !current(&store, unreported),
             "a finding with no scenario is not current"
@@ -152,9 +155,7 @@ mod tests {
             owed() && !current(&store, finding),
             "evidence on the finding publishes nothing"
         );
-        store
-            .report(&actor, root, &text("overflow"), &text("report"))
-            .unwrap();
+        write_up(&store, &actor, root, "overflow");
 
         let joined = candidate(&store, &actor, scenario.path, &[root]);
         for member in [id, joined] {
@@ -168,9 +169,7 @@ mod tests {
 
         let (reporter, _, _) = begun(&store, &Begin::Report(Listed::of([root])));
         revalidate(&store, id);
-        let finding = store
-            .report(&reporter, root, &text("overflow"), &text("report"))
-            .unwrap();
+        let finding = write_up(&store, &reporter, root, "overflow");
         assert!(
             !current(&store, finding),
             "a report stands on the basis its task began at"
@@ -198,9 +197,7 @@ mod tests {
         let (_, job, _) = begun(&store, &Begin::Report(Listed::of([root])));
         end_job(&store, job);
         let (reporter, job, _) = begun(&store, &Begin::Report(Listed::of([root])));
-        let finding = store
-            .report(&reporter, root, &text("overflow"), &text("report"))
-            .unwrap();
+        let finding = write_up(&store, &reporter, root, "overflow");
         end_job(&store, job);
         assert!(current(&store, finding), "it covers the one reportable");
         let proposed = text("proposed");
@@ -230,9 +227,7 @@ mod tests {
         exhaust(&store, &Begin::Settle(Listed::of([code])));
         test(&store, &actor, id, TestResult::Unavailable);
         assert!(owed());
-        store
-            .report(&actor, root, &text("overflow"), &text("report"))
-            .unwrap();
+        write_up(&store, &actor, root, "overflow");
         let coverage = store.coverage().unwrap();
         assert_eq!((coverage.findings, coverage.unproven), (0, 1));
     }
@@ -245,11 +240,7 @@ mod tests {
         let (_session, store, actor) = fixture();
         let scenario = validated(&store, &actor, "decoder");
         let (first, second) = (scenario.flaw, flaw(&store, &actor, scenario.component));
-        let report = |root| {
-            store
-                .report(&actor, root, &text("overflow"), &text("report"))
-                .unwrap()
-        };
+        let report = |root| write_up(&store, &actor, root, "overflow");
         let chain = |flaws: Vec<FlawId>| {
             let edit = CandidateEdit {
                 id: scenario.candidate,

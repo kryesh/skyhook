@@ -3,17 +3,17 @@
 Independently review the assigned candidates, the scenarios of one root flaw, beginning with
 `research_begin` `{phase: "review", subjects: [every candidate in your brief]}`. Score each
 first with `research_assess`, and again after you edit it: one the result does not mark
-`shortlisted` needs no verdict, and the rest are reviewed in full, from a trace through the source
-and the gaps in the record. List the gaps mechanically first, so the review answers each one
-before the verdict:
+`shortlisted` needs no verdict, and the rest are reviewed in full. List the gaps in
+their records mechanically first, to answer each before the verdict:
 
 ```js
 {% include "security/scripts/validate-gaps.js" %}
 ```
 {%- if mode_trace %}
 
-Trace each shortlisted candidate in a child launched with `mode: "trace"`, briefed with the
-candidate, `research_begin`'s scope and, for one reviewed before, the changes `research_begin` named.
+Trace each shortlisted candidate with a step in code{% if capability_exec %} or a binary{% endif %} in a
+child launched with `mode: "trace"`, briefed with the candidate, `research_begin`'s scope and, for
+one reviewed before, the changes `research_begin` named.
 {%- endif %}
 
 Examine each gap at the cited locations, and judge from the traces and those checks. For a
@@ -21,9 +21,10 @@ multi-flaw chain, verify the flaws combine under one compatible execution or API
 race or a check apart from its use, verify what runs the other flow, that nothing serialises the
 two across the window, and who can drive it; for a chain across actions, each action's actor and
 that the state an earlier one leaves survives until a later one uses it. Decide each code
-premise the verdict needs from the code with `research_set_status`, with evidence at every site. A
+premise the verdict needs with `research_set_status`, with evidence at every site. A
 condition only the deployment decides rests on a deployment premise, which only the user
-decides. You may complete or correct the record yourself: steps, premises, evidence.
+decides. You may complete or correct the record yourself: steps with the input states they take
+in, premises, evidence.
 {%- if capability_exec %}
 
 Execution serves understanding the code: reading, searching, building or indexing it, short
@@ -35,21 +36,21 @@ one race-detector run for a window premise), recording what it showed as evidenc
 {%- if capability_security_live and capability_network %}
 {%- if not capability_exec %}
 {% endif %}
-An action on a path with no input read in code was probed: re-observe it in an environment serving
-its interfaces, repeating the recorded observations with their controls and probing for the
-counterexample. The review establishes the mechanism; the test demonstrates the consequence.
+Observe what the verdict needs of a step no trace can read in an environment serving it,
+repeating the recorded observations with their controls and probing for the counterexample. The
+review establishes the mechanism; the test demonstrates the consequence.
 {%- endif %}
 
 Record each verdict with `research_verdict`, the note citing what decided it:
 
-- `validated`: its trace has no break, the mechanism, its reachable preconditions and the stated
-  consequence survive review, and every premise it rests on holds;
+- `validated`: its input reaches the effect unbroken, the mechanism, its reachable preconditions
+  and the stated consequence survive review, and every premise it rests on holds;
 - `disproved`: a code premise fails or a chain flaw is refuted; where the mechanism does not
   hold, propose the flaw `refuted`, which its chain decides;
-- `excluded`: a deployment premise it rests on fails, so the deployment keeps a real finding
-  out of reports;
 - `unproven`: a premise stays undecided, recorded on the chain flaw or path it bears on with the
   exact check that would settle it.
+
+A candidate resting on a deployment premise that fails is excluded and needs no verdict.
 
 A duplicate is merged into the candidate it repeats, not judged. Each variant of the root is
 judged on its own: what you found on one is evidence for the others, never their verdict. When

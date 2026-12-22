@@ -1,5 +1,6 @@
 //! Job presentation and live metadata queries.
 use super::*;
+use skyhook_config::target::TargetRef;
 use skyhook_display::job::JobOwner;
 use skyhook_display::session::StateJob;
 use skyhook_tools::diagnostic::DiagnosticViewer;
@@ -434,16 +435,17 @@ impl JobManager {
         self.newest_active(&JobFilter::owned(owner), usize::MAX).0
     }
 
-    /// Current request-time state.
+    /// `owner`'s unfinished jobs as its state shows them, for an agent running on `own`.
     pub(crate) fn active_states(
         &self,
         owner: &AgentId,
         capabilities: &CapabilitySet,
+        own: &TargetRef,
         now_millis: i64,
     ) -> Vec<StateJob> {
         self.facts(|jobs| {
             (jobs.unfinished(owner))
-                .map(|(id, _)| progress::active_job(id, jobs, capabilities, now_millis))
+                .map(|(id, _)| progress::active_job(id, jobs, capabilities, own, now_millis))
                 .collect()
         })
     }

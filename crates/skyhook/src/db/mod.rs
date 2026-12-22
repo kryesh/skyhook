@@ -42,7 +42,7 @@ pub enum DbError {
     NoWal,
     #[error("database is not a supported Skyhook database (version {0})")]
     Unsupported(i64),
-    #[error("database dictionary {0} differs from this build's")]
+    #[error("another build made this database, which this one cannot read: they differ in {0}")]
     Dictionary(&'static str),
     #[error("invalid database row: {0}")]
     Corrupt(String),

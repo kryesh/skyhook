@@ -12,8 +12,8 @@ Measure the files each path's steps enter first:
 ```
 
 {% if mode_sweep_part %}Sweep a path yourself when you can read and reason over all of it in one context. Otherwise split
-it into stretches of consecutive steps, each a coherent piece one agent can hold, and sweep
-them with `sweep-part` children:
+it into stretches of consecutive steps, the last running on to the path's end, each a coherent
+piece one agent can hold, and sweep them with `sweep-part` children:
 
 ```js
 {% include "security/scripts/sweep-stretches.js" %}
@@ -35,7 +35,10 @@ into the consumers another child swept, and record the flaws, premises and candi
 show across children. A child that failed is redone, never dropped.
 {%- endif %}
 
-Mark each path swept with `research_set_status` `{record: {kind:
-"path", id, status: "swept"}, note}`. A sweep you cannot finish leaves the path unmarked, the reason recorded
-as context evidence on it and in your reply. Do not wait for further instructions. Return the IDs
-you{% if capability_agents %} and your children{% endif %} recorded and anything left open, each also recorded.
+Given only a stretch of a path or one state's accesses, sweep that alone and leave marking to your
+parent. Otherwise mark each path swept with `research_set_status`
+`{record: {kind: "path", id, status: "swept"}, note}`. Mark one with a step you could not examine too, once
+undecided premises there state what the path and its flaws need of that step. A sweep you cannot
+finish otherwise leaves the path unmarked, the reason recorded as context evidence on it and in
+your reply. Do not wait for further instructions. Return the IDs you{% if capability_agents %} and your children{% endif %} recorded and
+anything left open, each also recorded.

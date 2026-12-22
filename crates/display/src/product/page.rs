@@ -84,12 +84,10 @@ pub enum StageState {
     Done,
     /// Work of it is running.
     Active,
-    /// Work of it is queued and none is running.
+    /// Work of it remains and none is running.
     Waiting,
     /// Not reached yet.
     Pending,
-    /// Work remains, but none is running or queued.
-    Incomplete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

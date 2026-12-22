@@ -1,0 +1,16 @@
+{%- if capability_targets %}
+
+{% include "skyhook/targets.md" %}
+{%- endif %}
+{%- if capability_agents %}
+
+{% include "skyhook/agents.md" %}
+{%- endif %}
+{%- for text in instructions %}
+
+{{ text }}
+{%- endfor %}
+
+<context>
+{{ context }}
+</context>

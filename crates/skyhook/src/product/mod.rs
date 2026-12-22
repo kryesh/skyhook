@@ -138,17 +138,15 @@ pub trait Product: Send + Sync + 'static {
         async { Err("the product has no page of its sessions".into()) }
     }
 
-    /// The saved session `session`, kept in `sessions`, as its extension's view `view`
-    /// shows it, read without opening it or configuring anything, supplying what `open`
-    /// shows.
-    fn inspect(
+    /// The product's report of the saved session `session`, kept in `sessions`: a JSON
+    /// document its own front end renders, read without opening the session or configuring
+    /// anything.
+    fn report(
         &self,
-        _view: usize,
         _sessions: &Path,
         _session: SessionId,
-        _open: Disclosed,
-    ) -> impl Future<Output = Result<Page, Error>> + Send {
-        async { Err("view is not available".into()) }
+    ) -> impl Future<Output = Result<String, Error>> + Send {
+        async { Err("the product makes no report of a session".into()) }
     }
 }
 

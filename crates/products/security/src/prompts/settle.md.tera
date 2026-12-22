@@ -1,15 +1,13 @@
 # Settling
 
 Your parent assigned you premises to settle: each one's flaws and the states they leave wrong
-bear on it. A loose-end review begins no task, so what it records reopens work: propose each
-premise's status, or record what would settle it or the evidence or edit that reopens its
-settling. {% include "security/question.md" %}
+bear on it. {% include "security/question.md" %}
 
-Settle each premise from the code{% if capability_exec %} or a binary's disassembly{% endif %}: `research_set_status` `holds` or `fails`,
-with evidence at every site the answer rests on.
+Settle each premise with `research_set_status` `holds` or `fails`, and
+evidence at every site the answer rests on.
 {%- if capability_security_live and (capability_exec or capability_network) %}
-A bounded experiment or measurement in a recorded environment (`research_list` `{record: {kind: "environment"}}`) may decide what the code alone
-cannot, such as a timing{% if capability_network %}, a reuse or the logic behind an interface without code{% else %} or a reuse{% endif %}: run it
+A bounded experiment or measurement in a recorded environment (`research_list` `{record: {kind: "environment"}}`) may decide what reading
+cannot, such as a timing{% if capability_network %}, a reuse or the logic behind an interface{% else %} or a reuse{% endif %}: run it
 yourself{% if capability_agents %} or through a child{% endif %}, and decide from what it observed against its control, cited as
 evidence.
 {%- endif %}

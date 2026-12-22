@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use skyhook::db::{Db, enum_column};
 use skyhook_base::enums::NamedEnum;
 use skyhook_base::job::JobId;
@@ -31,7 +31,7 @@ pub(crate) struct Exhausted {
 /// A deployment premise for the user to answer: undecided and not left open while a review
 /// waits on it or an unproven verdict stands on it, or carrying a status proposed within
 /// scheduled work.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Asked {
     pub(crate) premise: PremiseId,
     pub(crate) title: String,
@@ -45,9 +45,9 @@ pub(crate) struct Unproven {
     pub(crate) premises: Vec<PremiseRef>,
 }
 
-/// An interface that unswept paths reading no caller-supplied state in code wait on: no environment for any
-/// candidate serves it, or the session's probes cannot read interfaces.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+/// An interface that unswept paths wait on, with nothing on them a sweep can examine: no
+/// environment for any candidate serves it, or the session's sweeps cannot observe interfaces.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Uncovered {
     pub(crate) interface: InterfaceName,
     /// How many paths wait on it.
@@ -99,8 +99,7 @@ fn running(db: &Db) -> Result<BTreeMap<Phase, u64>> {
 pub(in crate::store) enum Fact {
     /// A live unretracted path enters outside the scope, or a live candidate starts there.
     Outside,
-    /// A live unswept path reads a recorded caller-supplied state on an interface no
-    /// environment serves.
+    /// A live unswept path within the scope waits for something a sweep can examine.
     Waiting,
     /// A deployment premise is for the user to answer, while a live candidate rests on it:
     /// carrying a proposal, or undecided and not left open while the candidate's review waits
@@ -126,8 +125,9 @@ impl Fact {
             Self::Waiting => queues::raw!(
                 "path",
                 concat!(
-                    "(SELECT status='unswept' FROM path WHERE node=n.id) AND ",
-                    queues::uncovered!("n.id")
+                    queues::unswept!("n.id"),
+                    " AND ",
+                    queues::unexaminable!("n.id")
                 )
             ),
             Self::Asked => queues::raw!(
@@ -191,19 +191,13 @@ macro_rules! unreached {
 }
 pub(in crate::store) use unreached;
 
-/// Each unswept probed path within the scope, as `w.node`, waiting on an interface, as
-/// `xi.interface`, whose recorded caller-supplied states it reads.
+/// Each waiting path, as `w.node`, with each interface it runs through, as `xi.interface`.
 macro_rules! waiting_on_uncovered {
     () => {
         concat!(
-            " FROM node_fact w CROSS JOIN ",
-            crate::store::ledger::facts::driven_reads!("xs", "w.node"),
-            " JOIN interface_location xi ON xi.location=xs.location WHERE w.fact='waiting' AND ",
-            queues::probed!("w.node"),
-            " AND NOT ",
-            queues::served!("xi.interface"),
-            " AND NOT ",
-            scope::unscoped!("w.node"),
+            " FROM node_fact w CROSS JOIN interface_location xi ON xi.location IN (",
+            crate::store::ledger::facts::sites!("w.node"),
+            ") WHERE w.fact='waiting'",
         )
     };
 }
@@ -229,7 +223,10 @@ pub(in crate::store) fn summary(db: &Db) -> Result<Summary> {
 
 /// A synthesis as one snapshot finds it, without the replies of its exhausted subjects, with
 /// the job of each one's last task: [`Store::synthesis`] reads the replies outside the snapshot.
-fn synthesis(db: &Db, spent: &queues::Spent) -> Result<(Synthesis, Vec<Option<JobId>>)> {
+pub(in crate::store) fn synthesis(
+    db: &Db,
+    spent: &queues::Spent,
+) -> Result<(Synthesis, Vec<Option<JobId>>)> {
     let work = by_phase(db, |phase| queues::owed(db, phase, spent))?;
     let owed = work
         .iter()
@@ -445,8 +442,8 @@ mod tests {
         );
     }
 
-    /// A retracted input state is read in no path's work and counts nowhere: a path reading only
-    /// it owes no sweep or probe, and an interface only it is read on waits on nothing. A
+    /// A retracted input state is read in no path's work and counts nowhere: an interface only
+    /// it is read on waits on nothing, and the path reading it there is swept by its steps. A
     /// retracted instance state leaves check coverage, and a retracted component is neither
     /// counted nor unreached. Restoring them brings their work back.
     #[test]
@@ -474,8 +471,8 @@ mod tests {
             let (coverage, synthesis) = (store.coverage().unwrap(), store.synthesis(&[]).unwrap());
             let counts = (coverage.unchecked, coverage.components, coverage.unreached);
             let uncovered = synthesis.uncovered.len();
-            let structure = [Phase::Sweep, Phase::Probe].map(|phase| queued(&store, phase));
-            (counts, synthesis.unreached, uncovered, structure.concat())
+            let swept = queued(&store, Phase::Sweep);
+            (counts, synthesis.unreached, uncovered, swept)
         };
         let swept = vec![NodeId::from(decoder.path)];
         assert_eq!(read(), ((1, 3, 1), vec![idle], 1, swept.clone()));
@@ -487,9 +484,10 @@ mod tests {
             id: idle,
             status: ComponentMark::Retracted,
         });
-        assert_eq!(read(), ((0, 2, 0), vec![], 0, vec![]));
+        let both = vec![decoder.path.into(), api.into()];
+        assert_eq!(read(), ((0, 2, 0), vec![], 0, both));
         mark(StatusChange::State(StateMark::Recorded { id: window }));
-        mark(StatusChange::State(StateMark::Recorded { id: code }));
-        assert_eq!(read(), ((1, 2, 0), vec![], 0, swept));
+        mark(StatusChange::State(StateMark::Recorded { id: interface }));
+        assert_eq!(read(), ((1, 2, 0), vec![], 1, swept));
     }
 }

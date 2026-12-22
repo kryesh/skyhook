@@ -90,14 +90,6 @@ impl Summary {
         }
     }
 
-    /// Whether the run's work is done: nothing owed, running, exhausted, asked or uncovered.
-    pub(crate) fn complete(&self) -> bool {
-        self.owed.values().all(Vec::is_empty)
-            && self.running.is_empty()
-            && self.asked.is_empty()
-            && self.uncovered == 0
-    }
-
     /// Distinct `kind` nodes owing some phase that may still start, or `None` for a kind
     /// no phase owes work on.
     pub(crate) fn owing(&self, kind: NodeKind) -> Option<u64> {
@@ -172,10 +164,9 @@ pub(crate) struct Coverage {
     pub(crate) flaws: BTreeMap<FlawStatus, u64>,
     /// Live candidates by status.
     pub(crate) candidates: BTreeMap<Status, u64>,
-    /// Current findings stating a scenario that does not stand unproven: the reports `generate`
-    /// publishes as findings.
+    /// Findings with a current write-up and a scenario that does not stand unproven.
     pub(crate) findings: u64,
-    /// Current findings whose scenarios all stand unproven.
+    /// Those with a current write-up whose scenarios all stand unproven.
     pub(crate) unproven: u64,
     /// Tasks begun, by phase.
     pub(crate) tasks: BTreeMap<Phase, u64>,
@@ -186,6 +177,21 @@ impl Coverage {
     pub(crate) fn current_findings(&self) -> u64 {
         self.findings + self.unproven
     }
+}
+
+/// Per phase, the subjects its tasks worked that neither owe it now nor are in a live task of it.
+fn done(db: &Db) -> Result<BTreeMap<Phase, u64>> {
+    counts(
+        db,
+        concat!(
+            "SELECT phase,count(*) FROM (SELECT DISTINCT tn.phase,coalesce(n.merged_into,n.id) AS \
+             node FROM task_node tn JOIN node n ON n.id=tn.node) w WHERE NOT EXISTS (SELECT 1 FROM \
+             work_owed o WHERE o.phase=w.phase AND o.node=w.node) AND (phase,node) NOT IN (SELECT \
+             phase,node FROM (",
+            tasks::live!(),
+            ")) GROUP BY phase"
+        ),
+    )
 }
 
 fn coverage(db: &Db) -> Result<Coverage> {
@@ -327,11 +333,13 @@ fn open_tests(db: &Db) -> Result<Vec<OpenTest>> {
     })
 }
 
-/// The run as the Research page shows it: its facts, what it holds and its open tests.
+/// The run as the Research page shows it: its facts, what it holds, the work done and its open
+/// tests.
 #[derive(Clone)]
 pub(crate) struct RunState {
     pub(crate) facts: Arc<RunFacts>,
     pub(crate) coverage: Arc<Coverage>,
+    pub(crate) done: BTreeMap<Phase, u64>,
     pub(crate) open_tests: Vec<OpenTest>,
 }
 
@@ -343,6 +351,7 @@ impl RunState {
                 Some(coverage) => coverage,
                 None => Arc::new(coverage(db)?),
             },
+            done: done(db)?,
             open_tests: open_tests(db)?,
         })
     }
@@ -357,10 +366,6 @@ impl Store {
                 Ok(row.get::<Option<i64>>(0)?.map(EventId))
             })
         })
-    }
-
-    pub(crate) fn coverage(&self) -> Result<Coverage> {
-        self.read(coverage)
     }
 
     pub(crate) fn run_facts(&self) -> Result<RunFacts> {
@@ -384,11 +389,6 @@ impl Store {
         cached: Option<Arc<Coverage>>,
     ) -> Result<RunState> {
         self.read(|db| RunState::read(db, facts, cached))
-    }
-
-    /// The run as the Research page shows it, read at once.
-    pub(crate) fn run_state(&self) -> Result<RunState> {
-        self.read(|db| RunState::read(db, Arc::new(RunFacts::read(db)?), None))
     }
 }
 

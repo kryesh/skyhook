@@ -29,16 +29,15 @@ use crate::store::*;
 )]
 #[kinds(
     name = Phase,
-    doc = " Work the scheduler derives: components owing an inventory look, paths a sweep or a probe,",
-    doc = " states a check across calls, premises a settling look, flaws a chain, candidates a review",
-    doc = " or a test, and root flaws a report",
+    doc = " Work the scheduler derives: components owing an inventory look, paths a sweep, states a",
+    doc = " check across calls, premises a settling look, flaws a chain, candidates a review or a test,",
+    doc = " and root flaws a report",
     derive(PartialOrd, Ord, Hash, JsonSchema)
 )]
 // In stage order, which the scheduler walks `Phase::ALL` in.
 pub(crate) enum Begin {
     Inventory(Listed<ComponentId, 1>),
     Sweep(Listed<PathId, 1>),
-    Probe(Listed<PathId, 1>),
     Check(Listed<StateId, 1>),
     Settle(Listed<PremiseId, 1>),
     Chain(Listed<FlawId, 1>),
@@ -53,7 +52,7 @@ impl Phase {
     pub(crate) const fn subject(self) -> NodeKind {
         match self {
             Self::Inventory => NodeKind::Component,
-            Self::Sweep | Self::Probe => NodeKind::Path,
+            Self::Sweep => NodeKind::Path,
             Self::Check => NodeKind::State,
             Self::Settle => NodeKind::Premise,
             Self::Chain | Self::Report => NodeKind::Flaw,
@@ -65,7 +64,7 @@ impl Phase {
     /// stage goes first and holds back the later work it touches.
     pub(crate) const fn stage(self) -> u8 {
         match self {
-            Self::Inventory | Self::Sweep | Self::Probe | Self::Check => 0,
+            Self::Inventory | Self::Sweep | Self::Check => 0,
             Self::Settle | Self::Chain => 1,
             Self::Review => 2,
             Self::Test => 3,
@@ -73,12 +72,12 @@ impl Phase {
         }
     }
 
-    /// The mode that works it.
+    /// The mode that works it, which the phase needs offered; see [`queues::mode`] for the one an
+    /// entry goes to.
     pub(crate) fn mode(self) -> ModeName {
         crate::modes::name(match self {
             Self::Inventory => "inventory",
             Self::Sweep => "sweep",
-            Self::Probe => "probe",
             Self::Check => "check",
             Self::Settle => "settle",
             Self::Chain => "chain",
@@ -105,7 +104,6 @@ macro_rules! per_phase {
         match $phase {
             crate::store::Phase::Inventory => $sql!("inventory"),
             crate::store::Phase::Sweep => $sql!("sweep"),
-            crate::store::Phase::Probe => $sql!("probe"),
             crate::store::Phase::Check => $sql!("check"),
             crate::store::Phase::Settle => $sql!("settle"),
             crate::store::Phase::Chain => $sql!("chain"),
@@ -124,7 +122,7 @@ impl Begin {
         }
         match self {
             Self::Inventory(ids) => nodes(ids),
-            Self::Sweep(ids) | Self::Probe(ids) => nodes(ids),
+            Self::Sweep(ids) => nodes(ids),
             Self::Check(ids) => nodes(ids),
             Self::Settle(ids) => nodes(ids),
             Self::Chain(ids) | Self::Report(ids) => nodes(ids),
@@ -326,7 +324,7 @@ pub(crate) struct Begun {
     #[schemars(transform = skyhook_tools::schema::Absence::List)]
     pub(crate) owned: Vec<SubjectOwned>,
     /// For each component a look begins on, the input states at its locations no path reads and
-    /// the one-step paths recorded or changed since its look.
+    /// no sweep recorded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(transform = skyhook_tools::schema::Absence::List)]
     pub(crate) leftover: Vec<SubjectLeftover>,
@@ -966,31 +964,15 @@ mod tests {
         crate::store::tests::job_state(&store, job, JobState::WaitingInput);
         let waiting = store.task_jobs().unwrap();
         assert!(waiting != running);
-        let finish = |job| {
-            end_job(&store, job);
-            store.write(|db| {
-                let seq = db.insert(
-                    "INSERT INTO entry(agent,agent_ordinal,created_millis,kind) \
-                     SELECT j.agent,(SELECT max(agent_ordinal)+1 FROM entry WHERE agent=j.agent),0,?2 \
-                     FROM job j WHERE j.id=?1",
-                    params![job, skyhook_display::session::EntryKind::JobFinished],
-                )?;
-                db.execute(
-                    "INSERT INTO job_finish(entry,job,state) VALUES (?1,?2,?3)",
-                    params![seq, job, JobState::Completed.as_str()],
-                )?;
-                Ok(seq)
-            }).unwrap()
-        };
-        let first = finish(job);
+        let first = end_job(&store, job);
         let ended = store.task_jobs().unwrap();
         assert_eq!(ended.finished, Some(first));
         let (_, unrelated) = child_agent(&store, JobState::Running);
-        finish(unrelated);
+        end_job(&store, unrelated);
         assert!(store.task_jobs().unwrap() == ended);
         crate::store::tests::job_state(&store, job, JobState::Running);
         assert!(store.task_jobs().unwrap() != ended);
-        let second = finish(job);
+        let second = end_job(&store, job);
         assert_eq!(store.task_jobs().unwrap().finished, Some(second));
     }
 }

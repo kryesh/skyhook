@@ -35,8 +35,9 @@ workers: 6
 
 # Embedded research modes replace ordinary config.yaml modes. A named override
 # replaces the WHOLE mode: include its instructions and delegation hint as needed.
-# The security guide lists each embedded mode's capabilities. To enable remote work,
-# override the relevant child mode AND give its parent all capabilities that child needs.
+# The security guide lists each embedded mode's capabilities. An override lists every
+# capability it keeps, `targets` for remote machines among them, and its parent must hold
+# all of them.
 # modes:
 #   environment:
 #     capabilities: [read, write, exec, network, mcp, targets, security.research, security.live]

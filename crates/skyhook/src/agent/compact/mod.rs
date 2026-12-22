@@ -279,9 +279,9 @@ mod tests {
         ) -> Result<(), TurnError> {
             let runtime = &self.session.runtime;
             let agent = &self.session.root;
-            let (contract, mut capabilities) = runtime
-                .held(agent, |contract, _, capabilities| {
-                    (contract.clone(), capabilities)
+            let (contract, depth, mut capabilities) = runtime
+                .held(agent, |contract, depth, capabilities| {
+                    (contract.clone(), depth, capabilities)
                 })
                 .unwrap();
             let (_, model) = contract
@@ -292,7 +292,16 @@ mod tests {
                 .open_conversation(agent, model.profile.clone())
                 .unwrap();
             let surface = crate::agent::context::Surface {
-                system: model.system.clone(),
+                system: runtime
+                    .system_prompt(
+                        agent,
+                        &contract.location,
+                        (depth, &capabilities),
+                        contract.mode.as_ref(),
+                        runtime.router.root().known_facts(),
+                    )
+                    .await
+                    .unwrap(),
                 tools: model.tools.clone(),
             };
             let (mut context, _) = crate::agent::AgentContext::open(

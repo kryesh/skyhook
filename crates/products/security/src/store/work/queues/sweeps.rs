@@ -1,110 +1,46 @@
-//! Sweep work: paths owing a sweep or a probe, and states owing a check across calls.
+//! Sweep work: paths owing a sweep, and states owing a check across calls.
 
 use super::*;
 
-/// Path `$p` is unswept, enters within the scope and reads some recorded state its caller
-/// supplies, an input or a handed one such as an instance handle: a correction of a swept path
-/// owes nothing, and a path reading none, or only retracted ones, is no flow to sweep.
+/// Path `$p` is unswept and enters within the scope: a correction of a swept path owes nothing.
 macro_rules! unswept {
     ($p:expr) => {
         concat!(
             "(SELECT status='unswept' FROM path WHERE node=",
             $p,
             ") AND NOT ",
-            $crate::store::work::scope::unscoped!($p),
-            " AND EXISTS (SELECT 1 FROM ",
-            $crate::store::ledger::facts::driven_reads!("us", $p),
-            ")"
+            $crate::store::work::scope::unscoped!($p)
         )
     };
 }
+pub(in crate::store) use unswept;
 
-/// None of path `$p`'s reads of recorded caller-supplied states sits in code: its sweep is a
-/// probe, which observes or disassembles what it cannot read.
-macro_rules! probed {
+/// A sweep can examine location row `xl` now: the session's sweeps can examine its kind, and an
+/// environment for no particular candidate serves an interface.
+macro_rules! examinable {
+    () => {
+        "(EXISTS (SELECT 1 FROM run_location xr WHERE xr.kind=xl.kind) AND (xl.kind!='interface' \
+         OR EXISTS (SELECT 1 FROM interface_location xi CROSS JOIN environment_interface xe ON \
+         xe.interface=xi.interface CROSS JOIN environment xv ON xv.id=xe.environment AND \
+         xv.candidate IS NULL WHERE xi.location=xl.id)))"
+    };
+}
+pub(in crate::store) use examinable;
+
+/// Path `$p`'s sweep waits for something to examine: it can examine none of the locations the
+/// path runs through. One running through none is read to place it.
+macro_rules! unexaminable {
     ($p:expr) => {
         concat!(
-            "NOT EXISTS (SELECT 1 FROM ",
-            $crate::store::ledger::facts::driven_reads!("xs", $p),
-            " JOIN code_location xc ON xc.location=xs.location)"
+            "(SELECT max(",
+            $crate::store::work::queues::examinable!(),
+            ") FROM (",
+            $crate::store::ledger::facts::sites!($p),
+            ") xs CROSS JOIN location xl ON xl.id=xs.location) IS 0"
         )
     };
 }
-pub(in crate::store) use probed;
-
-/// Interface `$i` is served for probing: the session's probes can read interfaces, and an
-/// environment for no particular candidate serves it.
-macro_rules! served {
-    ($i:expr) => {
-        concat!(
-            "(",
-            $crate::store::work::queues::probes!("interface"),
-            " AND EXISTS (SELECT 1 FROM environment_interface xe JOIN environment xv ON \
-             xv.id=xe.environment WHERE xe.interface=",
-            $i,
-            " AND xv.candidate IS NULL))"
-        )
-    };
-}
-pub(in crate::store) use served;
-
-/// A read of a recorded caller-supplied state on path `$p` sits on an interface that is not
-/// served.
-macro_rules! uncovered {
-    ($p:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM ",
-            $crate::store::ledger::facts::driven_reads!("xs", $p),
-            " JOIN interface_location xi ON xi.location=xs.location WHERE NOT ",
-            $crate::store::work::queues::served!("xi.interface"),
-            ")"
-        )
-    };
-}
-
-pub(in crate::store) use uncovered;
-
-/// Path `$p` owes a sweep: it is unswept and one of its input reads sits in code.
-macro_rules! sweep_owed {
-    ($p:expr) => {
-        concat!("(", unswept!($p), " AND NOT ", probed!($p), ")")
-    };
-}
-
-/// Path `$p` owes a probe: it is unswept, none of its input reads sits in code, every
-/// interface they sit on is served, and the session's probes can read binaries where one sits
-/// in a binary.
-macro_rules! probe_owed {
-    ($p:expr) => {
-        concat!(
-            "(",
-            unswept!($p),
-            " AND ",
-            probed!($p),
-            " AND NOT ",
-            uncovered!($p),
-            " AND (",
-            $crate::store::work::queues::probes!("binary"),
-            " OR NOT EXISTS (SELECT 1 FROM ",
-            $crate::store::ledger::facts::driven_reads!("xs", $p),
-            " JOIN binary_location xb ON xb.location=xs.location)))"
-        )
-    };
-}
-
-/// Path `$p`'s sweep or probe is owed and not exhausted.
-macro_rules! structure_pending {
-    ($p:expr) => {
-        concat!(
-            "(",
-            pending!("sweep", $p),
-            " OR ",
-            pending!("probe", $p),
-            ")"
-        )
-    };
-}
-pub(in crate::store) use structure_pending;
+pub(in crate::store) use unexaminable;
 
 /// How many unretracted paths access state `$s`: the more, the likelier a state keys a bundle.
 macro_rules! reach {
@@ -233,14 +169,15 @@ macro_rules! check_owed {
     };
 }
 
-/// Ready once the components its path steps through owe no pending look. Bundled by state: a
-/// path goes with every ready one sharing the state its sweep's bundle is keyed on, and alone
-/// when it accesses none.
+/// Owed unless the path waits for something to examine: what a sweep cannot examine of the rest
+/// it records as undecided premises. Ready once the components its path steps through owe no
+/// pending look. Bundled by state: a path goes with every ready one sharing the state its
+/// sweep's bundle is keyed on, and alone when it accesses none.
 pub(super) const SWEEP: Sql = phase_sql!(
     inventoried;
     "sweep",
     "path",
-    sweep_owed!("n.id"),
+    concat!(unswept!("n.id"), " AND NOT ", unexaminable!("n.id")),
     "NULL",
     concat!(
         "WITH bk(state) AS MATERIALIZED (SELECT ",
@@ -254,27 +191,40 @@ pub(super) const SWEEP: Sql = phase_sql!(
     )
 );
 
-/// Ready, as a sweep is, once the components its path steps through owe no pending look.
-pub(super) const PROBE: Sql = phase_sql!(
-    inventoried;
-    "probe",
-    "path",
-    probe_owed!("n.id"),
-    "NULL",
-    "NULL"
-);
+/// The mode that works `phase`'s entries on `nodes`: sweeps go to the one that can run and
+/// observe the target only while there is something on their paths for it to.
+pub(in crate::store) fn mode(db: &Db, phase: Phase, nodes: &[NodeId]) -> Result<ModeName> {
+    let observes = phase == Phase::Sweep
+        && stored(
+            db,
+            concat!(
+                "SELECT EXISTS (SELECT 1 FROM json_each(?1) j WHERE EXISTS (SELECT 1 FROM (",
+                crate::store::ledger::facts::sites!("j.value"),
+                ") xs CROSS JOIN location xl ON xl.id=xs.location WHERE xl.kind!='code' AND ",
+                examinable!(),
+                "))"
+            ),
+            params![json_list(nodes)?],
+            |row| Ok(row.get(0)?),
+        )?;
+    Ok(if observes {
+        crate::modes::probe()
+    } else {
+        phase.mode()
+    })
+}
 
-/// Ready once no path accessing it owes a pending sweep or probe: an access a path's sweep
-/// records later owes the check again. Bundled by state: a state goes with every ready one
-/// sharing the state its check's bundle is keyed on, the instance states written on the paths
-/// accessing a handed state with it.
+/// Ready once no path accessing it owes a pending sweep: an access a path's sweep records later
+/// owes the check again. Bundled by state: a state goes with every ready one sharing the state
+/// its check's bundle is keyed on, the instance states written on the paths accessing a handed
+/// state with it.
 pub(super) const CHECK: Sql = phase_sql!(
     "check",
     "state",
     check_owed!("n.id"),
     concat!(
         "NOT EXISTS (SELECT 1 FROM path_state rk WHERE rk.state=n.id AND ",
-        structure_pending!("rk.path"),
+        pending!("sweep", "rk.path"),
         ")"
     ),
     "NULL",
@@ -292,25 +242,27 @@ pub(super) const CHECK: Sql = phase_sql!(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use skyhook_base::bounded::Bounded;
+
     use super::*;
     use crate::store::tests::{
-        HIGH, access, assess, begun, check, component, daemon, decide, end_job, fixture, flaw,
-        location, operation, path, path_from, premise, restep, scenario, serve, state, sweep, text,
-        upserted, validated, verdict, workable, workable_blocking,
+        HIGH, access, assess, begun, check, component, daemon, decide, edit, end_job, fixture,
+        flaw, location, look, operation, path, path_from, premise, restep, route, scenario, serve,
+        state, sweep, text, unlooked, validated, verdict, workable_blocking, write_up,
     };
-    use crate::store::work::queues::inventory::tests::{entered, look};
     use crate::store::work::queues::tests::{exhaust, queued, status};
-    use skyhook_display::tool::policy::{Capability, CapabilitySet};
+    use skyhook_display::tool::policy::Capability;
 
     /// A path is owed one sweep: two tasks leaving it unswept exhaust it, with their child's
     /// reply, until it is marked unswept or its path changes; once swept, a later correction
-    /// owes nothing. An unswept mark leaves its candidates' settled work settled. A duplicate
-    /// path whose input read is moved to the path it repeats owes nothing.
+    /// owes nothing. An unswept mark leaves its candidates' settled work settled. One reading
+    /// nothing, or with no step yet, is owed a sweep as any other.
     #[test]
     fn a_path_is_swept_once() {
         let (_session, store, actor) = fixture();
         let scenario = validated(&store, &actor, "decoder");
-        let route = NodeId::from(scenario.path);
+        let owed = NodeId::from(scenario.path);
         let sweep_work = Begin::Sweep(Listed::of([scenario.path]));
         exhaust(&store, &sweep_work);
         let unswept = StatusChange::Path {
@@ -322,7 +274,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             queued(&store, Phase::Sweep),
-            [route],
+            [owed],
             "an unswept mark offers the sweep again"
         );
         assert_eq!(
@@ -338,7 +290,7 @@ mod tests {
                 .iter()
                 .map(|entry| (entry.node, entry.reply.as_deref()))
                 .collect::<Vec<_>>(),
-            [(route, None)]
+            [(owed, None)]
         );
         let correct = |note: &str| {
             let steps = [(scenario.component, "calls"), (scenario.component, note)];
@@ -347,7 +299,7 @@ mod tests {
         correct("returns");
         assert_eq!(
             queued(&store, Phase::Sweep),
-            [route],
+            [owed],
             "a corrected path is offered again"
         );
         sweep(&store, scenario.path);
@@ -357,46 +309,12 @@ mod tests {
             "a swept path stays swept"
         );
 
-        let duplicate = path(&store, &actor, "decoder again", &[scenario.component]);
-        assert_eq!(queued(&store, Phase::Sweep), [NodeId::from(duplicate)]);
-        let NodeView::Path(view) = store.node(duplicate.into()).unwrap() else {
-            panic!("a path")
-        };
-        let read = &view.states[0];
-        let unlink = Edge::PathState {
-            path: duplicate,
-            state: read.id,
-            access: read.access,
-            location: read.location.clone(),
-        };
-        store.relink(&actor, &[], &[unlink]).unwrap();
-        let read = access(scenario.path, read.id, read.access, read.location.clone());
-        store.relink(&actor, &[read], &[]).unwrap();
-        assert!(
-            queued(&store, Phase::Sweep).is_empty(),
-            "a path reading no input owes no sweep"
-        );
-        let at = location("decoder again/net.c", 2);
-        let [inner, handle] =
-            [NewState::Instance, NewState::Handed].map(|scope| state(&store, &actor, scope));
-        store
-            .relink(
-                &actor,
-                &[access(duplicate, inner, Access::Read, at.clone())],
-                &[],
-            )
-            .unwrap();
-        assert!(
-            queued(&store, Phase::Sweep).is_empty(),
-            "a path reading only its instance's state owes no sweep"
-        );
-        store
-            .relink(&actor, &[access(duplicate, handle, Access::Read, at)], &[])
-            .unwrap();
+        let entry = Some(location("decoder/timer.c", 1));
+        let timer = route(&store, &actor, "timer", &[scenario.component], entry);
+        let stepless = route(&store, &actor, "stepless", &[], None);
         assert_eq!(
             queued(&store, Phase::Sweep),
-            [NodeId::from(duplicate)],
-            "a path driven by a handle its caller holds owes a sweep"
+            [NodeId::from(timer), stepless.into()]
         );
     }
 
@@ -447,9 +365,7 @@ mod tests {
         let coverage = store.coverage().unwrap();
         assert_eq!((coverage.paths, coverage.unreached), (0, 1));
         verdict(&store, scenario.candidate, Verdict::Validated);
-        let finding = store
-            .report(&actor, scenario.flaw, &text("overflow"), &text("report"))
-            .unwrap();
+        let finding = write_up(&store, &actor, scenario.flaw, "overflow");
         let current = || {
             let NodeView::Candidate(candidate) = store.node(scenario.candidate.into()).unwrap()
             else {
@@ -475,7 +391,7 @@ mod tests {
     fn a_state_is_checked_again_after_a_later_access() {
         let (_session, store, actor) = fixture();
         let decoder = component(&store, &actor, "decoder");
-        let gateway = entered(&store, &actor, "gateway");
+        let gateway = unlooked(&store, &actor, "gateway");
         let held = path(&store, &actor, "held", &[gateway, decoder]);
         let [apart, stream, later] =
             ["apart", "stream", "later"].map(|name| path(&store, &actor, name, &[decoder]));
@@ -514,13 +430,10 @@ mod tests {
             id: window,
             rests_on: Some(vec![basis]).try_into().unwrap(),
         };
-        store
-            .set_status(
-                &checker,
-                StatusChange::State(checked),
-                &text("every writer meets every reader"),
-            )
-            .unwrap();
+        let checked = StatusChange::State(checked);
+        let note = text("every writer meets every reader");
+        let marked = store.set_status(&checker, checked.clone(), &note).unwrap();
+        assert_eq!(json!(marked), json!({"status": "checked", "owed": []}));
         end_job(&store, job);
         assert!(check().is_empty(), "its own check's accesses");
         assert_eq!(coverage(), (1, 0));
@@ -532,6 +445,9 @@ mod tests {
         let read = access(later, window, Access::Read, at(5));
         store.relink(&actor, &[read], &[]).unwrap();
         assert_eq!(owed(), 1, "a later access");
+        let marked = store.set_status(&actor, checked, &note).unwrap();
+        let unheld = json!({"status": "recorded", "owed": ["check"]});
+        assert_eq!(json!(marked), unheld, "a check outside its task");
         assert_eq!(coverage(), (0, 1), "the previous check is stale");
         assert!(check().is_empty(), "its accessor's sweep comes first");
         sweep(&store, later);
@@ -618,116 +534,149 @@ mod tests {
         );
     }
 
-    /// A path reading an input in code is swept by reading it. One reading none is probed: one
-    /// reading only from a binary where the session's probes read binaries, one reading on an
-    /// interface only once an environment for any candidate serves it and the session's probes
-    /// read interfaces; until then it is listed uncovered, and holds back no chain. A new environment for any candidate gives an
-    /// unswept probe fresh tries when it serves an interface the probe reads recorded input
-    /// states on, or the probe reads only binaries, but owes a swept one nothing; one recorded
-    /// within a probe offers no other probe again.
+    /// The sweeps `store` starts, each with its mode.
+    fn started(store: &Store) -> Vec<(NodeId, String)> {
+        let page = store.startable(&[], &[], Bounded::new::<10>());
+        (page.unwrap().items.into_iter())
+            .filter(|item| item.phase == Phase::Sweep)
+            .map(|item| (item.entry.node, item.mode.to_string()))
+            .collect()
+    }
+
+    /// A path owes its sweep while the session can examine any location it runs through, whatever
+    /// it reads there: code always, a binary with `exec`, an interface working live once an
+    /// environment for any candidate serves it. One with none waits, its interfaces listed
+    /// uncovered, and holds back no chain. The sweep goes to the mode that can run and observe
+    /// the target only while there is something on the path for it to.
     #[test]
-    fn a_path_without_code_is_probed_once_its_interfaces_are_served() {
-        let uncovered = |store: &Store| {
+    fn a_path_is_swept_while_any_of_it_can_be_examined() {
+        let (_session, store, actor) = fixture();
+        // Serving an interface owes its component a look, which holds back no path here: none
+        // steps through it.
+        component(&store, &actor, "gateway");
+        let handler = component(&store, &actor, "handler");
+        let api = operation("gateway-api");
+        let entered = |name, at| path_from(&store, &actor, name, &[handler], at);
+        let code = path(&store, &actor, "code", &[handler]);
+        let binary = entered("daemon", daemon(0x4012a0));
+        let interface = entered("api", api.clone());
+        let handled = entered("handled", api.clone());
+        let calling = path(&store, &actor, "calling", &[handler]);
+        let unread = route(&store, &actor, "unread", &[handler], Some(api.clone()));
+        for (path, at) in [(handled, location("handler/lib.c", 9)), (calling, api)] {
+            let step = json!([{"component": handler, "location": at, "note": "handles it"}]);
+            edit(&store, &actor, path, json!({"steps": step})).unwrap();
+        }
+        let [code, binary, interface, handled, calling, unread] =
+            [code, binary, interface, handled, calling, unread].map(NodeId::from);
+        let (sweep_mode, probe) = ("sweep".to_owned(), "probe".to_owned());
+        let uncovered = || {
             (store.synthesis(&[]).unwrap().uncovered.into_iter())
                 .map(|uncovered| (uncovered.interface.to_string(), uncovered.paths))
                 .collect::<Vec<_>>()
         };
-        let (_session, store, actor) = fixture();
-        let gateway = component(&store, &actor, "gateway");
-        let api = || path_from(&store, &actor, "api", &[gateway], operation("gateway-api"));
-        let (code, interface, mixed) = (path(&store, &actor, "code", &[gateway]), api(), api());
-        let binary = path_from(&store, &actor, "daemon", &[gateway], daemon(0x4012a0));
-        let NodeView::Path(view) = store.node(code.into()).unwrap() else {
-            panic!("a path")
-        };
-        let read = &view.states[0];
-        let link = access(mixed, read.id, read.access, read.location.clone());
-        store.relink(&actor, &[link], &[]).unwrap();
-        let owed = |phase| queued(&store, phase);
-        assert_eq!(
-            owed(Phase::Sweep),
-            [NodeId::from(code), mixed.into()],
-            "code wins"
-        );
-        assert_eq!(owed(Phase::Probe), [NodeId::from(binary)]);
-        assert_eq!(uncovered(&store), [("gateway-api".to_owned(), 1)]);
+        let waiting = [("gateway-api".to_owned(), 2)];
+        let unserved = [
+            (code, sweep_mode.clone()),
+            (binary, probe.clone()),
+            (handled, sweep_mode.clone()),
+            (calling, sweep_mode.clone()),
+        ];
+        assert_eq!(started(&store), unserved);
+        assert_eq!(uncovered(), waiting);
 
-        let loose = flaw(&store, &actor, gateway);
-        for swept in [code, mixed, binary] {
-            sweep(&store, swept);
-        }
-        assert_eq!(
-            owed(Phase::Chain),
-            [NodeId::from(loose)],
-            "an uncovered probe holds back no chain"
-        );
         serve(&store, &actor, &["gateway-api"]).unwrap();
-        assert_eq!(owed(Phase::Probe), [NodeId::from(interface)]);
-        assert!(uncovered(&store).is_empty());
-        assert!(owed(Phase::Chain).is_empty(), "a covered probe comes first");
-        sweep(&store, interface);
-
-        component(&store, &actor, "admin");
-        let binary = path_from(&store, &actor, "service", &[gateway], daemon(0x4013a0));
-        let api = |name| path_from(&store, &actor, name, &[gateway], operation("gateway-api"));
-        let upload = api("upload");
-
-        // Each kind of probe is owed only where the session's probes can read it.
         let live = crate::capabilities::SecurityCapability::Live.capability();
-        for (blocked, probed, covered) in [(live, binary, false), (Capability::Exec, upload, true)]
-        {
-            let limited = workable_blocking(CapabilitySet::from_iter([blocked]));
+        let block = |blocked: &[Capability]| {
+            let limited = workable_blocking(blocked.iter().cloned().collect());
             store.open_run(None, &limited).unwrap();
-            assert_eq!(owed(Phase::Probe), [NodeId::from(probed)]);
-            assert_eq!(uncovered(&store).is_empty(), covered);
-        }
-        store.open_run(None, &workable()).unwrap();
+        };
+        let reading = [code, handled, calling].map(|path| (path, sweep_mode.clone()));
+        let served = [interface, handled, calling, unread].map(|path| (path, probe.clone()));
+        block(std::slice::from_ref(&live));
+        assert_eq!(started(&store), unserved);
+        assert_eq!(uncovered(), waiting);
+        block(&[live, Capability::Exec]);
+        assert_eq!(started(&store), reading, "no mode runs or observes");
+        block(&[Capability::Exec]);
+        let observing = [&reading[..1], &served[..]].concat();
+        assert_eq!(started(&store), observing);
+        assert!(uncovered().is_empty(), "a binary is no interface");
+        block(&[]);
+        let all = [&unserved[..2], &served[..]].concat();
+        assert_eq!(started(&store), all);
 
-        let (probing, swept) = (api("download"), api("list"));
-        let admin = NewState::Input(NewInput {
-            title: text("admin"),
-            body: text("an entry recorded in error"),
-            location: operation("admin-api"),
-            trust: Trust::Untrusted,
-        });
-        let admin: StateId = upserted(
-            store
-                .upsert(&actor, &Upsert::Create(NewNode::State(admin)))
-                .unwrap(),
-        );
-        let link = access(upload, admin, Access::Read, operation("admin-api"));
-        store.relink(&actor, &[link], &[]).unwrap();
-        let retracted = StatusChange::State(StateMark::Retracted { id: admin });
-        store
-            .set_status(&actor, retracted, &text("in error"))
-            .unwrap();
-        serve(&store, &actor, &["gateway-api"]).unwrap();
+        let loose = flaw(&store, &actor, handler);
+        for path in [code, binary, handled, calling] {
+            sweep(&store, PathId(path.0));
+        }
+        let chained = || queued(&store, Phase::Chain) == [NodeId::from(loose)];
+        assert!(!chained(), "a sweep it can start comes first");
+        block(&[Capability::Network]);
+        assert!(chained(), "a waiting path holds back nothing");
+    }
+
+    /// A new environment that may show what a location does, an interface it serves or any binary,
+    /// gives an unfinished sweep of a path through it and an undecided premise there fresh tries,
+    /// but owes nothing swept or decided, and nothing of code alone; one recorded within
+    /// scheduled work is that work's own.
+    #[test]
+    fn an_environment_gives_what_it_may_show_fresh_tries() {
+        let (_session, store, actor) = fixture();
+        let handler = component(&store, &actor, "handler");
+        for served in ["gateway", "admin"] {
+            component(&store, &actor, served);
+        }
+        let entered = |name, at| path_from(&store, &actor, name, &[handler], at);
+        serve(&store, &actor, &["gateway-api", "admin-api"]).unwrap();
+        let code = path(&store, &actor, "code", &[handler]);
+        let binary = entered("daemon", daemon(0x4012a0));
+        let [api, swept] = ["api", "swept"].map(|name| entered(name, operation("gateway-api")));
         sweep(&store, swept);
-        exhaust(&store, &Begin::Probe(Listed::of([binary])));
-        exhaust(&store, &Begin::Probe(Listed::of([upload])));
-        let (prober, _, _) = begun(&store, &Begin::Probe(Listed::of([probing])));
-        serve(&store, &prober, &["gateway-api"]).unwrap();
-        assert!(
-            queued(&store, Phase::Probe).is_empty(),
-            "recorded within a probe"
-        );
+        let premise_at = |at: Location| {
+            let premise = premise(&store, &actor, PremiseScope::Code);
+            edit(&store, &actor, premise, json!({"location": at})).unwrap();
+            let relies = Edge::PathPremise {
+                path: swept,
+                premise,
+            };
+            store.relink(&actor, &[relies], &[]).unwrap();
+            premise
+        };
+        let [reasoned, observed, decided] = [
+            location("gateway/lib.c", 4),
+            operation("gateway-api"),
+            operation("gateway-api"),
+        ]
+        .map(premise_at);
+        decide(&store, decided, PremiseStatus::Holds);
+        for path in [code, binary, api] {
+            exhaust(&store, &Begin::Sweep(Listed::of([path])));
+        }
+        for premise in [reasoned, observed] {
+            exhaust(&store, &Begin::Settle(Listed::of([premise])));
+        }
+        let offered = || [Phase::Sweep, Phase::Settle].map(|phase| queued(&store, phase));
+        let (sweeper, job, _) = begun(&store, &Begin::Sweep(Listed::of([api])));
+        serve(&store, &sweeper, &["gateway-api"]).unwrap();
+        end_job(&store, job);
+        assert_eq!(offered(), [vec![], vec![]], "an agent's own copy");
         serve(&store, &actor, &["admin-api"]).unwrap();
-        assert_eq!(queued(&store, Phase::Probe), [NodeId::from(binary)]);
+        assert_eq!(offered(), [vec![binary.into()], vec![]]);
         serve(&store, &actor, &["gateway-api"]).unwrap();
         assert_eq!(
-            queued(&store, Phase::Probe),
-            [NodeId::from(binary), upload.into()]
+            offered(),
+            [vec![binary.into(), api.into()], vec![observed.into()]]
         );
     }
 
     /// A path's sweep waits while a component it steps through, at any place, owes a look:
-    /// while the look is owed or live, and not once it is marked or exhausted. A probe waits
-    /// the same way.
+    /// while the look is owed or live, and not once it is marked or exhausted.
     #[test]
     fn a_sweep_waits_for_the_looks_of_its_components() {
         let (_session, store, actor) = fixture();
         let internal = component(&store, &actor, "internal");
-        let gateway = entered(&store, &actor, "gateway");
+        let gateway = unlooked(&store, &actor, "gateway");
         let request = path(&store, &actor, "request", &[internal, gateway]);
         let swept = || queued(&store, Phase::Sweep);
         assert!(swept().is_empty(), "an owed look");
@@ -741,7 +690,7 @@ mod tests {
         end_job(&store, job);
         assert_eq!(swept(), [NodeId::from(request)], "a marked look");
 
-        let parser = entered(&store, &actor, "parser");
+        let parser = unlooked(&store, &actor, "parser");
         let parse = path(&store, &actor, "parse", &[parser]);
         assert_eq!(swept(), [NodeId::from(request)]);
         exhaust(&store, &Begin::Inventory(Listed::of([parser])));
@@ -750,11 +699,5 @@ mod tests {
             [NodeId::from(request), parse.into()],
             "an exhausted look"
         );
-
-        let daemon_ = entered(&store, &actor, "daemon");
-        let probed = path_from(&store, &actor, "daemon", &[daemon_], daemon(0x4012a0));
-        assert!(queued(&store, Phase::Probe).is_empty());
-        look(&store, daemon_);
-        assert_eq!(queued(&store, Phase::Probe), [NodeId::from(probed)]);
     }
 }
