@@ -252,7 +252,7 @@ mod tests {
             (
                 ToolOptions::default(),
                 "Read.",
-                "Read.\n\nResult: `JobView<string>`",
+                "Read.\n\n.result: `string`",
             ),
         ] {
             let mut builder = ToolRegistryBuilder::default();

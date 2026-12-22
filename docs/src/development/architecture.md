@@ -1618,8 +1618,9 @@ Only MCP tools register a server-supplied JSON schema. Typed registrations gener
 output schemas, and a unit registration completes its job without a result. A conditional
 property must point to an object in the declared input or result schema. A registration
 shares its fixed result schema across agents and calls whether the registry appends a compact
-result type to the description or leaves the supplied text intact. Imported MCP tools share
-the schema of the MCP result envelope and keep their adapted descriptions. Model and JavaScript
+`.result` type to the description or leaves the supplied text intact. The system prompt
+describes the common `JobView` envelope once. Imported MCP tools share the schema of the MCP
+result envelope and keep their adapted descriptions. Model and JavaScript
 calls share tool definitions, capabilities and policy. The executor handles both, except where
 it delegates [script reads](#script-execution) to the session's root. A registration admits a
 call once, before authorization, turning its parsed input into the call it runs. Only model

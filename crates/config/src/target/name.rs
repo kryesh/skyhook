@@ -102,10 +102,7 @@ impl TargetRef {
     /// The `target` property through which a caller that can select targets
     /// chooses where an operation runs; omitted, it runs where the caller does.
     pub fn schema() -> serde_json::Value {
-        serde_json::json!({
-            "type": ["string", "null"],
-            "description": "Execution target"
-        })
+        serde_json::json!({"type": ["string", "null"]})
     }
 
     pub fn as_str(&self) -> &str {

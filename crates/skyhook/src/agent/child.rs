@@ -85,7 +85,11 @@ pub(super) fn register_child_agent(
     let modes = modes.modes.clone();
     builder.register(
         skyhook_display::tool::names::AGENT,
-        "Start a child agent. Names are unique among your installed children, even after they finish. Reusing an installed name fails immediately and identifies its job. With `bg:true`, a job ID means the launch is underway, not that the child started. Later failures arrive as job events. Send follow-ups or answers (keyed by question header for merged questions) with control({job: id_or_name, send: ...}); they arrive at its next model-request boundary. Earlier replies arrive as events; a foreground call's result carries them in `messages` instead. Foreground calls normally wait for the final JobView. If the child asks, you get a question event and your blocked call moves to the background: `agent` returns the child job in state waiting_input; `script` returns the running script job while its `tool.agent` keeps waiting. Sending input to a completed, failed, interrupted or cancelled child resumes its retained history under the same job ID",
+        "Start a child. Your children keep their names after completion. Reuse fails immediately and identifies the job. With `bg:true`, check for failure: an ID doesn't confirm startup. Later failures arrive as job events.
+
+Foreground calls wait for completion. If the child asks, you get a question event and your blocked call moves to the background: `agent` returns the `waiting_input` child, `script` the running script. By default `await tool.agent(...)` still waits for the final JobView, so WorkPool can bound concurrency. Interim replies arrive as events (background) or in `messages` (foreground).
+
+`control({job,send})` delivers answers or follow-ups at the next model request or resumes a completed, failed, interrupted or cancelled child with history and job ID intact. Key merged answers by question header.",
         ToolOptions::default().job_role(skyhook_display::job::JobRole::Agent)
             .result::<crate::job::ChildResult>()
             .named()

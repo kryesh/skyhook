@@ -196,7 +196,6 @@ impl LinePage {
     }
 }
 
-/// What `start` counts; copy it from the page that returned next_start
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PageUnit {

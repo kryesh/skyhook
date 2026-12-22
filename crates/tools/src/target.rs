@@ -55,8 +55,7 @@ impl TargetedPath {
 
     /// The `target` property schemas add where the caller can select targets.
     /// It names the host holding a path, which need not be where the operation
-    /// runs, so its wording differs from [`TargetRef::schema`]. Arguments also
-    /// accept null for an omitted target; results omit it.
+    /// runs. Arguments accept null for an omitted target; results omit it.
     pub fn target_schema(contract: &schemars::generate::Contract) -> serde_json::Value {
         let types = if contract.is_deserialize() {
             serde_json::json!(["string", "null"])

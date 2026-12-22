@@ -9,7 +9,7 @@ pub mod names {
     pub const SCRIPT: &str = "script";
 }
 
-/// The schema keyword marking a type the prompt spells out in full, holding the name a result
+/// The schema keyword marking a type described in the prompt, holding the name a result
 /// type gives it instead of expanding it. A mark, not a title, so that a host type sharing the
 /// name keeps its fields.
 pub const DOCUMENTED: &str = "x-skyhook-documented";

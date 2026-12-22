@@ -1208,8 +1208,9 @@ mode instructions. Templates are named by a `TemplateName`, the name they are re
 A mode whose `instructions` is `Instructions::Template(name)` is told that template; configuration spells only text, and `dump config` leaves a template out. Each template
 renders from the agent's context (`role`, `available_depth`, `mode`, `rooting`, `context`,
 `job_view`, and a flag per capability and per mode), when the agent's contract
-is fixed: `Prompts::edition` renders a mode's instructions for an agent entering it. The role is
-`root` for a root with `Interactive` and `child` for an agent working an assigned task,
+is fixed: `Prompts::edition` renders a mode's instructions for an agent entering it. `job_view`
+gives the full generated `JobView` type; the built-in prompt summarizes the envelope instead.
+The role is `root` for a root with `Interactive` and `child` for an agent working an assigned task,
 including an unattended root. Only actual children receive the active-work completion rule.
 `capability_<name>` says whether the agent holds each built-in and declared capability
 (`capability_agents`, `capability_security_research` for `security.research`); `mode_<name>` says

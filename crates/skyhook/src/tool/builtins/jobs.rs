@@ -23,7 +23,7 @@ pub(crate) fn register(
     let admitted = jobs.clone();
     builder.register(
         "jobs",
-        "List jobs (default: yours, active), excluding this call and its containing script. `older` counts earlier matches. With `job`, return its JobView immediately, not another wrapper. Whole reads attach saved images; field reads return a page in preview. Use `wait` for background completion",
+        "With `job`, return its JobView immediately, not the listing below. Whole reads attach saved images; field pages appear in `.presentation.preview`.\n\nOtherwise list jobs oldest first (default: yours, active), excluding this call and its containing script. `older` counts earlier matches.",
         ToolOptions::default().result::<JobListing>(),
         move |args: JobsArgs| {
             let (jobs, schemas) = (admitted.clone(), &skyhook_display::job::JOB_VIEW_SCHEMAS);
@@ -158,34 +158,34 @@ async fn list(
 #[serde(deny_unknown_fields)]
 struct JobsArgs {
     job: Option<JobId>,
-    /// Listing only: include finished jobs
+    /// List: include finished jobs
     #[serde(default)]
     all: bool,
-    /// Listing only: agent job ID, `root` or `session` (all agents); default: this agent. Includes script calls
+    /// List: agent job ID, `root` or `session` (all agents). Includes script calls
     owner: Option<Scope>,
-    /// Listing only: exact tool name
+    /// List: exact tool name
     tool: Option<String>,
-    /// Listing only: IDs below this one; use the first listed ID for older jobs
+    /// List: lower IDs; pass the first listed ID for older jobs
     before: Option<JobId>,
-    /// JSON Pointer in saved output, e.g. /result/stdout. Reuse `field` from a capture or truncation
+    /// JSON Pointer, e.g. `/result/stdout`; reuse `field` from captures or truncations
     field: Option<FieldPointer>,
-    /// One-based first line of text, or element, member or query match of JSON; use returned next_start to continue
+    /// One-based line, element, member or query match. Repeat filters with `next_start`. For truncated JSON without `kept`, use `shown + 1`
     #[schemars(range(min = 1), extend("default" = 1))]
     start: Option<usize>,
-    /// Required with start > 1 on a JSON field
+    /// Use the preview key, e.g. `matches`; required for JSON `start` > 1
     unit: Option<PageUnit>,
-    /// Maximum returned lines (including match context), values or query matches; without job, the newest jobs listed
+    /// Maximum jobs (newest) or page entries (including context)
     #[schemars(extend("default" = DEFAULT_LIMIT))]
     limit: Option<PageLimit>,
-    /// Case-sensitive regex keeping the lines of text, or the elements and members of JSON whose compact JSON matches; use (?i) for case-insensitive matching
+    /// Regex on lines or compact JSON elements/members. Case-sensitive unless `(?i)`
     pattern: Option<String>,
-    /// Text fields: surrounding lines per pattern match
+    /// Text lines around each pattern match
     #[schemars(range(min = 0, max = MAX_CONTEXT), extend("default" = 0))]
     context: Option<usize>,
-    /// Text fields: zero-based UTF-8 byte offset within the starting line; use returned next_offset to continue
+    /// UTF-8 bytes into the starting line; pass `next_offset` if present
     #[schemars(range(min = 0), extend("default" = 0))]
     offset: Option<usize>,
-    /// JSONPath (RFC 9535) query over a JSON field, with `$` as the field, e.g. $[?search(@.name, '^api') && @.phase == 'Failed']; returns matches with their pointers. Numeric comparisons use double precision
+    /// JSONPath (RFC 9535) instead of `pattern`. `$` is the field. Returns `{at,value}` matches with JSON Pointers. Numbers compare as doubles
     query: Option<String>,
 }
 

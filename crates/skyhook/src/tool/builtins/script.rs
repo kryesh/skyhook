@@ -48,21 +48,23 @@ struct ScriptArgs {
     source: String,
 }
 
-const SCRIPT_DESCRIPTION: &str = r#"Run an async JavaScript function body with top-level await/return to compute over tool results and files. `value` is the returned JSON (null without return). `console.log(...values)` and `console.error(...values)` capture text/JSON in `console` and `stderr` respectively, without failing the script. The envelope's state/error report failure; `failure` holds a thrown error's other properties (such as cause), when it has any. The host is reached only through `tool`: no imports or host globals, and no global `fetch` (use `tool.fetch(...)`). Returned values convert to JSON: nested promises/builders are awaited and native values take their JSON form. Conversion runs after the body returns, beyond its try/catch: as in JSON.stringify, undefined members are omitted and undefined array elements become null; functions, symbols, cycles and throwing or rejecting members become null and fail the script, listed by path. Arguments omit undefined properties.
+const SCRIPT_DESCRIPTION: &str = r#"Async JavaScript body (top-level await/return). Host access only via `tool.*`; no imports or global fetch.
 
-Awaiting a tool call yields its JobView; operational failures are `failed` envelopes, not throws. Read `r.result`, or `r.unwrap()`: the native payload itself (`r.unwrap().stdout`; `null` if none) when completed; otherwise it throws, with `.response`, `.output` (possibly `null`), and `.job` and `.code` when present. Absent optional tool-response fields (`x?`) read as `null`, or as the value their absence stands for: `completed` for `state`, and `""`, `[]`, `0` or `false` for empty text, lists, counts and flags. Example: `const file = (await tool.read({path:"README.md"})).unwrap();`. Omitted arguments keep schema defaults. Builders execute once when awaited/returned. Promise.all runs independent calls together.
+`const call = tool.read({path}); const r = await call;` Awaiting or returning the same call reuses one execution. `r` is the JobView: check `r.state`, not `call.state`. Failures return `failed` rather than throwing. `r.unwrap()` returns the completed `r.result` (null if absent), else throws with `.response`, `.output` and optional `.job`, `.code`. Absent fields read as null or implicit values (state: completed; empty text/lists/counts/flags: "", [], 0, false).
 
-`await sleep(ms)` waits ms milliseconds. Unawaited promises, sleeps and timers do not keep scripts alive; use background jobs for lasting work.
+JSON return (`value`, default null) resolves nested promises/calls outside try/catch. Undefined properties disappear (also in arguments), undefined array entries become null. Functions, symbols, cycles and throwing/rejecting members become null and fail conversion with paths. `console.log`/`console.error` capture `console`/`stderr`; `failure` holds extra error properties. Unawaited work doesn't keep scripts alive. `await sleep(ms)` delays. `await receive()` gets this script's next input (requires bg:true).
 
-`new WorkPool(n).map(items,worker)` or `.run([fn1,fn2,...])` returns an async iterable of {index,value} in completion order, at most n workers. run takes exactly one array of functions called with no arguments; invalid arguments throw before any task starts. index identifies the original input; value is what the worker returned; a worker that throws yields {index,error} instead. Breaking stops scheduling and awaits running workers. `.feed(next,worker,{wake?})` runs work that becomes ready over time: it calls `await next(running,free)` (running: a Map of key to item; free: open slots) whenever a slot frees, starts the returned items whose `key` is not running (extras wait their turn before next is called again), and yields {key,item,value} or {key,item,error} per completion; it ends when nothing runs and next starts nothing. `wake` (e.g. `receive`) is raced while work runs: each value yields {wake}; a wake pending at the end is released to the next receive().
+Promise.all runs calls in parallel. WorkPool bounds concurrency. All methods return async iterators, not arrays. Iterate in completion order; break stops scheduling and drains active work.
 ```js
-const paths = ["README.md", "LICENSE"], out = [];
-for await (const {index, value: r} of new WorkPool(2).map(paths, path => tool.read({path}))) {
-  out.push({index, content: r.unwrap().content});
-}
-return out;
+const pool = new WorkPool(3), out = [];
+const read = async path => (await tool.read({path})).unwrap().content;
+for await (const r of pool.map(paths, read)) out[r.index] = 'error' in r ? null : r.value;
+for await (const r of pool.run([fn1, fn2])) console.log(r);
 ```
-
-By default `await tool.agent({...})` waits for the final JobView, so `WorkPool` can bound concurrent children without polling. If a child asks, you get the question as an event; a foreground script moves to the background and keeps waiting. With `bg:true` on `tool.agent`, check for immediate failure; a job ID doesn't mean the child started. Later failures reach you as job events.
-
-`await receive()` resolves to the next value sent to this script's job, itself, not a JobView; requires bg:true"#;
+`map` calls worker(item,index); `run` calls fn(). Both yield {index,value} or {index,error} on throw.
+```js
+const q = [{key:'a', path:'README.md'}];
+const next = (running,free) => q.splice(0,free);
+for await (const r of pool.feed(next, item => read(item.path))) { /* enqueue here */ }
+```
+`next` receives a key→item Map and free slot count. Return an array of objects with string/number keys; the worker gets each whole object. Running keys are skipped, extras queued. Yields {key,item,value} or {key,item,error}. Ends when idle without new work. `pool.feed(next,worker,{wake:receive})` also yields {wake:message} while busy; pending input passes to the next receive()."#;

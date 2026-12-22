@@ -13,24 +13,22 @@ use skyhook_display::tool::ToolDefinition;
 use skyhook_tools::schema::navigate::{Node, Resolver};
 
 static JOB_VIEW_TYPE: LazyLock<String> = LazyLock::new(|| {
-    let (rendered, definitions) = result_type(
+    result_type(
         &skyhook_display::job::JOB_VIEW_SCHEMAS.view,
         Documented::Expanded,
-    );
-    format!("{rendered}{definitions}")
+    )
 });
 
-/// Append the response type to `description` in its own paragraph, as the tool's rather
-/// than its last sentence's: a JobView of the result type, unless the result is plain JSON.
+/// Append the native result type in its own paragraph unless the result is plain JSON.
 fn describe(description: &str, result: Option<&Value>) -> String {
     let Some(schema) = result else {
         return description.to_owned();
     };
-    let (rendered, definitions) = result_type(schema, Documented::Named);
+    let rendered = result_type(schema, Documented::Named);
     if rendered == "JSON" {
         return description.to_owned();
     }
-    format!("{description}\n\nResult: `JobView<{rendered}>{definitions}`")
+    format!("{description}\n\n.result: `{rendered}`")
 }
 
 /// The definitions a model sees of `surface`, generated once per surface and shared.
@@ -58,10 +56,8 @@ pub(crate) fn job_view_type() -> &'static str {
     &JOB_VIEW_TYPE
 }
 
-/// Render a result type, defining each definition referenced more than once
-/// a single time after the type instead of expanding it at every use: the type
-/// and those definitions' suffix.
-fn result_type(schema: &Value, documented: Documented) -> (String, String) {
+/// Render a result type, spelling out shared definitions once after the type.
+fn result_type(schema: &Value, documented: Documented) -> String {
     let mut counts = BTreeMap::<&str, usize>::new();
     count_references(schema, schema, documented, &mut counts);
     let shared = counts
@@ -78,6 +74,9 @@ fn result_type(schema: &Value, documented: Documented) -> (String, String) {
     let renderer = Renderer::new(schema, shared, documented);
     let root = Node::root(schema);
     let rendered = renderer.render(root, false, &mut vec![root]);
+    if renderer.shared.is_empty() || rendered == "JSON" {
+        return rendered;
+    }
     let definitions = (renderer.shared.iter())
         .filter_map(|reference| {
             let definition = root.child(schema.pointer(reference.strip_prefix('#')?)?);
@@ -88,11 +87,7 @@ fn result_type(schema: &Value, documented: Documented) -> (String, String) {
             ))
         })
         .collect::<Vec<_>>();
-    if definitions.is_empty() {
-        (rendered, String::new())
-    } else {
-        (rendered, format!("` where `{}", definitions.join("; ")))
-    }
+    format!("{rendered}` where `{}", definitions.join("; "))
 }
 
 /// Count the references `value` renders, walking each definition it reaches once: a documented
@@ -159,7 +154,7 @@ struct Renderer<'a> {
 /// How a renderer shows a type marked [`DOCUMENTED`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Documented {
-    /// By its name, wherever it occurs: the prompt spells it out.
+    /// By its name, wherever it occurs: the prompt describes it.
     Named,
     /// In full, as any other type.
     Expanded,
@@ -314,14 +309,14 @@ mod tests {
         });
         assert_eq!(
             result_type(&node, Documented::Expanded),
-            ("Node".into(), "` where `Node = {next:Node | null}".into())
+            "Node` where `Node = {next:Node | null}"
         );
         let tree = json!({"title":"Tree","type":"object", "properties":{
             "children":{"type":"array","items":{"$ref":"#"}}
         },"required":["children"]});
         assert_eq!(
             result_type(&tree, Documented::Expanded),
-            ("{children:Tree[]}".into(), String::new())
+            "{children:Tree[]}"
         );
         let view = job_view_type();
         assert!(view.contains("result?:JSON"));
@@ -346,12 +341,12 @@ mod tests {
         let result = schema;
         assert_eq!(
             describe("Send.", Some(&result)),
-            "Send.\n\nResult: `JobView<{kind:\"full\", body:Body} | {body?:Body, once?:integer}>` where `Body = {text:string}`"
+            "Send.\n\n.result: `{kind:\"full\", body:Body} | {body?:Body, once?:integer}` where `Body = {text:string}`"
         );
         let listing = &skyhook_display::job::JOB_VIEW_SCHEMAS.listing;
         assert_eq!(
             describe("List.", Some(listing)),
-            "List.\n\nResult: `JobView<{jobs:JobView[], older?:integer}>`",
+            "List.\n\n.result: `{jobs:JobView[], older?:integer}`",
             "a documented type renders by name, without what it references"
         );
         let host = json!({
@@ -361,7 +356,7 @@ mod tests {
         });
         assert_eq!(
             describe("Count.", Some(&host)),
-            "Count.\n\nResult: `JobView<{job:{rows?:integer}}>`",
+            "Count.\n\n.result: `{job:{rows?:integer}}`",
             "a host type sharing the name keeps its fields"
         );
     }

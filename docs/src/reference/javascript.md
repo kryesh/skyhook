@@ -150,10 +150,9 @@ fields whole in the script's own preview, and its result is previewed as a direc
 result would be; a page a `jobs` read returns is a presentation already and stays whole.
 A value taken out of a response, such as `response.result`, is shortened like any other returned
 value.
-Tool descriptions give a call's response as `JobView<T>`: the envelope, with the native result
-`T` at `.result`. A successful
-`jobs({job})` read of a failed target is still a successful tool invocation returning that failed
-`JobView`; `response.unwrap()` checks the observed job state and can therefore throw for that view.
+A generated `.result: T` line in a tool description gives the type of the native payload,
+not the whole `JobView`. A successful `jobs({job})` read of a failed job returns its failed
+`JobView`. `response.unwrap()` checks the observed job state and therefore throws for that view.
 
 ## `response.unwrap()` and native results
 

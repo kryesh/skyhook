@@ -43,12 +43,10 @@ pub struct QuestionOption {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(transform = skyhook_tools::schema::Absence::False)]
     pub recommended: bool,
-    /// Only when comparing concrete artifacts beats reading descriptions. Markdown shown
-    /// beside this option while it is focused: a short concrete artifact the user compares
-    /// across options, such as a code or config snippet (fenced, with a
-    /// language), a data shape, or a small ASCII mockup. Show only what differs from the
-    /// other options, in the same framing for each; keep it under about 20 lines and 60
-    /// columns. Give every option a preview or none
+    /// Markdown beside the focused option. Use for all options or none, only when
+    /// artifacts are easier to compare than descriptions. Show just the differences in
+    /// the same format (e.g. code in language-tagged fences or ASCII mockups). Keep
+    /// under about 20 lines and 60 columns
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<skyhook_base::newtype::Prose>,
 }

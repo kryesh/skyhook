@@ -43,7 +43,7 @@ pub(super) enum SchemaOrigin {
 /// Whether a tool description needs a generated result type.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum ResultDocs {
-    /// Append a compact `Result:` line from the registered schema.
+    /// Append a compact `.result:` line from the registered schema.
     #[default]
     Generated,
     /// Use the supplied description as is.

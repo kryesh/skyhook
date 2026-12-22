@@ -174,7 +174,7 @@ pub struct Presentation {
     /// A waiting child agent returns a question batch rather than a result
     #[schemars(transform = complete)]
     pub question: Option<QuestionOutput>,
-    // The schema keeps the plain string the system prompt's JobView type shows.
+    // Render notices as strings in the generated JobView type.
     #[schemars(with = "String")]
     pub notice: Option<Notice>,
 }
@@ -430,7 +430,7 @@ impl JobEnvelope {
     }
 }
 
-/// The prompt spells the envelope out: result types name it.
+/// The prompt describes the envelope; result types name it.
 fn documented(schema: &mut schemars::Schema) {
     let name = <JobView as JsonSchema>::schema_name();
     schema.insert(crate::tool::DOCUMENTED.into(), name.into());

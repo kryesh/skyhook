@@ -1,3 +1,7 @@
-Write tool arguments with properties in schema order. Direct and JavaScript calls return the generated JobView envelope; `Result: JobView<T>` in tool descriptions means the native result `T` is in `.result`. Follow the envelope's required fields. A completed call with nothing more to read omits `id` and `state`. JavaScript receives full data while direct results may truncate annotated fields; use `jobs` for more output. Never circumvent a declined operation; use permitted alternatives or explain the limitation.
+Write tool arguments in schema order. Direct and JavaScript calls return a `JobView` with optional fields:
 
-Direct tool result type: JobView = `{{ job_view }}`.
+- `.result` is the native payload described by the tool. Check `.error` and `.state` (queued, running, waiting_input, completed, failed, cancelled or interrupted). Absent state means completed. Completed calls with nothing to read or resume omit `.id` and `.state`.
+- JavaScript receives full data. For shortened direct results, use `jobs({job: id, field})` with the numeric `.id` and a field from `.presentation.truncated` or `.presentation.captures`. `.presentation` may include `preview`, `shape`, `notice` and `question.questions`.
+- `.meta` may give `owner`, `parent`, `tool`, `name`, `target`, `workspace` or `code` (permission_denied).
+
+Never circumvent a declined operation; use permitted alternatives or explain the limitation.
