@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     LiveDatabase,
     guarded::{OpenFile, is_live, reading},
-    live::Registry,
+    live::{Identity, Registry, regular},
 };
 use crate::op::Mode;
 use skyhook_base::{
@@ -122,31 +122,20 @@ impl WriteError {
     }
 }
 
-/// Whether `destination` itself, a link not followed, is a regular file whose content
-/// has `digest`. Run under the registry's lock, which it holds while the file is read:
-/// every commit and database open in the process waits as long as a large file takes to
-/// hash. The path can name another file by the time it opens, as a link or a database's
-/// hard link renamed onto it meanwhile does: the descriptor is judged by the file it
-/// reached, parked when that is a live database's, and hashed only when it is the file
-/// named, as [`hashes_to`] judges it.
-fn holds(registry: &mut Registry, destination: &Path, digest: [u8; 32]) -> io::Result<bool> {
-    use super::live::{Descriptor, Probe, Reached, regular};
-    let absent = |error: io::Error| match error.kind() {
-        io::ErrorKind::NotFound => Ok(false),
-        _ => Err(error),
-    };
-    // A socket or a FIFO is judged by its kind and never opened.
-    let named = match regular(destination) {
-        Ok(Some(named)) => named,
-        Ok(None) => return Ok(false),
-        Err(error) => return absent(error),
-    };
-    let file = match reading().open(destination) {
-        Ok(file) => file,
-        Err(error) => return absent(error),
-    };
+/// Check the descriptor reached by opening a destination that named a regular file.
+/// A rename may have substituted a link or a live database's file: park that database's
+/// descriptor before rejecting a different identity. Hash under the registry's lock,
+/// so every commit and database open in the process waits for the read.
+fn check_digest(
+    registry: &mut Registry,
+    named: Identity,
+    file: fs::File,
+    digest: [u8; 32],
+) -> Result<(), WriteError> {
+    use super::live::{Descriptor, Probe, Reached};
+    let inspect = AtomicWriteError::at(AtomicWriteStage::InspectDestination);
     // Closed under the lock when its file is unknown, as a guarded open's is.
-    let reached = Descriptor::inspect(&file)?;
+    let reached = Descriptor::inspect(&file).map_err(&inspect)?;
     let probe = Probe {
         file: Some(Reached {
             identity: reached.identity,
@@ -155,13 +144,15 @@ fn holds(registry: &mut Registry, destination: &Path, digest: [u8; 32]) -> io::R
         directory: None,
         name: None,
     };
-    let Some(file) = registry.admit(&probe, file) else {
-        return Ok(false);
-    };
+    let file = registry.admit(&probe, file).ok_or(WriteError::Changed)?;
     if reached.identity != named {
-        return Ok(false);
+        return Err(WriteError::Changed);
     }
-    hashes_to(&file, reached.metadata(&file)?.len(), digest)
+    let length = reached.metadata(&file).map_err(&inspect)?.len();
+    if !hashes_to(&file, length, digest).map_err(inspect)? {
+        return Err(WriteError::Changed);
+    }
+    Ok(())
 }
 
 /// Whether `file`, `length` bytes long as it opened, holds content of `digest`, hashed
@@ -584,13 +575,18 @@ fn atomic_write_blocking(
         Some(Expected::Digest(_)) | None => CommitMode::Replace,
     };
     let unchanged = |registry: &mut Registry, destination: &Path| match expected {
-        Some(Expected::Digest(digest)) => match holds(registry, destination, digest) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(WriteError::Changed),
-            Err(error) => {
-                Err(AtomicWriteError::at(AtomicWriteStage::InspectDestination)(error).into())
-            }
-        },
+        Some(Expected::Digest(digest)) => {
+            let lookup = |error: io::Error| match error.kind() {
+                io::ErrorKind::NotFound => WriteError::Changed,
+                _ => AtomicWriteError::at(AtomicWriteStage::InspectDestination)(error).into(),
+            };
+            // A socket or a FIFO is judged by its kind and never opened.
+            let named = regular(destination)
+                .map_err(lookup)?
+                .ok_or(WriteError::Changed)?;
+            let file = reading().open(destination).map_err(lookup)?;
+            check_digest(registry, named, file, digest)
+        }
         Some(Expected::Absent) | None => Ok(()),
     };
     // No cancellation check after this point: rename may already be visible.
@@ -778,6 +774,53 @@ mod tests {
         write(&path, b"second", digest(b"first")).await.unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    /// Between lookup and open a rename substitutes a link to the expected bytes or a
+    /// hard link to a live database. Neither may be replaced, nor the database's locks lost.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_digest_write_raced_by_renames_keeps_what_it_reaches_and_never_commits() {
+        use crate::fs::live::{Held, identity};
+        use rustix::fs::{FlockOperation, fcntl_lock};
+        use std::os::fd::AsRawFd as _;
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let database = at("live.db");
+        let _held = Held::new(&database, std::time::Duration::ZERO).unwrap();
+        let connection = fs::File::create(&database).unwrap();
+        fcntl_lock(&connection, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let (alias, link) = (at("alias"), at("link"));
+        fs::hard_link(&database, &alias).unwrap();
+        fs::write(at("expected"), b"expected").unwrap();
+        std::os::unix::fs::symlink(at("expected"), &link).unwrap();
+        let digest = skyhook_base::hex::Sha256::of(b"expected");
+        let entry = |path: &Path| identity(&fs::symlink_metadata(path).unwrap());
+        for replacement in [alias, link] {
+            let before = entry(&replacement);
+            let name = replacement.with_extension("destination");
+            fs::write(&name, b"other").unwrap();
+            let mut staged = StagedFile::create(&name, PermissionPolicy::Inherit).unwrap();
+            staged.write(b"new").unwrap();
+            let written = staged.commit_with(CommitMode::Replace, |registry, destination| {
+                let named = regular(destination).unwrap().unwrap();
+                fs::rename(&replacement, destination).unwrap();
+                let file = reading().open(destination).unwrap();
+                check_digest(registry, named, file, *digest.as_bytes())
+            });
+            std::assert_matches!(written, Err(WriteError::Changed));
+            assert_eq!(entry(&name), before);
+        }
+        // The kernel's own record of the locks this process holds through the connection's
+        // descriptor. The system-wide `/proc/locks` is no such record: it is read in pieces
+        // while other processes lock and unlock, and skips lines.
+        let locks = format!("/proc/self/fdinfo/{}", connection.as_raw_fd());
+        let locks = fs::read_to_string(locks).unwrap();
+        let kept = locks
+            .lines()
+            .any(|line| line.starts_with("lock:") && line.contains(" POSIX "));
+        assert!(kept, "the database's lock was released");
     }
 
     /// A destination holds the digest of what it held as long as it was when opened: one

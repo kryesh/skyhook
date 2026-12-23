@@ -990,7 +990,7 @@ const inspected = await tool.jobs({{job:{}}});
 const failed = await tool.read({{path:"missing"}});
 const {{state}} = direct;
 let pooled;
-for await (const {{value}} of new WorkPool(1).run([() => tool.read({{path:"listed"}})])) pooled = value.state;
+for await (const {{value}} of pool(1, [() => tool.read({{path:"listed"}})])) pooled = value.state;
 const {{console, stderr}} = (await tool.jobs({{job:{}}})).result;
 const listing = (await tool.jobs({{all:true}})).result;
 return {{

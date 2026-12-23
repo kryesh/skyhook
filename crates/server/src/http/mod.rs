@@ -254,6 +254,7 @@ pub(crate) mod tests {
         /// Its data directory.
         data: PathBuf,
         pub(super) app: App,
+        pub(super) routes: Router,
     }
 
     pub(crate) type Header = (HeaderName, String);
@@ -284,6 +285,7 @@ pub(crate) mod tests {
             Self {
                 data: data.path().to_owned(),
                 _directory: data,
+                routes: router(app.clone()),
                 app,
             }
         }
@@ -306,6 +308,7 @@ pub(crate) mod tests {
             Self {
                 _directory: data,
                 data: directory,
+                routes: router(app.clone()),
                 app,
             }
         }
@@ -349,7 +352,7 @@ pub(crate) mod tests {
             headers: &[Header],
             body: Option<(&str, Vec<u8>)>,
         ) -> Answer {
-            answered(&self.app, method, path, headers, body).await
+            dispatch(self.routes.clone(), method, path, headers, body).await
         }
 
         /// What `GET path` answers `headers` with, which is no refusal.
@@ -400,6 +403,16 @@ pub(crate) mod tests {
         headers: &[Header],
         body: Option<(&str, Vec<u8>)>,
     ) -> Answer {
+        dispatch(router(app.clone()), method, path, headers, body).await
+    }
+
+    async fn dispatch(
+        routes: Router,
+        method: Method,
+        path: &str,
+        headers: &[Header],
+        body: Option<(&str, Vec<u8>)>,
+    ) -> Answer {
         let mut request = Request::builder().method(method).uri(path);
         for (header, value) in headers {
             request = request.header(header, value);
@@ -408,7 +421,7 @@ pub(crate) mod tests {
             Some((kind, body)) => request.header(CONTENT_TYPE, kind).body(Body::from(body)),
             None => request.body(Body::empty()),
         };
-        let response = router(app.clone()).oneshot(request.unwrap());
+        let response = routes.oneshot(request.unwrap());
         let (parts, body) = response.await.unwrap().into_parts();
         let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         // A body that is no JSON is its text.
@@ -1193,7 +1206,7 @@ pub(crate) mod tests {
             .header(ACCEPT_ENCODING, "gzip, br")
             .body(Body::empty())
             .unwrap();
-        let encoded = router(served.app.clone()).oneshot(request).await.unwrap();
+        let encoded = served.routes.clone().oneshot(request).await.unwrap();
         assert_eq!(encoded.status(), StatusCode::OK);
         assert_eq!(encoded.headers()[CONTENT_ENCODING], "gzip");
         let tag = plain.headers[ETAG].to_str().unwrap();
@@ -1236,7 +1249,7 @@ pub(crate) mod tests {
             crate::tests::ROOT_PASSWORD,
         ])
         .await;
-        let app = router(served.app.clone());
+        let app = served.routes.clone();
         let serving = tokio::spawn(async move { axum::serve(listener, app).await });
         let _serving = AbortOnDropHandle::new(serving);
 

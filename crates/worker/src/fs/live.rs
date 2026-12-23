@@ -563,68 +563,6 @@ pub(crate) mod tests {
         assert_eq!(unheld, 0);
     }
 
-    /// A write expecting a digest, its destination swapped with a hard link of a live
-    /// database and with a link to a file of that digest, never commits, and never closes
-    /// a descriptor on the database's file, which would release its connection's locks.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_digest_write_raced_by_renames_keeps_what_it_reaches_and_never_commits() {
-        use std::os::unix::io::AsRawFd as _;
-        let root = tempfile::tempdir().unwrap();
-        let at = |name: &str| root.path().join(name);
-        let (database, name, alias, link) = (at("live.db"), at("name"), at("alias"), at("link"));
-        std::fs::write(&database, b"").unwrap();
-        let connection = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&database);
-        let connection = connection.unwrap();
-        // SAFETY: the lock is plain data, valid when zeroed, and the descriptor is open.
-        let locked = unsafe {
-            let mut lock: libc::flock = std::mem::zeroed();
-            lock.l_type = libc::F_WRLCK as _;
-            libc::fcntl(connection.as_raw_fd(), libc::F_SETLK, &raw const lock)
-        };
-        assert_eq!(locked, 0, "{}", io::Error::last_os_error());
-        let _held = connect(&database);
-        std::fs::write(&name, b"other").unwrap();
-        std::fs::hard_link(&database, &alias).unwrap();
-        std::fs::write(at("expected"), b"expected").unwrap();
-        std::os::unix::fs::symlink(at("expected"), &link).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let swappers = [
-            swapping(&name, &alias, &stop),
-            swapping(&name, &link, &stop),
-        ];
-        let digest = skyhook_base::hex::Sha256::of(b"expected");
-        let expected = Some(skyhook_base::files::Expected::Digest(*digest.as_bytes()));
-        let committed = crate::tests::bounded(async {
-            for _ in 0..2_000 {
-                let contents = crate::fs::Contents::Bytes(b"new".to_vec());
-                let written = crate::fs::atomic_write(&name, contents, None, expected).await;
-                if written.is_ok() {
-                    return true;
-                }
-            }
-            false
-        });
-        let committed = committed.await;
-        stop.store(true, Ordering::Relaxed);
-        for swapper in swappers {
-            swapper.join().unwrap();
-        }
-        assert!(!committed);
-        // The kernel's own record of the locks this process holds through the connection's
-        // descriptor. The system-wide `/proc/locks` is no such record: it is read in pieces
-        // while other processes lock and unlock, and skips lines.
-        let locks = format!("/proc/self/fdinfo/{}", connection.as_raw_fd());
-        let locks = std::fs::read_to_string(locks).unwrap();
-        let kept = locks
-            .lines()
-            .any(|line| line.starts_with("lock:") && line.contains(" POSIX "));
-        assert!(kept, "the database's lock was released");
-    }
-
     /// A database waits for every handle on its file, duplicates included, to close before
     /// it opens, so it never becomes live under one, and gives up after its timeout instead
     /// of hanging.

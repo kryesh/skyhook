@@ -1,7 +1,5 @@
 import { parse, stringify, argument, annotate } from "skyhook:values";
 
-const calls = new WeakMap();
-const executions = new WeakMap();
 let host, terminal;
 
 async function request(message) {
@@ -24,28 +22,27 @@ function unwrap(view) {
   throw error;
 }
 
-function execute(call) {
-  let execution = executions.get(call);
-  if (!execution) {
-    const {name, input} = calls.get(call);
-    execution = request({type: "call", name, arguments: input}).then(
-      view => Object.defineProperty(view, "unwrap", {value: () => unwrap(view)}),
-      error => { throw new Error(`tool "${name}" failed: ${error.message}`, {cause: error}); },
-    );
-    executions.set(call, execution);
-  }
-  return execution;
-}
-
-// A builder is a snapshot of converted arguments that executes once, when first awaited.
+// Awaiting or unwrapping a builder executes its snapshot of converted arguments once.
 function builder(name, input) {
+  let execution;
+  function execute() {
+    if (!execution) {
+      execution = request({type: "call", name, arguments: input}).then(
+        view => Object.defineProperty(view, "unwrap", {value: () => unwrap(view)}),
+        error => { throw new Error(`tool "${name}" failed: ${error.message}`, {cause: error}); },
+      );
+      // Both the builder and the response's unwrap can keep this scope alive.
+      input = undefined;
+    }
+    return execution;
+  }
   const call = {};
   Object.defineProperties(call, {
-    then: {value: (onFulfilled, onRejected) => execute(call).then(onFulfilled, onRejected)},
-    catch: {value: onRejected => execute(call).catch(onRejected)},
-    finally: {value: onFinally => execute(call).finally(onFinally)},
+    then: {value: (onFulfilled, onRejected) => execute().then(onFulfilled, onRejected)},
+    catch: {value: onRejected => execute().catch(onRejected)},
+    finally: {value: onFinally => execute().finally(onFinally)},
+    unwrap: {value: () => execute().then(unwrap)},
   });
-  calls.set(call, {name, input: Object.freeze(input)});
   return Object.freeze(call);
 }
 

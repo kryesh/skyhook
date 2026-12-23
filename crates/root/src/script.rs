@@ -671,7 +671,7 @@ mod tests {
             r#"
             const input = receive();
             await sleep(0);
-            const reads = new WorkPool(2).map(['first', 'second'], path => tool.read({path}));
+            const reads = pool(2, ['first', 'second'], path => tool.read({path}));
             for await (const {value} of reads) value.unwrap();
             await input;
         "#,

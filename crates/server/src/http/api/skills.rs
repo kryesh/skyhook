@@ -247,10 +247,7 @@ mod tests {
     use super::*;
     use crate::{
         account::{Role, tests::account},
-        http::{
-            router,
-            tests::{Answer, Header, Served},
-        },
+        http::tests::{Answer, Header, Served},
         skills::tests::placed,
         tests::until,
     };
@@ -591,7 +588,7 @@ Does",
             request = request.header(header, value);
         }
         let request = request.body(body).unwrap();
-        let answered = tokio::spawn(router(served.app.clone()).oneshot(request));
+        let answered = tokio::spawn(served.routes.clone().oneshot(request));
         sender.send(Ok(b"first".to_vec())).await.unwrap();
         let (users, staging) = (
             served.data().join("users"),

@@ -5,14 +5,16 @@ source checkout (or adapt the paths to your project). Tool calls are lazy: reusi
 executes it once, while constructing an equivalent new builder creates a new call:
 
 ```js
-// Every direct JavaScript call is a JobView; use unwrap for the native payload.
-const packageFile = (await tool.read({ path: "Cargo.toml" })).unwrap();
-const matches = (await tool.search({ pattern: "TODO", path: "src" })).unwrap();
+const read = tool.read({ path: "README.md" });
+const readme = await read.unwrap();  // The native payload.
+const response = await read;         // The same call's JobView.
 
-const readme = (await tool.read({ path: "README.md" })).unwrap();
-
-// Builders can be awaited independently (and can still be batched with Promise.all).
-return { packageFile, matches, readme };
+// Unwrap independent calls in parallel.
+const [packageFile, matches] = await Promise.all([
+  tool.read({ path: "Cargo.toml" }).unwrap(),
+  tool.search({ pattern: "TODO", path: "crates/script/src" }).unwrap(),
+]);
+return { packageFile, matches, readme, state: response.state };
 ```
 
 A workflow file runs in the same runtime:

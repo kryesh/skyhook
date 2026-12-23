@@ -2,7 +2,7 @@ import { stringify, returned } from "skyhook:values";
 import { configure, describeError, errorText } from "skyhook:errors";
 import { createConsole } from "skyhook:console";
 import { install as installTools } from "skyhook:tools";
-import { WorkPool } from "skyhook:pool";
+import { pool } from "skyhook:pool";
 import { scheduling } from "skyhook:web";
 
 export { define as prepare } from "skyhook:web";
@@ -14,7 +14,7 @@ export function install({builders, terminal, filename}, hostCall, hostSleep, hos
   const performance = Object.freeze({now});
   const console = createConsole(log);
   const scheduled = scheduling(hostSleep, hostWake, error => console.log("Uncaught", error));
-  Object.assign(globalThis, {tool, receive, sleep, console, performance, WorkPool, ...scheduled});
+  Object.assign(globalThis, {tool, receive, sleep, console, performance, pool, ...scheduled});
   // Only some V8 builds include WebAssembly, and each context installs it anew.
   delete globalThis.WebAssembly;
   // V8 settles a waitAsync timeout through a delayed task, which nothing here runs.

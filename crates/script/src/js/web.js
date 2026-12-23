@@ -20,13 +20,10 @@ function bytesOf(input) {
   throw new TypeError("TextDecoder.decode requires an ArrayBuffer or a view of one");
 }
 
-// Marks a web API object, whose state a structured clone cannot copy, so cloning
-// it throws rather than making an empty object.
-export let brand;
-
 // Installed once, into the snapshot, with the host's UTF-8 and cloning functions.
-export function define(utf8Length, encodeInto, decode, clone, uncloneable, ...url) {
-  brand = uncloneable;
+// `brand` marks objects whose state a structured clone cannot copy, so cloning
+// them throws rather than making empty objects.
+export function define(utf8Length, encodeInto, decode, clone, brand, ...url) {
   defineUrl(brand, ...url);
   class TextEncoder {
     constructor() { brand(this); }

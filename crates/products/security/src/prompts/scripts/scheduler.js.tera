@@ -9,11 +9,11 @@ const MODES = {inventory: [2, "Inventory component", true], sweep: [2, "Sweep pa
 const next = async (running, free) => {
   if (stopped) return [];
   const {items, awaiting_answer} = (await tool.research_startable({running: [...running.values()].flatMap(nodes), spent: keys(), limit: free})).unwrap();
-  const ready = items.map(head => ({key: head.node, phase: head.phase, mode: head.mode, entries: [head, ...(head.bundle ?? [])]}));
-  if (awaiting_answer && ready.length < free) ready.push({key: "question", entries: []});
+  const ready = items.map(head => [head.node, {phase: head.phase, mode: head.mode, entries: [head, ...(head.bundle ?? [])]}]);
+  if (awaiting_answer && ready.length < free) ready.push(["question", {entries: []}]);
   return ready;
 };
-for await (const r of new WorkPool(workers).feed(next, async ({key, mode, entries}) => {
+for await (const r of pool(workers, next, async ({mode, entries}, key) => {
   if (key === "question") return await sleep(30000);
   const [depth, brief, runs] = MODES[mode], name = `${mode}-${key}-${++launches}`, workspace = `${artifacts}/${name}`;
   return await tool.agent({mode, depth, name, ...runs && {workspace}, prompt: `${brief}${entries.length > 1 ? "s" : ""} ${nodes({entries}).join(", ")}.${runs ? ` Your workspace is your working directory, ${workspace}; the target is in ${source}.` : mode === "report" ? ` Test artifacts are below ${artifacts}.` : ""} Your reply is kept with your task, but agents work from the records: record what you found, ruled out or need answered, a question as an undecided premise.`});

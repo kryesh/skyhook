@@ -101,7 +101,7 @@ impl Templates {
             facts: None,
             rooting: Rooting::Workspace,
         };
-        let context = PromptContext::new(&agent, &keys);
+        let context = PromptContext::new(&agent, &keys, None);
         let system = System::new(context, false, None, None, &[]);
         let agent = tera::Context::from_serialize(&system.agent)?;
         let system = tera::Context::from_serialize(&system)?;
@@ -309,7 +309,7 @@ impl Prompts {
         files: &[String],
     ) -> Result<SystemPrompt, TemplateError> {
         let child = agent.depth != 0;
-        let agent = PromptContext::new(agent, &self.keys);
+        let agent = self.context(agent);
         let persona = self.persona.as_ref();
         let persona = persona
             .map(|name| self.rendered(name.as_str(), &agent))
@@ -323,9 +323,19 @@ impl Prompts {
         })
     }
 
+    fn context(&self, agent: &Agent<'_>) -> PromptContext {
+        // The library templates don't read the full type. Hosts can read it even when
+        // Tera doesn't list it, through __tera_context or an implicit component argument.
+        let job_view = self
+            .persona
+            .is_some()
+            .then(crate::tool::catalog::job_view_type);
+        PromptContext::new(agent, &self.keys, job_view)
+    }
+
     /// Template `name` rendered from `agent`'s context.
     fn render(&self, name: &str, agent: &Agent<'_>) -> Result<String, TemplateError> {
-        self.rendered(name, &PromptContext::new(agent, &self.keys))
+        self.rendered(name, &self.context(agent))
     }
 
     fn rendered(&self, name: &str, agent: &PromptContext) -> Result<String, TemplateError> {
@@ -410,11 +420,11 @@ struct PromptContext {
     /// may run commands, and how deep its children may delegate where it may start them.
     context: String,
     /// The type every direct tool result follows.
-    job_view: &'static str,
+    job_view: Option<&'static str>,
 }
 
 impl PromptContext {
-    fn new(agent: &Agent<'_>, keys: &Keys) -> Self {
+    fn new(agent: &Agent<'_>, keys: &Keys, job_view: Option<&'static str>) -> Self {
         let definition = agent.definition.as_ref();
         let mut context = format!("workspace:{}", path_cell(agent.workspace.as_str()));
         if let Some(name) = agent.capabilities.visible_target(agent.target) {
@@ -473,7 +483,7 @@ impl PromptContext {
             mode: agent.mode.cloned(),
             rooting: agent.rooting,
             context,
-            job_view: crate::tool::catalog::job_view_type(),
+            job_view,
         }
     }
 }
@@ -726,6 +736,33 @@ mod tests {
             let rooted = after_role(&text, &role).unwrap_or_else(|| panic!("{text}"));
             let given = library.render(fragment, &agent).unwrap();
             assert!(rooted.starts_with(&format!("{given}\n\n")), "{text}");
+        }
+    }
+
+    #[test]
+    fn host_includes_can_read_the_job_view_type_directly_or_through_the_context() {
+        for body in [
+            "{{ job_view }}",
+            "{% component show(@job_view) %}{{ job_view }}{% endcomponent show %}{{<show />}}",
+            "{% set data = __tera_context %}{{ data['job_' ~ 'view'] }}",
+        ] {
+            let sources = [
+                (
+                    "host/persona.md",
+                    Source::Template("{% include \"host/view.md\" %}"),
+                ),
+                ("host/view.md", Source::Template(body)),
+            ];
+            let templates = Templates::with(sources, &[], &[]).unwrap();
+            let prompts = Prompts::host(&templates, "host/persona.md".parse().unwrap());
+            let text = prompts
+                .system(&root(&CapabilitySet::default()), None, &[])
+                .unwrap()
+                .text(StateMode::Dynamic);
+            assert!(
+                text.contains(crate::tool::catalog::job_view_type()),
+                "{body}"
+            );
         }
     }
 

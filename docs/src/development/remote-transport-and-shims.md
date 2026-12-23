@@ -62,8 +62,10 @@ and output or a stream supplied by a connector.
   the client. The worker's set and the root's each have a version of their own
   (`skyhook_worker::protocol::VERSION`, `skyhook_root::VERSION`). The worker's changes with
   every breaking change to the frames or to one of its operations, and the root's with each
-  of those and with every breaking change to an operation of its own. Ends of different
-  versions exchange no frame: each fails the connection, naming the other's version and its own.
+  of those and with every breaking change to an operation of its own. A connected root runs
+  scripts with its own JavaScript runtime, so changing the script API changes the root version even
+  if the Script operation's wire fields stay the same. Ends of different versions exchange no
+  frame: each fails the connection, naming the other's version and its own.
   To a client of its own version the worker either reports what it is (its platform, time zone,
   and the authorization root it resolved) or refuses, naming the setting it cannot use.
   Opening the workspace and reading those facts run off the async workers, so a slow file

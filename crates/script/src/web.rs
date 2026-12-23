@@ -320,13 +320,13 @@ const copy = structuredClone(graph);
 const thrown = make => { try { make(); } catch (error) { return error.name; } };
 return {distinct: copy !== graph && copy.map !== map, cyclic: copy.map.get("self") === copy,
   when: copy.when, bytes: copy.bytes, rejected: thrown(() => structuredClone(() => 0)),
-  hosted: [{deep: [new URL("https://example.com/")]}, new URLSearchParams(), new TextEncoder(), new TextDecoder(),
-    new WorkPool(1)].map(value => thrown(() => structuredClone(value))),
+  hosted: [{deep: [new URL("https://example.com/")]}, new URLSearchParams(), new TextEncoder(), new TextDecoder()]
+    .map(value => thrown(() => structuredClone(value))),
   empty: thrown(() => structuredClone()), large: (() => { const half = new Uint8Array(2 ** 24 + 1); return thrown(() => structuredClone(half)); })()};
 "#,
                 json!({"distinct": true, "cyclic": true, "when": "1970-01-01T00:00:00.000Z",
                        "bytes": [1, 2], "rejected": "DataCloneError",
-                       "hosted": ["DataCloneError", "DataCloneError", "DataCloneError", "DataCloneError", "DataCloneError"], "empty": "TypeError", "large": "RangeError"}),
+                       "hosted": ["DataCloneError", "DataCloneError", "DataCloneError", "DataCloneError"], "empty": "TypeError", "large": "RangeError"}),
             ),
             (
                 r#"

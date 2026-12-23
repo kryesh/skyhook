@@ -151,46 +151,54 @@ function __skyhookHostWake() {}
     }
 
     #[test]
-    fn work_pool_accepts_native_arrays_completion_order_and_early_close() {
+    fn pool_accepts_native_arrays_completion_order_and_early_close() {
         // A failure whatever is thrown still settles its task.
         let value = evaluate_wrapper(
             r#"
 const values = [2, 3];
-const pooled = [], settled = [];
-for await (const result of new WorkPool(2).map(values, async value => value * 2)) pooled.push(result);
+const stream = pool(2, values, async value => value * 2);
 const tasks = values.map(value => async () => {
   if (value === 3) throw new Error("three");
   return value * 3;
 });
-for await (const result of new WorkPool(2).run(tasks)) settled.push(result);
+const jobs = pool(2, tasks);
+values.pop(); tasks.pop();
+const pooled = await Array.fromAsync(stream), settled = await Array.fromAsync(jobs);
 const thrown = [{tag: "structured"}, Object.create(null), {get message() { throw 0; }}];
-for await (const {index, error} of new WorkPool(1).run(thrown.map(value => () => { throw value; }))) {
+for await (const {index, error} of pool(1, thrown.map(value => () => { throw value; }))) {
   settled.push({index, same: error === thrown[index]});
 }
-let rejected = false;
-try { new WorkPool(1).map(values, null); } catch (error) { rejected = error instanceof TypeError; }
-return {values, pooled, settled, rejected};
+const rejected = [];
+for (const call of [
+  () => pool(1, values, null),
+  () => pool(1, [...tasks, null]),
+  () => pool(1, new Map()),
+  () => pool(1, tasks, undefined, {wake: 0}),
+  () => pool(0, values, x => x),
+  () => pool(1.5, tasks),
+  () => pool(NaN, () => [], x => x),
+]) {
+  try { call(); } catch (error) { rejected.push(error.name); }
+}
+return {pooled, settled, rejected};
 "#,
         );
         assert_eq!(
             value,
             json!({
-                "values": [2, 3],
                 "pooled": [{ "index":0, "value":4 }, { "index":1, "value":6 }],
                 "settled": [
                     {"index":0,"value":6}, {"index":1,"error":{"name":"Error","message":"three"}},
                     {"index":0,"same":true}, {"index":1,"same":true}, {"index":2,"same":true},
                 ],
-                "rejected": true,
+                "rejected": ["TypeError", "TypeError", "TypeError", "TypeError",
+                             "RangeError", "RangeError", "RangeError"],
             })
         );
         let value = evaluate_wrapper(
             r#"
-const gates = Array.from({length:4}, () => {
-  let resolve; const promise = new Promise(done => { resolve = done; });
-  return {promise, resolve};
-}), started = [];
-const iterator = new WorkPool(2).map(gates, async (gate, index) => {
+const gates = Array.from({length: 4}, () => Promise.withResolvers()), started = [];
+const iterator = pool(2, gates, async (gate, index) => {
   started.push(index);
   const value = await gate.promise;
   if (value === "fail") throw new Error("late failure");
@@ -210,37 +218,99 @@ return {first, second, started};
         assert_eq!(value["started"], json!([0, 1, 2]));
     }
 
+    #[test]
+    fn pool_consumes_a_live_map_and_allows_retries_after_completion() {
+        let value = evaluate_wrapper(
+            r#"
+const queue = new Map([[1, "first"]]), order = [];
+const gate = Promise.withResolvers();
+let woke = false;
+const wake = () => {
+  if (woke) return new Promise(() => {});
+  woke = true;
+  return "add";
+};
+for await (const r of pool(1, queue, async (item, key) => {
+  if (item === "first") await gate.promise;
+  if (key === "b") throw item;
+  return item.length;
+}, {wake})) {
+  order.push([r, ...queue]);
+  if (r.wake === "add") {
+    queue.set(1, "duplicate").set("b", "bad");
+    gate.resolve();
+  }
+  if (r.item === "first") queue.set(1, "retry");
+  if (r.item === "retry") queue.set("c", "end");
+}
+return order;
+"#,
+        );
+        assert_eq!(
+            value,
+            json!([
+                [{"wake":"add"}],
+                [{"key":1,"item":"first","value":5}, ["b","bad"]],
+                [{"key":"b","item":"bad","error":"bad"}, [1,"retry"]],
+                [{"key":1,"item":"retry","value":5}],
+                [{"key":"c","item":"end","value":3}],
+            ])
+        );
+    }
+
+    #[test]
+    fn pool_leaves_unstarted_map_entries_and_drains_active_work_on_break() {
+        let value = evaluate_wrapper(
+            r#"
+const queue = new Map([["a", 1], ["b", 2], ["c", 3], ["d", 4]]);
+const gate = Promise.withResolvers(), finished = [];
+for await (const r of pool(2, queue, async item => {
+  if (item === 2) await gate.promise;
+  finished.push((await tool.echo({value: item}).unwrap()).value);
+})) {
+  if (r.key === "a") {
+    queue.delete("c");
+    queue.set("b", 0).set("c", 5);
+  } else {
+    gate.resolve();
+    break;
+  }
+}
+return {finished: [...finished], pending: [...queue]};
+"#,
+        );
+        assert_eq!(value, json!({"finished": [1, 4, 2], "pending": [["c", 5]]}));
+    }
+
     /// A feed refills from `next` as items complete, keeps the items beyond its free slots
     /// for later, never runs one key twice at once, returns failures and wake-ups as
     /// values, and releases a wake still pending when it ends.
     #[test]
-    fn work_pool_feeds_ready_items_by_key() {
+    fn pool_feeds_ready_items_by_key() {
         let value = evaluate_wrapper(
             r#"
-const queue = [{key: "a", n: 1}, {key: "b", n: 2}, {key: "a", n: 3}, {key: "c", n: 4}];
+const queue = [["a", 1], ["a", 0], ["b", 2], ["a", 3], ["c", 4]];
 const asked = [], order = [], live = new Set();
 let overlap = false, released = 0, wakes = 0;
-const gates = new Map();
-const feed = new WorkPool(2).feed(async (running, free) => {
-  asked.push(free);
-  return queue.splice(0, queue.length);
-}, async item => {
-  if (live.has(item.key)) overlap = true;
-  live.add(item.key);
-  await new Promise(resolve => gates.set(item.n, resolve));
-  live.delete(item.key);
-  if (item.n === 4) throw new Error("four");
-  return item.n;
+const gates = [];
+const feed = pool(2, async (running, free) => {
+  asked.push([free, ...running]);
+  return queue.splice(0);
+}, async (n, key) => {
+  if (live.has(key)) overlap = true;
+  live.add(key);
+  await new Promise(resolve => gates.push(resolve));
+  live.delete(key);
+  if (n === 4) throw new Error("four");
+  return n * 2;
 }, {wake: () => {
   wakes++;
   if (wakes === 1) return "ping";
   return Object.defineProperty(new Promise(() => {}), "release", {value: () => released++});
 }});
-const open = () => { for (const [n, resolve] of gates) { gates.delete(n); resolve(); return; } };
 for await (const r of feed) {
-  order.push("wake" in r ? {wake: r.wake} : r.error ? {key: r.key, error: r.error} : {key: r.key, value: r.value});
-  await sleep(0);
-  open();
+  order.push(r);
+  gates.shift()?.();
 }
 return {order, asked, overlap, released, wakes};
 "#,
@@ -249,15 +319,32 @@ return {order, asked, overlap, released, wakes};
             value,
             json!({
                 "order": [
-                    {"wake":"ping"}, {"key":"a","value":1}, {"key":"b","value":2},
-                    {"key":"a","value":3}, {"key":"c","error":{"name":"Error","message":"four"}},
+                    {"wake":"ping"}, {"key":"a","item":1,"value":2}, {"key":"b","item":2,"value":4},
+                    {"key":"a","item":3,"value":6}, {"key":"c","item":4,"error":{"name":"Error","message":"four"}},
                 ],
-                "asked": [2, 1, 2],
+                "asked": [[2], [1, ["c", 4]], [2]],
                 "overlap": false,
                 "released": 1,
                 "wakes": 2,
             })
         );
+    }
+
+    #[test]
+    fn pool_rejects_malformed_pairs_and_invalid_keys() {
+        let value = evaluate_wrapper(
+            r#"
+const rejected = [];
+for (const source of [
+  () => [{key: "a"}], () => ["ab"], () => [[1]], () => [[null, "item"]], new Map([[null, "item"]]),
+]) {
+  const feed = pool(1, source, item => item);
+  try { await feed.next(); rejected.push(false); } catch (error) { rejected.push(error instanceof TypeError); }
+}
+return rejected;
+"#,
+        );
+        assert_eq!(value, json!([true, true, true, true, true]));
     }
 
     /// `JSON.parse` given a value a tool already decoded returns a copy of it, reviver applied.
@@ -279,7 +366,8 @@ return {copy, decoded, revived, text: JSON.parse('[1]')};";
         let result = evaluate_wrapper(
             r#"
 const payload = {id:7, state:"completed", result:null};
-const response = await tool.echo({value:payload});
+const call = tool.echo({value:payload});
+const [response, result] = await Promise.all([call, call.unwrap()]);
 const encoded = JSON.stringify(response);
 const received = await receive();
 let logged;
@@ -288,7 +376,7 @@ console.log(response);
 return {
   response, encoded, logged,
   nonEnumerable:!Object.getOwnPropertyDescriptor(response, "unwrap").enumerable,
-  samePayload:response.unwrap() === response.result,
+  samePayload:response.unwrap() === response.result && result === response.result,
   plainPayload:typeof response.result.unwrap === "undefined"
     && typeof response.result.value.unwrap === "undefined",
   plainReceive:typeof received.unwrap === "undefined", received,
@@ -319,7 +407,7 @@ return {
     fn unwrap_returns_completed_results_and_throws_otherwise() {
         let result = evaluate_wrapper(
             r#"
-const results = [];
+const results = [], unwrapped = [];
 const settled = {"/state": "completed"};
 for (const [value, absent] of [
   [{result:{value:42}}, settled], [{}, settled], [{id:8, state:"completed", result:null}],
@@ -327,19 +415,27 @@ for (const [value, absent] of [
   [{state:"failed", error:"unadmitted"}],
   [{id:10, state:"running"}],
 ]) {
-  __skyhookHostCall = () => JSON.stringify({outcome:"ok", value, presented:{}, absent});
-  const response = await tool.echo({value:null});
+  let calls = 0;
+  __skyhookHostCall = () => {
+    calls++;
+    return JSON.stringify({outcome:"ok", value, presented:{}, absent});
+  };
+  const call = tool.echo({value:null});
+  const response = await call;
+  const failure = error => ({message:error.message, sameResponse:error.response === response,
+                             output:error.output ?? "absent", own:{...error}});
   try { results.push({value:response.unwrap()}); }
-  catch (error) {
-    results.push({message:error.message, sameResponse:error.response === response,
-                  output:error.output ?? "absent", own:{...error}});
-  }
+  catch (error) { results.push(failure(error)); }
+  try { unwrapped.push({value:await call.unwrap()}); }
+  catch (error) { unwrapped.push(failure(error)); }
+  if (calls !== 1) throw new Error(`expected one host call, got ${calls}`);
 }
-return results;
+return {results, unwrapped};
 "#,
         );
+        assert_eq!(result["results"], result["unwrapped"]);
         assert_eq!(
-            result,
+            result["results"],
             json!([
                 {"value":{"value":42}},
                 {"value":null},
@@ -471,10 +567,11 @@ return {kept: 1, list: [1, , undefined], a: {b: undefined}, "b.c": () => 0, keys
 let open, done = false, wakes = 0;
 const gate = new Promise(resolve => { open = resolve; });
 const results = [];
-const feed = new WorkPool(2).feed(async () => done ? [] : [{key: "a"}], async () => {
+const item = {key: "payload"}, batch = new Map([[1, item]]);
+const feed = pool(2, async () => done ? [] : batch, async (value, key) => {
   await gate;
   done = true;
-  return 1;
+  return value === item && key === 1;
 }, {wake: () => wakes++ ? new Promise(() => {}) : "ping"});
 for await (const r of feed) {
   results.push("wake" in r ? r.wake : r.value);
@@ -483,7 +580,7 @@ for await (const r of feed) {
 return results;
 "#,
         );
-        assert_eq!(result, json!(["ping", 1]));
+        assert_eq!(result, json!(["ping", true]));
     }
 
     /// A released receive returns its value to the oldest receive still waiting, and
@@ -517,9 +614,9 @@ __skyhookHostCall = () => new Promise(resolve => answers.push(value => {
 }));
 const fed = () => {
   let offered = false;
-  const next = async () => offered ? [] : (offered = true, [{key: 1}]);
+  const next = async () => offered ? [] : (offered = true, [[1, null]]);
   const wake = () => { const received = receive(); wakes.push(received); return received; };
-  return new WorkPool(1).feed(next, async () => "done", {wake});
+  return pool(1, next, async () => "done", {wake});
 };
 const feeds = [fed(), fed()];
 for (const feed of feeds) await feed.next();
@@ -538,9 +635,9 @@ const answers = [];
 __skyhookHostCall = () => new Promise(resolve => answers.push(value => {
   resolve(JSON.stringify({outcome: "ok", value: {value}, presented: {}}));
 }));
-for await (const _ of new WorkPool(1).feed(async () => [], async () => 0, {wake: receive})) {}
-const once = [{key: 1}];
-for await (const _ of new WorkPool(1).feed(async () => once.splice(0), async () => sleep(0), {wake: receive})) {}
+for await (const _ of pool(1, async () => [], async () => 0, {wake: receive})) {}
+const once = [[1, null]];
+for await (const _ of pool(1, async () => once.splice(0), async () => sleep(0), {wake: receive})) {}
 const first = receive(), second = receive();
 answers.shift()("one");
 await first;

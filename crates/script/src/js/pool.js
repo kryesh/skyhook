@@ -1,107 +1,105 @@
-import { brand } from "skyhook:web";
+export function pool(concurrency, source, worker, {wake} = {}) {
+  if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError("concurrency must be positive");
+  if (wake !== undefined && typeof wake !== "function") throw new TypeError("pool wake must be a function");
+  if (worker === undefined && Array.isArray(source)) {
+    const tasks = Array.from(source);
+    for (let index = 0; index < tasks.length; index++) {
+      if (typeof tasks[index] !== "function") throw new TypeError(`pool task at index ${index} must be a function`);
+    }
+    return schedule(concurrency, tasks, task => task(), wake);
+  }
+  if (typeof worker !== "function") throw new TypeError("pool expects a worker function or an array of tasks");
+  if (typeof source !== "function" && !(source instanceof Map)) source = [...source];
+  return schedule(concurrency, source, worker, wake);
+}
 
-export class WorkPool {
-  #concurrency;
-  get concurrency() { return this.#concurrency; }
-  constructor(concurrency) {
-    brand(this);
-    if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError("concurrency must be positive");
-    this.#concurrency = concurrency;
+function checkKey(key) {
+  if (typeof key !== "string" && typeof key !== "number") throw new TypeError("pool keys must be strings or numbers");
+}
+
+function batch(entries, running) {
+  const waiting = [];
+  for (const entry of entries) {
+    if (!Array.isArray(entry) || entry.length !== 2) throw new TypeError("pool expects [key, item] pairs");
+    const [key, item] = entry;
+    checkKey(key);
+    // Drop active keys even if they would be free by the time we reach them.
+    // start checks again for a key started earlier in this batch.
+    if (!running.has(key)) waiting.push([key, item]);
   }
-  map(items, worker) {
-    if (typeof worker !== "function") throw new TypeError("WorkPool.map expects a worker function: map(items, item => ...)");
-    return this.#map(Array.from(items), worker);
-  }
-  async *#map(values, worker) {
-    let offered = 0;
-    const next = (_running, free) => {
-      const items = [];
-      while (items.length < free && offered < values.length) items.push({key: offered++});
-      return items;
-    };
-    for await (const result of this.#feed(next, ({key}) => worker(values[key], key))) {
-      const index = result.key;
-      yield "error" in result ? {index, error: result.error} : {index, value: result.value};
-    }
-  }
-  feed(next, worker, options = {}) {
-    if (typeof next !== "function" || typeof worker !== "function") {
-      throw new TypeError("WorkPool.feed expects next and worker functions: feed((running, free) => [...items], item => ...)");
-    }
-    const {wake} = options;
-    if (wake !== undefined && typeof wake !== "function") throw new TypeError("WorkPool.feed wake must be a function");
-    const items = running => new Map([...running].map(([key, r]) => [key, r.item]));
-    return this.#feed((running, free) => next(items(running), free), worker, wake);
-  }
-  async *#feed(next, worker, wake) {
-    // Items `next` returned beyond the free slots wait here and start before `next` is
-    // asked again; those whose key runs are dropped, and an answer of only those ends the
-    // filling until something settles. A key stays running until its result is yielded.
-    // A wake is requested only while work runs; one still pending when the feed ends is
-    // released, so the value it would have taken reaches the next caller.
-    const running = new Map(), waiting = [], completed = [];
-    let pending, resume;
-    const settle = result => {
-      completed.push(result);
-      if (resume) { const resolve = resume; resume = undefined; resolve(); }
-    };
-    const keyOf = item => {
-      const key = item?.key;
-      if (typeof key !== "string" && typeof key !== "number") throw new TypeError("WorkPool.feed items need a string or number key");
-      return key;
-    };
-    const start = item => {
-      const key = keyOf(item);
-      if (running.has(key)) return;
-      const task = Promise.resolve().then(() => worker(item)).then(
-        value => settle({key, item, value}),
-        error => settle({key, item, error}),
-      );
-      running.set(key, {item, task});
-    };
-    try {
-      for (;;) {
-        while (running.size < this.#concurrency) {
-          if (!waiting.length) {
-            const free = this.#concurrency - running.size;
-            const offered = [...await next(running, free)];
-            waiting.push(...offered.filter(item => !running.has(keyOf(item))));
+  // Pop in submission order without shifting the rest of a large batch for every slot.
+  return waiting.reverse();
+}
+
+async function* schedule(concurrency, source, worker, wake) {
+  const indexed = Array.isArray(source);
+  const queue = source instanceof Map ? source : null;
+  const running = new Map(), completed = [];
+  let index = 0, waiting, pending, resume;
+  const settle = result => {
+    completed.push(result);
+    if (resume) { const resolve = resume; resume = undefined; resolve(); }
+  };
+  const start = (key, item) => {
+    if (running.has(key)) return;
+    const task = Promise.resolve().then(() => worker(item, key)).then(
+      value => settle(indexed ? {index: key, value} : {key, item, value}),
+      error => settle(indexed ? {index: key, error} : {key, item, error}),
+    );
+    running.set(key, {item, task});
+  };
+  // Never advance a Map iterator past the last pending entry: once done it would
+  // no longer see items the consumer adds after a result or wake.
+  const entries = queue?.entries();
+  try {
+    for (;;) {
+      while (running.size < concurrency) {
+        if (indexed) {
+          if (index === source.length) break;
+          start(index, source[index]);
+          index++;
+        } else if (queue) {
+          if (!queue.size) break;
+          const [key, item] = entries.next().value;
+          checkKey(key);
+          queue.delete(key);
+          start(key, item);
+        } else {
+          if (!waiting?.length) {
+            const items = new Map();
+            for (const [key, {item}] of running) items.set(key, item);
+            waiting = batch(await source(items, concurrency - running.size), running);
             if (!waiting.length) break;
           }
-          start(waiting.shift());
-        }
-        if (!running.size) return;
-        if (wake && !pending) {
-          const received = wake(), woken = Promise.resolve(received);
-          pending = {received};
-          const ready = () => settle({woken});
-          woken.then(ready, ready);
-        }
-        if (!completed.length) await new Promise(resolve => { resume = resolve; });
-        const settled = completed.shift();
-        if (settled.woken) {
-          pending = undefined;
-          yield {wake: await settled.woken};
-        } else {
-          running.delete(settled.key);
-          yield settled;
+          const [key, item] = waiting.pop();
+          start(key, item);
         }
       }
-    } finally {
-      pending?.received?.release?.();
-      await Promise.allSettled([...running.values()].map(r => r.task));
-    }
-  }
-  run(tasks) {
-    if (arguments.length !== 1 || !Array.isArray(tasks)) {
-      throw new TypeError("WorkPool.run expects one array of functions: run([f1, f2])");
-    }
-    const values = Array.from(tasks);
-    for (let index = 0; index < values.length; index++) {
-      if (typeof values[index] !== "function") {
-        throw new TypeError(`WorkPool.run task at index ${index} must be a function`);
+      if (!running.size) return;
+      if (wake && !pending) {
+        const received = wake(), woken = Promise.resolve(received);
+        pending = {received};
+        const ready = () => settle({woken});
+        woken.then(ready, ready);
+      }
+      if (!completed.length) await new Promise(resolve => { resume = resolve; });
+      const settled = completed.shift();
+      if (settled.woken) {
+        pending = undefined;
+        yield {wake: await settled.woken};
+      } else {
+        // A key stays active until its result is yielded. Drop a duplicate even
+        // if no slot freed up to inspect the queue while this key was active.
+        queue?.delete(settled.key);
+        running.delete(indexed ? settled.index : settled.key);
+        yield settled;
       }
     }
-    return this.map(values, task => task());
+  } finally {
+    pending?.received?.release?.();
+    if (running.size) {
+      await Promise.allSettled(running.values().map(r => r.task));
+      if (queue) for (const key of running.keys()) queue.delete(key);
+    }
   }
 }

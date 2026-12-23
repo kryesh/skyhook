@@ -87,7 +87,7 @@ pub(super) fn register_child_agent(
         skyhook_display::tool::names::AGENT,
         "Start a child. Your children keep their names after completion. Reuse fails immediately and identifies the job. With `bg:true`, check for failure: an ID doesn't confirm startup. Later failures arrive as job events.
 
-Foreground calls wait for completion. If the child asks, you get a question event and your blocked call moves to the background: `agent` returns the `waiting_input` child, `script` the running script. By default `await tool.agent(...)` still waits for the final JobView, so WorkPool can bound concurrency. Interim replies arrive as events (background) or in `messages` (foreground).
+Foreground calls wait for completion. If the child asks, you get a question event and your blocked call moves to the background: `agent` returns the `waiting_input` child, `script` the running script. By default `await tool.agent(...)` still waits for the final JobView, so pool can bound concurrency. Interim replies arrive as events (background) or in `messages` (foreground).
 
 `control({job,send})` delivers answers or follow-ups at the next model request or resumes a completed, failed, interrupted or cancelled child with history and job ID intact. Key merged answers by question header.",
         ToolOptions::default().job_role(skyhook_display::job::JobRole::Agent)

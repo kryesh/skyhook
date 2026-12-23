@@ -1218,9 +1218,11 @@ pub(in crate::job) mod tests {
             append(saved.path.native(), b"!");
             saved
         };
-        let paths = file("paths", json!(vec!["a/long/path"; 3000]));
-        let matches = (0..130)
-            .map(|i| (format!("src/{i}~"), json!(vec!["é".repeat(160); i % 7 + 1])))
+        // Both collections exceed the sample and page limits. Member 42 is
+        // beyond the first page, with more than a full page still to read.
+        let paths = file("paths", json!(vec!["a/long/path/".repeat(12); 256]));
+        let matches = (0..104)
+            .map(|i| (format!("src/{i}~"), json!(vec!["é".repeat(160); i % 5 + 1])))
             .collect();
         let matches = file("matches", Value::Object(matches));
         let path = matches.path.clone();

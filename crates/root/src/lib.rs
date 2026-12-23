@@ -46,7 +46,7 @@ use std::sync::Arc;
 /// the handshake, to an operation of the worker's or anything one carries, each of
 /// which bumps the worker's own version too, and to an operation only a root serves
 /// or anything one carries. Adding an operation to the set is such a change.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// The operations a root's connection carries: the worker's, and those only a root
 /// serves.

@@ -27,45 +27,62 @@ still applies. The runtime adds:
   base64, or for characters above U+00FF, and a `TypeError` without an argument;
 - `structuredClone(value)` for values V8 can serialize, cycles included, such as `Map`, `Set`,
   `Date`, `RegExp`, errors, `ArrayBuffer` and typed arrays. Functions, symbols, the runtime's own
-  objects (`URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder` and `WorkPool`) and other values
+  objects (`URL`, `URLSearchParams`, `TextEncoder` and `TextDecoder`) and other values
   it cannot clone throw an error named `DataCloneError`, as does a non-empty `transfer` option, and
   a copy whose buffers exceed the ArrayBuffer storage limit throws a `RangeError`;
 - `URL`, with `URL.canParse` and `URL.parse`, and `URLSearchParams`, following the WHATWG URL
   standard: an invalid URL throws a `TypeError`, as does a missing required argument, and a URL's
   `searchParams` and `search` stay in step;
-- `new WorkPool(concurrency).map(items, worker)` and `.run([fn1, fn2, ...])` as async iterables
-  yielding `{index, value}` results in completion order, or `{index, error}` with the thrown value for a task that
-  threw; remaining items continue. `run` requires exactly one array of functions, each called
-  with no arguments—not variadic arguments. Invalid `run` arguments, and a `map` worker that is
-  not a function, throw before any task starts. Early iterator closure stops scheduling and
-  drains running work;
-- `.feed(next, worker, {wake})` for work that becomes ready over time: whenever a slot frees it
-  calls `await next(running, free)` (a `Map` of running keys to their items, and how many slots
-  are free), starts the returned items whose `key` (a string or number) is not already running,
-  and yields `{key, item, value}` or `{key, item, error}` as each completes. Items beyond the free
-  slots wait and start, in order, before `next` is called again. It ends when nothing is running
-  and `next` starts nothing. An optional `wake` function (such as `receive`) is called while work
-  runs and raced alongside it: each value it resolves yields `{wake: value}`. A wake still pending
-  when the feed ends is released, so the input it would have taken goes to the next `receive()`;
+- `pool(n, source, worker, {wake})` for bounded concurrency. The result is an async iterator
+  in completion order. `n` must be a positive integer. A worker's thrown value is reported
+  as `error` instead of `value` and other tasks continue. `wake` is optional;
 - `await receive()` waits for the next JSON value sent to the script's own job ID with
   `control({job: scriptJobId, send: value})`; the script must be launched with `bg: true`. Values
   arrive in order. Calling `release()` on a receive you no longer await hands its value, taken or
   not, to the next `receive()`.
   This is script input, not child-agent input: agents receive owner updates automatically.
 
-For example, pass the task functions to `run` in one array:
+## Bounded concurrency
+
+`pool(n, items, worker)` snapshots an array or other iterable and calls `worker(item, index)`.
+`pool(n, [fn1, fn2, ...])` calls each function without arguments. An invalid worker or task
+throws before any task starts. Both forms yield `{index, value}` or `{index, error}`.
+Use `for await` to process results as they arrive. Breaking out of the loop stops scheduling
+and waits for running work to finish. `Array.fromAsync` collects the records in completion order:
 
 ```js
-const results = [];
-for await (const {index, value} of new WorkPool(2).run([
-  async () => 1,
-  async () => 2,
-  async () => 3,
-])) {
-  results.push({index, value});
-}
-return results;
+return await Array.fromAsync(pool(2, [async () => 1, async () => 2, async () => 3]));
 ```
+
+A `Map` is a live queue instead of a snapshot. `pool(n, queue, worker)` consumes entries
+in insertion order as slots open. Add work with `queue.set(key, item)` in the loop. Entries
+not yet taken stay in the queue if you break early.
+
+```js
+const queue = new Map([[1, 1]]), squares = {};
+for await (const r of pool(2, queue, async n => n * n)) {
+  if ("error" in r) throw r.error;
+  squares[r.key] = r.value;
+  if (r.item < 4) {
+    for (const child of [2 * r.item, 2 * r.item + 1]) queue.set(child, child);
+  }
+}
+return squares;
+```
+
+For work discovered on demand, `pool(n, next, worker)` calls `await next(running, free)`
+with a `Map` of active keys to their items and the number of free slots. Return an iterable
+of fresh `[key, item]` pairs, such as a `Map`. Surplus items start in order before `next` is
+called again. Returning no new work while tasks are active waits for a completion or wake.
+
+Both keyed forms use string or number keys, call `worker(item, key)` and yield
+`{key, item, value}` or `{key, item, error}`. Entries for active keys are dropped. To retry,
+enqueue the key after its result is yielded. Iteration ends when nothing is running and no
+more work is offered.
+
+Pass `{wake: receive}` as the fourth argument to also yield `{wake: message}` for background
+input while work runs. A `wake` function is raced against completions. A pending receive is
+released when the iterator closes, so its input goes to the next `receive()`.
 
 ## Memory limit
 
@@ -156,16 +173,21 @@ not the whole `JobView`. A successful `jobs({job})` read of a failed job returns
 
 ## `response.unwrap()` and native results
 
-Use `response.unwrap()` synchronously when a completed native payload is needed:
+Unwrap a builder to get the native payload directly:
 
 ```js
-const data = (await tool.read({path: "README.md"})).unwrap();
+const data = await tool.read({path: "README.md"}).unwrap();
 ```
 
-It returns `response.result` when the response is completed (an absent `state` means completed),
-or `null` when the job has no result, and throws for failed or pending responses; the thrown error has `error.response` containing the envelope and `error.output` equal to its
-`.result`, plus `error.job` and `error.code` when the response has an `id` or denial `code`. The method is non-enumerable and runtime-only: `Object.keys`, JSON serialization,
-logging, returning, and saving the envelope retain plain JSON. Nested payloads, JSON copies, and
+`await call.unwrap()` has the same effect as awaiting the builder and then calling
+`response.unwrap()` synchronously on the resulting `JobView`. Both give you `response.result`
+when the job completed, or `null` if it completed without a result. For failed or pending jobs,
+the builder's `unwrap()` rejects and the response's `unwrap()` throws. The error carries
+`error.response` (the envelope), `error.output` (its `.result`), and `error.job` and `error.code`
+when the response has an `id` or denial `code`.
+
+The method is non-enumerable and runtime-only: `Object.keys`, JSON serialization, logging,
+returning, and saving the envelope retain plain JSON. Nested payloads, JSON copies, and
 `receive()` values are not decorated.
 
 `jobs({job})` reads already return views, so read their `result`, `presentation.preview`,
@@ -243,9 +265,10 @@ unpaired surrogates are problems too. The converted argument must be an object.
 A builder takes its tool's arguments as one object; omitted values receive the tool's normal
 defaults.
 
-Awaiting a builder executes it immediately. Returning builders recursively executes
-independent branches concurrently. Only returned values expand: inside the body, `await {a: builder}`
-awaits the object, not its members, so await each builder or use `Promise.all`. Calls use the same capabilities, approvals, path access checks,
+Awaiting, returning or unwrapping the same builder reuses one execution. Returning builders
+recursively executes independent branches concurrently. Only returned values expand: inside
+the body, `await {a: builder}` awaits the object, not its members, so await each builder or
+use `Promise.all`. Calls use the same capabilities, approvals, path access checks,
 and result shapes as direct tool calls. Scripts cannot invoke the `script` tool recursively.
 [Where the script runs](../scripting/introduction.md#where-scripts-run) determines who sees
 those results and where [intermediate output](job-output.md#script-calls-on-a-connected-root)
@@ -253,8 +276,8 @@ is saved.
 
 Failed tools retain any partial output (including captured process output on timeout) in the failed
 JobView's `.result`; JavaScript operational failures do not reject the builder promise. Use
-`response.unwrap()` when failures should throw rather than be handled as data. Programmer and
-serialization errors are not operational tool failures and still reject/throw.
+`await call.unwrap()` or `response.unwrap()` when failures should throw rather than be handled
+as data. Programmer and serialization errors are not operational tool failures and still reject/throw.
 
 See [scripting introduction](../scripting/introduction.md) for lazy-builder examples and
 [jobs and agents](../scripting/jobs-and-agents.md) for background work and child input.
