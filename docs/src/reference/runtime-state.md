@@ -72,8 +72,10 @@ a tool result. Switch to a model with `state_mode: none` and the next ordinary r
 both the snapshot and the explanation. Switch back and both return. A compaction summary
 always receives the current snapshot so it can reconcile the todo list.
 
-The snapshot shows the current time in UTC, to the second, the agent's todo list and its own
-unfinished jobs. An empty todo section is omitted; an agent with no unfinished job reads
+The snapshot shows the time it was taken in UTC, to the second, the agent's todo list and its own
+unfinished jobs. With `persist`, elapsed time alone does not add a snapshot. The latest `time` and
+job ages stay as they were until something else changes, such as a child's progress or a todo.
+An empty todo section is omitted; an agent with no unfinished job reads
 `jobs:none`. This is a compact model-facing view, not the JSON returned by job or todo tools;
 scripts should use those tools to inspect state.
 

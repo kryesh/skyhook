@@ -203,7 +203,7 @@ pub struct RuntimeState {
 }
 
 impl RuntimeState {
-    /// Whether `other` holds what this does, whenever each was taken.
+    /// Whether persisting `other` would repeat this snapshot apart from elapsed time.
     pub fn same_as(&self, other: &Self) -> bool {
         let Self {
             time: _,
@@ -211,7 +211,10 @@ impl RuntimeState {
             todos,
             host,
         } = self;
-        *jobs == other.jobs && *todos == other.todos && *host == other.host
+        jobs.len() == other.jobs.len()
+            && jobs.iter().zip(&other.jobs).all(|(a, b)| a.same_as(b))
+            && *todos == other.todos
+            && *host == other.host
     }
 }
 
@@ -225,6 +228,24 @@ pub struct StateJob {
     /// Where it runs, unless that is its agent's own target or the agent may not see targets.
     pub target: Option<TargetRef>,
     pub age_seconds: u64,
+}
+
+impl StateJob {
+    fn same_as(&self, other: &Self) -> bool {
+        let Self {
+            job,
+            kind,
+            name,
+            state,
+            target,
+            age_seconds: _,
+        } = self;
+        *job == other.job
+            && *kind == other.kind
+            && *name == other.name
+            && *state == other.state
+            && *target == other.target
+    }
 }
 
 /// What an unfinished job runs: a child agent, with its progress and how many unfinished
@@ -664,6 +685,37 @@ mod tests {
         StateJobKind::Tool {
             tool: name.to_owned(),
         }
+    }
+
+    #[test]
+    fn persisted_state_ignores_elapsed_time_but_keeps_job_changes() {
+        let agent = |turns| StateJobKind::Agent {
+            progress: AgentProgress {
+                turns,
+                tool_calls: 1,
+            },
+            agents: 0,
+        };
+        let previous = RuntimeState {
+            time: "2026-09-10T02:00:00Z".parse().unwrap(),
+            jobs: vec![job(1, tool("exec")), job(2, agent(1))],
+            todos: vec![],
+            host: None,
+        };
+        let mut next = previous.clone();
+        next.time += chrono::TimeDelta::seconds(1);
+        for job in &mut next.jobs {
+            job.age_seconds += 1;
+        }
+        assert!(previous.same_as(&next));
+
+        next.jobs[1].kind = agent(2);
+        assert!(!previous.same_as(&next));
+        next.jobs[1].kind = agent(1);
+        next.jobs[1].state = JobState::WaitingInput;
+        assert!(!previous.same_as(&next));
+        next.jobs.pop();
+        assert!(!previous.same_as(&next));
     }
 
     #[test]

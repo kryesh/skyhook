@@ -1414,7 +1414,8 @@ A `ModelRequest` carries an ordered list of messages and runtime state. Each sta
 has a `StateLifetime`. For ordinary requests the profile's `state_mode` determines whether
 Skyhook sends the current state with each request (`dynamic`, lifetime `current`), commits
 it to the conversation when it changes (`persist`, lifetime `persisted`) or sends no new
-state (`none`). Compaction summaries always receive current state to reconcile todos.
+state (`none`). The `persist` comparison ignores the snapshot time and job ages, not job
+progress. Compaction summaries always receive current state to reconcile todos.
 
 Everything before the first current state is a prefix later requests extend under the
 same context settings until compaction replaces it. Only a state whose request produced no

@@ -48,22 +48,27 @@ struct ScriptArgs {
     source: String,
 }
 
-const SCRIPT_DESCRIPTION: &str = r#"Async JavaScript body (top-level await/return). Host access only via `tool.*`; no imports or global fetch.
+const SCRIPT_DESCRIPTION: &str = r#"Async JavaScript body. No imports or global fetch; host via `tool.*`. Use `return` explicitly. Filter inside the script: return requested lines, counts or failures with locations, not whole files or logs. Preserve errors and exit status.
 
-`await tool.read({path}).unwrap()` returns the completed `.result` (null if absent), else throws with `.response`, `.output` and optional `.job`, `.code`. For the JobView: `const call = tool.read({path}); const r = await call;` Check `r.state`, not `call.state`. Failures return `failed` rather than throwing. `r.unwrap()` is synchronous. Awaiting, returning or unwrapping the same call reuses one execution. Absent fields read as null or implicit values (state: completed; empty text/lists/counts/flags: "", [], 0, false).
+`const call = tool.read({path}); const r = await call;` gives a JobView, even on failure. Check `r.state`, not `call.state`. File text is `r.result.content`, not `r.content`.
+`await call.unwrap()` or synchronous `r.unwrap()` gives completed `.result` (default null), else throws with `.response`, `.output`, optional `.job`, `.code`. Reusing a call never reruns it. Missing fields read as null or defaults (state: completed; "", [], 0, false).
 
-JSON return (`value`, default null) resolves nested promises/calls outside try/catch. Undefined properties disappear (also in arguments), undefined array entries become null. Functions, symbols, cycles and throwing/rejecting members become null and fail conversion with paths. `console.log`/`console.error` capture `console`/`stderr`; `failure` holds extra error properties. Unawaited work doesn't keep scripts alive. `await sleep(ms)` delays. `await receive()` gets this script's next input (requires bg:true).
+JSON return (`value`, default null) resolves nested promises/calls outside try/catch. Undefined properties disappear (also in arguments); undefined array entries become null. Functions, symbols, cycles and throwing/rejecting members become null and fail conversion with paths. `console.log/error` → `console/stderr`; extra error properties → `failure`. Unawaited work won't keep scripts alive. `await sleep(ms)` delays; `await receive()` takes input (bg:true).
 
-Promise.all runs calls in parallel. `pool(n, source, worker, {wake?})` limits concurrency to n. It returns an async iterator, not an array. Completion order; break stops scheduling and drains active work.
+Promise.all runs in parallel. `pool(n,source,worker)` limits concurrency to n. Async iterator, completion order; break drains active work without scheduling more.
 ```js
+const first = async path => (await tool.read({path}).unwrap()).content.split('\n',1)[0];
 const out = [];
-const read = async path => (await tool.read({path}).unwrap()).content;
-for await (const r of pool(3, paths, read)) out[r.index] = 'error' in r ? null : r.value;
-for await (const r of pool(3, [fn1, fn2])) console.log(r);
+for await (const r of pool(3,paths,first)) out[r.index] = 'error' in r ? r.error : r.value;
+return out;
 ```
-Arrays call worker(item,index), or fn() when worker is omitted. Both yield {index,value} or {index,error} on throw. `await Array.fromAsync(pool(3, paths, read))` collects in completion order.
+Arrays: worker(item,index), or fn() without worker. Yields {index,value} or {index,error}. Collect with `await Array.fromAsync(pool(3,[fn1,fn2]))`.
+
+Dynamic queues: pass a Map directly. The pool consumes its entries.
 ```js
 const pending = new Map([['a','README.md']]);
-for await (const r of pool(3, pending, read)) { /* add more with pending.set(key,path) */ }
+for await (const r of pool(3,pending,worker)) { /* add work with pending.set(key,path) */ }
 ```
-For dynamic work pool consumes a pending Map in insertion order, or awaits source(running,free) for [key,item] pairs (running: key→item Map; free: available slots). Calls worker(item,key), skips running keys (string/number). Yields {key,item,value} or {key,item,error}. Ends when idle without new work. `pool(3,pending,worker,{wake:receive})` also yields {wake:message} while busy; pending input passes to next receive()."#;
+Alternatively, the pool awaits source(running,free) for fresh [key,item] pairs (running: key→item Map; free: slots). Both skip active keys (string/number), call worker(item,key) and yield {key,item,value} or {key,item,error}. Ends when idle.
+
+For background input only, pass `{wake:receive}` as a fourth argument to also yield {wake:message} while busy. Pending input passes to next receive()."#;
