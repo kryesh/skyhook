@@ -3,11 +3,14 @@
 //! is edited, a verdict while nothing the review reads changed after it; one recorded elsewhere
 //! is a proposal, which its review decides.
 
+use std::sync::LazyLock;
+
 use schemars::JsonSchema;
 use serde::Serialize;
 use skyhook::db::params;
 
 use crate::cvss::{Cvss40, Severity};
+use crate::store::ledger::standing::owns;
 use crate::store::*;
 
 /// What an assessment scores, and whether its review owes a verdict.
@@ -18,22 +21,28 @@ pub(crate) struct Assessment {
     pub(crate) shortlisted: bool,
 }
 
-const ASSESSMENT: Standing = standing_of!(
-    "candidate_result",
-    "candidate",
-    "vector",
-    "assessment_proposed",
-    crate::store::ledger::standing::owns!("review", "?2", "?1"),
-    Standing
-);
-const VERDICT: Standing = standing_of!(
-    "candidate_result",
-    "candidate",
-    "verdict",
-    "verdict_proposed",
-    crate::store::ledger::standing::owns!("review", "?2", "?1"),
-    Standing
-);
+static ASSESSMENT: LazyLock<Standing> = LazyLock::new(|| {
+    let (view, owns) = ("candidate_result", owns(Phase::Review, "?2", "?1"));
+    Standing::of(
+        view,
+        "candidate",
+        "vector",
+        "assessment_proposed",
+        &owns,
+        EventEffect::Standing,
+    )
+});
+static VERDICT: LazyLock<Standing> = LazyLock::new(|| {
+    let (view, owns) = ("candidate_result", owns(Phase::Review, "?2", "?1"));
+    Standing::of(
+        view,
+        "candidate",
+        "verdict",
+        "verdict_proposed",
+        &owns,
+        EventEffect::Standing,
+    )
+});
 
 impl Store {
     /// Score `id` at `vector`: its impact were every premise of its chain to hold.
@@ -52,12 +61,11 @@ impl Store {
                            VALUES (?1,?2,?3,?4,?5)";
                 let row = params![event, id, vector.to_string(), severity];
                 let effect = ASSESSMENT.record(db, id, event, vector.to_string(), sql, row)?;
-                let shortlisted = stored(
+                let shortlisted: bool = stored(
                     db,
                     "SELECT k.rank>=t.rank FROM run JOIN severity_kind t ON t.name=run.threshold \
                      JOIN severity_kind k ON k.name=?1",
                     params![severity],
-                    |row| Ok(row.get::<bool>(0)?),
                 )?;
                 let assessment = Assessment {
                     severity,

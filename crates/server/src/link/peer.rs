@@ -10,9 +10,8 @@ use std::{
 use skyhook_base::decode::Layer;
 use skyhook_config::target::{Endpoint, Source, TargetDefinition};
 
-use libsql::Row;
 use serde::Deserialize;
-use skyhook::db::{Db, DbResult, bytes, corrupt, enum_column, params};
+use skyhook::db::{Cell, Cells, Db, DbResult, corrupt, params, spelling};
 use skyhook_base::{enums::Kinds, hex::Digest, host::Platform, path::TargetPath};
 use skyhook_display::{
     ClientId, Closure, HostId, MachineId, OutOfDate, PeerVersion, WorkspacePush,
@@ -46,10 +45,6 @@ pub(crate) enum Owner<A = AccountId> {
 }
 
 impl Owner {
-    fn stored(account: Option<i64>) -> Self {
-        account.map_or(Self::System, |account| Self::Account(AccountId(account)))
-    }
-
     pub(super) fn account(self) -> Option<i64> {
         match self {
             Self::System => None,
@@ -80,8 +75,8 @@ impl Class {
         }
     }
 
-    pub(super) fn stored(kind: Role, account: Option<i64>) -> DbResult<Self> {
-        match (kind, Owner::stored(account)) {
+    pub(super) fn stored(kind: Role, account: Option<AccountId>) -> DbResult<Self> {
+        match (kind, account.map_or(Owner::System, Owner::Account)) {
             (Role::Machine, owner) => Ok(Self::Machine(owner)),
             (Role::Client, Owner::Account(account)) => Ok(Self::Client(account)),
             (Role::Client, Owner::System) => Err(corrupt("a client has no account")),
@@ -93,6 +88,12 @@ impl Class {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct PeerId(pub(crate) i64);
+
+impl Cell for PeerId {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        cells.integer().map(Self)
+    }
+}
 
 impl PeerId {
     pub(crate) fn host(self, kind: Role) -> HostId {
@@ -145,8 +146,12 @@ impl Kept {
     pub(super) fn of(db: &Db, key: &PublicKey, purpose: Purpose) -> DbResult<Self> {
         let sql = "SELECT id, account, name, status, kind FROM peer WHERE public_key = ?1";
         let kept = db.query_row(sql, params![&key.as_bytes()[..]], |row| {
-            let kind: Role = enum_column(row, 4)?;
-            let class = Class::stored(kind, row.get(1)?)?;
+            let mut cells = Cells::of(row);
+            let (id, account) = cells.read()?;
+            let stored = cells.text()?;
+            let status = spelling(&mut cells);
+            let kind = spelling(&mut cells)?;
+            let class = Class::stored(kind, account)?;
             let connects = match purpose {
                 Purpose::Control(role) => kind == role,
                 Purpose::Display => class.owner() != Owner::System,
@@ -155,12 +160,12 @@ impl Kept {
             if !connects {
                 return Ok(Self::Elsewhere(kind));
             }
-            Ok(match enum_column(row, 3)? {
+            Ok(match status? {
                 PeerStatus::Revoked => Self::Revoked,
                 PeerStatus::Enrolled => Self::Enrolled(Admitted {
-                    id: PeerId(row.get(0)?),
+                    id,
                     class,
-                    name: name(row.get(2)?)?,
+                    name: name(stored)?,
                 }),
             })
         })?;
@@ -172,10 +177,10 @@ impl Kept {
 /// takes its id.
 pub(super) fn status(db: &Db, peer: PeerId) -> DbResult<Option<PeerStatus>> {
     let sql = "SELECT status FROM peer WHERE id = ?1";
-    db.query_row(sql, params![peer.0], |row| enum_column(row, 0))
+    db.query_row(sql, params![peer.0], |row| spelling(&mut Cells::of(row)))
 }
 
-fn name(stored: String) -> DbResult<MachineName> {
+fn name(stored: &str) -> DbResult<MachineName> {
     (stored.parse()).map_err(|_| corrupt(format!("{stored:?} is no peer's name")))
 }
 
@@ -198,7 +203,7 @@ pub(super) fn taken(
         name.as_str(),
         except.map(|peer| peer.0)
     ];
-    Ok(db.query_row(sql, values, |_| Ok(()))?.is_some())
+    Ok(db.select_one::<()>(sql, values)?.is_some())
 }
 
 /// A system rename or grant must not put a grantee's rows under the name of
@@ -208,7 +213,7 @@ fn unshadowed(db: &Db, machine: PeerId) -> Result<(), Error> {
                ON p.account = r.account AND p.name = r.machine_name \
                WHERE r.machine = ?1 AND p.kind = ?2 AND p.status = ?3";
     let values = params![machine.0, Role::Machine, PeerStatus::Enrolled];
-    if let Some(name) = db.query_row(sql, values, |row| name(row.get(0)?))? {
+    if let Some(name) = db.query_row(sql, values, |row| name(Cells::of(row).text()?))? {
         return Err(Error::MachineTaken(name));
     }
     Ok(())
@@ -284,13 +289,20 @@ pub(super) use peer_select;
 
 impl Peer {
     pub(super) fn read(
-        row: &Row,
-        first: i32,
+        cells: &mut Cells<'_>,
         online: impl FnOnce(PeerId) -> bool,
     ) -> DbResult<Self> {
-        let id = PeerId(row.get(first)?);
+        let id = cells.read()?;
         let online = online(id);
-        let stated = (row.get::<Option<i64>>(first + 7)?).zip(row.get(first + 8)?);
+        let name = name(cells.text()?)?;
+        let key = Digest::<32>::from_bytes(cells.read()?).to_string();
+        let platform = Platform {
+            os: cells.read()?,
+            arch: spelling(cells)?,
+        };
+        let status = spelling(cells)?;
+        let enrolled = cells.read()?;
+        let stated = cells.read::<Option<i64>>()?.zip(cells.read()?);
         let speaks = match stated {
             Some((link, protocol)) => Some(PeerVersion {
                 link: number(link)?,
@@ -303,14 +315,11 @@ impl Peer {
         let out_of_date = speaks.filter(|speaks| !online && *speaks != SERVER);
         Ok(Self {
             id,
-            name: name(row.get(first + 1)?)?,
-            key: Digest::from_bytes(bytes::<32>(row.get(first + 2)?)?).to_string(),
-            platform: Platform {
-                os: enum_column(row, first + 3)?,
-                arch: enum_column(row, first + 4)?,
-            },
-            status: enum_column(row, first + 5)?,
-            enrolled: row.get(first + 6)?,
+            name,
+            key,
+            platform,
+            status,
+            enrolled,
             online,
             out_of_date: out_of_date.map(|speaks| OutOfDate {
                 speaks,
@@ -371,15 +380,16 @@ pub(super) fn listed(
         ),
     };
     db.query(sql, values, |row| {
-        let owner = match row.get::<Option<String>>(0)? {
-            Some(name) => Owner::Account(crate::account::stored_name(name)?),
+        let mut cells = Cells::of(row);
+        let owner = match cells.read::<Option<String>>()? {
+            Some(name) => Owner::Account(account::stored_name(&name)?),
             None => Owner::System,
         };
         Ok(Machine {
             owner,
-            workspace: row.get::<Option<String>>(1)?.map(TargetPath::from),
-            target: enum_column(row, 2)?,
-            peer: Peer::read(row, 3, &online)?,
+            workspace: cells.read::<Option<String>>()?.map(TargetPath::from),
+            target: spelling(&mut cells)?,
+            peer: Peer::read(&mut cells, &online)?,
         })
     })
 }
@@ -437,7 +447,8 @@ pub(crate) fn owned_machines(
         PeerStatus::Enrolled
     ];
     let owned = db.query(sql, values, |row| {
-        Ok((name(row.get(0)?)?, PeerId(row.get(1)?).into()))
+        let mut cells = Cells::of(row);
+        Ok((name(cells.text()?)?, cells.read::<PeerId>()?.into()))
     })?;
     Ok(owned.into_iter().collect())
 }
@@ -525,8 +536,10 @@ fn managed(
     let sql = "SELECT name, status, account FROM peer \
                WHERE id = ?1 AND kind = ?2 AND (?3 IS NULL OR account = ?3)";
     let found = db.query_row(sql, params![peer.0, kind, scope], |row| {
-        let class = Class::stored(kind, row.get(2)?)?;
-        Ok((name(row.get(0)?)?, enum_column(row, 1)?, class))
+        let mut cells = Cells::of(row);
+        let name = name(cells.text()?)?;
+        let status = spelling(&mut cells)?;
+        Ok((name, status, Class::stored(kind, cells.read()?)?))
     })?;
     found.ok_or(Error::NoPeer(kind, peer))
 }
@@ -535,7 +548,7 @@ fn managed(
 fn machine(db: &Db, machine: PeerId) -> Result<(), Error> {
     let sql = "SELECT 1 FROM peer WHERE id = ?1 AND kind = ?2 AND owner = ?3";
     let values = params![machine.0, Role::Machine, OwnerKind::System];
-    let found = db.query_row(sql, values, |_| Ok(()))?;
+    let found = db.select_one::<()>(sql, values)?;
     found.ok_or(Error::NoPeer(Role::Machine, machine))
 }
 

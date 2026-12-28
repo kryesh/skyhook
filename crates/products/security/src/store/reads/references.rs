@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::ops::{ControlFlow, Range};
 
 use pulldown_cmark::{Event, Tag};
-use skyhook::db::Db;
+use skyhook::db::{Cells, Db};
 use skyhook_base::{host::Os, path::TargetPath};
 
 use super::*;
@@ -39,11 +39,12 @@ impl References {
             "SELECT id,kind,title FROM node",
             Vec::new(),
             |row| -> Result<_> {
-                titles.insert(row.get(0)?, (enum_column(row, 1)?, row.get(2)?));
+                let (id, named) = Cells::of(row).read()?;
+                titles.insert(id, named);
                 Ok(ControlFlow::Continue(()))
             },
         )?;
-        let last = |sql| count(db, sql, Vec::new()).map(|last| last as i64);
+        let last = |sql| stored(db, sql, Vec::new());
         let mut references = Self {
             titles,
             untitled: [
@@ -194,6 +195,9 @@ struct Numbered {
 /// record holds for each number listed after it, whatever parentheses stand between them: both of
 /// `premises 4 (open) and 7`.
 fn numbers(text: &str) -> Vec<Numbered> {
+    if !text.bytes().any(|byte| byte.is_ascii_digit()) {
+        return Vec::new();
+    }
     let (mut code, mut items) = (Vec::new(), Vec::new());
     for (event, range) in skyhook_markdown::events(text) {
         match event {
@@ -232,7 +236,10 @@ fn numbers(text: &str) -> Vec<Numbered> {
             listing = true;
             continue;
         }
-        match token.to_lowercase().as_str() {
+        // Most tokens are in lower case already, and compare as they are.
+        let lower = |byte: u8| byte.is_ascii() && !byte.is_ascii_uppercase();
+        let lowered = (!token.bytes().all(lower)).then(|| token.to_lowercase());
+        match lowered.as_deref().unwrap_or(token) {
             "component" | "components" => named = Some(Named::Node(NodeKind::Component)),
             "path" | "paths" => named = Some(Named::Node(NodeKind::Path)),
             "state" | "states" => named = Some(Named::Node(NodeKind::State)),

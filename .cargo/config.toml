@@ -1,0 +1,13 @@
+# How SQLite is compiled, wherever libsql-ffi builds it for this workspace.
+#
+# Without SQLITE_ENABLE_MEMORY_MANAGEMENT each connection's page cache is its own. With it,
+# as libsql-ffi asks by default, every connection of the process shares one cache under one
+# mutex, taken at each page read: connections on different threads then run one at a time,
+# and a connection that scans takes the pages of the others.
+#
+# SQLITE_DEFAULT_MEMSTATUS=0 leaves allocations uncounted, as nothing reads the counts:
+# counting takes a mutex of the whole process at each allocation.
+#
+# Forced, so that a build never depends on the variable in the builder's environment.
+[env]
+LIBSQLITE3_FLAGS = { value = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0", force = true }

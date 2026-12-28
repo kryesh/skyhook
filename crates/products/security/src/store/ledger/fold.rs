@@ -6,12 +6,13 @@
 //! row again from the recorded facts changes nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
-use libsql::Row as Columns;
-use skyhook::db::{Db, enum_column, params};
+use skyhook::db::{Cells, Db, DbResult, Selected, params};
 
-use crate::store::ledger::bearing;
-use crate::store::ledger::standing::{edited, owned};
+use crate::store::ledger::standing::{DECISIONS, JUDGEMENTS, disputed, stamp};
+use crate::store::ledger::views::{self, SHORTLISTED};
+use crate::store::ledger::{bearing, facts};
 use crate::store::work::queues;
 use crate::store::work::scope::unscoped;
 use crate::store::work::synthesis::{self, Fact};
@@ -42,9 +43,6 @@ const CHECKED_ON: &str = "SELECT sp.state FROM json_each(?1) j CROSS JOIN state_
 /// The candidates holding a flaw of those bound, merged ones included.
 const HOLDING: &str = "SELECT cf.candidate FROM json_each(?1) j CROSS JOIN candidate_flaw cf ON \
     cf.flaw=j.value";
-/// The candidates performing a path of those bound, merged ones included.
-const PERFORMING: &str = "SELECT ca.candidate FROM json_each(?1) j CROSS JOIN candidate_action \
-    ca ON ca.path=j.value";
 /// The candidates whose chain rests on a premise of those bound.
 const RESTING: &str = "SELECT cf.candidate FROM json_each(?1) j CROSS JOIN flaw_premise fp ON \
     fp.premise=j.value CROSS JOIN candidate_flaw cf ON cf.flaw=fp.flaw UNION SELECT \
@@ -73,25 +71,29 @@ const ENTERING: &str = "SELECT s.path FROM json_each(?1) j CROSS JOIN path_step 
 /// The states a path of those bound accesses that no other unretracted path entering within
 /// the scope does: those whose reach from within it those paths can decide. The paths share
 /// most of what they access, so each state is looked up once.
-const REACHED: &str = concat!(
-    "WITH moved(path) AS MATERIALIZED (SELECT value FROM json_each(?1)) SELECT ps.state FROM \
-     (SELECT DISTINCT r.state FROM moved m CROSS JOIN path_state r ON r.path=m.path) ps WHERE \
-     NOT EXISTS (SELECT 1 FROM path_state wa CROSS JOIN path wp ON wp.node=wa.path AND wp.status!='retracted' \
-     WHERE wa.state=ps.state AND wa.path NOT IN (SELECT path FROM moved) AND NOT ",
-    unscoped!("wa.path"),
-    ")"
-);
+static REACHED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH moved(path) AS MATERIALIZED (SELECT value FROM json_each(?1)) SELECT ps.state \
+         FROM (SELECT DISTINCT r.state FROM moved m CROSS JOIN path_state r ON r.path=m.path) ps \
+         WHERE NOT EXISTS (SELECT 1 FROM path_state wa CROSS JOIN path wp ON wp.node=wa.path AND \
+         wp.status!='retracted' WHERE wa.state=ps.state AND wa.path NOT IN (SELECT path FROM \
+         moved) AND NOT {})",
+        unscoped("wa.path")
+    )
+});
 /// The components a path of those bound steps through that no other live unretracted path
 /// entering within the scope does: as [`REACHED`], for the flaws in them.
-const STEPPING: &str = concat!(
-    "WITH moved(path) AS MATERIALIZED (SELECT value FROM json_each(?1)) SELECT s.component FROM \
-     (SELECT DISTINCT r.component FROM moved m CROSS JOIN path_step r ON r.path=m.path) s WHERE \
-     NOT EXISTS (SELECT 1 FROM path_step ws CROSS JOIN path wp ON wp.node=ws.path AND wp.status!='retracted' \
-     CROSS JOIN node wn ON wn.id=ws.path AND wn.merged_into IS NULL WHERE \
-     ws.component=s.component AND ws.path NOT IN (SELECT path FROM moved) AND NOT ",
-    unscoped!("ws.path"),
-    ")"
-);
+static STEPPING: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH moved(path) AS MATERIALIZED (SELECT value FROM json_each(?1)) SELECT s.component \
+         FROM (SELECT DISTINCT r.component FROM moved m CROSS JOIN path_step r ON r.path=m.path) \
+         s WHERE NOT EXISTS (SELECT 1 FROM path_step ws CROSS JOIN path wp ON wp.node=ws.path \
+         AND wp.status!='retracted' CROSS JOIN node wn ON wn.id=ws.path AND wn.merged_into IS \
+         NULL WHERE ws.component=s.component AND ws.path NOT IN (SELECT path FROM moved) AND NOT \
+         {})",
+        unscoped("ws.path")
+    )
+});
 /// The candidates entering by a path of those bound.
 const ENTRANTS: &str = "SELECT ca.candidate FROM json_each(?1) j CROSS JOIN candidate_action ca \
     ON ca.path=j.value AND ca.position=0";
@@ -137,10 +139,6 @@ const LOCATED: &str = "SELECT cf.component FROM json_each(?1) j CROSS JOIN input
     ci.component FROM json_each(?1) j CROSS JOIN input_state i ON i.state=j.value CROSS JOIN \
     interface_location l ON l.location=i.location CROSS JOIN component_interface ci ON \
     ci.interface=l.interface";
-/// The components owning an interface the environment the event recorded serves.
-const SERVING: &str = "SELECT ci.component FROM environment ev CROSS JOIN \
-    environment_interface ei ON ei.environment=ev.id CROSS JOIN component_interface ci ON \
-    ci.interface=ei.interface WHERE ev.event=?1";
 /// The paths running through an interface the environment the event recorded serves.
 const SERVED: &str = "WITH shown(location) AS (SELECT il.location FROM environment ev CROSS JOIN \
     environment_interface ei ON ei.environment=ev.id CROSS JOIN interface_location il ON \
@@ -152,10 +150,12 @@ const CHAINED: &str = "SELECT fp.premise FROM json_each(?1) j CROSS JOIN candida
     cf.candidate=j.value CROSS JOIN flaw_premise fp ON fp.flaw=cf.flaw UNION SELECT pp.premise \
     FROM json_each(?1) j CROSS JOIN candidate_action pa ON pa.candidate=j.value CROSS JOIN \
     path_premise pp ON pp.path=pa.path";
-/// The candidates a test of which the environment the event recorded bears on: its own, or
-/// every tested one where it is for none.
+/// The candidates whose testing the environment the event recorded may unsettle: its own, or
+/// every one where it is for none, with a test that did not confirm. A confirmed test settles
+/// by its candidate's demonstration alone, which no environment moves.
 const TESTED: &str = "SELECT DISTINCT t.candidate FROM environment ev CROSS JOIN test t ON \
-    ev.candidate IS NULL OR t.candidate=ev.candidate WHERE ev.event=?1";
+    (ev.candidate IS NULL OR t.candidate=ev.candidate) AND t.result!='confirmed' WHERE \
+    ev.event=?1";
 
 fn batch(nodes: &Nodes) -> Vec<NodeId> {
     nodes.iter().copied().collect()
@@ -164,7 +164,7 @@ fn batch(nodes: &Nodes) -> Vec<NodeId> {
 fn select(db: &Db, sql: &'static str, params: Vec<libsql::Value>) -> Result<Nodes> {
     let mut nodes = Nodes::new();
     db.scan(sql, params, |row| -> Result<_> {
-        nodes.insert(NodeId(row.get(0)?));
+        nodes.insert(Cells::of(row).read()?);
         Ok(std::ops::ControlFlow::Continue(()))
     })?;
     Ok(nodes)
@@ -187,9 +187,7 @@ fn related<T: serde::Serialize>(
 /// The session reopened with its sweeps able to examine other kinds of location, which no event
 /// records.
 pub(in crate::store) fn reopened(db: &Db) -> Result<()> {
-    let paths = rows(db, "SELECT node FROM path", Vec::new(), |row| {
-        Ok(NodeId(row.get(0)?))
-    })?;
+    let paths: Vec<NodeId> = db.select("SELECT node FROM path", Vec::new())?;
     sweeps(db, &paths)
 }
 
@@ -200,6 +198,7 @@ fn sweeps(db: &Db, paths: &[NodeId]) -> Result<()> {
 }
 
 /// The tables of kept rows.
+#[cfg(test)]
 const KEPT: [&str; 6] = [
     "subject_basis",
     "premise_held",
@@ -210,17 +209,15 @@ const KEPT: [&str; 6] = [
 ];
 
 /// Derive every kept row from the records, whatever the tables held.
-pub(in crate::store) fn rebuild(db: &Db) -> Result<()> {
+#[cfg(test)]
+fn rebuild(db: &Db) -> Result<()> {
     for table in KEPT {
         db.execute(format!("DELETE FROM {table}"), Vec::new())?;
     }
     let mut subjects = BTreeMap::<_, Vec<_>>::new();
-    let all = rows(db, "SELECT id,kind FROM node", Vec::new(), |row| {
-        let node = NodeId(row.get(0)?);
-        subjects
-            .entry(enum_column::<NodeKind>(row, 1)?)
-            .or_default()
-            .push(node);
+    let all = db.query("SELECT id,kind FROM node", Vec::new(), |row| {
+        let (node, kind): (NodeId, NodeKind) = Cells::of(row).read()?;
+        subjects.entry(kind).or_default().push(node);
         Ok(node)
     })?;
     let nodes = |kind| subjects.get(&kind).map_or(&[][..], Vec::as_slice);
@@ -230,10 +227,10 @@ pub(in crate::store) fn rebuild(db: &Db) -> Result<()> {
         }
     }
     for phase in Phase::ALL {
-        bearing::edited(db, phase, nodes(phase.subject()))?;
+        bearing::keep_edits(db, phase, nodes(phase.subject()))?;
     }
-    keep(db, PREMISE, nodes(NodeKind::Premise))?;
-    keep(db, FLAW, nodes(NodeKind::Flaw))?;
+    keep(db, &PREMISE, nodes(NodeKind::Premise))?;
+    keep(db, &FLAW, nodes(NodeKind::Flaw))?;
     keep_candidates(db, nodes(NodeKind::Candidate), &[])?;
     bearing::derive(db, Phase::Report, nodes(NodeKind::Flaw))?;
     for phase in Phase::ALL {
@@ -251,22 +248,17 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     use Phase::*;
 
     let mut named = BTreeMap::<_, Nodes>::new();
-    let mut standing = BTreeMap::<_, Nodes>::new();
     let mut own_review = true;
     let mut given = false;
     let roles = bearing::take(db, event, |node, kind, effect| {
         named.entry(kind).or_default().insert(node);
         given |= kind == NodeKind::Component && effect == EventEffect::Changed;
-        if effect >= EventEffect::Standing {
-            standing.entry(kind).or_default().insert(node);
-        }
         if matches!(kind, NodeKind::Flaw | NodeKind::Path) && effect == EventEffect::Changed {
             own_review = false;
         }
     })?;
     let empty = Nodes::new();
     let named = |kind| named.get(&kind).unwrap_or(&empty);
-    let standing = |kind| standing.get(&kind).unwrap_or(&empty);
     let components = named(NodeKind::Component);
     let paths = named(NodeKind::Path);
     let states = named(NodeKind::State);
@@ -314,13 +306,6 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     };
     let chained = basis(Chain, chain)?;
 
-    // A link moves the chains of merged candidates too, which its event does not name.
-    let mut regroup = Nodes::new();
-    if edges || kind == Merged {
-        regroup.extend(through(HOLDING, standing(NodeKind::Flaw))?);
-        regroup.extend(through(PERFORMING, standing(NodeKind::Path))?);
-    }
-
     // A review counts its candidate's own edits alone: those changing no flaw or path.
     for (&phase, subjects) in &roles {
         if phase == Review && !own_review {
@@ -330,22 +315,19 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
             .iter()
             .filter_map(|(&node, &role)| (role == BearingRole::Edits).then_some(node))
             .collect();
-        bearing::edited(db, phase, &edits)?;
+        bearing::keep_edits(db, phase, &edits)?;
     }
 
-    // A settle can rescope a failing premise without changing its standing. Merged candidates
-    // still read that scope, though the event no longer names them.
-    let mut changed_premises = Nodes::from_iter(keep(db, PREMISE, &batch(premises))?);
-    if kind == Edited {
-        changed_premises.extend(standing(NodeKind::Premise));
-    }
+    // A proposal its settle answered disputes a premise again once that settle's basis moves, as
+    // an event naming only a premise it rests on moves it.
+    let changed_premises = Nodes::from_iter(keep(db, &PREMISE, &batch(&(premises | &settled)))?);
     let groups = batch(flaws);
-    let changed_flaws = Nodes::from_iter(keep(db, FLAW, &groups)?);
-    regroup.extend(candidates);
+    let changed_flaws = Nodes::from_iter(keep(db, &FLAW, &groups)?);
+    // An event names every live candidate whose chain or actions it moves. A merged one's row
+    // reads nothing that moves after its merge.
+    let mut regroup = candidates.clone();
     regroup.extend(through(RESTING, &changed_premises)?);
     regroup.extend(through(HOLDING, &changed_flaws)?);
-    // A retracted path stands in no chain, a merged candidate's included.
-    regroup.extend(through(PERFORMING, &altered.rerouted)?);
     let regrouped = keep_candidates(db, &batch(&regroup), &groups)?;
     let changed = Nodes::from_iter(regrouped.changed);
     let mut reports = through(OFFERED, &changed)?;
@@ -363,8 +345,8 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     entering.extend(through(ENTERING, &altered.rescoped)?);
     let mut reaching = entering.clone();
     reaching.extend(&altered.rerouted);
-    let reached = through(REACHED, &reaching)?;
-    let mut stepping = through(STEPPING, &reaching)?;
+    let reached = through(&REACHED, &reaching)?;
+    let mut stepping = through(&STEPPING, &reaching)?;
     stepping.extend(&altered.stepped);
     if kind == Merged {
         stepping.extend(components);
@@ -382,8 +364,6 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     relied.extend(through(HELD, &holders)?);
     relied.extend(through(SITED, &stepping)?);
 
-    // A look reads its component, the input states at its locations and the environments
-    // serving its interfaces.
     let environment = |sql| {
         if kind == EventKind::Environment {
             select(db, sql, params![event])
@@ -392,7 +372,9 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
         }
     };
     let owed = |phase, nodes: Nodes| queues::keep(db, phase, &Vec::from_iter(nodes));
-    let mut inventory = environment(SERVING)?;
+    // A look reads its component, the input states at its locations and the environments
+    // serving its interfaces, which its basis takes.
+    let mut inventory = Nodes::from_iter(taken(Inventory).keys().copied());
     inventory.extend(components);
     inventory.extend(related(db, event, OWNING, &altered.vacated)?);
     inventory.extend(through(LOCATED, states)?);
@@ -439,12 +421,23 @@ pub(super) fn apply(db: &Db, event: EventId, kind: EventKind, altered: &Altered)
     synthesis::keep(db, Fact::Asked, &batch(&asked))
 }
 
-/// Keep a set of nodes as the records leave it: of `nodes`, those `holds` selects, bound as
-/// `?1`, are in the set of `key`, and the others are not, by the statements that take a node
-/// out of the set's table and put one in.
+/// Of the nodes bound as `?1`, those whose place in a kept set differs from what the records
+/// give, each with whether it joins the set: a live node `n` that `holds` selects belongs to
+/// it, and no other node does. `set` joins the set's rows as `k`, up to its key. A write
+/// moves few of the nodes it has derived again, most often none.
+pub(in crate::store) fn unkept(set: &str, holds: &str) -> String {
+    format!(
+        "SELECT j.value,k.node IS NULL FROM json_each(?1) j LEFT JOIN {set} AND k.node=j.value \
+         WHERE (k.node IS NULL) IS EXISTS (SELECT 1 FROM node n WHERE n.id=j.value AND \
+         n.merged_into IS NULL AND {holds})"
+    )
+}
+
+/// Keep a set of nodes as the records leave it: `unkept` selects those of `nodes` to move, by
+/// the statements that take nodes out of the set of `key` and put them in.
 pub(in crate::store) fn keep_set(
     db: &Db,
-    holds: &'static str,
+    unkept: &'static str,
     [leave, join]: [&'static str; 2],
     key: &'static str,
     nodes: &[NodeId],
@@ -452,19 +445,17 @@ pub(in crate::store) fn keep_set(
     if nodes.is_empty() {
         return Ok(());
     }
-    let bound = json_list(nodes)?;
-    let holding: Vec<i64> = rows(db, holds, params![bound.clone()], |row| Ok(row.get(0)?))?;
-    // The predicate selects each bound node at most once. A single subject, in
-    // particular, always needs just one of the two statements.
-    let joining = if holding.len() == nodes.len() {
-        bound
-    } else {
-        let joining = json_list(&holding)?;
-        db.execute(leave, params![key, bound, joining.clone()])?;
-        joining
-    };
-    if !holding.is_empty() {
-        db.execute(join, params![key, joining])?;
+    let (mut leaving, mut joining) = (Vec::new(), Vec::new());
+    db.scan(unkept, params![json_list(nodes)?], |row| -> Result<_> {
+        let (node, joins): (NodeId, bool) = Cells::of(row).read()?;
+        let moved = if joins { &mut joining } else { &mut leaving };
+        moved.push(node);
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    for (moved, sql) in [(leaving, leave), (joining, join)] {
+        if !moved.is_empty() {
+            db.execute(sql, params![key, json_list(&moved)?])?;
+        }
     }
     Ok(())
 }
@@ -474,37 +465,46 @@ fn keep<T: serde::Serialize>(db: &Db, sql: &'static str, bound: &[T]) -> Result<
     if bound.is_empty() {
         return Ok(Vec::new());
     }
-    rows(db, sql, params![json_list(bound)?], |row| {
-        Ok(NodeId(row.get(0)?))
-    })
+    Ok(db.select(sql, params![json_list(bound)?])?)
 }
 
-// Only an explicit, still-current undecided answer leaves a deployment premise open.
-const PREMISE: &str = concat!(
-    "INSERT INTO premise_held(premise,decided,status,left_open) SELECT node,decided,\
-     ifnull(standing,'undecided'),scope='deployment' AND standing IS 'undecided' FROM (\
-     SELECT p.node,p.scope,d.event AS decided,CASE WHEN d.event>=ifnull(",
-    edited!("settle", "p.node"),
-    ",0) THEN d.status END AS standing FROM json_each(?1) j CROSS JOIN premise p ON \
-     p.node=j.value LEFT JOIN premise_decision d ON d.event=",
-    owned!("premise_decision", "premise", "p.node"),
-    ") WHERE true ON CONFLICT(premise) DO UPDATE SET decided=excluded.decided,\
-     status=excluded.status,left_open=excluded.left_open WHERE (decided,status,left_open) \
-     IS NOT (excluded.decided,excluded.status,excluded.left_open) RETURNING premise"
-);
+// Only an explicit, still-current undecided answer leaves a deployment premise open. A
+// standing is disputed as the row being written leaves it, which the view does not hold yet.
+static PREMISE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO premise_held(premise,decided,status,left_open,disputed) SELECT \
+         s.node,s.decided,s.status,s.left_open,{disputed} FROM (SELECT t.*,{proposed} AS \
+         proposed FROM (SELECT node,decided,ifnull(standing,'undecided') AS \
+         status,scope='deployment' AND standing IS 'undecided' AS left_open FROM (SELECT \
+         p.node,p.scope,d.event AS decided,CASE WHEN d.event>=ifnull(({edited}),0) THEN d.status \
+         END AS standing FROM json_each(?1) j CROSS JOIN premise p ON p.node=j.value LEFT JOIN \
+         premise_decision d ON d.event={owned})) t) s WHERE true ON CONFLICT(premise) DO UPDATE \
+         SET decided=excluded.decided,status=excluded.status,left_open=excluded.left_open,\
+         disputed=excluded.disputed WHERE (decided,status,left_open,disputed) IS NOT \
+         (excluded.decided,excluded.status,excluded.left_open,excluded.disputed) RETURNING \
+         premise",
+        disputed = disputed("s", "decided"),
+        proposed = DECISIONS.proposed("t.node", "t.decided", "t.status"),
+        edited = bearing::kept("edited", Phase::Settle, "p.node"),
+        owned = DECISIONS.owned("p.node"),
+    )
+});
 
-const FLAW: &str = concat!(
-    "INSERT INTO flaw_held(flaw,judged,status) SELECT f.node,d.event,CASE WHEN d.event>=ifnull(",
-    edited!("chain", "f.node"),
-    ",0) THEN d.status ELSE 'suspected' END FROM json_each(?1) j CROSS JOIN flaw f ON \
-     f.node=j.value LEFT JOIN flaw_judgement d ON d.event=",
-    owned!("flaw_judgement", "flaw", "f.node"),
-    " WHERE true ON CONFLICT(flaw) DO UPDATE SET judged=excluded.judged,status=excluded.status \
-     WHERE (judged,status) IS NOT (excluded.judged,excluded.status) RETURNING flaw"
-);
+static FLAW: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO flaw_held(flaw,judged,status) SELECT f.node,d.event,CASE WHEN \
+         d.event>=ifnull(({edited}),0) THEN d.status ELSE 'suspected' END FROM json_each(?1) j \
+         CROSS JOIN flaw f ON f.node=j.value LEFT JOIN flaw_judgement d ON d.event={owned} WHERE \
+         true ON CONFLICT(flaw) DO UPDATE SET judged=excluded.judged,status=excluded.status \
+         WHERE (judged,status) IS NOT (excluded.judged,excluded.status) RETURNING flaw",
+        edited = bearing::kept("edited", Phase::Chain, "f.node"),
+        owned = JUDGEMENTS.owned("f.node"),
+    )
+});
 
 /// A demonstration notes other validations in its root group at or below its severity,
 /// even a stale one still displayed as validated.
+#[derive(Selected)]
 struct Member {
     node: NodeId,
     root: NodeId,
@@ -523,18 +523,6 @@ impl Member {
         candidate_result c ON c.candidate=r.candidate CROSS JOIN severity_kind k ON k.name=c.severity \
         WHERE (h.confidence='demonstrated' OR h.standing IN ('validated','noted')) AND \
         r.candidate NOT IN (SELECT value FROM json_each(?2))";
-
-    fn read(row: &Columns) -> Result<Self> {
-        Ok(Self {
-            node: NodeId(row.get(0)?),
-            root: NodeId(row.get(1)?),
-            rank: row.get(2)?,
-            demonstrated: row.get(3)?,
-            confidence: skyhook::db::optional_enum_column(row, 4)?,
-            state: enum_column(row, 5)?,
-            standing: enum_column(row, 6)?,
-        })
-    }
 
     /// A demonstrated member cannot itself be noted, so one maximum serves the group.
     fn states(&self, highest: &BTreeMap<NodeId, i64>) -> (Status, Status) {
@@ -565,37 +553,36 @@ struct Candidate {
 impl Candidate {
     /// An assessment rests on the candidate's own edits, a verdict on its review's bearing.
     /// Read the chains of the bound candidates together, once for all four premise flags.
-    const READ: &'static str = concat!(
-        "WITH resting AS (SELECT cp.candidate,\
-         max(p.status='fails' AND q.scope='code') AS code_fails,\
-         max(p.status='fails' AND q.scope='deployment') AS deployment_fails,\
-         max(p.status='undecided') AS undecided,\
-         max(p.status='undecided' AND NOT p.left_open) AS blocked FROM (",
-        crate::store::ledger::facts::chain_premises!(each),
-        ") cp CROSS JOIN premise_held p ON p.premise=cp.premise CROSS JOIN premise q ON \
-         q.node=cp.premise WHERE p.status!='holds' GROUP BY cp.candidate) \
-         SELECT c.candidate,n.merged_into IS NOT NULL,",
-        crate::store::ledger::views::root!("c.candidate"),
-        ",k.rank,",
-        crate::store::ledger::views::shortlisted!(),
-        ",h.live,c.verdict,ifnull(",
-        crate::store::ledger::standing::stamp!("review", "c.assessed", "c.candidate"),
-        ">=ifnull(",
-        edited!("review", "c.candidate"),
-        ",0),0),ifnull(",
-        crate::store::ledger::standing::stamp!("review", "c.reviewed", "c.candidate"),
-        ">=",
-        crate::store::ledger::bearing::basis!(rested "review", "c.candidate"),
-        ",0),ifnull((SELECT result='confirmed' FROM test WHERE id=",
-        crate::store::ledger::facts::settling_test!("c.candidate"),
-        "),0),EXISTS (SELECT 1 FROM candidate_flaw rf CROSS JOIN flaw_held fs ON fs.flaw=rf.flaw \
-         WHERE rf.candidate=c.candidate AND fs.status='refuted'),ifnull(r.code_fails,0),\
-         ifnull(r.deployment_fails,0),ifnull(r.undecided,0),ifnull(r.blocked,0) \
-         FROM json_each(?1) j CROSS JOIN candidate_result c ON c.candidate=j.value \
-         JOIN node n ON n.id=c.candidate LEFT JOIN severity_kind k ON k.name=c.severity \
-         LEFT JOIN candidate_held h ON h.candidate=c.candidate LEFT JOIN resting r ON \
-         r.candidate=c.candidate"
-    );
+    fn read_all() -> &'static str {
+        static READ: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "WITH resting AS (SELECT cp.candidate,max(p.status='fails' AND q.scope='code') \
+                 AS code_fails,max(p.status='fails' AND q.scope='deployment') AS \
+                 deployment_fails,max(p.status='undecided') AS undecided,max(p.status='undecided' \
+                 AND NOT p.left_open) AS blocked FROM ({chain}) cp CROSS JOIN premise_held p ON \
+                 p.premise=cp.premise CROSS JOIN premise q ON q.node=cp.premise WHERE \
+                 p.status!='holds' GROUP BY cp.candidate) SELECT c.candidate,n.merged_into IS NOT \
+                 NULL,{root},k.rank,{SHORTLISTED},h.live,c.verdict,\
+                 ifnull({assessed}>=ifnull(({edited}),0),0),ifnull({reviewed}>={rested},0),\
+                 ifnull((SELECT result='confirmed' FROM test WHERE id={settling}),0),EXISTS \
+                 (SELECT 1 FROM candidate_flaw rf CROSS JOIN flaw_held fs ON fs.flaw=rf.flaw \
+                 WHERE rf.candidate=c.candidate AND fs.status='refuted'),ifnull(r.code_fails,0),\
+                 ifnull(r.deployment_fails,0),ifnull(r.undecided,0),ifnull(r.blocked,0) FROM \
+                 json_each(?1) j CROSS JOIN candidate_result c ON c.candidate=j.value JOIN node n \
+                 ON n.id=c.candidate LEFT JOIN severity_kind k ON k.name=c.severity LEFT JOIN \
+                 candidate_held h ON h.candidate=c.candidate LEFT JOIN resting r ON \
+                 r.candidate=c.candidate",
+                chain = facts::chain_premises(),
+                root = views::root("c.candidate"),
+                assessed = stamp(Phase::Review, "c.assessed", "c.candidate"),
+                edited = bearing::kept("edited", Phase::Review, "c.candidate"),
+                reviewed = stamp(Phase::Review, "c.reviewed", "c.candidate"),
+                rested = bearing::rested(Phase::Review, "c.candidate"),
+                settling = facts::settling_test("c.candidate"),
+            )
+        });
+        &READ
+    }
 
     const WRITE: &'static str = "INSERT INTO candidate_held(candidate,assessed_current,\
         reviewed_current,demonstrated,live,state,standing,stale,confidence) SELECT value->>0,\
@@ -609,19 +596,40 @@ impl Candidate {
         excluded.live,excluded.state,excluded.standing,excluded.stale,excluded.confidence) \
         RETURNING candidate";
 
-    fn read(row: &Columns) -> Result<Self> {
-        let merged: bool = row.get(1)?;
-        let rank = row.get::<Option<i64>>(3)?;
-        let shortlisted = row.get::<Option<bool>>(4)?;
-        let verdict = skyhook::db::optional_enum_column(row, 6)?;
-        let assessed_current: bool = row.get(7)?;
-        let reviewed_at_basis: bool = row.get(8)?;
-        let confirmed: bool = row.get(9)?;
-        let refuted: bool = row.get(10)?;
-        let code_fails: bool = row.get(11)?;
-        let deployment_fails: bool = row.get(12)?;
-        let undecided: bool = row.get(13)?;
-        let blocked: bool = row.get(14)?;
+    fn row(&self, highest: &BTreeMap<NodeId, i64>) -> impl serde::Serialize {
+        let (state, standing) = self.member.states(highest);
+        (
+            self.member.node,
+            self.assessed_current,
+            self.reviewed_current,
+            self.member.demonstrated,
+            self.live,
+            state,
+            standing,
+            self.stale,
+            self.member.confidence,
+        )
+    }
+}
+
+/// A row of [`Candidate::read_all`].
+impl Selected for Candidate {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let node = cells.read()?;
+        let merged: bool = cells.read()?;
+        let root = cells.read()?;
+        let rank: Option<i64> = cells.read()?;
+        let shortlisted: Option<bool> = cells.read()?;
+        let was_live: Option<bool> = cells.read()?;
+        let verdict: Option<Verdict> = cells.read()?;
+        let assessed_current: bool = cells.read()?;
+        let reviewed_at_basis: bool = cells.read()?;
+        let confirmed: bool = cells.read()?;
+        let refuted: bool = cells.read()?;
+        let code_fails: bool = cells.read()?;
+        let deployment_fails: bool = cells.read()?;
+        let undecided: bool = cells.read()?;
+        let blocked: bool = cells.read()?;
 
         // A current verdict requires both its basis and the standings it claims.
         let contradicted = refuted || code_fails || deployment_fails;
@@ -645,7 +653,8 @@ impl Candidate {
             && !contradicted
             && !blocked;
         let conditional = current && left_open;
-        let demonstrated = confirmed && !contradicted;
+        // A merged candidate's tests are history: its row moves with nothing after its merge.
+        let demonstrated = !merged && confirmed && !contradicted;
         let confidence = if merged || !assessed_current {
             None
         } else if upheld || conditional {
@@ -693,35 +702,20 @@ impl Candidate {
         };
         Ok(Self {
             member: Member {
-                node: NodeId(row.get(0)?),
-                root: NodeId(row.get(2)?),
+                node,
+                root,
                 rank,
                 demonstrated,
                 confidence,
                 state,
                 standing,
             },
-            relived: row.get::<Option<bool>>(5)? != Some(live),
+            relived: was_live != Some(live),
             assessed_current,
             reviewed_current,
             live,
             stale,
         })
-    }
-
-    fn row(&self, highest: &BTreeMap<NodeId, i64>) -> impl serde::Serialize {
-        let (state, standing) = self.member.states(highest);
-        (
-            self.member.node,
-            self.assessed_current,
-            self.reviewed_current,
-            self.member.demonstrated,
-            self.live,
-            state,
-            standing,
-            self.stale,
-            self.member.confidence,
-        )
     }
 }
 
@@ -741,15 +735,10 @@ fn keep_candidates(db: &Db, candidates: &[NodeId], roots: &[NodeId]) -> Result<R
         return Ok(Regrouped::default());
     }
     let listed = json_list(candidates)?;
-    let derived = if candidates.is_empty() {
+    let derived: Vec<Candidate> = if candidates.is_empty() {
         Vec::new()
     } else {
-        rows(
-            db,
-            Candidate::READ,
-            params![listed.clone()],
-            Candidate::read,
-        )?
+        db.select(Candidate::read_all(), params![listed.clone()])?
     };
     let relived = derived
         .iter()
@@ -761,11 +750,9 @@ fn keep_candidates(db: &Db, candidates: &[NodeId], roots: &[NodeId]) -> Result<R
         .map(|c| c.member.root)
         .chain(roots.iter().copied())
         .collect();
-    let others = rows(
-        db,
+    let others: Vec<Member> = db.select(
         Member::OTHERS,
         params![json_list(&Vec::from_iter(groups))?, listed],
-        Member::read,
     )?;
     let mut highest = BTreeMap::<NodeId, i64>::new();
     for member in derived.iter().map(|c| &c.member).chain(&others) {
@@ -812,14 +799,14 @@ mod tests {
 
     /// Every kept row, by table.
     fn kept(db: &Db) -> Result<Vec<BTreeSet<String>>> {
-        let row = |row: &Columns| {
+        let row = |row: &skyhook::db::Row| {
             let cells = (0..row.column_count()).map(|at| row.get_value(at));
             Ok(format!(
                 "{:?}",
                 cells.collect::<std::result::Result<Vec<_>, _>>()?
             ))
         };
-        let table = |table| rows(db, format!("SELECT * FROM {table}"), Vec::new(), row);
+        let table = |table| db.query(format!("SELECT * FROM {table}"), Vec::new(), row);
         KEPT.iter()
             .map(|name| Ok(BTreeSet::from_iter(table(name)?)))
             .collect()
@@ -957,9 +944,9 @@ mod tests {
         rebuilt(store);
     }
 
-    /// Two candidates perform a path relying on a premise. After one merges into the other,
-    /// its chain still follows the premise as it fails, changes scope and merges into an
-    /// undecided one, and the path as it is retracted.
+    /// Two candidates perform a path relying on a premise. After one, its test confirmed, merges
+    /// into the other, its row is as its merge left it while the premise fails, changes scope
+    /// and merges into an undecided one, and the path is retracted.
     fn retracted_performed(store: &Store, root: &AgentId) {
         let c = component_at(store, root, "lib.c", "lib.c", "api");
         let path = route(store, root, "entry", &[c], Some(at(3)));
@@ -967,6 +954,7 @@ mod tests {
         link(store, root, &[relies(path, p)]);
         let [f, h] = [1, 2].map(|line| flaw_at(store, root, c, at(line)));
         let [a, b] = [f, h].map(|flaw| candidate(store, root, path, &[flaw]));
+        test(store, root, a, TestResult::Confirmed);
         merge(store, root, a, b).unwrap();
         rebuilt(store);
         rescope(store, p);
@@ -1242,6 +1230,14 @@ mod tests {
         let (agent, _, _) = begun(store, &Begin::Settle(Listed::of([r])));
         link(store, &agent, &[basis(r, q)]);
         rebuilt(store);
+        // A proposal its settle answers disputes the premise again once what it rests on moves.
+        premise_status(store, root, p, Fails);
+        rebuilt(store);
+        decide(store, p, Holds);
+        premise_status(store, root, p, Fails);
+        rebuilt(store);
+        contradict(store, root, q).unwrap();
+        rebuilt(store);
     }
 
     /// One check retracts its state. Contradict a premise before one of the other checks
@@ -1311,9 +1307,9 @@ mod tests {
         rebuilt(store);
     }
 
-    /// A candidate merged into another, whose row no write names: it follows its chain's
-    /// premises and flaws as they are decided, judged, linked, unlinked, edited and merged
-    /// into, and its review's basis follows the states they touch.
+    /// A candidate merged into another, whose row no write names: its chain's premises and
+    /// flaws are decided, judged, linked, unlinked, edited and merged into after its merge,
+    /// and its row stays as its merge left it.
     fn merged_candidate(store: &Store, root: &AgentId) {
         let c = component_at(store, root, "merged.c", "merged.c", "api");
         let [path, other, elsewhere] =
@@ -1361,8 +1357,7 @@ mod tests {
 
         let live = "SELECT kind,id FROM node WHERE merged_into IS NULL AND kind!='finding'";
         let mut nodes = BTreeMap::<NodeKind, Vec<i64>>::new();
-        let read = |row: &Columns| Ok((enum_column(row, 0)?, row.get(1)?));
-        for (kind, id) in store.read(|db| rows(db, live, Vec::new(), read)).unwrap() {
+        for (kind, id) in (store.read(|db| Ok(db.select(live, Vec::new())?))).unwrap() {
             nodes.entry(kind).or_default().push(id);
         }
         let mut rng = 0x5EED_u64;
@@ -1479,58 +1474,5 @@ mod tests {
         relived(&store, &root);
         undermined(&store, &root);
         walk(&store, &root);
-    }
-
-    /// Records in the tables of format 3, some of a probe's work and of a review that found an
-    /// exclusion, upgraded to those that keep what they hold now.
-    #[test]
-    fn an_upgrade_keeps_what_the_records_hold() {
-        let (_session, store, root) = fixture();
-        let ([path], [f]) = site(&store, &root, "probed.c", [1]);
-        let k = candidate(&store, &root, path, &[f]);
-        route(
-            &store,
-            &root,
-            "unswept",
-            &[component(&store, &root, "read.c")],
-            Some(location("read.c", 1)),
-        );
-        let (sweeper, _, task) = begun(&store, &Begin::Sweep(Listed::of([path])));
-        let swept = json!({"kind": "path", "id": path, "status": "swept"});
-        store
-            .set_status(&sweeper, from_value(swept).unwrap(), &text("walked it"))
-            .unwrap();
-        review_at(&store, k, HIGH, Verdict::Unproven);
-        review_at(&store, k, HIGH, Verdict::Validated);
-        write_up(&store, &root, f, "report");
-        let old = "PRAGMA defer_foreign_keys = 1;
-            DELETE FROM run_location WHERE kind='code';
-            ALTER TABLE run_location RENAME TO run_probe;
-            DROP INDEX event_examined;
-            ALTER TABLE component ADD COLUMN input INTEGER NOT NULL DEFAULT 1 CHECK(input IN (0,1));
-            ALTER TABLE finding DROP COLUMN affected;
-            ALTER TABLE finding DROP COLUMN cause;
-            ALTER TABLE finding DROP COLUMN reproduction;
-            ALTER TABLE finding DROP COLUMN fix;
-            ALTER TABLE finding DROP COLUMN not_shown;
-            INSERT INTO task_phase(name,subject) VALUES ('probe','path');
-            INSERT INTO run_phase(phase) VALUES ('probe');
-            INSERT INTO verdict_kind(name) VALUES ('excluded');
-            DELETE FROM event_kind WHERE name IN ('examined','answered');
-            UPDATE task SET phase='probe' WHERE phase='sweep';
-            UPDATE task_node SET phase='probe' WHERE phase='sweep';
-            UPDATE candidate_verdict SET verdict='excluded' WHERE verdict='unproven';
-            UPDATE bearing_rule SET phase='probe' WHERE phase='sweep';
-            DELETE FROM work_owed;";
-        let (before, after) = store
-            .write(|db| {
-                let before = kept(db)?;
-                db.batch(old)?;
-                merge_probes(db)?;
-                Ok((before, kept(db)?))
-            })
-            .unwrap();
-        assert_eq!(before, after);
-        assert_eq!(store.task(task, 1).unwrap().task.phase, Phase::Sweep);
     }
 }

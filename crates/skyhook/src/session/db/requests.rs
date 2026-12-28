@@ -7,7 +7,6 @@ use std::{
 };
 
 use super::{decode::*, encode::*, message::Messages, pages::sorted_keys, *};
-use crate::db::failure_at;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::ResponseOutcome;
 use skyhook_display::{RequestAt, RequestColumn};
@@ -15,9 +14,9 @@ use skyhook_display::{
     provider::protocol::{ItemKind, ReasoningSpan, Usage},
     session::{
         AttemptFailure, AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionFault,
-        CompactionTrigger, CompletedOutcome, Failure, FailureKind, FailureRun, FaultKind,
-        MessageRole, ProfileSnapshot, RequestNumber, RequestPhase, RequestRecord, RequestRow,
-        RequestSeq, RetryDelay, SessionEvent, SortedPage, TodoItem, requests::PhaseKind,
+        CompactionTrigger, CompletedOutcome, Failure, FailureRun, FaultKind, MessageRole,
+        ProfileSnapshot, RequestNumber, RequestPhase, RequestRecord, RequestRow, RequestSeq,
+        RetryDelay, SessionEvent, SortedPage, TodoItem, requests::PhaseKind,
     },
 };
 
@@ -108,21 +107,25 @@ fn write_request(db: &Db, request: RequestSeq, record: &RequestRecord, agent: i6
     Ok(())
 }
 
-/// The usage counts selected from column `at` on.
-pub(super) fn usage_at(row: &Row, at: i32) -> DbResult<Usage> {
-    Ok(Usage {
-        input_tokens: row.get(at)?,
-        cached_input_tokens: row.get(at + 1)?,
-        cache_write_input_tokens: row.get(at + 2)?,
-        output_tokens: row.get(at + 3)?,
-    })
+impl Selected for Usage {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            input_tokens: cells.read()?,
+            cached_input_tokens: cells.read()?,
+            cache_write_input_tokens: cells.read()?,
+            output_tokens: cells.read()?,
+        })
+    }
 }
 
-/// What a row's open or completed attempt reported, selected as `reported` and its
-/// counts from column `at` on.
-pub(super) fn reported_at(row: &Row, at: i32) -> DbResult<Option<Usage>> {
-    let reported = row.get::<bool>(at)?;
-    reported.then(|| usage_at(row, at + 1)).transpose()
+/// The flag distinguishes an unreported attempt from one reporting no counts.
+pub(super) fn reported(cells: &mut Cells<'_>) -> DbResult<Option<Usage>> {
+    if cells.read()? {
+        Ok(Some(cells.read()?))
+    } else {
+        cells.skip(4);
+        Ok(None)
+    }
 }
 
 /// Requests' rows `s`, each with its requesting entry `e`, filtered by `$filter`, as
@@ -233,7 +236,7 @@ pub(super) fn named_requests(
         }
     };
     let mut requests = db.query(sql, Vec::new(), |row| {
-        let agent = agents.get(&row.get::<i64>(27)?);
+        let agent = agents.get(&Cells::from(row, 27).integer()?);
         let agent = agent.ok_or_else(|| corrupt("a request names no agent"))?;
         request_record(row, agent, profiles)
     })?;
@@ -261,22 +264,22 @@ fn retried(db: &Db, records: &mut [(RequestSeq, RequestRecord)], ids: String) ->
          ORDER BY r.request, r.first, a.attempt",
         params![ids],
         |row| {
-            let request = sequence(row.get(0)?).request();
-            let (first, attempt) = (row.get::<u64>(1)?, row.get::<u64>(3)?);
-            let delay = row.get::<Option<u64>>(7)?;
+            let mut cells = Cells::of(row);
+            let (request, first, last, attempt): (RequestSeq, u64, u64, u64) = cells.read()?;
+            let delay = Cells::from(row, 7).read::<Option<u64>>()?;
             let delay = delay.ok_or_else(|| corrupt("a retried attempt names no delay"))?;
             let delay = RetryDelay::from(std::time::Duration::from_millis(delay));
             let record = records
                 .get_mut(&request)
                 .ok_or_else(|| corrupt("a run names no request"))?;
             if attempt == first {
-                let Failure::Provider(message, kind) = failure_at(row, 4)? else {
+                let Failure::Provider(message, kind) = cells.read()? else {
                     return Err(corrupt("only a model's provider failure retries"));
                 };
                 record.retried.push(FailureRun {
                     failure: kind.error(message),
                     first,
-                    last: row.get(2)?,
+                    last,
                     delays: Vec::new(),
                 });
             }
@@ -297,20 +300,31 @@ fn request_record(
     profiles: &HashMap<i64, ProfileSnapshot>,
 ) -> DbResult<(RequestSeq, RequestRecord)> {
     let unlike = || corrupt("a request's row does not match its phase");
-    let (attempt, at) = (row.get::<Option<u64>>(10)?, row.get::<i64>(8)?);
-    let reported = reported_at(row, 22)?;
-    let failure = || match optional_enum_column::<FailureKind>(row, 12)? {
-        Some(_) => Ok(failure_at(row, 12)?.into()),
-        None => fault_at(row, 16).map(Into::into),
+    let mut cells = Cells::of(row);
+    let (request, requested_millis, context, purpose, profile, through) = cells.read()?;
+    let (phase, phased) = cells.read()?;
+    let at = cells.integer()?;
+    let attempts = cells.read()?;
+    let attempt = cells.read::<Option<u64>>()?;
+    let reported = reported(&mut Cells::from(row, 22))?;
+    let failure = || {
+        let mut cells = Cells::from(row, 12);
+        if cells.null() {
+            Cells::from(row, 16)
+                .read::<CompactionFault>()
+                .map(Into::into)
+        } else {
+            cells.read::<Failure>().map(Into::into)
+        }
     };
-    let phase = match enum_column(row, 6)? {
+    let phase = match phase {
         PhaseKind::Requested => RequestPhase::Requested,
         PhaseKind::Open => RequestPhase::Open {
             attempt: attempt.ok_or_else(unlike)?,
-            message: message_at(row, 11)?,
+            message: cells.read()?,
             usage: reported,
         },
-        PhaseKind::Retrying => match (failure_at(row, 12)?, row.get::<Option<u64>>(15)?) {
+        PhaseKind::Retrying => match Cells::from(row, 12).read::<(Failure, Option<u64>)>()? {
             (Failure::Provider(message, kind), Some(delay)) => RequestPhase::Retrying {
                 attempt: attempt.ok_or_else(unlike)?,
                 failure: kind.error(message),
@@ -328,33 +342,34 @@ fn request_record(
             attempt: attempt.ok_or_else(unlike)?,
             at,
             usage: reported,
-            reply: message_at(row, 11)?,
+            reply: cells.read()?,
         },
     };
-    let profile = profiles.get(&row.get(4)?);
-    let number = NonZeroU64::new(row.get(28)?).ok_or_else(|| corrupt("a request is numbered 0"))?;
+    let profile = profiles.get(&profile);
+    let mut rest = Cells::from(row, 28);
+    let number = NonZeroU64::new(rest.read()?).ok_or_else(|| corrupt("a request is numbered 0"))?;
     let record = RequestRecord {
         agent: agent.clone(),
         number: RequestNumber(number),
-        context: sequence(row.get(2)?),
-        purpose: enum_column(row, 3)?,
+        context,
+        purpose,
         profile: profile
             .cloned()
             .ok_or_else(|| corrupt("a context names no profile"))?,
-        mode: row
-            .get::<Option<String>>(29)?
+        mode: rest
+            .read::<Option<String>>()?
             .map(|mode| mode.parse())
             .transpose()
             .map_err(|_| corrupt("a request's mode is not a mode name"))?,
-        through: message_at(row, 5)?,
-        requested_millis: row.get(1)?,
-        attempts: row.get(9)?,
-        usage: usage_at(row, 18)?,
+        through,
+        requested_millis,
+        attempts,
+        usage: Cells::from(row, 18).read()?,
         retried: Vec::new(),
         phase,
-        phased: sequence(row.get(7)?),
+        phased,
     };
-    Ok((sequence(row.get(0)?).request(), record))
+    Ok((request, record))
 }
 
 impl Encoder {
@@ -421,12 +436,11 @@ impl Encoder {
                     CompletedOutcome::Answer | CompletedOutcome::ToolUse => None,
                 };
                 let message = db
-                    .query_row(
+                    .select_one::<i64>(
                         "SELECT c.message FROM message_commit c \
                          JOIN message m ON m.id = c.message \
                          WHERE c.entry = ?1 AND m.role = ?2",
                         params![*message, MessageRole::Assistant],
-                        |row| Ok(row.get::<i64>(0)?),
                     )?
                     .ok_or_else(|| rejected("response message is not a committed message"))?;
                 db.execute(
@@ -510,31 +524,31 @@ fn failure(db: &Db, seq: u64, failure: &Failure, retry_millis: Option<u64>) -> D
     .map(drop)
 }
 
-/// A compaction fault selected as (fault, detail) from column `at`.
-fn fault_at(row: &Row, at: i32) -> DbResult<CompactionFault> {
-    let fault = match (enum_column(row, at)?, row.get::<Option<String>>(at + 1)?) {
-        (FaultKind::Truncated, None) => Some(CompactionFault::Truncated),
-        (FaultKind::ToolCall, None) => Some(CompactionFault::ToolCall),
-        (FaultKind::Continuation, Some(detail)) => Some(CompactionFault::Continuation(detail)),
-        (FaultKind::UnknownJob, None) => Some(CompactionFault::UnknownJob),
-        (FaultKind::HandoverOutput, None) => Some(CompactionFault::HandoverOutput),
-        (FaultKind::Checkpoint, Some(detail)) => {
-            detail.parse().ok().map(CompactionFault::Checkpoint)
-        }
-        (FaultKind::Interrupted, None) => Some(CompactionFault::Interrupted),
-        (FaultKind::Overflowed, None) => Some(CompactionFault::Overflowed),
-        (FaultKind::Summary, Some(detail)) => detail.parse().ok().map(CompactionFault::Summary),
-        (FaultKind::Other, Some(detail)) => Some(CompactionFault::Other(detail)),
-        _ => None,
-    };
-    fault.ok_or_else(|| corrupt("compaction fault detail does not match its kind"))
+impl Selected for CompactionFault {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let fault = match (cells.read()?, cells.read::<Option<String>>()?) {
+            (FaultKind::Truncated, None) => Some(CompactionFault::Truncated),
+            (FaultKind::ToolCall, None) => Some(CompactionFault::ToolCall),
+            (FaultKind::Continuation, Some(detail)) => Some(CompactionFault::Continuation(detail)),
+            (FaultKind::UnknownJob, None) => Some(CompactionFault::UnknownJob),
+            (FaultKind::HandoverOutput, None) => Some(CompactionFault::HandoverOutput),
+            (FaultKind::Checkpoint, Some(detail)) => {
+                detail.parse().ok().map(CompactionFault::Checkpoint)
+            }
+            (FaultKind::Interrupted, None) => Some(CompactionFault::Interrupted),
+            (FaultKind::Overflowed, None) => Some(CompactionFault::Overflowed),
+            (FaultKind::Summary, Some(detail)) => detail.parse().ok().map(CompactionFault::Summary),
+            (FaultKind::Other, Some(detail)) => Some(CompactionFault::Other(detail)),
+            _ => None,
+        };
+        fault.ok_or_else(|| corrupt("compaction fault detail does not match its kind"))
+    }
 }
 
 fn model_attempt(db: &Db, attempt: AttemptRef) -> DbResult<i64> {
-    db.query_row(
+    db.select_one::<i64>(
         "SELECT entry FROM model_attempt WHERE request = ?1 AND attempt = ?2",
         params![attempt.request, attempt.attempt],
-        |row| Ok(row.get::<i64>(0)?),
     )?
     .ok_or_else(|| {
         rejected(format!(
@@ -586,12 +600,13 @@ fn compaction_failure(
     .map(drop)
 }
 
-/// The attempt selected as (request, attempt) from column `at`.
-fn attempt(row: &Row, at: i32) -> DbResult<AttemptRef> {
-    Ok(AttemptRef {
-        request: sequence(row.get(at)?).request(),
-        attempt: row.get(at + 1)?,
-    })
+impl Selected for AttemptRef {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            request: cells.read()?,
+            attempt: cells.read()?,
+        })
+    }
 }
 
 /// The attempt the outcome entry `seq` ended.
@@ -611,17 +626,14 @@ pub(super) fn reasoning(
              JOIN reasoning_span s ON s.item = i.id {scope} ORDER BY r.entry, i.position",
             message::Owner::Column("r.entry"),
         ),
-        |row| {
-            if enum_column::<ItemKind>(row, 4)? != ItemKind::Reasoning {
+        |_, cells| {
+            let (item, began, ended) = cells.read()?;
+            if cells.read::<ItemKind>()? != ItemKind::Reasoning {
                 return Err(corrupt(
                     "a reasoning span times an item that is not reasoning",
                 ));
             }
-            Ok(ReasoningSpan {
-                item: parsed(row.get(1)?)?,
-                began: row.get(2)?,
-                ended: row.get(3)?,
-            })
+            Ok(ReasoningSpan { item, began, ended })
         },
     )
 }
@@ -639,20 +651,20 @@ pub(super) fn events(
             "SELECT request, message FROM model_request_tail {scope} ORDER BY request, position",
             "request",
         ),
-        |row| messages.message(row.get(1)?),
+        |_, cells| messages.message(cells.read()?),
     )?;
     events.load(
         "SELECT entry, context, checkpoint, history_lifetime, history_through, history_from \
          FROM model_request {scope}",
         "entry",
-        |row| {
+        |entry, cells| {
             Ok(SessionEvent::ModelRequested {
-                context: sequence(row.get(1)?),
-                checkpoint: row.get::<Option<i64>>(2)?.map(sequence),
-                through: message_at(row, 4)?,
-                from: message_at(row, 5)?,
-                tail: tails.get(&row.get::<i64>(0)?).cloned().unwrap_or_default(),
-                history_lifetime: enum_column(row, 3)?,
+                context: cells.read()?,
+                checkpoint: cells.read()?,
+                history_lifetime: cells.read()?,
+                through: cells.read()?,
+                from: cells.read()?,
+                tail: tails.get(&entry).cloned().unwrap_or_default(),
             })
         },
     )?;
@@ -663,7 +675,7 @@ pub(super) fn events(
              ORDER BY compaction, source",
             "compaction",
         ),
-        |row| Ok(sequence(row.get(1)?).message()),
+        |_, cells| cells.read(),
     )?;
     // The attempt each outcome ended; what a kind's own row leaves ended interrupted.
     let mut outcomes = keyed(
@@ -673,21 +685,20 @@ pub(super) fn events(
              JOIN model_attempt a ON a.entry = o.attempt {scope}",
             "o.entry",
         ),
-        |row| attempt(row, 1),
+        |_, cells| cells.read(),
     )?;
     events.load(
         "SELECT entry, frontier, message, reported_tokens FROM compaction {scope}",
         "entry",
-        |row| {
-            let seq = row.get::<i64>(0)?;
+        |seq, cells| {
             Ok(SessionEvent::Compaction {
                 checkpoint: CompactionCheckpoint {
-                    frontier: sequence(row.get(1)?),
-                    message: messages.message(row.get(2)?)?,
+                    frontier: cells.read()?,
+                    message: messages.message(cells.read()?)?,
                     todos: take(todos, seq),
                     retained: retained.get(&seq).cloned().unwrap_or_default(),
                     attempt: ended(&mut outcomes, seq)?,
-                    trigger: match row.get::<Option<u64>>(3)? {
+                    trigger: match cells.read::<Option<u64>>()? {
                         Some(tokens) => CompactionTrigger::Occupancy(tokens),
                         None => CompactionTrigger::Overflow,
                     },
@@ -696,17 +707,17 @@ pub(super) fn events(
         },
     )?;
     let attempts = "SELECT entry, request, attempt FROM model_attempt {scope}";
-    events.load(attempts, "entry", |row| {
-        Ok(SessionEvent::ModelAttemptStarted(attempt(row, 1)?))
+    events.load(attempts, "entry", |_, cells| {
+        Ok(SessionEvent::ModelAttemptStarted(cells.read()?))
     })?;
     // A failure that ended an attempt is a model failure; any other, an agent's.
     events.load(
         "SELECT entry, failure, provider, detail, retry_millis FROM failure {scope}",
         "entry",
-        |row| {
-            let attempt = outcomes.remove(&row.get(0)?);
+        |entry, cells| {
+            let attempt = outcomes.remove(&entry);
             Ok(
-                match (attempt, failure_at(row, 1)?, row.get::<Option<u64>>(4)?) {
+                match (attempt, cells.read()?, cells.read::<Option<u64>>()?) {
                     (None, failure, None) => SessionEvent::AgentFailed { failure },
                     (Some(attempt), failure, None) => SessionEvent::ModelFailed {
                         attempt,
@@ -733,12 +744,11 @@ pub(super) fn events(
         "SELECT r.entry, m.entry, r.outcome, r.cut_reason FROM model_response r \
          JOIN message_commit m ON m.message = r.message {scope}",
         "r.entry",
-        |row| {
-            let entry = row.get(0)?;
+        |entry, cells| {
             Ok(SessionEvent::ResponseCompleted {
                 attempt: ended(&mut outcomes, entry)?,
-                message: sequence(row.get(1)?).message(),
-                outcome: match (enum_column(row, 2)?, optional_enum_column(row, 3)?) {
+                message: cells.read()?,
+                outcome: match cells.read()? {
                     (ResponseOutcome::Answer, None) => CompletedOutcome::Answer,
                     (ResponseOutcome::ToolUse, None) => CompletedOutcome::ToolUse,
                     (ResponseOutcome::Cut, Some(reason)) => CompletedOutcome::Cut(reason),
@@ -755,11 +765,8 @@ pub(super) fn events(
         "SELECT o.entry, o.request, a.attempt, o.fault, o.detail \
          FROM compaction_failure o LEFT JOIN model_attempt a ON a.entry = o.attempt {scope}",
         "o.entry",
-        |row| {
-            let request = row
-                .get::<Option<i64>>(1)?
-                .map(|request| sequence(request).request());
-            let failure = match (request, row.get::<Option<u64>>(2)?) {
+        |_, cells| {
+            let failure = match cells.read()? {
                 (None, None) => CompactionFailure::BeforeRequest,
                 (Some(request), None) => CompactionFailure::Requested(request),
                 (Some(request), Some(attempt)) => {
@@ -769,7 +776,7 @@ pub(super) fn events(
             };
             Ok(SessionEvent::CompactionFailed {
                 failure,
-                error: fault_at(row, 3)?,
+                error: cells.read()?,
             })
         },
     )?;
@@ -777,10 +784,10 @@ pub(super) fn events(
         "SELECT entry, request, input_tokens, cached_input_tokens, cache_write_input_tokens, \
          output_tokens FROM usage {scope}",
         "entry",
-        |row| {
+        |_, cells| {
             Ok(SessionEvent::Usage {
-                request: sequence(row.get(1)?).request(),
-                usage: usage_at(row, 2)?,
+                request: cells.read()?,
+                usage: cells.read()?,
             })
         },
     )

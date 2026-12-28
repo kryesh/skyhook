@@ -183,9 +183,6 @@ recent choices and defaults as they change. Only untouched drafts take new defau
 A refused message or a retry that doesn't continue the root doesn't change preferences.
 Saving preferences doesn't change your configuration. Session titles stay with their history.
 
-After an upgrade, Skyhook ignores any `.skyhook/state.json` or `.skyhook/security-state.json`
-files left in workspaces. It neither imports nor deletes them.
-
 A sidebar beside the conversation shows the application's name, then the session's title; click
 the title to rename the session. Below, it lists the MCP servers the viewed agent can use, with their startup status,
 and the viewed agent's todos, with the viewed agent's capabilities pinned to its bottom. For the

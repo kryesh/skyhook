@@ -142,9 +142,8 @@ These commands ask the server about the sessions the terminal lists: sessions of
 product rooted by this registered command line in the selected workspace. `--workspace` selects
 the directory and defaults to the current one.
 
-- [`stats`](../reference/cli.md#stats) reports on them in the same formats as untethered,
-  `--list` listing those the server can read without upgrading them. A session the terminal
-  does not list is refused.
+- [`stats`](../reference/cli.md#stats) reports on them in the same formats as untethered, `--list`
+  listing those the server can read. A session the terminal does not list is refused.
 - [`skyhook-security runs`](../reference/cli.md#security-runs) lists the security runs in that
   workspace. Pass a session ID to print the report. With `-o DIR`, the command writes the report
   to a local directory, not to the server.

@@ -101,7 +101,7 @@ it is waiting for. A second stop signal ends the server at once.
 ## The image
 
 `just image` builds the server as a container image, `skyhook-server`, tagged with its version,
-such as `skyhook-server:0.8.4`, and `latest`, for the platform of the machine that builds it;
+such as `skyhook-server:0.9.0`, and `latest`, for the platform of the machine that builds it;
 see [release builds](../development/setup.md#release-builds). The image holds the server,
 which is one statically linked program with its [web client](#the-web-client) inside, the
 [daemons](#downloading-the-daemon) and
@@ -149,12 +149,18 @@ put the two on a network of their own and publish nothing.
 
 ## The data directory
 
+**Moving from 0.8 to 0.9 requires a new, empty data directory.** Point `SKYHOOK_DATA_DIR` at
+it (in a container, mount a new volume at `/data`) and set up accounts, machines, clients and
+configuration again. Keep the whole old directory and the build that wrote it to read or
+resume its sessions. Version 0.9 cannot open them. A `system.db` in another
+[format](../development/architecture.md#database-formats) stops startup and is left unchanged.
+
 The server creates the directory if it is missing, for its own user only, and keeps in it the
 following; `lock` and `system.db` are made as it first starts, the rest as each is first needed:
 
 | File | Holds |
 | --- | --- |
-| `system.db` | Accounts, the hashes of their passwords and of their sign-in tokens, the OIDC identity each was made for; the machines and clients enrolled, with their public keys; which accounts each machine is granted to; the enrolment tokens, each beside its hash; the system layer and each account's layer: its [configuration](#configuration), [instruction text](#skills-and-instruction-text) and provider logins; each account's [personal preferences](#personal-preferences), [saved workspaces](#saved-workspaces) and their titles; which account each [session](#sessions) is of, its product and its place, and for a session on a machine, the machine and the workspace there, or that the machine was deleted; and what the session list shows of each session: the first prompt it was sent, its title, its mode, for a chat the first line of its newest answer, and its state. |
+| `system.db` | Accounts, the hashes of their passwords and of their sign-in tokens, the OIDC identity each was made for; the machines and clients enrolled, with their public keys; which accounts each machine is granted to; the enrolment tokens, each beside its hash; the system layer and each account's layer: its [configuration](#configuration), [instruction text](#skills-and-instruction-text) and provider logins; each account's [personal preferences](#personal-preferences), [saved workspaces](#saved-workspaces) and their titles; which account each [session](#sessions) is of, its product and its place, and for a session on a machine, the machine and the workspace there, or that the machine was deleted; what the session list shows: title, mode, state and, for a chat, the start of the newest answer; and the first prompt for search, with ASCII letters in lower case. |
 | `lock` | Nothing: a running server holds a lock on it. |
 | `skills/` | The system layer's [skills](#skills-and-instruction-text), a directory each. |
 | `.skyhook+staging/` | Private uploads in progress, in the layer's `skills/` or its nearest existing parent. |
@@ -178,22 +184,13 @@ a copy may have leaked, replace the system's token and each account's, one by on
 (`POST /machines/enrolment-token`, and `POST /accounts/{name}/enrolment-token` for every
 account): nothing replaces them all at once.
 
-Back up the whole directory before changing builds. At startup the server upgrades a supported
-older `system.db` before finishing recorded deletions. It upgrades
-[session journals](sessions-and-context.md#session-lifecycle) only as they are reopened. Each
-upgrade commits in full or not at all, one database at a time. There is no downgrade.
-Databases from before the
-[first supported formats](../development/architecture.md#database-formats-and-upgrades) are
-not converted, even where an earlier development build used the same format number.
+When `users/` is not empty, a missing or blank `system.db` stops startup, as does a store that
+has not finished its first start or has never held an account. After deletion of the last account,
+the server can still finish removing its files on the next start. It must be able to list `users/`
+if present, so it can avoid reusing account numbers.
 
-An unsupported `system.db` stops startup. To use it, run the build that wrote it. When `users/`
-is not empty, a missing or blank `system.db` also stops startup, as does a store that has not
-finished its first start or has never held an account. After deletion of the last account,
-the server can still finish removing its files on the next start. It must be able to list
-`users/` if present, so it can avoid reusing account numbers.
-
-Restore the whole directory together, not just `system.db`. An older store can pass these
-checks. The server still trusts the owners and pending deletions in that store.
+Restore the whole directory together, not just `system.db`. An older copy in the same format
+can pass these checks. The server still trusts the owners and pending deletions in that store.
 Deleting an account removes its whole directory. If removal fails, the server logs the
 failure and retries at the next start.
 
@@ -444,7 +441,7 @@ its account's role from [the role claim](#admins-by-role), over any role an admi
 {
   "sign_in": {"oidc": true, "password": false},
   "build": "5c1f0e9a2b7d4386",
-  "version": "0.8.4",
+  "version": "0.9.0",
   "public_url": "https://skyhook.example",
   "daemons": [{"os": "linux", "arch": "x86_64"}, {"os": "windows", "arch": "x86_64"}],
   "roles_follow_oidc": true

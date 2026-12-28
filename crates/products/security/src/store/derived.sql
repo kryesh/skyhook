@@ -6,10 +6,11 @@
 CREATE TABLE candidate_status(name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 CREATE TABLE confidence_tier(name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 
--- What each phase's work on a subject rests on, but the environments it reads, which a reader
--- takes beside it: the latest event of the rest of its `bearing`, and of those but its disputes
--- and the offers of its reports. A subject with no row has a bearing holding none. Beside
--- them, where a standing reads it, the latest edit of the subject that counts against one.
+-- What each phase's work on a subject rests on, but the environments a sweep, a settle or a
+-- test reads, which a reader takes beside it: the latest event of the rest of its `bearing`, and
+-- of those but its disputes and the offers of its reports. A subject with no row has a bearing
+-- holding none. Beside them, where a standing reads it, the latest edit of the subject that
+-- counts against one.
 CREATE TABLE subject_basis(
     node INTEGER NOT NULL,
     phase TEXT NOT NULL,
@@ -29,7 +30,10 @@ CREATE TABLE premise_held(
     decided INTEGER REFERENCES premise_decision(event),
     status TEXT NOT NULL REFERENCES premise_status(name),
     -- A deployment premise its user answered undecided, with no edit since.
-    left_open INTEGER NOT NULL CHECK(left_open IN (0,1))
+    left_open INTEGER NOT NULL CHECK(left_open IN (0,1)),
+    -- Other work than the work that set its standing proposed another status its settle has
+    -- not answered, or recorded evidence contradicting it since.
+    disputed INTEGER NOT NULL CHECK(disputed IN (0,1))
 ) STRICT;
 CREATE INDEX premise_held_status ON premise_held(status);
 -- A flaw's standing, as a premise's: the latest status its chain set, while it stands.
@@ -41,13 +45,14 @@ CREATE TABLE flaw_held(
 CREATE INDEX flaw_held_status ON flaw_held(status);
 
 -- A candidate's results judged against what they rest on, and its standing among its root
--- group, as `ledger::fold` derives them: one row per candidate, a merged one included. Each
--- flag is 0 or 1.
+-- group, as `ledger::fold` derives them: one row per candidate, a merged one's as its merge
+-- left it. Each flag is 0 or 1.
 CREATE TABLE candidate_held(
     candidate INTEGER PRIMARY KEY REFERENCES candidate(node),
     assessed_current INTEGER NOT NULL,
     reviewed_current INTEGER NOT NULL,
-    -- Its settling test confirmed it and its chain is uncontradicted, even if its review is stale.
+    -- Unmerged, its settling test confirmed it and its chain is uncontradicted, even if its
+    -- review is stale.
     demonstrated INTEGER NOT NULL,
     -- Unmerged, and not judged disproved or excluded at its current review.
     live INTEGER NOT NULL,

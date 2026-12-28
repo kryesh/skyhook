@@ -2,12 +2,13 @@
 //! holds and its open tests.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, LazyLock},
 };
 
-use skyhook::db::Db;
+use skyhook::db::{Cells, Db, Selected};
 
+use super::unmerged;
 use crate::store::work::synthesis::{counts, summary, unreached};
 use crate::store::*;
 
@@ -29,24 +30,28 @@ pub(crate) struct Summary {
 }
 
 impl Summary {
-    pub(in crate::store) fn running_subjects(db: &Db) -> Result<BTreeMap<Phase, Vec<NodeId>>> {
+    pub(in crate::store) fn running_subjects(
+        live: &[queues::Live],
+    ) -> BTreeMap<Phase, Vec<NodeId>> {
         let mut running = BTreeMap::<Phase, Vec<NodeId>>::new();
-        for (phase, node) in queues::live_subjects(db)? {
-            running.entry(phase).or_default().push(node);
+        for live in live {
+            running.entry(live.phase).or_default().push(live.node);
         }
-        Ok(running)
+        running
     }
 
     /// Only the live subjects can change between research writes. A phase excludes its own;
     /// test also checks whether a blocking premise's settle is exhausted. Readiness of other
     /// work matters to starting tasks, not to what the summary says is owed.
     fn refresh(&self, db: &Db) -> Result<Self> {
-        let running = Self::running_subjects(db)?;
+        let spent = queues::Spent::default();
+        let queues = &mut queues::Queues::new(db, &spent)?;
+        let running = Self::running_subjects(queues.live());
         let changed = |phase| self.running.get(&phase) != running.get(&phase);
         let mut next = self.clone();
         for phase in Phase::ALL {
             if changed(phase) || (phase == Phase::Test && changed(Phase::Settle)) {
-                next.owed.insert(phase, queues::summary(db, phase)?);
+                next.owed.insert(phase, queues.summary(phase)?);
             }
         }
         next.running = running;
@@ -179,94 +184,106 @@ impl Coverage {
     }
 }
 
-/// Per phase, the subjects its tasks worked that neither owe it now nor are in a live task of it.
-fn done(db: &Db) -> Result<BTreeMap<Phase, u64>> {
-    counts(
-        db,
-        concat!(
-            "SELECT phase,count(*) FROM (SELECT DISTINCT tn.phase,coalesce(n.merged_into,n.id) AS \
-             node FROM task_node tn JOIN node n ON n.id=tn.node) w WHERE NOT EXISTS (SELECT 1 FROM \
-             work_owed o WHERE o.phase=w.phase AND o.node=w.node) AND (phase,node) NOT IN (SELECT \
-             phase,node FROM (",
-            tasks::live!(),
-            ")) GROUP BY phase"
-        ),
-    )
+/// Per phase, the nodes one row of `sql` lists of it as JSON, in the row's order: a row each
+/// costs more to fetch than a list does to read.
+fn listed(db: &Db, sql: &'static str) -> Result<BTreeMap<Phase, Vec<NodeId>>> {
+    let lists = db.query(sql, Vec::new(), |row| {
+        let mut cells = Cells::of(row);
+        let phase = cells.read()?;
+        let nodes = serde_json::from_str(cells.text()?);
+        Ok((phase, nodes.map_err(|error| corrupt(error.to_string()))?))
+    })?;
+    Ok(lists.into_iter().collect())
 }
 
-fn coverage(db: &Db) -> Result<Coverage> {
-    // The recorded check debt includes stale checks, live tasks and exhausted work.
-    // A check can also outlive its state's last access in scope.
-    let (checked, unchecked, paths, swept, components) = stored(
+/// Per phase, the subjects its tasks worked, a merged one as the node it was merged into, that
+/// neither owe it now nor are among `running`, the subjects of its live tasks.
+fn done(db: &Db, running: &BTreeMap<Phase, Vec<NodeId>>) -> Result<BTreeMap<Phase, u64>> {
+    let merged = db.select::<(NodeId, NodeId)>(
+        "SELECT id,merged_into FROM node WHERE merged_into IS NOT NULL",
+        Vec::new(),
+    )?;
+    let merged: HashMap<NodeId, NodeId> = merged.into_iter().collect();
+    let owed = listed(
         db,
-        concat!(
-            "WITH scoped AS NOT MATERIALIZED (SELECT p.node,p.status FROM path p JOIN node n ON \
-             n.id=p.node WHERE n.merged_into IS NULL AND p.status!='retracted' AND NOT EXISTS \
-             (SELECT 1 FROM node_fact f WHERE f.fact='outside' AND f.node=p.node)) \
-             SELECT (SELECT count(*) FROM state_check c JOIN state s ON s.node=c.state WHERE \
-             s.status='recorded' AND NOT ",
-            queues::owing!("check", "c.state"),
-            " AND EXISTS (SELECT 1 FROM path_state a JOIN scoped p ON p.node=a.path WHERE \
+        "SELECT phase,json_group_array(node) FROM work_owed GROUP BY phase",
+    )?;
+    let worked = listed(
+        db,
+        "SELECT phase,json_group_array(DISTINCT node) FROM task_node GROUP BY phase",
+    )?;
+    let done = worked.into_iter().map(|(phase, mut subjects)| {
+        for subject in &mut subjects {
+            *subject = merged.get(subject).copied().unwrap_or(*subject);
+        }
+        subjects.sort_unstable();
+        subjects.dedup();
+        // What a phase owes is listed in key order.
+        let owed = owed.get(&phase).map_or(&[][..], Vec::as_slice);
+        let running = running.get(&phase).map_or(&[][..], Vec::as_slice);
+        subjects.retain(|node| owed.binary_search(node).is_err() && !running.contains(node));
+        (phase, subjects.len() as u64)
+    });
+    Ok(done.filter(|(_, subjects)| *subjects > 0).collect())
+}
+
+/// What [`coverage`] counts, in the order it reads them: checks, paths and components, premises,
+/// findings, unreached components, then flaws and candidates by status.
+static COVERAGE: LazyLock<[String; 6]> = LazyLock::new(|| {
+    [
+        // The recorded check debt includes stale checks, live tasks and exhausted work.
+        // A check can also outlive its state's last access in scope.
+        format!(
+            "WITH scoped AS NOT MATERIALIZED (SELECT p.node,p.status FROM path p WHERE \
+             p.status!='retracted' AND {} AND NOT EXISTS (SELECT 1 FROM node_fact f WHERE \
+             f.fact='outside' AND f.node=p.node)) SELECT (SELECT count(*) FROM state_check c \
+             CROSS JOIN state s ON s.node=c.state WHERE s.status='recorded' AND NOT {} AND EXISTS \
+             (SELECT 1 FROM path_state a CROSS JOIN scoped p ON p.node=a.path WHERE \
              a.state=c.state)),(SELECT count(*) FROM work_owed WHERE phase='check'),\
-             count(*),count(*) FILTER (WHERE status='swept'),(SELECT count(*)",
-            scope::scoped_components!(),
-            ") FROM scoped"
+             count(*),count(*) FILTER (WHERE status='swept'),(SELECT count(*){}) FROM scoped",
+            unmerged("p.node"),
+            queues::owing(Phase::Check, "c.state"),
+            scope::SCOPED
         ),
-        Vec::new(),
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        },
-    )?;
-    let (premises, undecided, disputed) = stored(
-        db,
-        concat!(
-            "SELECT count(*),count(*) FILTER (WHERE p.status='undecided'),count(*) FILTER (WHERE ",
-            crate::store::ledger::standing::disputed!("p", "decided"),
-            ") FROM premise_standing p JOIN node n ON n.id=p.node WHERE n.merged_into IS NULL"
+        format!(
+            "SELECT count(*),count(*) FILTER (WHERE h.status='undecided'),count(*) FILTER (WHERE \
+             h.disputed) FROM premise_held h WHERE {}",
+            unmerged("h.premise")
         ),
-        Vec::new(),
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    let (current, findings) = stored(
-        db,
-        concat!(
+        format!(
             "SELECT count(*),count(*) FILTER (WHERE EXISTS (SELECT 1 FROM finding_scenario s \
-             WHERE s.root=f.root AND s.state!='unproven')) FROM finding f WHERE ",
-            queues::current_finding!("f.node")
+             WHERE s.root=f.root AND s.state!='unproven')) FROM finding f WHERE {}",
+            queues::current_finding("f.node")
         ),
-        Vec::new(),
-        |row| Ok((row.get::<u64>(0)?, row.get(1)?)),
-    )?;
+        format!("SELECT count(*) FROM ({})", unreached()),
+        format!(
+            "SELECT f.status,count(*) FROM flaw_held f WHERE {} GROUP BY f.status",
+            unmerged("f.flaw")
+        ),
+        format!(
+            "SELECT h.state,count(*) FROM candidate_held h WHERE {} GROUP BY h.state",
+            unmerged("h.candidate")
+        ),
+    ]
+});
+
+fn coverage(db: &Db) -> Result<Coverage> {
+    let [checks, premises, findings, unreached, flaws, candidates] = &*COVERAGE;
+    let (checked, unchecked, paths, swept, components) = stored(db, checks.as_str(), Vec::new())?;
+    let (premises, undecided, disputed) = stored(db, premises.as_str(), Vec::new())?;
+    let (current, findings): (u64, _) = stored(db, findings.as_str(), Vec::new())?;
     Ok(Coverage {
         checked,
         unchecked,
         paths,
         swept,
         components,
-        unreached: count(
-            db,
-            concat!("SELECT count(*) FROM (", unreached!(), ")"),
-            Vec::new(),
-        )?,
+        unreached: stored(db, unreached.as_str(), Vec::new())?,
         premises,
         undecided,
         disputed,
-        flaws: counts(
-            db,
-            "SELECT f.status,count(*) FROM flaw_held f JOIN node n ON n.id=f.flaw WHERE \
-             n.merged_into IS NULL GROUP BY f.status",
-        )?,
-        candidates: counts(
-            db,
-            "SELECT h.state,count(*) FROM candidate_held h JOIN node n ON n.id=h.candidate WHERE \
-             n.merged_into IS NULL GROUP BY h.state",
-        )?,
+        flaws: counts(db, flaws.as_str())?,
+        candidates: counts(db, candidates.as_str())?,
         findings,
         unproven: current - findings,
         tasks: counts(db, "SELECT phase,count(*) FROM task GROUP BY phase")?,
@@ -304,33 +321,27 @@ impl RunFacts {
 
 /// A candidate's latest test task, on it or on a candidate merged into it, which has recorded
 /// no test since it began: live while it is proving it, abandoned once its job ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Selected)]
 pub(crate) struct OpenTest {
     pub(crate) candidate: CandidateId,
     pub(crate) task: TaskId,
     pub(crate) live: bool,
 }
 
-/// Each live candidate's latest test task, read down its own and each merged candidate's tasks
-/// newest first, while it recorded no test since; its job's state says whether it is live.
-const OPEN_TESTS: &str = concat!(
-    "SELECT o.candidate,o.task,NOT j.terminal FROM (SELECT n.id AS candidate,(SELECT \
-     max((SELECT tn.task FROM task_node tn WHERE tn.node=m.id AND +tn.phase='test' ORDER BY \
-     tn.task DESC LIMIT 1)) FROM node m WHERE m.id=n.id OR m.merged_into=n.id) AS task FROM node \
-     n WHERE n.kind='candidate' AND n.merged_into IS NULL) o JOIN task t ON t.id=o.task JOIN \
-     job_status j ON j.job=t.job WHERE ",
-    crate::store::ledger::facts::untested_since!("o.candidate", "t.began"),
-    " ORDER BY o.candidate"
-);
+/// Each live candidate's latest test task, on it or on a candidate merged into it, found from
+/// the test tasks, while it recorded no test since; its job's state says whether it is live.
+static OPEN_TESTS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT o.candidate,o.task,NOT j.terminal FROM (SELECT coalesce(n.merged_into,n.id) AS \
+         candidate,max(tn.task) AS task FROM task_node tn CROSS JOIN node n ON n.id=tn.node WHERE \
+         tn.phase='test' GROUP BY 1) o CROSS JOIN task t ON t.id=o.task CROSS JOIN job_status j ON \
+         j.job=t.job WHERE {} ORDER BY o.candidate",
+        crate::store::ledger::facts::untested_since("o.candidate", "t.began")
+    )
+});
 
 fn open_tests(db: &Db) -> Result<Vec<OpenTest>> {
-    rows(db, OPEN_TESTS, Vec::new(), |row| {
-        Ok(OpenTest {
-            candidate: CandidateId(row.get(0)?),
-            task: TaskId(row.get(1)?),
-            live: row.get(2)?,
-        })
-    })
+    Ok(db.select(OPEN_TESTS.as_str(), Vec::new())?)
 }
 
 /// The run as the Research page shows it: its facts, what it holds, the work done and its open
@@ -346,13 +357,13 @@ pub(crate) struct RunState {
 impl RunState {
     fn read(db: &Db, facts: Arc<RunFacts>, cached: Option<Arc<Coverage>>) -> Result<Self> {
         Ok(Self {
-            facts,
             coverage: match cached {
                 Some(coverage) => coverage,
                 None => Arc::new(coverage(db)?),
             },
-            done: done(db)?,
+            done: done(db, &facts.summary.running)?,
             open_tests: open_tests(db)?,
+            facts,
         })
     }
 }
@@ -361,11 +372,7 @@ impl Store {
     /// The last research event visible in this snapshot, even if the writer has
     /// not yet announced the commit.
     pub(crate) fn through(&self) -> Result<Option<EventId>> {
-        self.read(|db| {
-            stored(db, "SELECT max(id) FROM event", Vec::new(), |row| {
-                Ok(row.get::<Option<i64>>(0)?.map(EventId))
-            })
-        })
+        self.read(|db| stored(db, "SELECT max(id) FROM event", Vec::new()))
     }
 
     pub(crate) fn run_facts(&self) -> Result<RunFacts> {

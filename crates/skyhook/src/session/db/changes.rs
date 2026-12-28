@@ -21,10 +21,9 @@ impl Encoder {
             } => {
                 // Read before this commit's fold writes the job's status, it names the
                 // record that stands as the job finishes, whose files the change is.
-                let files = db.query_row(
+                let files = db.select_one::<Option<i64>>(
                     "SELECT changing FROM job_status WHERE job = ?1",
                     params![job.get()],
-                    |row| Ok(row.get::<Option<i64>>(0)?),
                 )?;
                 let files = files.flatten().ok_or_else(|| {
                     rejected("a job's change names nothing its launch journaled it may change")
@@ -92,10 +91,10 @@ fn paths(
     sql: &'static str,
     column: &'static str,
 ) -> DbResult<HashMap<i64, Vec<FileChange>>> {
-    grouped(events.db, events.scoped(sql, column), |row| {
+    grouped(events.db, events.scoped(sql, column), |_, cells| {
         Ok(FileChange {
-            kind: enum_column(row, 1)?,
-            path: row.get::<String>(2)?.into(),
+            kind: cells.read()?,
+            path: cells.read()?,
         })
     })
 }
@@ -119,11 +118,11 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
         "SELECT j.entry, j.job, t.name FROM job_changing j \
          JOIN file_set s ON s.entry = j.entry JOIN target t ON t.id = s.target {scope}",
         "j.entry",
-        |row| {
+        |entry, cells| {
             Ok(SessionEvent::JobChanging {
-                job: job(row.get(1)?)?,
-                target: parsed(row.get(2)?)?,
-                changes: take(&mut changing, row.get(0)?),
+                job: cells.read()?,
+                target: cells.read()?,
+                changes: take(&mut changing, entry),
             })
         },
     )?;
@@ -132,16 +131,22 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
          JOIN file_set s ON s.entry = c.files LEFT JOIN job_changing j ON j.entry = c.files \
          JOIN target t ON t.id = s.target {scope}",
         "c.entry",
-        |row| {
-            let by = match enum_column(row, 1)? {
-                ChangeAuthorKind::Job => ChangeAuthor::Job(job(row.get(2)?)?),
-                ChangeAuthorKind::Host => ChangeAuthor::Host,
-                ChangeAuthorKind::Viewer => ChangeAuthor::Viewer,
+        |entry, cells| {
+            let by = match cells.read()? {
+                ChangeAuthorKind::Job => ChangeAuthor::Job(cells.read()?),
+                ChangeAuthorKind::Host => {
+                    cells.skip(1);
+                    ChangeAuthor::Host
+                }
+                ChangeAuthorKind::Viewer => {
+                    cells.skip(1);
+                    ChangeAuthor::Viewer
+                }
             };
             Ok(SessionEvent::FilesChanged {
                 by,
-                target: parsed(row.get(3)?)?,
-                changes: take(&mut changed, row.get(0)?),
+                target: cells.read()?,
+                changes: take(&mut changed, entry),
             })
         },
     )
@@ -154,8 +159,10 @@ pub(in crate::session) fn edits(
     page: Page<RecordSeq>,
     limit: usize,
 ) -> DbResult<Vec<Edit>> {
-    let sql = paged_sql!("SELECT entry FROM file_change", "1", "entry", "?1");
-    let seqs = paged(db, page, sql, Vec::new(), limit, entry)?;
+    let sql = paged_sql!("SELECT entry FROM file_change", "1", "entry");
+    let seqs = paged(db, page, sql, Vec::new(), limit, |row| {
+        Cells::of(row).read()
+    })?;
     let records = decode_records(db, session, Scope::Only(&seqs))?;
     let edit = |record: &EventRecord| match &record.event {
         SessionEvent::FilesChanged {
@@ -177,12 +184,11 @@ pub(in crate::session) fn edits(
 
 /// Each path the session's journal records changed on its root, once, in order.
 pub(in crate::session) fn root_changes(db: &Db) -> DbResult<Vec<TargetPath>> {
-    db.query(
+    db.select::<TargetPath>(
         "SELECT DISTINCT p.path FROM file_set_path p JOIN file_change c ON c.files = p.entry \
          JOIN file_set s ON s.entry = p.entry JOIN target t ON t.id = s.target \
          WHERE t.name = ?1 ORDER BY p.path",
         params![&TargetRef::Root],
-        |row| Ok(TargetPath::new(row.get::<String>(0)?)),
     )
 }
 
@@ -197,7 +203,7 @@ macro_rules! saves {
 /// Each path a person saved in `untold`, once, in order.
 pub(in crate::session) fn saved(db: &Db, untold: Untold) -> DbResult<Vec<TargetPath>> {
     let Untold { after, through } = untold;
-    db.query(
+    db.select::<TargetPath>(
         // The saves first, by their own index, so the read costs what they hold.
         concat!(
             "SELECT DISTINCT p.path FROM file_change c INDEXED BY file_change_saves \
@@ -207,25 +213,22 @@ pub(in crate::session) fn saved(db: &Db, untold: Untold) -> DbResult<Vec<TargetP
             " AND c.entry > ?1 AND c.entry <= ?2 ORDER BY p.path"
         ),
         params![after.map_or(0, RecordSeq::get), through],
-        |row| Ok(TargetPath::new(row.get::<String>(0)?)),
     )
 }
 
 /// Where the journal leaves a person's saves: the latest, and the latest message that told
 /// the root agent of them.
 pub(in crate::session) fn saves(db: &Db) -> DbResult<Saves> {
-    let latest = db.query_row(
+    let latest = db.select_one::<Option<RecordSeq>>(
         concat!("SELECT max(entry) FROM file_change WHERE ", saves!()),
         Vec::new(),
-        |row| Ok(row.get::<Option<i64>>(0)?.map(sequence)),
     )?;
     // Parts are numbered as their messages commit, and none is removed: the highest part
     // of an edited event is the latest message's.
-    let told = db.query_row(
+    let told = db.select_one::<RecordSeq>(
         "SELECT c.entry FROM user_part p JOIN message_commit c ON c.message = p.message \
          WHERE p.id = (SELECT max(part) FROM user_part_job_event WHERE kind = 'edited')",
         Vec::new(),
-        |row| Ok(sequence(row.get(0)?)),
     )?;
     Ok(Saves {
         latest: latest.flatten(),

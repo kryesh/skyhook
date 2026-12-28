@@ -1,16 +1,15 @@
 //! Keyset listings of one kind of record: live nodes, environments or tasks.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skyhook::db::{Db, optional_enum_column, params};
+use skyhook::db::{Db, DbResult, Row, optional_enum_column, params};
 use skyhook_base::bounded::Bounded;
-use skyhook_display::Direction;
 
 use super::{
     super::*,
-    neighbours::{FILES, INTERFACES, STATES, STEPS},
+    neighbours::{FILES, INTERFACES, Routes, fill},
 };
 
 // Records of one kind, filtered: live nodes, environments or tasks.
@@ -150,7 +149,7 @@ impl Keyed for ListedNode {
 }
 
 /// The node of `kind` in a row of its id, title and own status.
-pub(super) fn summary(row: &libsql::Row, kind: NodeKind) -> Result<NodeSummary> {
+pub(super) fn summary(row: &Row, kind: NodeKind) -> DbResult<NodeSummary> {
     let status = match kind {
         NodeKind::Component | NodeKind::State => {
             optional_enum_column(row, 2)?.map(NodeStatus::Record)
@@ -168,81 +167,72 @@ pub(super) fn summary(row: &libsql::Row, kind: NodeKind) -> Result<NodeSummary> 
     })
 }
 
-/// Live nodes after `?1`, by kind `?2` or by the ids a filter selects.
-macro_rules! list_sql {
-    ($status:literal, $joins:literal) => {
-        list_sql!($status, $joins, "n.kind=?2")
-    };
-    ($status:literal, $joins:literal, $filter:expr) => {
-        concat!(
-            "SELECT n.id,n.title,",
-            $status,
-            " FROM node n ",
-            $joins,
-            " WHERE n.merged_into IS NULL AND n.id>?1 AND ",
-            $filter,
-            " ORDER BY n.id"
-        )
-    };
+/// Live nodes after `?1` where `filter` holds, with `status` through `joins`.
+fn listed(status: &str, joins: &str, filter: &str) -> String {
+    format!(
+        "SELECT n.id,n.title,{status} FROM node n {joins} WHERE n.merged_into IS NULL AND \
+         n.id>?1 AND {filter} ORDER BY n.id"
+    )
 }
 
-/// Live nodes read as `n` after key `?1` from `$driver`, whose `$key` is each one's id, in that
-/// key's order, with `$status` through `$joins` and where `$filter` holds. An index on `$driver`
-/// ending in `$key`, whose leading columns `$filter` fixes, reads such a listing as one range
+/// Live nodes read as `n` after key `?1` from `driver`, whose `key` is each one's id, in that
+/// key's order, with `status` through `joins` and where `filter` holds. An index on `driver`
+/// ending in `key`, whose leading columns `filter` fixes, reads such a listing as one range
 /// from the cursor. Group repeated keys in that order to list each node only once.
-macro_rules! driven_sql {
-    ($status:literal, $driver:literal, $key:literal, $joins:literal, $filter:expr) => {
-        concat!(
-            "SELECT n.id,n.title,",
-            $status,
-            " FROM ",
-            $driver,
-            " CROSS JOIN node n ON n.id=",
-            $key,
-            " ",
-            $joins,
-            " WHERE ",
-            $key,
-            ">?1 AND n.merged_into IS NULL AND ",
-            $filter,
-            " ORDER BY ",
-            $key
-        )
-    };
-}
-
-/// Live nodes of kind `?2` after `?1`, by id. The shelf shows a candidate's standing as
-/// its results last left it, even if stale.
-pub(super) fn shelved(kind: NodeKind, direction: Direction) -> &'static str {
-    macro_rules! by_id {
-        ($status:literal, $joins:literal) => {
-            match direction {
-                Direction::Ascending => list_sql!($status, $joins),
-                Direction::Descending => concat!(list_sql!($status, $joins), " DESC"),
-            }
-        };
-    }
-    match kind {
-        NodeKind::Component => by_id!("c.status", "JOIN component c ON c.node=n.id"),
-        NodeKind::Path => by_id!("p.status", "JOIN path p ON p.node=n.id"),
-        NodeKind::State => by_id!("s.status", "JOIN state s ON s.node=n.id"),
-        NodeKind::Premise => by_id!("h.status", "JOIN premise_held h ON h.premise=n.id"),
-        NodeKind::Flaw => by_id!("h.status", "JOIN flaw_held h ON h.flaw=n.id"),
-        NodeKind::Candidate => by_id!("h.standing", "JOIN candidate_held h ON h.candidate=n.id"),
-        NodeKind::Finding => by_id!("NULL", ""),
-    }
+fn driven(status: &str, driver: &str, key: &str, joins: &str, filter: &str) -> String {
+    format!(
+        "SELECT n.id,n.title,{status} FROM {driver} CROSS JOIN node n ON n.id={key} {joins} \
+         WHERE {key}>?1 AND n.merged_into IS NULL AND {filter} ORDER BY {key}"
+    )
 }
 
 type Select = (NodeKind, &'static str, Vec<libsql::Value>);
 
-/// An unfiltered listing shows the same rows as the shelf, but with current states.
+/// An unfiltered listing: the live nodes of kind `?2` by id, a candidate at its current state.
+static EVERY: LazyLock<[String; NodeKind::ALL.len()]> = LazyLock::new(|| {
+    NodeKind::ALL.map(|kind| {
+        let (status, joins) = match kind {
+            NodeKind::Component => ("c.status", "JOIN component c ON c.node=n.id"),
+            NodeKind::Path => ("p.status", "JOIN path p ON p.node=n.id"),
+            NodeKind::State => ("s.status", "JOIN state s ON s.node=n.id"),
+            NodeKind::Premise => ("h.status", "JOIN premise_held h ON h.premise=n.id"),
+            NodeKind::Flaw => ("h.status", "JOIN flaw_held h ON h.flaw=n.id"),
+            NodeKind::Candidate => ("h.state", "JOIN candidate_held h ON h.candidate=n.id"),
+            NodeKind::Finding => ("NULL", ""),
+        };
+        listed(status, joins, "n.kind=?2")
+    })
+});
+
 fn every(kind: NodeKind, after: i64) -> Select {
-    let sql = match kind {
-        NodeKind::Candidate => list_sql!("h.state", "JOIN candidate_held h ON h.candidate=n.id"),
-        _ => shelved(kind, Direction::Ascending),
-    };
-    (kind, sql, params![after, kind])
+    (kind, &EVERY[kind as usize], params![after, kind])
 }
+
+/// Paths: through a component, in a file, of a status.
+static PATHS: LazyLock<[String; 3]> = LazyLock::new(|| {
+    [
+        driven(
+            "p.status",
+            "path_step k",
+            "k.path",
+            "JOIN path p ON p.node=n.id",
+            "k.component=?2 GROUP BY k.path HAVING \
+             (?3 IS NULL OR EXISTS (SELECT 1 FROM path_step s JOIN code_location l ON \
+             l.location=s.location WHERE s.path=n.id AND l.file=?3) OR EXISTS (SELECT 1 FROM \
+             path_state x JOIN code_location l ON l.location=x.location WHERE x.path=n.id AND \
+             l.file=?3)) AND (?4 IS NULL OR p.status=?4)",
+        ),
+        listed(
+            "p.status",
+            "JOIN path p ON p.node=n.id",
+            "n.id IN (SELECT s.path FROM code_location l JOIN path_step s ON \
+             s.location=l.location WHERE l.file=?2 AND s.path>?1 UNION SELECT x.path FROM \
+             code_location l JOIN path_state x ON x.location=l.location WHERE l.file=?2 AND \
+             x.path>?1) AND (?3 IS NULL OR p.status=?3)",
+        ),
+        driven("p.status", "path p", "p.node", "", "p.status=?2"),
+    ]
+});
 
 fn paths(
     after: i64,
@@ -251,40 +241,40 @@ fn paths(
     status: Option<PathStatus>,
 ) -> Select {
     let kind = NodeKind::Path;
+    let [through, in_file, of_status] = &*PATHS;
     let (sql, bound) = match (component, file.map(Text::as_str), status) {
-        (Some(component), file, status) => (
-            driven_sql!(
-                "p.status",
-                "path_step k",
-                "k.path",
-                "JOIN path p ON p.node=n.id",
-                "k.component=?2 GROUP BY k.path HAVING \
-                 (?3 IS NULL OR EXISTS (SELECT 1 FROM path_step s JOIN code_location l ON \
-                 l.location=s.location WHERE s.path=n.id AND l.file=?3) OR EXISTS (SELECT 1 FROM \
-                 path_state x JOIN code_location l ON l.location=x.location WHERE x.path=n.id AND \
-                 l.file=?3)) AND (?4 IS NULL OR p.status=?4)"
-            ),
-            params![after, component, file, status],
-        ),
-        (None, Some(file), status) => (
-            list_sql!(
-                "p.status",
-                "JOIN path p ON p.node=n.id",
-                "n.id IN (SELECT s.path FROM code_location l JOIN path_step s ON \
-                 s.location=l.location WHERE l.file=?2 AND s.path>?1 UNION SELECT x.path FROM \
-                 code_location l JOIN path_state x ON x.location=l.location WHERE l.file=?2 AND \
-                 x.path>?1) AND (?3 IS NULL OR p.status=?3)"
-            ),
-            params![after, file, status],
-        ),
-        (None, None, Some(status)) => (
-            driven_sql!("p.status", "path p", "p.node", "", "p.status=?2"),
-            params![after, status],
-        ),
+        (Some(component), file, status) => (through, params![after, component, file, status]),
+        (None, Some(file), status) => (in_file, params![after, file, status]),
+        (None, None, Some(status)) => (of_status, params![after, status]),
         (None, None, None) => return every(kind, after),
     };
     (kind, sql, bound)
 }
+
+/// States: a path accesses, unlinked, of a scope.
+static STATES_OF: LazyLock<[String; 3]> = LazyLock::new(|| {
+    let unread = crate::store::ledger::facts::unread_input("s");
+    [
+        driven(
+            "s.status",
+            "path_state k",
+            "k.state",
+            "JOIN state s ON s.node=n.id",
+            &format!(
+                "k.path=?2 GROUP BY k.state HAVING (?3 IS NULL OR s.scope=?3) AND (NOT ?4 OR \
+                 {unread})"
+            ),
+        ),
+        driven(
+            "s.status",
+            "input_state i",
+            "i.state",
+            "JOIN state s ON s.node=n.id",
+            &format!("(?2 IS NULL OR s.scope=?2) AND {unread}"),
+        ),
+        driven("s.status", "state s", "s.node", "", "s.scope=?2"),
+    ]
+});
 
 fn states_of(
     after: i64,
@@ -293,121 +283,122 @@ fn states_of(
     unlinked: bool,
 ) -> Select {
     let kind = NodeKind::State;
+    let [accessed, unread, of_scope] = &*STATES_OF;
     let (sql, bound) = match (path, unlinked, scope) {
-        (Some(path), unlinked, scope) => (
-            driven_sql!(
-                "s.status",
-                "path_state k",
-                "k.state",
-                "JOIN state s ON s.node=n.id",
-                concat!(
-                    "k.path=?2 GROUP BY k.state HAVING \
-                     (?3 IS NULL OR s.scope=?3) AND (NOT ?4 OR ",
-                    crate::store::ledger::facts::unread_input!("s"),
-                    ")"
-                )
-            ),
-            params![after, path, scope, unlinked],
-        ),
-        (None, true, scope) => (
-            driven_sql!(
-                "s.status",
-                "input_state i",
-                "i.state",
-                "JOIN state s ON s.node=n.id",
-                concat!(
-                    "(?2 IS NULL OR s.scope=?2) AND ",
-                    crate::store::ledger::facts::unread_input!("s")
-                )
-            ),
-            params![after, scope],
-        ),
-        (None, false, Some(scope)) => (
-            driven_sql!("s.status", "state s", "s.node", "", "s.scope=?2"),
-            params![after, scope],
-        ),
+        (Some(path), unlinked, scope) => (accessed, params![after, path, scope, unlinked]),
+        (None, true, scope) => (unread, params![after, scope]),
+        (None, false, Some(scope)) => (of_scope, params![after, scope]),
         (None, false, None) => return every(kind, after),
     };
     (kind, sql, bound)
 }
 
+/// Premises: of a status, of a scope.
+static PREMISES: LazyLock<[String; 2]> = LazyLock::new(|| {
+    [
+        driven(
+            "h.status",
+            "premise_held h",
+            "h.premise",
+            "JOIN premise p ON p.node=n.id",
+            "h.status=?2 AND (?3 IS NULL OR p.scope=?3)",
+        ),
+        driven(
+            "h.status",
+            "premise p",
+            "p.node",
+            "JOIN premise_held h ON h.premise=n.id",
+            "p.scope=?2",
+        ),
+    ]
+});
+
 fn premises(after: i64, scope: Option<PremiseScope>, status: Option<PremiseStatus>) -> Select {
     let kind = NodeKind::Premise;
+    let [of_status, of_scope] = &*PREMISES;
     let (sql, bound) = match (status, scope) {
-        (Some(status), scope) => (
-            driven_sql!(
-                "h.status",
-                "premise_held h",
-                "h.premise",
-                "JOIN premise p ON p.node=n.id",
-                "h.status=?2 AND (?3 IS NULL OR p.scope=?3)"
-            ),
-            params![after, status, scope],
-        ),
-        (None, Some(scope)) => (
-            driven_sql!(
-                "h.status",
-                "premise p",
-                "p.node",
-                "JOIN premise_held h ON h.premise=n.id",
-                "p.scope=?2"
-            ),
-            params![after, scope],
-        ),
+        (Some(status), scope) => (of_status, params![after, status, scope]),
+        (None, Some(scope)) => (of_scope, params![after, scope]),
         (None, None) => return every(kind, after),
     };
     (kind, sql, bound)
 }
+
+/// Flaws: of a component, of a status.
+static FLAWS: LazyLock<[String; 2]> = LazyLock::new(|| {
+    [
+        driven(
+            "h.status",
+            "flaw f",
+            "f.node",
+            "JOIN flaw_held h ON h.flaw=n.id",
+            "f.component=?2 AND (?3 IS NULL OR h.status=?3)",
+        ),
+        driven("h.status", "flaw_held h", "h.flaw", "", "h.status=?2"),
+    ]
+});
 
 fn flaws(after: i64, status: Option<FlawStatus>, component: Option<ComponentId>) -> Select {
     let kind = NodeKind::Flaw;
+    let [of_component, of_status] = &*FLAWS;
     let (sql, bound) = match (component, status) {
-        (Some(component), status) => (
-            driven_sql!(
-                "h.status",
-                "flaw f",
-                "f.node",
-                "JOIN flaw_held h ON h.flaw=n.id",
-                "f.component=?2 AND (?3 IS NULL OR h.status=?3)"
-            ),
-            params![after, component, status],
-        ),
-        (None, Some(status)) => (
-            driven_sql!("h.status", "flaw_held h", "h.flaw", "", "h.status=?2"),
-            params![after, status],
-        ),
+        (Some(component), status) => (of_component, params![after, component, status]),
+        (None, Some(status)) => (of_status, params![after, status]),
         (None, None) => return every(kind, after),
     };
     (kind, sql, bound)
 }
 
+/// Candidates: of a root, in a state.
+static CANDIDATES: LazyLock<[String; 2]> = LazyLock::new(|| {
+    [
+        driven(
+            "h.state",
+            "candidate_root r",
+            "r.candidate",
+            "JOIN candidate_held h ON h.candidate=n.id",
+            "r.root=?2 AND (?3 IS NULL OR h.state=?3)",
+        ),
+        driven(
+            "h.state",
+            "candidate_held h",
+            "h.candidate",
+            "",
+            "h.state=?2",
+        ),
+    ]
+});
+
 fn candidates(after: i64, root: Option<FlawId>, state: Option<Status>) -> Select {
     let kind = NodeKind::Candidate;
+    let [of_root, in_state] = &*CANDIDATES;
     let (sql, bound) = match (root, state) {
-        (Some(root), state) => (
-            driven_sql!(
-                "h.state",
-                "candidate_root r",
-                "r.candidate",
-                "JOIN candidate_held h ON h.candidate=n.id",
-                "r.root=?2 AND (?3 IS NULL OR h.state=?3)"
-            ),
-            params![after, root, state],
-        ),
-        (None, Some(state)) => (
-            driven_sql!(
-                "h.state",
-                "candidate_held h",
-                "h.candidate",
-                "",
-                "h.state=?2"
-            ),
-            params![after, state],
-        ),
+        (Some(root), state) => (of_root, params![after, root, state]),
+        (None, Some(state)) => (in_state, params![after, state]),
         (None, None) => return every(kind, after),
     };
     (kind, sql, bound)
 }
+
+/// The components path `?2` steps through.
+static STEPPED: LazyLock<String> = LazyLock::new(|| {
+    listed(
+        "c.status",
+        "JOIN component c ON c.node=n.id",
+        "n.id IN (SELECT component FROM path_step WHERE path=?2)",
+    )
+});
+
+/// Root `?2`'s candidates as its finding's scenarios.
+static SCENARIOS: LazyLock<String> = LazyLock::new(|| {
+    driven(
+        "s.state",
+        "candidate_root r",
+        "r.candidate",
+        "JOIN finding_scenario s ON s.candidate=n.id",
+        "r.root=?2",
+    )
+});
 
 impl ListQuery {
     fn fill(&self, db: &Db, nodes: &mut [ListedNode]) -> Result<()> {
@@ -417,22 +408,30 @@ impl ListQuery {
                 let ids = ids()?;
                 for field in fields {
                     match field {
-                        ComponentField::Files => FILES.fill(db, &ids, nodes)?,
-                        ComponentField::Interfaces => INTERFACES.fill(db, &ids, nodes)?,
+                        ComponentField::Files => {
+                            fill(db, FILES, &ids, nodes, |node| &mut node.files)?;
+                        }
+                        ComponentField::Interfaces => {
+                            fill(db, INTERFACES, &ids, nodes, |node| &mut node.interfaces)?;
+                        }
                     }
                 }
             }
             Self::Path { fields, .. } if !fields.is_empty() => {
-                let ids = ids()?;
-                for field in fields {
-                    match field {
-                        PathField::Steps => {
-                            STEPS.fill(db, &ids, nodes)?;
-                            for node in nodes.iter_mut() {
-                                node.ahead = node.steps.as_mut().map(Step::take_ahead);
-                            }
-                        }
-                        PathField::States => STATES.fill(db, &ids, nodes)?,
+                let ids: Vec<NodeId> = nodes.iter().map(|node| node.node.id).collect();
+                let steps = fields.contains(&PathField::Steps);
+                let states = fields.contains(&PathField::States);
+                let mut routes = Routes::read(db, &ids, steps, states)?;
+                // A field asked for is listed of every node, empty where it has none.
+                for node in nodes.iter_mut() {
+                    let id = node.node.id;
+                    if steps {
+                        let mut steps = routes.steps.remove(&id).unwrap_or_default();
+                        node.ahead = Some(Step::take_ahead(&mut steps));
+                        node.steps = Some(steps);
+                    }
+                    if states {
+                        node.states = Some(routes.states.remove(&id).unwrap_or_default());
                     }
                 }
             }
@@ -453,15 +452,7 @@ impl Store {
             ListQuery::Task {} => return Ok(self.task_page(page)?.map(ListItem::Task)),
             ListQuery::Component {
                 path: Some(path), ..
-            } => (
-                NodeKind::Component,
-                list_sql!(
-                    "c.status",
-                    "JOIN component c ON c.node=n.id",
-                    "n.id IN (SELECT component FROM path_step WHERE path=?2)"
-                ),
-                params![after, *path],
-            ),
+            } => (NodeKind::Component, STEPPED.as_str(), params![after, *path]),
             ListQuery::Component { path: None, .. } => every(NodeKind::Component, after),
             ListQuery::Path {
                 component,
@@ -479,19 +470,13 @@ impl Store {
             ListQuery::Candidate { root, state } => candidates(after, *root, *state),
             ListQuery::Scenario { root } => (
                 NodeKind::Candidate,
-                driven_sql!(
-                    "s.state",
-                    "candidate_root r",
-                    "r.candidate",
-                    "JOIN finding_scenario s ON s.candidate=n.id",
-                    "r.root=?2"
-                ),
+                SCENARIOS.as_str(),
                 params![after, *root],
             ),
             ListQuery::Finding {} => every(NodeKind::Finding, after),
         };
         self.read(|db| {
-            let mut items = first_rows(db, sql, bound, page.limit(), |row| {
+            let mut items = db.query_up_to(sql, bound, page.limit(), |row| -> DbResult<_> {
                 Ok(ListedNode {
                     node: summary(row, kind)?,
                     files: None,
@@ -662,6 +647,10 @@ mod tests {
         });
         store.relink(&actor, &writes, &[]).unwrap();
         for (record, ids) in [
+            (
+                json!({"kind": "state"}),
+                vec![input(read), written.0, id.0, kept.0],
+            ),
             (
                 json!({"kind": "state", "path": read}),
                 vec![input(read), written.0, kept.0],

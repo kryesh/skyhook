@@ -44,7 +44,6 @@ pub(crate) mod tests {
     //! started agent, so tests start the agents they write for.
 
     pub(crate) use super::extension::tests::TABLES;
-    use super::schema::BASELINE;
     use super::store::DATABASE_FILE;
     use super::*;
     use crate::tests::TestRuntime;
@@ -158,7 +157,7 @@ pub(crate) mod tests {
         pub(crate) fn test_reads(&self) -> Reads {
             let path = self.inner.shared.directory.join(DATABASE_FILE);
             let own = crate::db::Own::new(path, db::opener());
-            Reads::Own(Arc::new(own), self.inner.shared.schema.latest())
+            Reads::Own(Arc::new(own))
         }
 
         /// Move the phase as `command` does, journaling nothing.
@@ -1204,11 +1203,12 @@ pub(crate) mod tests {
                 Err(SessionError::Database(crate::db::DbError::Corrupt(_)))
             );
         }
-        for version in [BASELINE - 1, Schema::JOURNAL.latest() + 1] {
+        let ours = i64::from(Schema::JOURNAL.version());
+        for version in [ours - 1, ours + 1] {
             raw.batch(&format!("PRAGMA user_version = {version}"))
                 .unwrap();
             for result in [
-                SessionStore::discover(&sessions, id, &host(), Schema::JOURNAL, true)
+                SessionStore::summary(&sessions, id, &host(), Schema::JOURNAL)
                     .await
                     .map(drop),
                 SessionStore::stats_row(&sessions, id, &host(), Schema::JOURNAL)
@@ -1228,7 +1228,7 @@ pub(crate) mod tests {
             }
         }
         raw.batch(&format!(
-            "PRAGMA application_id = 0x534B5948; PRAGMA user_version = {BASELINE}"
+            "PRAGMA application_id = 0x534B5948; PRAGMA user_version = {ours}"
         ))
         .unwrap();
         assert!(matches!(
@@ -1312,98 +1312,7 @@ pub(crate) mod tests {
         let records = store.records();
         drop(store);
 
-        // The same history in a format 2 journal, with a claimed finish, a resident
-        // creation, and a state nesting two agents under the first job. Only the session and agent starts use the current encoder.
-        use crate::db::{Db, DbError, OpenMode, Seeding};
-        let sessions = root.path().join("old");
-        let directory = sessions.join(id.to_string());
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(DATABASE_FILE);
-        let db = Db::connect(&path, OpenMode::Create).unwrap();
-        db.batch("BEGIN").unwrap();
-        db.batch(schema::FORMAT_2).unwrap();
-        db::initialize(&db, Seeding::Fill).unwrap();
-        db::Encoder::default()
-            .records(&db, &records[..2], &[], None, &Schema::JOURNAL)
-            .unwrap();
-        for record in &records[2..] {
-            db.execute(
-                "INSERT INTO entry VALUES (?1, 1, ?2 - 1, ?3, ?2)",
-                crate::db::params![
-                    record.timestamp_millis,
-                    record.sequence.get(),
-                    record.event.kind()
-                ],
-            )
-            .unwrap();
-        }
-        db.batch(
-            "INSERT INTO agent_state (agent, profiled, granted, awaiting, last, last_entry,
-                 input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens, roots, tools)
-             VALUES (1, 2, 2, 1, 'awaiting', 12, 0, 0, 0, 0, 2, 2);
-             INSERT INTO job VALUES
-                 (1, 3, 1, NULL, NULL, 'tool', NULL, 'tool', 'null', NULL, 0, 0, 1, '.'),
-                 (2, 11, 1, NULL, NULL, 'tool', NULL, 'tool', 'null', NULL, 0, 0, 1, '.');
-             INSERT INTO job_transition VALUES (4, 1, 'pending'), (5, 1, 'running'), (8, 1, 'running');
-             INSERT INTO job_finish VALUES (6, 1, 'completed'), (9, 1, 'completed');
-             INSERT INTO job_delivery VALUES (7, 1, NULL, NULL), (10, 1, NULL, NULL);
-             INSERT INTO job_status (job, agent, root, state, terminal, invocation, background,
-                 cancel_recorded, pending, first_run_millis, ended_millis, resident)
-             SELECT 1, 1, 1, 'completed', 1, 1, 0, 0, NULL, a.created_millis, b.created_millis, 0
-             FROM entry a, entry b WHERE a.seq = 8 AND b.seq = 9;
-             INSERT INTO job_status (job, agent, root, state, terminal, invocation, background,
-                 cancel_recorded, pending, resident) VALUES (2, 1, 1, 'queued', 0, 0, 0, 0, 11, 1);
-             INSERT INTO message (id, role) VALUES (1, 'state');
-             INSERT INTO message_commit (entry, message) VALUES (12, 1);
-             INSERT INTO message_state VALUES (1, 0, 1, '.', NULL, NULL);
-             INSERT INTO message_state_job VALUES
-                 (1, 0, NULL, 1, NULL, NULL, 'running', 1, '.', 12, 3, 8),
-                 (1, 1, 0, 2, NULL, NULL, 'running', 1, '.', 12, 0, 0),
-                 (1, 2, 1, 2, NULL, NULL, 'running', 1, '.', 12, 0, 0),
-                 (1, 3, NULL, 2, 'exec', NULL, 'running', 1, '.', 12, NULL, NULL);
-             INSERT INTO todo_status VALUES ('obsolete');",
-        ).unwrap();
-        db.commit().unwrap();
-        drop(db);
-        let schema = Schema::JOURNAL;
-        let listings = async |dir: &Path| {
-            let mut row = SessionStore::discover(dir, id, &host(), schema, true)
-                .await
-                .unwrap();
-            // An earlier format's row does not say how the turn was left.
-            row.0.turn = skyhook_display::session::RootTurn::Idle;
-            let stats = SessionStore::stats_row(dir, id, &host(), schema)
-                .await
-                .unwrap();
-            (row, stats)
-        };
-        assert_eq!(
-            listings(&sessions).await,
-            listings(&root.path().join("sessions")).await
-        );
-        assert!(matches!(
-            SessionStore::stats_row(&sessions, id, &"other".parse().unwrap(), schema).await,
-            Err(SessionError::Unsupported(Foreign::Product(made))) if made == host()
-        ));
-        assert_matches!(
-            SessionStore::stats_row(&sessions, id, &host(), TABLES).await,
-            Err(SessionError::Unsupported(Foreign::Extension))
-        );
-        assert_matches!(
-            SessionStore::stats(&sessions, id, &host(), schema).await,
-            Err(SessionError::Unsupported(Foreign::Version(2)))
-        );
-        // A failed destination check rolls back both ALTERs; retry must be able to add both columns.
-        assert_matches!(
-            SessionStore::reopening(&sessions, id, &host(), schema, true).await,
-            Err(SessionError::Database(DbError::Dictionary("todo_status")))
-        );
-        let db = Db::connect(&path, OpenMode::Open).unwrap();
-        assert_eq!(db.version().unwrap(), 2);
-        db.batch("DELETE FROM todo_status WHERE name = 'obsolete'")
-            .unwrap();
-        drop(db);
-        let reopened = reopen(&sessions, id).await;
+        let reopened = reopen(&root.path().join("sessions"), id).await;
         assert_eq!(reopened.records(), records);
         assert_eq!(resident(&reopened), [2]);
         assert!(!held(&reopened, job) && held(&reopened, running));

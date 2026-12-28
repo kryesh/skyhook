@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use skyhook::db::{DbResult, bytes};
+use skyhook::db::{Cell, Cells, DbResult};
 use skyhook_base::hex::{Digest, Sha256};
 
 /// A secret the server issues and its holder presents: 256 random bits, written as 64
@@ -11,6 +11,12 @@ use skyhook_base::hex::{Digest, Sha256};
 /// keeps nothing else, so none can be read back out of it; an enrolment token is kept
 /// beside its hash, to be shown again.
 pub(crate) struct Token(Digest<32>);
+
+impl Cell for Token {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self(Digest::from_bytes(cells.read()?)))
+    }
+}
 
 impl Token {
     pub(crate) fn generate() -> Self {
@@ -25,11 +31,6 @@ impl Token {
 
     pub(crate) fn reveal(&self) -> String {
         self.0.to_string()
-    }
-
-    /// An enrolment token as a store keeps it.
-    pub(crate) fn stored(token: Vec<u8>) -> DbResult<Self> {
-        Ok(Self(Digest::from_bytes(bytes(token)?)))
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {

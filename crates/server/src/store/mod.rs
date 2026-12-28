@@ -24,32 +24,8 @@ use crate::{
 /// The store's `application_id`, which tells its files from every other SQLite file.
 const APPLICATION: i64 = 0x5348_5359;
 
-/// The first supported layout. Each step takes one format to the next. A fresh
-/// store gets the destination schema directly. Keep system.sql frozen at format 1.
-const BASELINE: i64 = 1;
-type Step = fn(&Db) -> DbResult<()>;
-const STEPS: &[Step] = &[workspaces, prompts];
-
-/// A session's changing list row need not rewrite its entire first prompt.
-fn prompts(db: &Db) -> DbResult<()> {
-    db.batch(
-        "CREATE TABLE session_prompt (
-             session TEXT PRIMARY KEY REFERENCES session (id) ON DELETE CASCADE,
-             text TEXT NOT NULL
-         ) STRICT, WITHOUT ROWID;
-         INSERT INTO session_prompt SELECT id, first_prompt FROM session WHERE first_prompt IS NOT NULL;
-         ALTER TABLE session DROP COLUMN first_prompt;",
-    )
-}
-
-fn workspaces(db: &Db) -> DbResult<()> {
-    db.batch(include_str!("workspaces.sql"))?;
-    skyhook::db::preferences::install(
-        db,
-        "REFERENCES account (id) ON DELETE CASCADE",
-        "REFERENCES peer (id) ON DELETE CASCADE",
-    )
-}
+/// The store's `user_version`: the format of `system.sql` and the preferences' tables.
+const FORMAT: i64 = 4;
 
 /// A database file this build does not open.
 #[derive(Debug, thiserror::Error)]
@@ -90,7 +66,7 @@ fn require_new(path: &Path) -> Result<(), Unfit> {
 
 fn empty(db: &Db) -> DbResult<bool> {
     let sql = SqlText::Once("SELECT 1 FROM sqlite_schema LIMIT 1");
-    Ok(db.query_row(sql, Vec::new(), |_| Ok(()))?.is_none())
+    Ok(db.select_one::<()>(sql, Vec::new())?.is_none())
 }
 
 /// OIDC can complete first start without making an account. Only an allocation
@@ -102,9 +78,8 @@ fn first_start(db: &Db, path: &Path) -> Result<Option<FirstStart>, Unfit> {
                 EXISTS (SELECT 1 FROM account UNION ALL
                         SELECT 1 FROM sqlite_sequence WHERE name = 'account' AND seq > 0)",
     );
-    let read = |row: &libsql::Row| Ok((row.get::<bool>(0)?, row.get::<bool>(1)?));
     let (pending, allocated) = db
-        .query_row(sql, Vec::new(), read)?
+        .select_one::<(bool, bool)>(sql, Vec::new())?
         .ok_or_else(|| corrupt("missing system store history"))?;
     if pending || !allocated {
         require_new(path)?;
@@ -113,8 +88,9 @@ fn first_start(db: &Db, path: &Path) -> Result<Option<FirstStart>, Unfit> {
 }
 
 /// The server holds the data directory throughout. Recognize the file before
-/// changing its journal mode, and confirm the source again under SQLite's lock.
-fn writer(path: &Path, steps: &[Step]) -> Result<(Db, Option<FirstStart>), Unfit> {
+/// changing its journal mode, and confirm it is still empty under SQLite's lock before
+/// creating the tables.
+fn writer(path: &Path) -> Result<(Db, Option<FirstStart>), Unfit> {
     let mode = if path.try_exists().map_err(DbError::from)? {
         OpenMode::Open
     } else {
@@ -122,8 +98,7 @@ fn writer(path: &Path, steps: &[Step]) -> Result<(Db, Option<FirstStart>), Unfit
         OpenMode::Create
     };
     let db = Db::connect(path, mode)?;
-    let format = BASELINE + steps.len() as i64;
-    let identity @ (_, found) = db.identity()?;
+    let identity = db.identity()?;
     let first = match identity {
         (0, 0) if empty(&db)? => {
             if mode == OpenMode::Open {
@@ -131,109 +106,44 @@ fn writer(path: &Path, steps: &[Step]) -> Result<(Db, Option<FirstStart>), Unfit
             }
             Some(FirstStart(()))
         }
-        (APPLICATION, BASELINE..) if found <= format => first_start(&db, path)?,
+        (APPLICATION, FORMAT) => {
+            let first = first_start(&db, path)?;
+            dictionaries(&db, Seeding::Check)?;
+            first
+        }
         (APPLICATION, found) => {
             return Err(Unfit::Format {
                 found,
-                expected: format,
+                expected: FORMAT,
             });
         }
         _ => return Err(Unfit::Foreign),
     };
-    if found == format {
-        dictionaries(&db, Seeding::Check)?;
-    }
     db.wal()?;
     db.configure_writer()?;
     // A sign-in that was ended or a password that was replaced must not come
     // back with the power.
     db.batch("PRAGMA synchronous = FULL")?;
-    if found == 0 {
+    if identity == (0, 0) {
         db.atomic(|| {
             if db.identity()? != identity || !empty(&db)? {
                 return Err(Unfit::Foreign);
             }
             db.batch(include_str!("system.sql"))?;
-            workspaces(&db)?;
-            prompts(&db)?;
+            skyhook::db::preferences::install(
+                &db,
+                "REFERENCES account (id) ON DELETE CASCADE",
+                "REFERENCES peer (id) ON DELETE CASCADE",
+            )?;
             dictionaries(&db, Seeding::Fill)?;
             link::issue(&db, link::Owner::System)?;
             db.batch(&format!(
-                "PRAGMA application_id = {APPLICATION}; PRAGMA user_version = {format};"
+                "PRAGMA application_id = {APPLICATION}; PRAGMA user_version = {FORMAT};"
             ))?;
-            Ok(())
-        })?;
-    } else if found < format {
-        db.migrate(|| {
-            if db.identity()? != identity {
-                return Err(Unfit::Foreign);
-            }
-            let remaining = &steps[(found - BASELINE) as usize..];
-            upgrade(&db, path, first.is_some(), remaining)?;
-            db.batch(&format!("PRAGMA user_version = {format}"))?;
             Ok(())
         })?;
     }
     Ok((db, first))
-}
-
-/// Foreign keys cannot tell that a whole account or a scratch session vanished.
-/// Keep the exact identity rows in key order, including roots and deletion marks
-/// that recovery acts on. Compare the destination as it streams past, so only
-/// one inventory is held. No list summaries, credentials or journals are needed.
-fn upgrade(db: &Db, path: &Path, pending: bool, steps: &[Step]) -> Result<(), Unfit> {
-    let cells = |row: &libsql::Row| {
-        (0..row.column_count())
-            .map(|column| Ok(row.get_value(column)?))
-            .collect::<DbResult<Vec<_>>>()
-    };
-    let mut before = Vec::new();
-    // Read text as bytes: libsql's text conversion stops at an embedded NUL.
-    for sql in [
-        "SELECT id, CAST(name AS BLOB), CAST(kind AS BLOB) FROM account ORDER BY id",
-        "SELECT account FROM account_deleting ORDER BY account",
-        "SELECT account, CAST(issuer AS BLOB), CAST(subject AS BLOB)
-         FROM oidc_identity ORDER BY account",
-        "SELECT id, public_key, CAST(kind AS BLOB), CAST(owner AS BLOB), account
-         FROM peer ORDER BY id",
-        "SELECT recorded, CAST(id AS BLOB), account, CAST(product AS BLOB), CAST(place AS BLOB), created
-         FROM session ORDER BY recorded",
-        "SELECT CAST(session AS BLOB), account, machine, CAST(workspace AS BLOB)
-         FROM session_machine ORDER BY session",
-        "SELECT CAST(session AS BLOB), client, CAST(workspace AS BLOB)
-         FROM session_client ORDER BY session",
-        "SELECT CAST(session AS BLOB), CAST(place AS BLOB) FROM session_root_deleted ORDER BY session",
-        "SELECT CAST(session AS BLOB) FROM session_deleting ORDER BY session",
-        // A rebuild can create a zero sequence for a never-used table.
-        "SELECT name, seq FROM sqlite_sequence
-         WHERE name IN ('account', 'peer', 'sign_in') AND seq > 0 ORDER BY name",
-    ] {
-        before.push((sql, db.query(SqlText::Once(sql), Vec::new(), cells)?));
-    }
-    for step in steps {
-        step(db)?;
-    }
-    if db.identity()?.0 != APPLICATION {
-        return Err(Unfit::Foreign);
-    }
-    if first_start(db, path)?.is_some() != pending {
-        return Err(corrupt("upgrade changed first start").into());
-    }
-    dictionaries(db, Seeding::Check)?;
-    for (sql, rows) in before {
-        let changed = || corrupt(format!("upgrade changed the system inventory: {sql}"));
-        let mut expected = rows.into_iter();
-        db.scan(SqlText::Once(sql), Vec::new(), |row| {
-            if expected.next() != Some(cells(row)?) {
-                return Err(changed());
-            }
-            Ok(std::ops::ControlFlow::Continue(()))
-        })?;
-        if expected.next().is_some() {
-            return Err(changed().into());
-        }
-    }
-    Ok(())
 }
 
 fn dictionaries(db: &Db, seeding: Seeding) -> DbResult<()> {
@@ -272,7 +182,7 @@ pub(crate) struct Database {
 impl Database {
     /// Open the system store at `path`, creating it when there is none. It blocks.
     pub(crate) fn open(path: PathBuf) -> Result<Self, StoreError> {
-        let (writer, first_start) = writer(&path, STEPS).map_err(|fault| StoreError {
+        let (writer, first_start) = writer(&path).map_err(|fault| StoreError {
             path: path.clone(),
             fault,
         })?;
@@ -326,7 +236,7 @@ impl Database {
                 drop(waiting);
                 // A transaction's snapshot is taken by its first read.
                 let schema = "SELECT 1 FROM sqlite_schema LIMIT 1";
-                db.query_row(schema, Vec::new(), |_| Ok(()))?;
+                db.select_one::<()>(schema, Vec::new())?;
                 pinned()
             };
             read(db, pinned)
@@ -436,26 +346,11 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn an_upgrade_preserves_workspaces_and_preference_ownership() {
+    fn preferences_belong_to_their_account_and_peer() {
         use skyhook::db::preferences::{recent, selection, shown, submit};
         use skyhook_display::{Preferences, Selection, config::delegation::ModelChoice};
-        let root = format_two();
-        let path = root.path().join("system.db");
-        let mut steps = STEPS.to_vec();
-        steps.push(|db| db.batch("INSERT INTO role VALUES ('obsolete')"));
-        assert!(matches!(
-            writer(&path, &steps),
-            Err(Unfit::Db(DbError::Dictionary("role")))
-        ));
-        let db = Db::connect(&path, OpenMode::Open).unwrap();
-        assert_eq!(db.version().unwrap(), 2);
-        drop(db);
-        drop(writer(&path, STEPS).unwrap());
-        let (db, _) = writer(&path, STEPS).unwrap();
-        check_prompts(&db);
-        let sql = "SELECT title FROM workspace WHERE account = 6 AND peer = 4 AND path = '/work'";
-        let title = db.query_row(sql, Vec::new(), |row| Ok(row.get::<String>(0)?));
-        assert_eq!(title.unwrap().as_deref(), Some("Home"));
+        let root = populated();
+        let (db, _) = writer(&root.path().join("system.db")).unwrap();
         let product = "skyhook".parse().unwrap();
         let read = |user, peer| Preferences {
             last: selection(&db, user, Some(peer), "/work", &product).unwrap(),
@@ -502,7 +397,7 @@ pub(crate) mod tests {
             .version()
             .unwrap();
         set("PRAGMA journal_mode = DELETE");
-        for other in [0, current + 1] {
+        for other in [0, current - 1, current + 1] {
             set(&format!("PRAGMA user_version = {other}"));
             let refused = open().err().unwrap();
             assert!(
@@ -510,8 +405,7 @@ pub(crate) mod tests {
             );
             assert!(refused.to_string().contains("system.db"), "{refused}");
         }
-        // Development stores with the same version as the baseline are foreign.
-        set("PRAGMA user_version = 1; PRAGMA application_id = 0x534B5953");
+        set("PRAGMA application_id = 0x534B5953");
         assert!(matches!(open().err().unwrap().fault, Unfit::Foreign));
         set("PRAGMA application_id = 0; PRAGMA user_version = 0");
         assert!(matches!(open().err().unwrap().fault, Unfit::Foreign));
@@ -522,216 +416,57 @@ pub(crate) mod tests {
         assert_eq!(mode.unwrap().as_deref(), Some("delete"));
     }
 
-    fn rebuild(db: &Db) -> DbResult<()> {
-        db.batch(
-            "CREATE TABLE replacement (
-               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
-               role TEXT NOT NULL REFERENCES role(name),
-               kind TEXT NOT NULL REFERENCES account_kind(name),
-               created INTEGER NOT NULL, display_name TEXT,
-               enrolment_token BLOB NOT NULL CHECK (length(enrolment_token) = 32),
-               enrolment_token_hash BLOB NOT NULL UNIQUE CHECK (length(enrolment_token_hash) = 32),
-               UNIQUE(id, kind)
-             ) STRICT;
-             INSERT INTO replacement SELECT * FROM account;
-             UPDATE sqlite_sequence SET seq = coalesce(
-               (SELECT seq FROM sqlite_sequence WHERE name = 'account'), 0)
-             WHERE name = 'replacement';
-             DROP TABLE account;
-             ALTER TABLE replacement RENAME TO account;",
-        )
-    }
-
-    /// A step cannot supply the missing history or discard the only evidence
-    /// that an empty store has accounts whose deletion can be finished.
+    /// An empty store opens over account directories only when it has held accounts, as it
+    /// then can finish deleting the last.
     #[test]
-    fn an_upgrade_requires_account_history_over_existing_files() {
+    fn a_store_requires_account_history_over_existing_files() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("system.db");
-        drop(writer(&path, STEPS).unwrap());
-
-        // Copying an empty AUTOINCREMENT table records a zero, not an allocation.
-        // An unrelated table can start allocating its own ids in the same upgrade.
-        let mut steps = STEPS.to_vec();
-        steps.push(rebuild);
-        steps.push(|db| {
-            db.batch(
-                "CREATE TABLE extra (id INTEGER PRIMARY KEY AUTOINCREMENT);
-                 INSERT INTO extra DEFAULT VALUES;",
-            )
-        });
-        let (db, first) = writer(&path, &steps).unwrap();
-        assert!(first.is_some());
-        db.batch("DELETE FROM first_start").unwrap();
-        drop(db);
         std::fs::create_dir_all(root.path().join("users/7")).unwrap();
-        let upgrade = |step: Step| {
-            let mut steps = steps.clone();
-            steps.push(step);
-            writer(&path, &steps)
-        };
-        let allocate =
-            |db: &Db| db.batch("UPDATE sqlite_sequence SET seq = 7 WHERE name = 'account'");
-        assert!(matches!(upgrade(allocate), Err(Unfit::Accounts)));
-
-        let db = Db::connect(&path, OpenMode::Open).unwrap();
-        allocate(&db).unwrap();
+        assert!(matches!(writer(&path), Err(Unfit::Accounts)));
+        assert!(!path.exists());
+        std::fs::remove_dir(root.path().join("users/7")).unwrap();
+        let (db, first) = writer(&path).unwrap();
+        assert!(first.is_some());
         drop(db);
-        let lost = upgrade(|db| db.batch("DELETE FROM sqlite_sequence WHERE name = 'account'"));
-        assert!(matches!(lost, Err(Unfit::Accounts)));
-        upgrade(|_| Ok(())).unwrap();
+        std::fs::create_dir(root.path().join("users/7")).unwrap();
+        assert!(matches!(writer(&path), Err(Unfit::Accounts)));
+        let set = |sql: &str| {
+            let db = Db::connect(&path, OpenMode::Open).unwrap();
+            db.batch(sql).unwrap();
+        };
+        set("DELETE FROM first_start");
+        assert!(matches!(writer(&path), Err(Unfit::Accounts)));
+        set("INSERT INTO sqlite_sequence (name, seq) VALUES ('account', 7)");
+        assert!(writer(&path).unwrap().1.is_none());
     }
 
-    fn format_one(path: &Path) -> Db {
-        let db = Db::connect(path, OpenMode::Create).unwrap();
-        db.batch("BEGIN").unwrap();
-        db.batch(include_str!("system.sql")).unwrap();
-        dictionaries(&db, Seeding::Fill).unwrap();
-        link::issue(&db, link::Owner::System).unwrap();
+    /// A store past its first start: carol (6) with a client (4) and preferences, alice (7)
+    /// with a client (3) and a scratch session.
+    pub(crate) fn populated() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let (db, _) = writer(&root.path().join("system.db")).unwrap();
         db.batch(
-            "PRAGMA application_id = 0x53485359;
-             PRAGMA user_version = 1;
-             DELETE FROM first_start;
+            "DELETE FROM first_start;
              INSERT INTO account (id, name, role, kind, created, enrolment_token, enrolment_token_hash)
              VALUES (6, 'carol', 'user', 'local', 0, randomblob(32), randomblob(32)),
-                    (7, 'alice', 'user', 'local', 0, randomblob(32), randomblob(32)),
-                    (8, 'bob', 'user', 'local', 0, randomblob(32), randomblob(32));
-             INSERT INTO account_deleting VALUES (8);
-             DELETE FROM account WHERE id = 8;
-             INSERT INTO sign_in (account, token_hash, created, used) VALUES (7, randomblob(32), 0, 0);
-             DELETE FROM sign_in;
+                    (7, 'alice', 'user', 'local', 0, randomblob(32), randomblob(32));
              INSERT INTO peer (id, kind, owner, account, public_key, name, os, arch, status, enrolled)
              VALUES (3, 'client', 'account', 7, randomblob(32), 'laptop', (SELECT name FROM os LIMIT 1),
+                     (SELECT name FROM arch LIMIT 1), 'enrolled', 0),
+                    (4, 'client', 'account', 6, randomblob(32), 'desk', (SELECT name FROM os LIMIT 1),
                      (SELECT name FROM arch LIMIT 1), 'enrolled', 0);
-             WITH sessions(id, product, place, prompt) AS (
-                 VALUES ('0123456789abcdef0123456789abcdef', 'unknown' || char(0) || 'first', 'own', NULL),
-                        ('abcdef0123456789abcdef0123456789', 'skyhook', 'scratch', ''),
-                        ('fedcba9876543210fedcba9876543210', 'unknown', 'scratch', 'First text')
-             )
-             INSERT INTO session (id, account, product, place, first_prompt, created, last_activity,
+             INSERT INTO session (id, account, product, place, created, last_activity,
                                   entries, turn, approvals, questions, state, open)
-             SELECT id, 7, product, place, prompt, 0, 0, 0, 'idle', 0, 0, rank, 0
-             FROM sessions JOIN state_group ON name = 'idle';
-             INSERT INTO session_client (session, client, workspace)
-             SELECT id, 3, '/home/alice' FROM session WHERE place = 'own';
-             INSERT INTO session_deleting SELECT session FROM session_client;",
-        ).unwrap();
-        db.commit().unwrap();
-        db
-    }
-
-    pub(crate) fn format_two() -> tempfile::TempDir {
-        let root = tempfile::tempdir().unwrap();
-        let db = format_one(&root.path().join("system.db"));
-        workspaces(&db).unwrap();
-        db.batch(
-            "PRAGMA user_version = 2;
-             UPDATE session SET product = 'skyhook' WHERE place = 'scratch';
-             INSERT INTO peer (id, kind, owner, account, public_key, name, os, arch, status, enrolled)
-             SELECT 4, kind, owner, 6, randomblob(32), 'desk', os, arch, status, 0 FROM peer WHERE id = 3;
-             INSERT INTO workspace VALUES (6, 4, '/work', 'Home');
+             SELECT 'fedcba9876543210fedcba9876543210', 7, 'skyhook', 'scratch', 0, 0, 0, 'idle', 0, 0,
+                    rank, 0
+             FROM state_group WHERE name = 'idle';
+             INSERT INTO session_prompt SELECT recorded, 'first text' FROM session;
              INSERT INTO preference_choice VALUES (1, 6, NULL, 'review', 1);
              INSERT INTO preference_selection VALUES (6, 4, '/work', 'skyhook', 1, 'plan');",
         ).unwrap();
         skyhook::db::preferences::sidebar(&db, 6, false).unwrap();
         root
-    }
-
-    fn check_prompts(db: &Db) {
-        let sql = "SELECT p.text FROM session s LEFT JOIN session_prompt p ON p.session = s.id
-                   ORDER BY s.id";
-        let prompts = db.query(sql, Vec::new(), |row| Ok(row.get::<Option<String>>(0)?));
-        assert_eq!(
-            prompts.unwrap(),
-            [None, Some("".into()), Some("First text".into())]
-        );
-    }
-
-    /// Upgrade a populated format 1 store, then exercise a synthetic rebuild.
-    /// Rebuilding account must not cascade to its sessions or reuse a deleted id.
-    #[test]
-    fn an_upgrade_preserves_inventory_or_rolls_back_for_retry() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("system.db");
-        drop(format_one(&path));
-
-        let upgrade = |finish: Step| {
-            let mut steps = STEPS.to_vec();
-            steps.extend([rebuild as Step, finish]);
-            writer(&path, &steps)
-        };
-        let bad_rank = upgrade(|db| db.batch("UPDATE state_group SET rank = 10 WHERE rank = 0"));
-        assert!(matches!(
-            bad_rank,
-            Err(Unfit::Db(DbError::Dictionary("state_group")))
-        ));
-        let foreign = upgrade(|db| db.batch("PRAGMA application_id = 0"));
-        assert!(matches!(foreign, Err(Unfit::Foreign)));
-        let broken = upgrade(|db| db.batch("INSERT INTO session_deleting VALUES ('none')"));
-        assert!(matches!(broken, Err(Unfit::Db(DbError::Corrupt(_)))));
-
-        // All these changes still satisfy every foreign key.
-        let rejected = |step| {
-            assert!(matches!(upgrade(step), Err(Unfit::Db(DbError::Corrupt(_)))));
-        };
-        rejected(|db| db.batch("DELETE FROM account WHERE id = 6"));
-        rejected(|db| db.batch("DELETE FROM session WHERE place = 'scratch'"));
-        rejected(|db| db.batch("UPDATE session SET account = 6 WHERE place = 'scratch'"));
-        rejected(|db| {
-            db.batch(
-                "UPDATE session SET product = 'unknown' || char(0) || 'other' WHERE place = 'own'",
-            )
-        });
-        rejected(|db| db.batch("UPDATE peer SET account = 6"));
-        rejected(|db| db.batch("UPDATE peer SET id = 2; UPDATE session_client SET client = 2"));
-        rejected(|db| db.batch("DELETE FROM session_client"));
-        rejected(|db| db.batch("DELETE FROM account_deleting"));
-        rejected(|db| db.batch("DELETE FROM session_deleting"));
-        rejected(|db| db.batch("UPDATE sqlite_sequence SET seq = 7 WHERE name = 'account'"));
-        rejected(|db| db.batch("DELETE FROM sqlite_sequence WHERE name = 'sign_in'"));
-        rejected(|db| db.batch("UPDATE sqlite_sequence SET seq = 4 WHERE name = 'peer'"));
-        rejected(|db| db.batch("INSERT INTO first_start VALUES (1)"));
-        let (db, _) = writer(&path, STEPS).unwrap();
-        let version = db.version().unwrap();
-        assert_eq!(version, BASELINE + STEPS.len() as i64);
-        check_prompts(&db);
-        let product = "skyhook".parse().unwrap();
-        let prefs = skyhook::db::preferences::selection(&db, 7, Some(3), "/home/alice", &product);
-        assert_eq!(prefs.unwrap(), None);
-        db.batch(
-            "INSERT INTO workspace (account, peer, path)
-                  SELECT 7, client, workspace FROM session_client",
-        )
-        .unwrap();
-        let sql = "SELECT a.name FROM account a JOIN session s ON s.account = a.id
-                   WHERE s.place = 'scratch' AND s.product = 'unknown'";
-        let name = db.query_row(sql, Vec::new(), |row| Ok(row.get::<String>(0)?));
-        assert_eq!(name.unwrap().as_deref(), Some("alice"));
-        drop(db);
-
-        let finish =
-            |db: &Db| db.batch("CREATE INDEX account_role ON account (role, display_name)");
-        let (db, _) = upgrade(finish).unwrap();
-        assert!(db.batch("UPDATE session SET account = 8").is_err());
-        drop(db);
-        let (db, first) = upgrade(finish).unwrap();
-        assert!(first.is_none());
-        assert_eq!(db.version().unwrap(), version + 2);
-        let path = db.query_row(
-            "SELECT path FROM workspace WHERE account = 7 AND peer = 3",
-            Vec::new(),
-            |row| Ok(row.get::<String>(0)?),
-        );
-        assert_eq!(path.unwrap().as_deref(), Some("/home/alice"));
-        let sql = "SELECT a.name FROM account a JOIN session s ON s.account = a.id
-                   JOIN session_deleting d ON d.session = s.id
-                   WHERE a.id = 7 AND s.id = '0123456789abcdef0123456789abcdef'";
-        let login = db.query_row(sql, Vec::new(), |row| Ok(row.get::<String>(0)?));
-        assert_eq!(login.unwrap().as_deref(), Some("alice"));
-        let sql = "INSERT INTO account (name, role, kind, created,
-                                        enrolment_token, enrolment_token_hash)
-                   VALUES ('eve', 'user', 'local', 0, randomblob(32), randomblob(32))";
-        assert_eq!(db.insert(sql, Vec::new()).unwrap(), 9);
     }
 
     /// A new system store, kept while the directory is.
@@ -750,7 +485,7 @@ pub(crate) mod tests {
         // Checked at the commit alone: a deletion mark for a missing session.
         let write = |db: &Db| {
             db.batch("PRAGMA defer_foreign_keys = ON")?;
-            let sql = "INSERT INTO session_deleting VALUES ('none')";
+            let sql = "INSERT INTO session_deleting VALUES (1)";
             db.execute(sql, Vec::new()).map(drop)
         };
         let tell = move |()| telling.store(true, std::sync::atomic::Ordering::SeqCst);

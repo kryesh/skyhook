@@ -11,11 +11,11 @@
 -- schemas are JSON blobs, stored once per distinct schema.
 
 PRAGMA application_id = 0x53484A52; -- SHJR
-PRAGMA user_version = 2;
+PRAGMA user_version = 5;
 
 -- ───────────────────────── Ledger, session, agents ─────────────────────────
 
--- Stable identity for admission before any upgrade or product-specific reads.
+-- Stable identity for admission before any product-specific reads.
 CREATE TABLE session (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   public_id BLOB NOT NULL CHECK (length(public_id) = 16),
@@ -369,37 +369,35 @@ CREATE TABLE user_part (
   CHECK (kind = 'attachment' OR (image_format IS NULL AND file IS NULL))
 ) STRICT;
 
--- The agent's state as a request sent it: its time in Unix milliseconds, its location,
--- live jobs and todos, and the host's own section when the host supplies one.
+-- The agent's state as a request sent it: its time in Unix milliseconds, its unfinished
+-- jobs and todos, and the host's own section when the host supplies one.
 CREATE TABLE message_state (
   message INTEGER PRIMARY KEY REFERENCES message(id),
   time INTEGER NOT NULL,
-  location_target INTEGER NOT NULL REFERENCES target(id),
-  location_workspace TEXT NOT NULL,
   host TEXT,
   -- The replacement or checkpoint captured with this state; NULL for an empty list.
   todos INTEGER REFERENCES entry(seq)
 ) STRICT;
 
--- Jobs in pre-order; parent_position nests an agent job's active children.
--- An agent job has turns/tool_calls, its progress; any other job names its tool.
+-- The agent's own jobs. An agent job has turns/tool_calls, its progress, and agents, how many
+-- unfinished agents work under it; any other job names its tool. A target is one other than
+-- the agent's own.
 CREATE TABLE message_state_job (
   message INTEGER NOT NULL REFERENCES message_state(message),
   position INTEGER NOT NULL CHECK (position >= 0),
-  parent_position INTEGER,
   job INTEGER NOT NULL REFERENCES job(id),
   tool TEXT,
   name TEXT,
   state TEXT NOT NULL REFERENCES job_state(name),
   target INTEGER REFERENCES target(id),
-  workspace TEXT NOT NULL,
   age_seconds INTEGER NOT NULL CHECK (age_seconds >= 0),
   turns INTEGER CHECK (turns >= 0),
   tool_calls INTEGER CHECK (tool_calls >= 0),
+  agents INTEGER CHECK (agents >= 0),
   PRIMARY KEY (message, position),
   CHECK ((turns IS NULL) = (tool_calls IS NULL)),
-  CHECK ((tool IS NULL) = (turns IS NOT NULL)),
-  FOREIGN KEY (message, parent_position) REFERENCES message_state_job(message, position)
+  CHECK ((turns IS NULL) = (agents IS NULL)),
+  CHECK ((tool IS NULL) = (turns IS NOT NULL))
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE job_event_kind (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
@@ -802,6 +800,10 @@ CREATE TABLE job (
   -- It nests under no parent: its agent's list of jobs holds it. A job nests when a
   -- script issued it: one with a parent that no model call launched.
   root INTEGER GENERATED ALWAYS AS (parent IS NULL OR origin_call IS NOT NULL) VIRTUAL,
+  -- When a script call the root completed and delivered before it was journaled ran.
+  recorded_start_millis INTEGER,
+  recorded_end_millis INTEGER,
+  CHECK ((recorded_start_millis IS NULL) = (recorded_end_millis IS NULL)),
   FOREIGN KEY (created, agent) REFERENCES entry(seq, agent),
   UNIQUE (id, agent, root),
   CHECK (origin_call IS NOT NULL OR arguments IS NOT NULL)

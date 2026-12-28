@@ -6,6 +6,75 @@ use super::*;
 use skyhook_display::session::{FailureKind, FaultKind};
 use skyhook_display::tool::policy::Capability;
 
+use crate::job::AnswerKind;
+use crate::target::Source;
+use skyhook_base::failure::IoKind;
+use skyhook_base::failure::{Effects, Operation, PathRole, SubjectKind};
+use skyhook_config::target::SshAuthKind;
+use skyhook_display::job::JobRole;
+use skyhook_display::session::ResponseOutcome;
+use skyhook_display::{
+    job::JobState,
+    provider::{
+        model::{Effort, StateMode},
+        protocol::{Binding, HistoryLifetime, ItemKind, ReplayFormat},
+    },
+    session::{
+        ChangeAuthorKind, ChangeKind, EntryKind, ModelPurpose, TitleSource, TodoStatus, Truncation,
+    },
+};
+use skyhook_media::ImageFormat;
+use skyhook_tools::diagnostic::{CauseKind, ConnectionFault, RequestEffects, SiteKind};
+use skyhook_worker::secret::CredentialKind;
+crate::db::spelled!(
+    EntryKind,
+    TitleSource,
+    Source,
+    skyhook_config::target::TargetType,
+    SshAuthKind,
+    skyhook_worker::origin::winrm::AuthKind,
+    skyhook_worker::origin::winrm::TlsKind,
+    skyhook_base::host::Os,
+    CredentialKind,
+    StateMode,
+    Effort,
+    ModelPurpose,
+    skyhook_display::session::MessageRole,
+    ImageFormat,
+    skyhook_display::session::UserPartKind,
+    skyhook_display::session::JobEventKind,
+    ItemKind,
+    Binding,
+    ReplayFormat,
+    TodoStatus,
+    HistoryLifetime,
+    ResponseOutcome,
+    Truncation,
+    JobRole,
+    skyhook_tools::output::json::Detection,
+    skyhook_tools::output::FieldPresentation,
+    Operation,
+    SubjectKind,
+    SiteKind,
+    Effects,
+    RequestEffects,
+    CauseKind,
+    ConnectionFault,
+    IoKind,
+    PathRole,
+    JobState,
+    skyhook_display::job::JobTransition,
+    skyhook_display::job::JobEnd,
+    AnswerKind,
+    skyhook_display::session::requests::PhaseKind,
+    crate::session::agent_state::LastKind,
+    skyhook_display::session::agent_state::OutcomeKind,
+    FaultKind,
+    ChangeAuthorKind,
+    ChangeKind,
+    skyhook_base::process::ExitKind,
+);
+
 impl Sql for &Capability {
     fn sql(self) -> Value {
         self.as_str().sql()
@@ -24,28 +93,7 @@ pub(super) fn record_capability(db: &Db, capability: &Capability) -> DbResult<()
 /// Seed each dictionary with its enum's spellings and flags, or check them.
 pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
     let Dictionaries(db, seeding) = *dictionaries;
-    use crate::job::AnswerKind;
-    use crate::target::Source;
     use skyhook_base::enums::NamedEnum;
-    use skyhook_base::failure::IoKind;
-    use skyhook_base::failure::{Effects, Operation, PathRole, SubjectKind};
-    use skyhook_config::target::SshAuthKind;
-    use skyhook_display::job::JobRole;
-    use skyhook_display::session::ResponseOutcome;
-    use skyhook_display::{
-        job::JobState,
-        provider::{
-            model::{Effort, StateMode},
-            protocol::{Binding, HistoryLifetime, ItemKind, ReplayFormat},
-        },
-        session::{
-            ChangeAuthorKind, ChangeKind, EntryKind, ModelPurpose, TitleSource, TodoStatus,
-            Truncation,
-        },
-    };
-    use skyhook_media::ImageFormat;
-    use skyhook_tools::diagnostic::{CauseKind, ConnectionFault, RequestEffects, SiteKind};
-    use skyhook_worker::secret::CredentialKind;
     capabilities(db, seeding)?;
     dictionaries.flagged("entry_kind", ["activity"], &EntryKind::ALL, |kind| {
         [kind.is_activity()]
@@ -135,7 +183,8 @@ fn capabilities(db: &Db, seeding: Seeding) -> DbResult<()> {
     }
     let recorded: BTreeSet<Capability> = db
         .query("SELECT name FROM capability", Vec::new(), |row| {
-            row.get::<String>(0)?
+            Cells::of(row)
+                .text()?
                 .parse()
                 .map_err(|_| DbError::Dictionary("capability"))
         })?

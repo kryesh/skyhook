@@ -1,15 +1,16 @@
 //! Nodes created and edited in place, and their statuses. An edit changing anything but the
 //! title is a material change of the node; a title-only or restating edit only concerns it.
 
-use std::{collections::BTreeSet, num::NonZeroU32};
+use std::{collections::BTreeSet, num::NonZeroU32, sync::LazyLock};
 
-use libsql::Row;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::double_option;
-use skyhook::db::{Db, Sql, enum_column, optional_enum_column, params};
+use skyhook::db::{Cell, Db, Selected, Sql, params};
 use skyhook_base::enums::{Kinds, NamedEnum};
 
+use crate::store::ledger::facts;
+use crate::store::ledger::standing::owns;
 use crate::store::*;
 
 /// A component and the files and interfaces it owns; one named again moves to it
@@ -301,45 +302,39 @@ fn set_location(
 /// there: its files and its interfaces.
 struct Owned {
     parts: SearchParts,
-    owner: &'static str,
-    own: &'static str,
-    transfer: &'static str,
+    owner: String,
+    own: String,
+    transfer: String,
 }
 
-macro_rules! owned {
-    ($table:literal, $column:literal, $parts:ident) => {
-        Owned {
-            parts: SearchParts::$parts,
-            transfer: concat!(
-                "INSERT INTO ",
-                $column,
-                "_transfer(event,",
-                $column,
-                ",previous,recipient) VALUES (?1,?2,?3,?4)"
-            ),
-            owner: concat!("SELECT component FROM ", $table, " WHERE ", $column, "=?1"),
-            own: concat!(
-                "INSERT INTO ",
-                $table,
-                "(",
-                $column,
-                ",component,event) VALUES (?1,?2,?3) ON CONFLICT(",
-                $column,
-                ") DO UPDATE SET component=excluded.component,event=excluded.event"
-            ),
-        }
-    };
-}
-
-const FILES: Owned = owned!("component_file", "file", Sites);
-const INTERFACES: Owned = owned!("component_interface", "interface", Words);
+static FILES: LazyLock<Owned> =
+    LazyLock::new(|| Owned::of("component_file", "file", SearchParts::Sites));
+static INTERFACES: LazyLock<Owned> =
+    LazyLock::new(|| Owned::of("component_interface", "interface", SearchParts::Words));
 
 impl Owned {
+    /// What `table` gives each component by `column`, whose changes of owner
+    /// `{column}_transfer` records.
+    fn of(table: &str, column: &str, parts: SearchParts) -> Self {
+        Self {
+            parts,
+            owner: format!("SELECT component FROM {table} WHERE {column}=?1"),
+            own: format!(
+                "INSERT INTO {table}({column},component,event) VALUES (?1,?2,?3) ON \
+                 CONFLICT({column}) DO UPDATE SET component=excluded.component,event=excluded.event"
+            ),
+            transfer: format!(
+                "INSERT INTO {column}_transfer(event,{column},previous,recipient) VALUES \
+                 (?1,?2,?3,?4)"
+            ),
+        }
+    }
+
     /// `names` owned by `component` from `event`; each one owned elsewhere before only
     /// concerns its former owner, whatever write takes it, since a component's work rests on what
     /// it is given, never on what it loses: whether any was new to it.
     fn own(
-        &self,
+        &'static self,
         db: &Db,
         component: NodeId,
         event: EventId,
@@ -349,13 +344,16 @@ impl Owned {
         let mut changed = false;
         for name in names.iter() {
             let name: &str = name.borrow();
-            let owner = optional(db, self.owner, params![name], |row| Ok(NodeId(row.get(0)?)))?;
+            let owner = db.select_one::<NodeId>(self.owner.as_str(), params![name])?;
             if owner == Some(component) {
                 continue;
             }
-            db.execute(self.own, params![name, component, event])?;
+            db.execute(self.own.as_str(), params![name, component, event])?;
             if let Some(owner) = owner {
-                db.execute(self.transfer, params![event, name, owner, component])?;
+                db.execute(
+                    self.transfer.as_str(),
+                    params![event, name, owner, component],
+                )?;
                 marks.mark(owner, EventEffect::Concerns);
                 marks.text(owner, self.parts);
             }
@@ -426,7 +424,7 @@ impl DetailEdit for PathEdit {
 }
 
 /// A path's step as it is stored: its live component, location and note.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Selected)]
 struct Stepped {
     component: ComponentId,
     location: Option<LocationId>,
@@ -434,13 +432,6 @@ struct Stepped {
 }
 
 impl Entry for Stepped {
-    fn read(row: &Row) -> Result<Self> {
-        Ok(Self {
-            component: ComponentId(row.get(0)?),
-            location: row.get::<Option<i64>>(1)?.map(LocationId),
-            note: row.get::<String>(2)?.parse()?,
-        })
-    }
     fn values(&self) -> Vec<libsql::Value> {
         params![self.component, self.location, &self.note]
     }
@@ -475,7 +466,7 @@ fn set_steps(
     };
     let held: Vec<Stepped> = STEPS.held(db, node)?;
     let before = "SELECT count(*) FROM path_step WHERE path=?1 AND position<0";
-    let before = stored(db, before, params![node], |row| Ok(row.get::<u32>(0)?))? as usize;
+    let before: usize = stored(db, before, params![node])?;
     let (held_ahead, held_steps) = held.split_at(before);
     let (ahead, steps) = (
         ahead.map(stepped).transpose()?,
@@ -503,23 +494,20 @@ fn set_steps(
 
 impl NewInput {
     fn duplicate(&self, db: &Db, at: LocationId) -> Result<Option<UpsertResult>> {
-        optional(
-            db,
-            "SELECT i.state,s.status,n.title!=?2 OR n.body!=?3 OR i.trust!=?4 FROM input_state i \
-             JOIN state s ON s.node=i.state JOIN node n ON n.id=i.state WHERE i.location=?1",
+        let found = db.select_one(
+            "SELECT i.state,s.status,n.title!=?2 OR b.body!=?3 OR i.trust!=?4 FROM input_state i \
+             JOIN state s ON s.node=i.state JOIN node n ON n.id=i.state JOIN node_body b ON \
+             b.node=i.state WHERE i.location=?1",
             params![at, &self.title, &self.body, self.trust],
-            |row| {
-                let status = match enum_column(row, 1)? {
-                    RecordStatus::Recorded => DuplicateStatus::Reused,
-                    RecordStatus::Retracted => DuplicateStatus::Inactive,
-                };
-                Ok(UpsertResult::Duplicate {
-                    id: StateId(row.get(0)?),
-                    status,
-                    differs: row.get(2)?,
-                })
+        )?;
+        Ok(found.map(|(id, status, differs)| UpsertResult::Duplicate {
+            id,
+            status: match status {
+                RecordStatus::Recorded => DuplicateStatus::Reused,
+                RecordStatus::Retracted => DuplicateStatus::Inactive,
             },
-        )
+            differs,
+        }))
     }
 }
 
@@ -575,11 +563,9 @@ impl DetailEdit for StateEdit {
         }
         let location = optional_location(db, self.location.as_ref())?;
         if let Some(at) = location
-            && let Some(state) = optional(
-                db,
+            && let Some(state) = db.select_one(
                 "SELECT state FROM input_state WHERE location=?1 AND state!=?2",
                 params![at, node],
-                |row| Ok(StateId(row.get(0)?)),
             )?
         {
             return Err(Error::StateAt(state));
@@ -659,62 +645,25 @@ impl DetailEdit for FlawEdit {
 /// The statements reading and replacing one of a node `?1`'s ordered lists: clearing it from
 /// position `?2` on.
 pub(in crate::store) struct OrderedList {
-    held: &'static str,
-    clear: &'static str,
-    insert: &'static str,
+    held: String,
+    clear: String,
+    insert: String,
 }
 
-macro_rules! listed {
-    ($table:literal, $owner:literal, $columns:literal, $values:literal) => {
-        OrderedList {
-            held: concat!(
-                "SELECT ",
-                $columns,
-                " FROM ",
-                $table,
-                " WHERE ",
-                $owner,
-                "=?1 ORDER BY position"
-            ),
-            clear: concat!(
-                "DELETE FROM ",
-                $table,
-                " WHERE ",
-                $owner,
-                "=?1 AND position>=?2"
-            ),
-            insert: concat!(
-                "INSERT INTO ",
-                $table,
-                "(",
-                $owner,
-                ",position,",
-                $columns,
-                ") VALUES (?1,?2,",
-                $values,
-                ")"
-            ),
-        }
-    };
-}
-
-pub(in crate::store) const FLAWS: OrderedList =
-    listed!("candidate_flaw", "candidate", "flaw", "?3");
-pub(in crate::store) const ACTIONS: OrderedList =
-    listed!("candidate_action", "candidate", "path", "?3");
-const STEPS: OrderedList = listed!("path_step", "path", "component,location,note", "?3,?4,?5");
+pub(in crate::store) static FLAWS: LazyLock<OrderedList> =
+    LazyLock::new(|| OrderedList::of("candidate_flaw", "candidate", "flaw", "?3"));
+pub(in crate::store) static ACTIONS: LazyLock<OrderedList> =
+    LazyLock::new(|| OrderedList::of("candidate_action", "candidate", "path", "?3"));
+static STEPS: LazyLock<OrderedList> =
+    LazyLock::new(|| OrderedList::of("path_step", "path", "component,location,note", "?3,?4,?5"));
 
 /// An entry of an ordered list: read from its row and written as its values, naming one node.
-pub(in crate::store) trait Entry: PartialEq + Sized {
-    fn read(row: &Row) -> Result<Self>;
+pub(in crate::store) trait Entry: PartialEq + Selected {
     fn values(&self) -> Vec<libsql::Value>;
     fn node(&self) -> NodeId;
 }
 
-impl<I: KindId + PartialEq> Entry for I {
-    fn read(row: &Row) -> Result<Self> {
-        Ok(I::of(NodeId(row.get(0)?)))
-    }
+impl<I: KindId + PartialEq + Cell> Entry for I {
     fn values(&self) -> Vec<libsql::Value> {
         params![self.node()]
     }
@@ -724,19 +673,31 @@ impl<I: KindId + PartialEq> Entry for I {
 }
 
 impl OrderedList {
+    /// The list `table` holds of each node named in its column `owner`, an entry's `columns`
+    /// bound as `values`.
+    fn of(table: &str, owner: &str, columns: &str, values: &str) -> Self {
+        Self {
+            held: format!("SELECT {columns} FROM {table} WHERE {owner}=?1 ORDER BY position"),
+            clear: format!("DELETE FROM {table} WHERE {owner}=?1 AND position>=?2"),
+            insert: format!(
+                "INSERT INTO {table}({owner},position,{columns}) VALUES (?1,?2,{values})"
+            ),
+        }
+    }
+
     /// Node `node`'s list, in order.
     pub(in crate::store) fn held<E: Entry>(
-        &self,
+        &'static self,
         db: &Db,
         node: impl Into<NodeId>,
     ) -> Result<Vec<E>> {
-        rows(db, self.held, params![node.into()], E::read)
+        Ok(db.select(self.held.as_str(), params![node.into()])?)
     }
 
     /// Give node `node` the list `wanted` in place of the one it has, each node joining or
     /// leaving it concerned: the list it held, unless that was `wanted` already.
     pub(in crate::store) fn set<E: Entry>(
-        &self,
+        &'static self,
         db: &Db,
         node: impl Into<NodeId>,
         wanted: &[E],
@@ -752,7 +713,7 @@ impl OrderedList {
     /// one it has from position `at` on, rewriting it past the prefix they share, each node
     /// joining or leaving it concerned: whether they differ.
     fn replace<E: Entry>(
-        &self,
+        &'static self,
         db: &Db,
         node: NodeId,
         (at, held): (i64, &[E]),
@@ -768,11 +729,14 @@ impl OrderedList {
                 .count(),
             false => 0,
         };
-        db.execute(self.clear, params![node, at.min(first) + kept as i64])?;
+        db.execute(
+            self.clear.as_str(),
+            params![node, at.min(first) + kept as i64],
+        )?;
         for (index, entry) in wanted.iter().enumerate().skip(kept) {
             let mut values = params![node, first + index as i64];
             values.extend(entry.values());
-            db.execute(self.insert, values)?;
+            db.execute(self.insert.as_str(), values)?;
         }
         let members = |list: &[E]| -> BTreeSet<NodeId> { list.iter().map(E::node).collect() };
         for id in members(held).symmetric_difference(&members(wanted)) {
@@ -838,15 +802,30 @@ fn create<D: Detail>(
     text: (&Text, &Text),
 ) -> Result<UpsertResult> {
     audit(db, actor, EventKind::Created, None, |event| {
-        let node = NodeId(db.insert(
-            "INSERT INTO node(kind,title,body) VALUES (?1,?2,?3)",
-            params![D::KIND, text.0, text.1],
-        )?);
+        let node = insert_node(db, D::KIND, text.0, text.1)?;
         let mut marks = Marks::of(node, EventEffect::Changed);
         marks.text(node, SearchParts::Both);
         new.create(db, node, event, &mut marks)?;
         Ok((UpsertResult::Written(node), marks))
     })
+}
+
+/// A new node of `kind`, with its body beside it.
+pub(in crate::store) fn insert_node(
+    db: &Db,
+    kind: NodeKind,
+    title: &Text,
+    body: &Text,
+) -> Result<NodeId> {
+    let node = NodeId(db.insert(
+        "INSERT INTO node(kind,title) VALUES (?1,?2)",
+        params![kind, title],
+    )?);
+    db.execute(
+        "INSERT INTO node_body(node,body) VALUES (?1,?2)",
+        params![node, body],
+    )?;
+    Ok(node)
 }
 
 fn edit(
@@ -860,7 +839,7 @@ fn edit(
     audit(db, actor, EventKind::Edited, None, |event| {
         let (titled, bodied) = (
             "UPDATE node SET title=?2 WHERE id=?1 AND title!=?2",
-            "UPDATE node SET body=?2 WHERE id=?1 AND body!=?2",
+            "UPDATE node_body SET body=?2 WHERE node=?1 AND body!=?2",
         );
         let mut marks = Marks::default();
         let title = set(db, titled, node, title.map(Sql::sql))?;
@@ -882,30 +861,34 @@ fn edit(
 
 /// A code premise is decided within its settle, or within the review of a candidate whose
 /// chain rests on it; a deployment premise, the user's to answer, outside every task.
-const PREMISE: Standing = standing_of!(
-    "premise_standing",
-    "node",
-    "status",
-    "proposed",
-    concat!(
-        "CASE (SELECT scope FROM premise WHERE node=?1) WHEN 'code' THEN ",
-        crate::store::ledger::standing::owns!("settle", "?2", "?1"),
-        " OR EXISTS (SELECT 1 FROM (",
-        crate::store::ledger::facts::premise_candidates!("?1"),
-        ") rc WHERE ",
-        crate::store::ledger::standing::owns!("review", "?2", "rc.candidate"),
-        ") ELSE NOT EXISTS (SELECT 1 FROM event_task WHERE event=?2) END"
-    ),
-    Changed
-);
-const FLAW: Standing = standing_of!(
-    "flaw_standing",
-    "node",
-    "status",
-    "proposed",
-    crate::store::ledger::standing::owns!("chain", "?2", "?1"),
-    Changed
-);
+static PREMISE: LazyLock<Standing> = LazyLock::new(|| {
+    let owns = format!(
+        "CASE (SELECT scope FROM premise WHERE node=?1) WHEN 'code' THEN {} OR EXISTS (SELECT 1 \
+         FROM ({}) rc WHERE {}) ELSE NOT EXISTS (SELECT 1 FROM event_task WHERE event=?2) END",
+        owns(Phase::Settle, "?2", "?1"),
+        facts::resting_on("?1"),
+        owns(Phase::Review, "?2", "rc.candidate"),
+    );
+    Standing::of(
+        "premise_standing",
+        "node",
+        "status",
+        "proposed",
+        &owns,
+        EventEffect::Changed,
+    )
+});
+static FLAW: LazyLock<Standing> = LazyLock::new(|| {
+    let owns = owns(Phase::Chain, "?2", "?1");
+    Standing::of(
+        "flaw_standing",
+        "node",
+        "status",
+        "proposed",
+        &owns,
+        EventEffect::Changed,
+    )
+});
 
 /// A node of its kind and the status it takes
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -970,16 +953,14 @@ pub(crate) struct Marked {
 }
 
 /// Node `node` as [`Marked`] shows it: `sql` selects its status and one proposed for it.
-fn marked<T: NamedEnum>(
+fn marked<T: Cell>(
     db: &Db,
     node: impl Into<NodeId>,
     sql: &'static str,
     stands: fn(T) -> Stands,
 ) -> Result<Marked> {
     let node = node.into();
-    let (status, proposed) = stored(db, sql, params![node], |row| {
-        Ok((enum_column(row, 0)?, optional_enum_column(row, 1)?))
-    })?;
+    let (status, proposed): (T, Option<T>) = stored(db, sql, params![node])?;
     let owed = queues::undecided(db, node)?;
     let leftover = match owed.contains(&Phase::Inventory) {
         true => queues::leftover(db, node)?,
@@ -1028,6 +1009,24 @@ impl StateMark {
     }
 }
 
+/// How state `?1`, and component `?1`, stands now: checked, or inventoried, while its check or
+/// its look stands on what it rests on.
+static MARKED: LazyLock<[String; 2]> = LazyLock::new(|| {
+    [
+        format!(
+            "SELECT CASE WHEN s.status='recorded' AND EXISTS (SELECT 1 FROM state_check c WHERE \
+             c.state=s.node AND NOT ifnull({},1)) THEN 'checked' ELSE s.status END,NULL FROM \
+             state s WHERE s.node=?1",
+            queues::check_stale("c.state", "c.event")
+        ),
+        format!(
+            "SELECT CASE WHEN c.status='recorded' AND NOT {} THEN 'inventoried' ELSE c.status \
+             END,NULL FROM component c WHERE c.node=?1",
+            queues::unlooked("c.node")
+        ),
+    ]
+});
+
 impl StatusChange {
     /// The node it marks as it stands now.
     fn marked(&self, db: &Db) -> Result<Marked> {
@@ -1046,23 +1045,8 @@ impl StatusChange {
                 let sql = "SELECT status,NULL FROM path WHERE node=?1";
                 marked(db, live(db, *id)?, sql, Stands::Path)
             }
-            Self::State(mark) => {
-                let sql = concat!(
-                    "SELECT CASE WHEN s.status='recorded' AND EXISTS (SELECT 1 FROM state_check c \
-                     WHERE c.state=s.node AND NOT ifnull(",
-                    queues::check_stale!("c.state", "c.event"),
-                    ",1)) THEN 'checked' ELSE s.status END,NULL FROM state s WHERE s.node=?1"
-                );
-                marked(db, live(db, mark.id())?, sql, Stands::State)
-            }
-            Self::Component { id, .. } => {
-                let sql = concat!(
-                    "SELECT CASE WHEN c.status='recorded' AND NOT ",
-                    queues::unlooked!("c.node"),
-                    " THEN 'inventoried' ELSE c.status END,NULL FROM component c WHERE c.node=?1"
-                );
-                marked(db, live(db, *id)?, sql, Stands::Component)
-            }
+            Self::State(mark) => marked(db, live(db, mark.id())?, &MARKED[0], Stands::State),
+            Self::Component { id, .. } => marked(db, live(db, *id)?, &MARKED[1], Stands::Component),
         }
     }
 }
@@ -1179,8 +1163,7 @@ impl Store {
                     StatusChange::Path { id, status } => {
                         let node = live(db, id)?;
                         let sql = "SELECT status FROM path WHERE node=?1";
-                        let held: PathStatus =
-                            stored(db, sql, params![node], |row| Ok(enum_column(row, 0)?))?;
+                        let held: PathStatus = stored(db, sql, params![node])?;
                         let sql = "UPDATE path SET status=?2 WHERE node=?1";
                         db.execute(sql, params![node, status])?;
                         let retracted = PathStatus::Retracted;
@@ -1259,7 +1242,7 @@ fn record_status(db: &Db, id: StateId, status: RecordStatus, marks: &mut Marks) 
         return Ok(());
     }
     let sql = "SELECT DISTINCT path FROM path_state WHERE state=?1";
-    for path in rows(db, sql, params![node], |row| Ok(NodeId(row.get(0)?)))? {
+    for path in db.select::<NodeId>(sql, params![node])? {
         marks.alone(path);
     }
     marks.alone(node);

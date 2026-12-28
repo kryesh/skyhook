@@ -2,12 +2,9 @@
 
 use std::collections::HashMap;
 
-use libsql::Row;
+use crate::db::Cells;
 
-use super::{
-    Db, DbResult, Encoder, corrupt, decode::*, optional_enum_column, params, requests::reported_at,
-};
-use crate::db::failure_at;
+use super::{Db, DbResult, Encoder, corrupt, decode::*, params, requests::reported};
 use crate::session::agent_state::{AgentState, Decided, Last, LastKind, Marked, Rows};
 use skyhook_display::identity::AgentId;
 use skyhook_display::{
@@ -23,39 +20,40 @@ pub(super) const PROFILED: &str = "coalesce( \
     (SELECT profile FROM model_selection WHERE entry = s.profiled), \
     (SELECT profile FROM agent_start WHERE entry = s.profiled))";
 
-/// The [`Last`] whose kind and failure are columns `at` on: the kind, then the failure's
-/// kind, provider and detail.
-pub(super) fn last_at(row: &Row, at: i32) -> DbResult<Option<Last>> {
-    Ok(match optional_enum_column::<LastKind>(row, at)? {
+/// A last action and an outcome each select a kind and three failure columns.
+pub(super) fn last(cells: &mut Cells<'_>) -> DbResult<Option<Last>> {
+    let last = match cells.read()? {
         None => None,
         Some(LastKind::Awaiting) => Some(Last::Awaiting),
         Some(LastKind::Answered) => Some(Last::Answered),
-        Some(LastKind::Failed) => Some(Last::Failed(failure_at(row, at + 1)?)),
-        Some(LastKind::Refused) => Some(Last::Refused(failure_at(row, at + 1)?)),
-    })
+        Some(LastKind::Failed) => return Ok(Some(Last::Failed(cells.read()?))),
+        Some(LastKind::Refused) => return Ok(Some(Last::Refused(cells.read()?))),
+    };
+    cells.skip(3);
+    Ok(last)
 }
 
-/// The [`Outcome`] whose kind and failure are columns `at` on, as for [`last_at`].
-pub(super) fn outcome_at(row: &Row, at: i32) -> DbResult<Option<Outcome>> {
-    Ok(match optional_enum_column::<OutcomeKind>(row, at)? {
+pub(super) fn outcome(cells: &mut Cells<'_>) -> DbResult<Option<Outcome>> {
+    let outcome = match cells.read()? {
         None => None,
         Some(OutcomeKind::Completed) => Some(Outcome::Completed),
         Some(OutcomeKind::Interrupted) => Some(Outcome::Interrupted),
-        Some(OutcomeKind::Failed) => Some(Outcome::Failed(failure_at(row, at + 1)?)),
-    })
+        Some(OutcomeKind::Failed) => return Ok(Some(Outcome::Failed(cells.read()?))),
+    };
+    cells.skip(3);
+    Ok(outcome)
 }
 
-/// The fact columns `at` and `at + 1` mark: its entry and when that was journaled.
-fn marked<T>(value: Option<T>, row: &Row, at: i32) -> DbResult<Option<Marked<T>>> {
-    value
-        .map(|value| {
-            Ok(Marked {
-                value,
-                entry: sequence(row.get(at)?),
-                millis: row.get(at + 1)?,
-            })
-        })
-        .transpose()
+fn marked<T>(value: Option<T>, cells: &mut Cells<'_>) -> DbResult<Option<Marked<T>>> {
+    let Some(value) = value else {
+        cells.skip(2);
+        return Ok(None);
+    };
+    Ok(Some(Marked {
+        value,
+        entry: cells.read()?,
+        millis: cells.read()?,
+    }))
 }
 
 impl Encoder {
@@ -152,7 +150,7 @@ pub(in crate::session) fn agent_states(
         db,
         "SELECT s.agent, c.capability FROM agent_state s \
          JOIN agent_capability c ON c.entry = s.granted",
-        |row| parsed(row.get(1)?),
+        |_, cells| cells.read(),
     )?;
     let mut states = HashMap::with_capacity(agents.len());
     db.scan(
@@ -173,48 +171,55 @@ pub(in crate::session) fn agent_states(
          LEFT JOIN failure xf ON xf.entry = s.outcome_entry",
         Vec::new(),
         |row| {
-            let optional = |at| Ok::<_, super::DbError>(row.get::<Option<i64>>(at)?.map(sequence));
-            let request = |at| Ok::<_, super::DbError>(optional(at)?.map(|seq| seq.request()));
+            let mut cells = Cells::of(row);
+            let id = cells.integer()?;
+            let available_depth = usize::try_from(cells.integer()?).unwrap_or_default();
+            let (profiled, granted, todos, checkpoint, occupancy) = cells.read()?;
             let unreported = || corrupt("an agent's occupancy names no reported request");
-            let reported = match request(6)? {
-                Some(request) => Some((request, reported_at(row, 7)?.ok_or_else(unreported)?)),
-                None => None,
+            let reported = match occupancy {
+                Some(request) => Some((request, reported(&mut cells)?.ok_or_else(unreported)?)),
+                None => {
+                    cells.skip(5);
+                    None
+                }
             };
-            let id = row.get::<i64>(0)?;
-            let granted = capabilities.remove(&id).unwrap_or_default();
-            let state = AgentState {
-                profiled: sequence(row.get(2)?),
-                granted: sequence(row.get(3)?),
-                capabilities: granted.into_iter().collect(),
-                available_depth: usize::try_from(row.get::<i64>(1)?).unwrap_or_default(),
-                todos: optional(4)?,
-                checkpoint: optional(5)?,
-                host_events: match (optional(33)?, row.get::<Option<i64>>(36)?) {
-                    (Some(message), Some(through)) => Some((
-                        message,
-                        HostCursor::try_from(through)
-                            .map_err(|error| corrupt(error.to_string()))?,
-                    )),
-                    (None, None) => None,
-                    _ => return Err(corrupt("an agent's host events name no host event")),
-                },
+            let mut state = AgentState {
+                profiled,
+                granted,
+                available_depth,
+                todos,
+                checkpoint,
                 reported,
-                gauged: request(12)?,
-                last: marked(last_at(row, 13)?, row, 17)?,
-                outcome: marked(outcome_at(row, 19)?, row, 23)?,
-                turn: request(25)?,
-                ended: optional(26)?,
-                finished: request(27)?.zip(optional(28)?),
+                capabilities: take(&mut capabilities, id).into_iter().collect(),
+                gauged: cells.read()?,
+                last: marked(last(&mut cells)?, &mut cells)?,
+                outcome: marked(outcome(&mut cells)?, &mut cells)?,
+                turn: cells.read()?,
+                ended: cells.read()?,
+                finished: cells
+                    .read::<Option<super::RequestSeq>>()?
+                    .zip(cells.read()?),
                 usage: UsageTotals {
-                    input_tokens: u64_of(row.get(29)?),
-                    cached_input_tokens: u64_of(row.get(30)?),
-                    cache_write_input_tokens: u64_of(row.get(31)?),
-                    output_tokens: u64_of(row.get(32)?),
+                    input_tokens: u64_of(cells.integer()?),
+                    cached_input_tokens: u64_of(cells.integer()?),
+                    cache_write_input_tokens: u64_of(cells.integer()?),
+                    output_tokens: u64_of(cells.integer()?),
                 },
-                jobs: skyhook_display::session::JobTally {
-                    roots: u64_of(row.get(34)?),
-                    tools: u64_of(row.get(35)?),
-                },
+                host_events: None,
+                jobs: Default::default(),
+            };
+            let message = cells.read()?;
+            state.jobs = skyhook_display::session::JobTally {
+                roots: u64_of(cells.integer()?),
+                tools: u64_of(cells.integer()?),
+            };
+            state.host_events = match (message, cells.read::<Option<i64>>()?) {
+                (Some(message), Some(through)) => Some((
+                    message,
+                    HostCursor::try_from(through).map_err(|error| corrupt(error.to_string()))?,
+                )),
+                (None, None) => None,
+                _ => return Err(corrupt("an agent's host events name no host event")),
             };
             let agent = agents.get(&id).cloned();
             let agent = agent.ok_or_else(|| corrupt("an agent's state names no agent"))?;

@@ -3,7 +3,7 @@ use std::fmt;
 use libsql::Value;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skyhook::db::Sql;
+use skyhook::db::{Cell, Cells, DbResult, Sql, corrupt, spelled};
 use skyhook_base::{
     enums::{Kinds, NamedEnum},
     string_newtype,
@@ -31,6 +31,9 @@ macro_rules! ids {
         }
         impl From<$name> for i64 { fn from(value: $name) -> Self { value.0 } }
         impl Sql for $name { fn sql(self) -> Value { Value::Integer(self.0) } }
+        impl Cell for $name {
+            fn take(cells: &mut Cells<'_>) -> DbResult<Self> { cells.integer().map(Self) }
+        }
         impl fmt::Display for $name { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt(f) } }
     )*};
 }
@@ -183,10 +186,10 @@ pub(crate) enum StateScoped<I, K = ()> {
 
 impl<I> StateScoped<I> {
     /// The state of `scope`, an input state's read by `input`.
-    pub(crate) fn of(
+    pub(crate) fn of<E>(
         scope: StateScope,
-        input: impl FnOnce() -> super::Result<I>,
-    ) -> super::Result<Self> {
+        input: impl FnOnce() -> Result<I, E>,
+    ) -> Result<Self, E> {
         Ok(match scope {
             StateScope::Input => Self::Input(input()?),
             StateScope::Handed => Self::Handed(()),
@@ -456,6 +459,48 @@ impl Sql for &Text {
         Value::Text(self.as_str().to_owned())
     }
 }
+
+spelled!(
+    NodeKind,
+    StateScope,
+    Access,
+    Trust,
+    PremiseScope,
+    PremiseStatus,
+    FlawStatus,
+    PathStatus,
+    RecordStatus,
+    Verdict,
+    EventKind,
+    Status,
+    ConfidenceTier,
+    Stance,
+    TestResult,
+    ArtifactRole,
+    EventEffect,
+    super::ComponentMark,
+    super::StateStatus,
+    super::Phase,
+    crate::cvss::Severity,
+);
+
+/// Values stored as the text they parse from.
+macro_rules! parsed {
+    ($($type:ty),+ $(,)?) => {$(
+        impl Cell for $type {
+            fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+                (cells.text()?.parse()).map_err(|error| corrupt(format!("a stored value: {error}")))
+            }
+        }
+    )+};
+}
+
+parsed!(
+    Text,
+    InterfaceName,
+    super::ServiceAddress,
+    crate::cvss::Cvss40,
+);
 
 #[cfg(test)]
 mod tests {

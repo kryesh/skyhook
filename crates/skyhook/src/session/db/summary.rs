@@ -3,12 +3,10 @@
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-use libsql::Row;
+use crate::db::{Cells, Row};
 
-use super::agent_state::last_at;
-use super::{
-    Db, DbError, DbResult, corrupt, decode::*, enum_column, optional_enum_column, params, utf8,
-};
+use super::agent_state::last;
+use super::{Db, DbError, DbResult, corrupt, decode::*, params, utf8};
 use crate::session::{agent_state::stopped, core::Counters};
 use skyhook_display::config::mode::{Edition, ModeName};
 use skyhook_display::identity::{HostName, SessionId};
@@ -75,7 +73,7 @@ pub fn prompts(db: &Db) -> DbResult<Vec<String>> {
 }
 
 fn prompt_at(row: &Row) -> DbResult<String> {
-    utf8(row.get(0)?, "the root prompt")
+    utf8(Cells::of(row).read()?, "the root prompt")
 }
 
 /// The parameters of [`TITLE`].
@@ -96,58 +94,37 @@ const LAST_ACTIVITY: &str = "\
 
 /// What the journal's newest entries leave, which the core counts on from there.
 pub(in crate::session) fn counters(db: &Db) -> DbResult<Counters> {
-    let counters = db.query_row(
+    let counters = db.select_one(
         format!("SELECT coalesce(max(seq), 0), ({LAST_ACTIVITY}) FROM entry"),
         Vec::new(),
-        |row| {
-            Ok(Counters {
-                newest: sequence(row.get(0)?),
-                last_activity: row.get(1)?,
-            })
-        },
     )?;
     counters.ok_or_else(|| corrupt("journal counters are missing"))
 }
 
-/// The stable part of a listing, also available before upgrading the journal.
-pub(in crate::session) fn candidate(
+/// The session's row in a list, with the root's state, the reply shown for a chat and,
+/// where `prompts` asks for it, the root's first prompt.
+pub(in crate::session) fn summary(
     db: &Db,
+    presentation: Presentation,
     prompts: bool,
 ) -> DbResult<(SessionSummary, Option<FirstPrompt>)> {
-    static CANDIDATE: LazyLock<String> = LazyLock::new(|| {
+    static LISTED: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT t.*, coalesce(({LAST_ACTIVITY}), 0), \
                (SELECT coalesce(max(seq), 0) FROM entry) FROM ({}) t",
             *TITLE
         )
     });
-    db.query_row(
-        super::SqlText::Once(CANDIDATE.as_str()),
-        title_params(prompts),
-        |row| {
-            let (title, prompt) = title_at(row)?;
-            let summary = SessionSummary {
-                title,
-                last_millis: row.get(4)?,
-                entries: row.get(5)?,
-                mode: None,
-                turn: RootTurn::Idle,
-                asking: Asking::default(),
-                reply: None,
-            };
-            Ok((summary, prompt))
-        },
-    )?
-    .ok_or_else(|| corrupt("session summary is missing"))
-}
-
-/// The current listing, including the root's state and the reply shown for a chat.
-pub(in crate::session) fn summary(
-    db: &Db,
-    presentation: Presentation,
-    prompts: bool,
-) -> DbResult<(SessionSummary, Option<FirstPrompt>)> {
-    let (mut summary, prompt) = candidate(db, prompts)?;
+    let ((title, prompt), last_millis, entries) = db
+        .query_row(
+            super::SqlText::Once(LISTED.as_str()),
+            title_params(prompts),
+            |row| {
+                let mut cells = Cells::of(row);
+                Ok((title_at(&mut cells)?, cells.read()?, cells.read()?))
+            },
+        )?
+        .ok_or_else(|| corrupt("session summary is missing"))?;
     let root = db.query_row(
         "SELECT (SELECT mode_name FROM agent_mode WHERE entry = s.granted), \
            s.last, f.failure, f.provider, f.detail, \
@@ -156,18 +133,24 @@ pub(in crate::session) fn summary(
          LEFT JOIN failure f ON f.entry = s.last_entry",
         Vec::new(),
         |row| {
-            let mode = parsed_at(row, 0)?;
-            let last = last_at(row, 1)?;
-            let phase = optional_enum_column::<PhaseKind>(row, 5)?;
+            let mut cells = Cells::of(row);
+            let mode = cells.read()?;
+            let last = last(&mut cells)?;
+            let phase = cells.read::<Option<PhaseKind>>()?;
             let incomplete = phase.is_some_and(|phase| phase != PhaseKind::Completed);
             Ok((mode, stopped(last.as_ref(), incomplete)))
         },
     )?;
-    if let Some((mode, stopped)) = root {
-        summary.mode = mode;
-        summary.turn = stopped.map_or(RootTurn::Idle, RootTurn::Stopped);
-    }
-    summary.reply = reply(db, presentation)?;
+    let (mode, stopped) = root.unwrap_or_default();
+    let summary = SessionSummary {
+        title,
+        last_millis,
+        entries,
+        mode,
+        turn: stopped.map_or(RootTurn::Idle, RootTurn::Stopped),
+        asking: Asking::default(),
+        reply: reply(db, presentation)?,
+    };
     Ok((summary, prompt))
 }
 
@@ -193,7 +176,8 @@ pub(in crate::session) fn reply(
     let (mut answer, mut text, mut reply) = (None, String::new(), None);
     let kinds = params![EntryKind::MessageCommitted, ItemKind::Text];
     db.scan(ROOT_ANSWERS, kinds, |row| {
-        let message = row.get::<i64>(0)?;
+        let mut cells = Cells::of(row);
+        let message = cells.integer()?;
         if answer != Some(message) {
             reply = ReplyLine::of(&text);
             if reply.is_some() {
@@ -201,41 +185,41 @@ pub(in crate::session) fn reply(
             }
             (answer, text) = (Some(message), String::new());
         }
-        text.push_str(&row.get::<String>(1)?);
+        text.push_str(cells.text()?);
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(reply.or_else(|| ReplyLine::of(&text)))
 }
 
-fn host_at(row: &Row, id: SessionId) -> DbResult<HostName> {
-    if row.get::<Vec<u8>>(1)? != id.to_bytes() {
+fn host_at(cells: &mut Cells<'_>, id: SessionId) -> DbResult<HostName> {
+    let host = cells.read()?;
+    if cells.bytes()? != id.to_bytes() {
         return Err(corrupt("database belongs to another session"));
     }
-    parsed(utf8(row.get(0)?, "the session host")?)
+    parsed(utf8(host, "the session host")?)
 }
 
 /// Admission also needs the extension family, independent of the host name.
 pub(in crate::session) fn origin(db: &Db, id: SessionId) -> DbResult<(HostName, Option<Vec<u8>>)> {
     let sql = "SELECT CAST(host AS BLOB), public_id, CAST(extension AS BLOB) \
                FROM session WHERE singleton = 1";
-    db.query_row(sql, Vec::new(), |row| Ok((host_at(row, id)?, row.get(2)?)))?
-        .ok_or_else(|| corrupt("session origin is missing"))
+    db.query_row(sql, Vec::new(), |row| {
+        let mut cells = Cells::of(row);
+        Ok((host_at(&mut cells, id)?, cells.read()?))
+    })?
+    .ok_or_else(|| corrupt("session origin is missing"))
 }
 
 /// The immutable session origin, read independently of the runtime's host.
 pub(in crate::session) fn host(db: &Db, id: SessionId) -> DbResult<HostName> {
     let sql = "SELECT CAST(host AS BLOB), public_id FROM session WHERE singleton = 1";
-    db.query_row(sql, Vec::new(), |row| host_at(row, id))?
+    db.query_row(sql, Vec::new(), |row| host_at(&mut Cells::of(row), id))?
         .ok_or_else(|| corrupt("session origin is missing"))
 }
 
 /// What no agent of the session is granted.
 pub(in crate::session) fn blocked(db: &Db) -> DbResult<ModeCapabilities> {
-    let blocked = db.query(
-        "SELECT capability FROM session_blocked",
-        Vec::new(),
-        |row| parsed(row.get(0)?),
-    )?;
+    let blocked = db.select("SELECT capability FROM session_blocked", Vec::new())?;
     let blocked = blocked.into_iter().collect::<CapabilitySet>();
     let refused = |refused| corrupt(format!("{refused}, in what the session blocks"));
     blocked.try_into().map_err(refused)
@@ -244,25 +228,19 @@ pub(in crate::session) fn blocked(db: &Db) -> DbResult<ModeCapabilities> {
 /// The mode the root runs in, as the edition it was last granted under records it: none
 /// where it runs in none.
 pub(in crate::session) fn root_mode(db: &Db) -> DbResult<Option<(ModeName, Edition)>> {
-    let mode = db.query_row(
+    let mode = db.select_one::<(String, i64, _, _)>(
         "SELECT m.name, m.version, m.instructions, m.hint FROM agent_state s \
          JOIN agent a ON a.id = s.agent AND a.parent IS NULL \
          JOIN agent_mode am ON am.entry = s.granted \
          JOIN mode m ON m.name = am.mode_name AND m.version = am.mode_version",
         Vec::new(),
-        |row| {
-            let name = row.get::<String>(0)?;
-            let (instructions, hint) = (parsed_at(row, 2)?, parsed_at(row, 3)?);
-            Ok((name, row.get::<i64>(1)?, instructions, hint))
-        },
     )?;
     let Some((name, version, instructions, hint)) = mode else {
         return Ok(None);
     };
-    let capabilities = db.query(
+    let capabilities = db.select(
         "SELECT capability FROM mode_capability WHERE mode_name = ?1 AND mode_version = ?2",
         params![name.as_str(), version],
-        |row| parsed(row.get(0)?),
     )?;
     let capabilities = capabilities.into_iter().collect::<CapabilitySet>();
     let refused = |refused| corrupt(format!("{refused}, in a mode the root ran in"));
@@ -283,27 +261,34 @@ pub(super) fn title_and_prompt(
     db: &Db,
     prompts: bool,
 ) -> DbResult<(Option<SessionTitle>, Option<FirstPrompt>)> {
-    db.query_row(TITLE.as_str(), title_params(prompts), title_at)?
-        .ok_or_else(|| corrupt("session title row is missing"))
+    db.query_row(TITLE.as_str(), title_params(prompts), |row| {
+        title_at(&mut Cells::of(row))
+    })?
+    .ok_or_else(|| corrupt("session title row is missing"))
 }
 
 /// Keep the raw prompt for `SessionTitle::of`: it tests for blank text before
 /// replacing control characters. A requested text part must have text, even if
 /// the session has an explicit title.
-fn title_at(row: &Row) -> DbResult<(Option<SessionTitle>, Option<FirstPrompt>)> {
-    let (prompt, first) = if row.get::<bool>(3)? {
-        let text = utf8(row.get(2)?, "the root prompt")?;
+fn title_at(cells: &mut Cells<'_>) -> DbResult<(Option<SessionTitle>, Option<FirstPrompt>)> {
+    let title = match cells.read::<Option<Vec<u8>>>()? {
+        Some(bytes) => Some((utf8(bytes, "a title")?, cells.read()?)),
+        None => {
+            cells.skip(1);
+            None
+        }
+    };
+    let bytes = cells.read::<Option<Vec<u8>>>()?;
+    let (prompt, first) = if cells.read()? {
+        let bytes = bytes.ok_or(libsql::Error::NullValue)?;
+        let text = utf8(bytes, "the root prompt")?;
         let first = FirstPrompt::of(&text);
         (Some(text), Some(first))
     } else {
-        let text = row
-            .get::<Option<Vec<u8>>>(2)?
-            .map(|bytes| utf8(bytes, "a title"))
-            .transpose()?;
-        (text, None)
+        (bytes.map(|bytes| utf8(bytes, "a title")).transpose()?, None)
     };
-    let title = match row.get::<Option<Vec<u8>>>(0)? {
-        Some(bytes) => SessionTitle::of(utf8(bytes, "a title")?, enum_column(row, 1)?),
+    let title = match title {
+        Some((text, source)) => SessionTitle::of(text, source),
         None => prompt.and_then(|text| SessionTitle::of(text, TitleSource::Prompt)),
     };
     Ok((title, first))

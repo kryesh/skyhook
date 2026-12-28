@@ -4,13 +4,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::ControlFlow,
+    sync::LazyLock,
 };
 
-use skyhook::db::{Db, enum_column, optional_enum_column, params};
+use skyhook::db::{Cells, Db, DbResult, Selected, params};
 use skyhook_display::Direction;
 use skyhook_display::job::JobState;
 
-use super::{super::*, list, vector_column};
+use super::{super::*, list};
+use crate::store::graph::loaded::Graph;
 
 /// A phase a node owes now with no task of it live, exhausted or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +22,7 @@ pub(crate) struct Owing {
 }
 
 /// A node's latest task, by its job's state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Selected)]
 pub(crate) struct LastTask {
     pub(crate) id: TaskId,
     pub(crate) phase: Phase,
@@ -30,6 +32,9 @@ pub(crate) struct LastTask {
 #[derive(Clone, Debug)]
 pub(crate) struct ShelfRow {
     pub(crate) node: NodeSummary,
+    /// What its kind ranks it by beside its status: a candidate demonstrated, a premise of the
+    /// deployment, a state subject to checking.
+    marked: bool,
     pub(crate) owing: Vec<Owing>,
     pub(crate) last: Option<LastTask>,
 }
@@ -68,7 +73,7 @@ pub(crate) struct Shelf {
 }
 
 /// A member of a root group, as the Research page lists it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Selected)]
 pub(crate) struct GroupMember {
     pub(crate) candidate: CandidateId,
     pub(crate) state: Status,
@@ -90,66 +95,104 @@ pub(crate) enum Currency {
     Stale,
 }
 
+static LAST_TASKS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT j.key,t.id,t.phase,s.state FROM json_each(?1) j JOIN task t ON t.id={} JOIN \
+         job_status s ON s.job=t.job",
+        tasks::newest_task("j.value")
+    )
+});
+
 /// The latest task on the node of each row that is `wanted`, or on one merged into it.
 fn last_tasks(db: &Db, rows: &mut [ShelfRow], wanted: impl Fn(NodeId) -> bool) -> Result<()> {
     let (at, ids): (Vec<usize>, Vec<NodeId>) = (rows.iter().enumerate())
         .filter(|(_, row)| wanted(row.node.id))
         .map(|(at, row)| (at, row.node.id))
         .unzip();
-    db.scan(
-        concat!(
-            "SELECT j.key,t.id,t.phase,s.state FROM json_each(?1) j JOIN task t ON t.id=(",
-            tasks::newest_tasks!("j.value", "1"),
-            ") JOIN job_status s ON s.job=t.job"
-        ),
-        params![json_list(&ids)?],
-        |row| {
-            rows[at[row.get::<i64>(0)? as usize]].last = Some(LastTask {
-                id: TaskId(row.get(1)?),
-                phase: enum_column(row, 2)?,
-                state: enum_column(row, 3)?,
-            });
-            Ok(ControlFlow::Continue(()))
-        },
-    )
+    db.scan(LAST_TASKS.as_str(), params![json_list(&ids)?], |row| {
+        let (key, last): (usize, _) = Cells::of(row).read()?;
+        rows[at[key]].last = Some(last);
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
-/// Every rank includes the node id. Select on the keys, not the larger rows, and
-/// compute even expensive keys (folded titles, scores and relevance) just once.
+/// The first `limit` rows by `key` in `direction`. Every key includes the node id, so none tie.
+/// Select on the keys, not the larger rows, and compute even expensive keys (folded titles,
+/// scores and relevance) just once.
 fn prefix<K: Ord>(
-    mut rows: Vec<ShelfRow>,
+    rows: Vec<ShelfRow>,
     limit: usize,
     direction: Direction,
     key: impl Fn(&ShelfRow) -> K,
 ) -> Vec<ShelfRow> {
-    if limit >= rows.len() {
-        rows.sort_by_cached_key(key);
-        if direction == Direction::Descending {
-            rows.reverse();
-        }
-        return rows;
-    }
-    let mut keys: Vec<_> = rows
-        .iter()
-        .enumerate()
+    let mut keys: Vec<_> = (rows.iter().enumerate())
         .map(|(i, row)| (key(row), i))
         .collect();
-    // Rows arrive by id, so a shelf of ties is already ordered.
-    if keys.is_sorted() {
-        if direction == Direction::Descending {
-            rows.reverse();
-        }
-        rows.truncate(limit);
-        return rows;
-    }
     let compare = |a: &(K, usize), b: &(K, usize)| direction.applied(a.cmp(b));
-    keys.select_nth_unstable_by(limit, compare);
-    keys.truncate(limit);
+    if limit < keys.len() {
+        keys.select_nth_unstable_by(limit, compare);
+        keys.truncate(limit);
+    }
     keys.sort_unstable_by(compare);
     let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
     keys.into_iter()
         .map(|(_, i)| rows[i].take().expect("one key per row"))
         .collect()
+}
+
+/// The live nodes of kind `?1` by id, each with its status and its mark: per kind, with titles
+/// oldest first, with titles newest first, and oldest first with blank titles, read from the
+/// live nodes' index and their standings without a node's row, for a ranking that keeps few of
+/// them. The shelf shows a candidate's standing as its results last left it, even if stale.
+static RANKED: LazyLock<[[String; 3]; NodeKind::ALL.len()]> = LazyLock::new(|| {
+    NodeKind::ALL.map(|kind| {
+        let (status, marked, joins) = match kind {
+            NodeKind::Component => ("c.status", "0", "CROSS JOIN component c ON c.node=n.id"),
+            NodeKind::Path => ("p.status", "0", "CROSS JOIN path p ON p.node=n.id"),
+            NodeKind::State => (
+                "s.status",
+                "s.scope IN ('instance','handed')",
+                "CROSS JOIN state s ON s.node=n.id",
+            ),
+            NodeKind::Premise => (
+                "h.status",
+                "p.scope='deployment'",
+                "CROSS JOIN premise_held h ON h.premise=n.id CROSS JOIN premise p ON p.node=n.id",
+            ),
+            NodeKind::Flaw => ("h.status", "0", "CROSS JOIN flaw_held h ON h.flaw=n.id"),
+            NodeKind::Candidate => (
+                "h.standing",
+                "h.demonstrated",
+                "CROSS JOIN candidate_held h ON h.candidate=n.id",
+            ),
+            NodeKind::Finding => ("NULL", "0", ""),
+        };
+        [("n.title", ""), ("n.title", " DESC"), ("''", "")].map(|(title, order)| {
+            format!(
+                "SELECT n.id,{title},{status},{marked} FROM node n {joins} WHERE n.merged_into \
+                 IS NULL AND n.kind=?1 ORDER BY n.id{order}"
+            )
+        })
+    })
+});
+
+fn ranked(kind: NodeKind, direction: Direction, titled: bool) -> &'static str {
+    let read = match (titled, direction) {
+        (true, Direction::Ascending) => 0,
+        (true, Direction::Descending) => 1,
+        (false, _) => 2,
+    };
+    &RANKED[kind as usize][read]
+}
+
+/// The titles of the rows' nodes, which a ranking reads without.
+fn titles(db: &Db, rows: &mut [ShelfRow]) -> Result<()> {
+    let mut graph = Graph::new(db);
+    graph.title.load(rows.iter().map(|row| row.node.id))?;
+    for row in rows {
+        row.node.title = graph.title.one(row.node.id).cloned().unwrap_or_default();
+    }
+    Ok(())
 }
 
 /// The first `limit` rows of `kind`, most relevant first or in `order`.
@@ -159,15 +202,18 @@ fn shelf(
     (kind, order): (NodeKind, Option<(NodeOrder, Direction)>),
     limit: usize,
 ) -> Result<Shelf> {
-    // The live-node index streams either end by id. Other orders need the whole kind.
+    // The live-node index streams either end by id. Other orders need the whole kind, read
+    // without its titles unless every row is kept or they are the order.
     let (direction, take) = match order {
         Some((NodeOrder::Id, direction)) => (direction, limit),
         _ => (Direction::Ascending, usize::MAX),
     };
-    let sql = list::shelved(kind, direction);
-    let mut rows = first_rows(db, sql, params![0_i64, kind], take, |row| {
+    let titled = take == limit || matches!(order, Some((NodeOrder::Title, _)));
+    let sql = ranked(kind, direction, titled);
+    let mut rows = db.query_up_to(sql, params![kind], take, |row| -> DbResult<_> {
         Ok(ShelfRow {
             node: list::summary(row, kind)?,
+            marked: row.get(3)?,
             owing: Vec::new(),
             last: None,
         })
@@ -210,21 +256,28 @@ fn shelf(
             NodeOrder::Score => {
                 let all = assessments(db, &rows)?;
                 let ranked = prefix(rows, limit, direction, |row| {
-                    let tenths = all
-                        .get(&row.node.id)
-                        .map(|a| (a.vector.score() * 10.0).round() as i64);
-                    (tenths, row.node.id)
+                    (all.get(&row.node.id).map(Assessed::tenths), row.node.id)
                 });
                 assessed = Some(all);
                 ranked
             }
         }
     } else {
-        let facts = Facts::read(db, kind)?;
+        if limit < rows.len() {
+            // Only the groups the first rows span need what orders the rows within one.
+            let mut groups: Vec<_> = rows.iter().map(|row| group(kind, row)).collect();
+            let last = *groups.select_nth_unstable(limit.saturating_sub(1)).1;
+            rows.retain(|row| group(kind, row) <= last);
+        }
+        let ties;
+        (ties, assessed) = Ties::read(db, kind, &rows)?;
         prefix(rows, limit, Direction::Ascending, |row| {
-            facts.rank(kind, row)
+            ties.rank(kind, row)
         })
     };
+    if !titled {
+        titles(db, &mut rows)?;
+    }
     if !rank_owing {
         summary.fill_owing(kind, &mut rows);
     }
@@ -243,178 +296,183 @@ fn shelf(
     })
 }
 
+impl Assessed {
+    /// Its score in tenths: a score has one decimal.
+    fn tenths(&self) -> i64 {
+        (self.vector.score() * 10.0).round() as i64
+    }
+}
+
 fn assessments(db: &Db, candidates: &[ShelfRow]) -> Result<BTreeMap<NodeId, Assessed>> {
     let ids: Vec<_> = candidates.iter().map(|row| row.node.id).collect();
     let sql = "SELECT c.candidate,c.vector,h.stale FROM candidate_result c JOIN candidate_held h \
                ON h.candidate=c.candidate WHERE c.candidate IN (SELECT value FROM json_each(?1)) \
                AND c.vector IS NOT NULL";
-    let found = rows(db, sql, params![json_list(&ids)?], |row| {
-        let vector = vector_column(row, 1)?;
-        let currency = match row.get::<bool>(2)? {
+    let found = db.query(sql, params![json_list(&ids)?], |row| {
+        let (candidate, vector, stale) = Cells::of(row).read()?;
+        let currency = match stale {
             true => Currency::Stale,
             false => Currency::Current,
         };
-        Ok((NodeId(row.get(0)?), Assessed { vector, currency }))
+        Ok((candidate, Assessed { vector, currency }))
     })?;
     Ok(found.into_iter().collect())
 }
 
-/// Where a row sorts within its section, most relevant first: its standing, then the facts that
-/// break ties within it, then its id.
+/// The group a row's rank places it in, most relevant first: its status group, then its work
+/// (running, owed, exhausted, none) where its kind has work.
+fn group(kind: NodeKind, row: &ShelfRow) -> [i64; 2] {
+    let work = if row.last.is_some_and(|task| !task.state.is_terminal()) {
+        RowWork::Running
+    } else {
+        row.owing_rank()
+    } as i64;
+    let standing = match (kind, row.node.status) {
+        (NodeKind::Candidate, Some(NodeStatus::Candidate(status))) => match status {
+            Status::Validated if row.marked => 0,
+            Status::Validated => 1,
+            Status::Conditional => 2,
+            Status::Shortlisted => 3,
+            Status::Unproven => 4,
+            Status::Identified => 5,
+            Status::Noted => 6,
+            Status::BelowThreshold => 7,
+            Status::Excluded => 8,
+            Status::Disproved => 9,
+            Status::Merged => 10,
+        },
+        (NodeKind::Path, Some(NodeStatus::Path(status))) => match status {
+            PathStatus::Unswept => 0,
+            PathStatus::Swept => 1,
+            PathStatus::Retracted => 2,
+        },
+        (NodeKind::Flaw, Some(NodeStatus::Flaw(status))) => match status {
+            FlawStatus::Confirmed => 0,
+            FlawStatus::Suspected => 1,
+            FlawStatus::Refuted => 2,
+        },
+        (NodeKind::Premise, Some(NodeStatus::Premise(status))) => match (status, row.marked) {
+            (PremiseStatus::Undecided, true) => 0,
+            (PremiseStatus::Undecided, _) => 1,
+            // A decided premise owing its settle again is disputed.
+            (_, _) if work != RowWork::None as i64 => 2,
+            (PremiseStatus::Holds, _) => 3,
+            (PremiseStatus::Fails, _) => 4,
+        },
+        (NodeKind::State, status) => match status {
+            Some(NodeStatus::Record(RecordStatus::Retracted)) => 2,
+            _ if row.marked => 0,
+            _ => 1,
+        },
+        (NodeKind::Component, status) => {
+            let retracted = status == Some(NodeStatus::Record(RecordStatus::Retracted));
+            return [i64::from(retracted), 0];
+        }
+        (NodeKind::Finding, _) => return [0, 0],
+        _ => return [i64::MAX, 0],
+    };
+    [standing, work]
+}
+
+/// Where a row sorts within its section: its group, then what orders it within that group,
+/// then its id, a candidate's newest first.
 type Rank = [i64; 4];
 
-/// The facts a section sorts its rows by beyond their own status and work.
+/// What orders a section's rows within a group.
 #[derive(Default)]
-struct Facts {
+struct Ties {
     /// Each scored candidate's score in tenths, and the best score of each flaw's or finding's
     /// candidates.
     scores: BTreeMap<NodeId, i64>,
-    demonstrated: BTreeSet<NodeId>,
     /// Paths reaching each component, or accessing each state.
     paths: BTreeMap<NodeId, i64>,
-    deployment: BTreeSet<NodeId>,
-    checkable: BTreeSet<NodeId>,
 }
 
-impl Facts {
-    /// Relevance always ranks the entire live kind, never a page or a filtered subset.
-    fn read(db: &Db, kind: NodeKind) -> Result<Self> {
-        let mut facts = Self::default();
-        let members = |sql: &'static str| -> Result<BTreeSet<NodeId>> {
-            let ids = rows(db, sql, Vec::new(), |row| Ok(NodeId(row.get(0)?)))?;
-            Ok(ids.into_iter().collect())
-        };
+impl Ties {
+    /// Those of `rows`. A candidate's score is its assessment's, which is returned with them.
+    fn read(
+        db: &Db,
+        kind: NodeKind,
+        rows: &[ShelfRow],
+    ) -> Result<(Self, Option<BTreeMap<NodeId, Assessed>>)> {
+        let ids = || json_list(&rows.iter().map(|row| row.node.id).collect::<Vec<_>>());
         let counts = |sql: &'static str| -> Result<BTreeMap<NodeId, i64>> {
-            let found = rows(db, sql, Vec::new(), |row| {
-                Ok((NodeId(row.get(0)?), row.get(1)?))
-            })?;
+            let found = db.select::<(NodeId, i64)>(sql, params![ids()?])?;
             Ok(found.into_iter().collect())
         };
-        let vectors = |sql: &'static str| -> Result<BTreeMap<NodeId, i64>> {
+        // The best score of the live candidates `sql` reads of each node bound as `?1`.
+        let best = |sql: &'static str| -> Result<BTreeMap<NodeId, i64>> {
             let mut best = BTreeMap::new();
-            db.scan(sql, Vec::new(), |row| -> Result<_> {
-                let node = NodeId(row.get(0)?);
-                let tenths = (vector_column(row, 1)?.score() * 10.0).round() as i64;
-                let held = best.entry(node).or_insert(tenths);
-                *held = (*held).max(tenths);
+            db.scan(sql, params![ids()?], |row| -> Result<_> {
+                let (node, vector) = Cells::of(row).read()?;
+                let scored = Assessed {
+                    vector,
+                    currency: Currency::Current,
+                };
+                let held = best.entry(node).or_insert(i64::MIN);
+                *held = (*held).max(scored.tenths());
                 Ok(ControlFlow::Continue(()))
             })?;
             Ok(best)
         };
+        let mut ties = Self::default();
         match kind {
             NodeKind::Candidate => {
-                facts.scores = vectors(
-                    "SELECT c.candidate,c.vector FROM candidate_result c JOIN node n ON \
-                     n.id=c.candidate WHERE n.kind='candidate' AND n.merged_into IS NULL AND \
-                     c.vector IS NOT NULL",
-                )?;
-                facts.demonstrated =
-                    members("SELECT candidate FROM candidate_held WHERE demonstrated")?;
+                let assessed = assessments(db, rows)?;
+                let scores = assessed.iter().map(|(id, scored)| (*id, scored.tenths()));
+                ties.scores = scores.collect();
+                return Ok((ties, Some(assessed)));
             }
             NodeKind::Flaw => {
-                facts.scores = vectors(
-                    "SELECT cf.flaw,c.vector FROM candidate_flaw cf JOIN candidate_result c ON \
-                     c.candidate=cf.candidate JOIN node n ON n.id=c.candidate \
-                     WHERE n.merged_into IS NULL AND c.vector IS NOT NULL",
+                ties.scores = best(
+                    "SELECT j.value,c.vector FROM json_each(?1) j CROSS JOIN candidate_flaw cf ON \
+                     cf.flaw=j.value CROSS JOIN candidate_result c ON c.candidate=cf.candidate \
+                     CROSS JOIN node n ON n.id=c.candidate WHERE n.merged_into IS NULL AND \
+                     c.vector IS NOT NULL",
                 )?;
             }
             NodeKind::Finding => {
-                facts.scores = vectors(
-                    "SELECT f.node,c.vector FROM finding f CROSS JOIN candidate_root r ON \
-                     r.root=f.root JOIN candidate_result c ON c.candidate=r.candidate JOIN node n \
-                     ON n.id=c.candidate WHERE n.merged_into IS NULL AND c.vector IS NOT NULL",
+                ties.scores = best(
+                    "SELECT j.value,c.vector FROM json_each(?1) j CROSS JOIN finding f ON \
+                     f.node=j.value CROSS JOIN candidate_root r ON r.root=f.root CROSS JOIN \
+                     candidate_result c ON c.candidate=r.candidate CROSS JOIN node n ON \
+                     n.id=c.candidate WHERE n.merged_into IS NULL AND c.vector IS NOT NULL",
                 )?;
             }
-            NodeKind::Premise => {
-                facts.deployment = members("SELECT node FROM premise WHERE scope='deployment'")?;
-            }
             NodeKind::Component => {
-                facts.paths = counts(
-                    "SELECT component,count(DISTINCT path) FROM path_step GROUP BY component",
+                ties.paths = counts(
+                    "SELECT j.value,(SELECT count(DISTINCT path) FROM path_step WHERE \
+                     component=j.value) FROM json_each(?1) j",
                 )?;
             }
             NodeKind::State => {
-                facts.checkable =
-                    members("SELECT node FROM state WHERE scope IN ('instance','handed')")?;
-                facts.paths =
-                    counts("SELECT state,count(DISTINCT path) FROM path_state GROUP BY state")?;
+                ties.paths = counts(
+                    "SELECT j.value,(SELECT count(DISTINCT path) FROM path_state WHERE \
+                     state=j.value) FROM json_each(?1) j",
+                )?;
             }
-            NodeKind::Path => {}
+            NodeKind::Path | NodeKind::Premise => {}
         }
-        Ok(facts)
+        Ok((ties, None))
     }
 
-    /// A row's rank: its status group, then its work (running, owed, exhausted, none), then
-    /// what orders it within those.
     fn rank(&self, kind: NodeKind, row: &ShelfRow) -> Rank {
         let id = row.node.id;
-        // Higher scores first; none after every score.
-        let score = self.scores.get(&id).map_or(i64::MAX, |tenths| -tenths);
-        let paths = -self.paths.get(&id).copied().unwrap_or_default();
-        let work = if row.last.is_some_and(|task| !task.state.is_terminal()) {
-            RowWork::Running
-        } else {
-            row.owing_rank()
-        } as i64;
-        match (kind, row.node.status) {
-            (NodeKind::Candidate, Some(NodeStatus::Candidate(status))) => {
-                let standing = match status {
-                    Status::Validated if self.demonstrated.contains(&id) => 0,
-                    Status::Validated => 1,
-                    Status::Conditional => 2,
-                    Status::Shortlisted => 3,
-                    Status::Unproven => 4,
-                    Status::Identified => 5,
-                    Status::Noted => 6,
-                    Status::BelowThreshold => 7,
-                    Status::Excluded => 8,
-                    Status::Disproved => 9,
-                    Status::Merged => 10,
-                };
-                [standing, work, score, -id.0]
+        let [standing, work] = group(kind, row);
+        let tie = match kind {
+            // Higher scores first; none after every score.
+            NodeKind::Candidate | NodeKind::Flaw | NodeKind::Finding => {
+                self.scores.get(&id).map_or(i64::MAX, |tenths| -tenths)
             }
-            (NodeKind::Finding, _) => [score, id.0, 0, 0],
-            (NodeKind::Path, Some(NodeStatus::Path(status))) => {
-                let standing = match status {
-                    PathStatus::Unswept => 0,
-                    PathStatus::Swept => 1,
-                    PathStatus::Retracted => 2,
-                };
-                [standing, work, id.0, 0]
+            NodeKind::Component | NodeKind::State => {
+                -self.paths.get(&id).copied().unwrap_or_default()
             }
-            (NodeKind::Flaw, Some(NodeStatus::Flaw(status))) => {
-                let standing = match status {
-                    FlawStatus::Confirmed => 0,
-                    FlawStatus::Suspected => 1,
-                    FlawStatus::Refuted => 2,
-                };
-                [standing, work, score, id.0]
-            }
-            (NodeKind::Premise, Some(NodeStatus::Premise(status))) => {
-                let deployment = self.deployment.contains(&id);
-                let standing = match (status, deployment) {
-                    (PremiseStatus::Undecided, true) => 0,
-                    (PremiseStatus::Undecided, _) => 1,
-                    // A decided premise owing its settle again is disputed.
-                    (_, _) if work != RowWork::None as i64 => 2,
-                    (PremiseStatus::Holds, _) => 3,
-                    (PremiseStatus::Fails, _) => 4,
-                };
-                [standing, work, i64::from(deployment), id.0]
-            }
-            (NodeKind::Component, status) => {
-                let retracted = status == Some(NodeStatus::Record(RecordStatus::Retracted));
-                [i64::from(retracted), paths, id.0, 0]
-            }
-            (NodeKind::State, status) => {
-                let standing = match status {
-                    Some(NodeStatus::Record(RecordStatus::Retracted)) => 2,
-                    _ if self.checkable.contains(&id) => 0,
-                    _ => 1,
-                };
-                [standing, work, paths, id.0]
-            }
-            _ => [i64::MAX, id.0, 0, 0],
+            NodeKind::Premise => i64::from(row.marked),
+            NodeKind::Path => 0,
+        };
+        match kind {
+            NodeKind::Candidate => [standing, work, tie, -id.0],
+            _ => [standing, work, tie, id.0],
         }
     }
 }
@@ -441,7 +499,7 @@ impl ShelfRow {
 }
 
 fn shelf_total(db: &Db, kind: NodeKind) -> Result<u64> {
-    count(
+    stored(
         db,
         "SELECT count(*) FROM node WHERE kind=?1 AND merged_into IS NULL",
         params![kind],
@@ -477,14 +535,7 @@ impl Store {
                        JOIN candidate_root o ON o.root=r.root JOIN candidate_state s ON \
                        s.candidate=o.candidate WHERE r.candidate=?1 AND s.merged_into IS NULL ORDER \
                        BY s.rank IS NULL,s.rank DESC,s.candidate";
-            rows(db, sql, params![candidate], |row| {
-                Ok(GroupMember {
-                    candidate: CandidateId(row.get(0)?),
-                    state: enum_column(row, 1)?,
-                    severity: optional_enum_column(row, 2)?,
-                    confidence: optional_enum_column(row, 3)?,
-                })
-            })
+            Ok(db.select(sql, params![candidate])?)
         })
     }
 }

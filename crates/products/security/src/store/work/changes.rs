@@ -6,33 +6,46 @@
 //! agent or one beneath it recorded, as it does for every task of that work.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use schemars::JsonSchema;
 use serde::Serialize;
-use skyhook::db::{Db, enum_column, params};
+use skyhook::db::{Db, Selected, params};
 
-use crate::store::ledger::bearing::bearing;
+use crate::store::ledger::bearing;
+use crate::store::work::tasks::ByPhase;
 use crate::store::*;
 
 /// The most recent events one subject's digest names, and nodes it names of each.
 const RECENT: usize = 5;
 const NODES: usize = 8;
 
-/// Events of `$phase`'s bearing on node `?1` after `?2`, with their kinds. The one bound reaches
-/// every arm's index range.
-macro_rules! notices {
-    ($phase:tt) => {
-        concat!(
-            "SELECT DISTINCT b.event,e.kind FROM (",
-            bearing!($phase, "?1"),
-            ") b JOIN event e ON e.id=b.event WHERE b.event>?2 ORDER BY b.event"
+/// Per phase, the events of its bearing on node `?1` after `?2`, with their kinds. The one bound
+/// reaches every arm's index range.
+static NOTICES: LazyLock<ByPhase<String>> = LazyLock::new(|| {
+    ByPhase::of(|phase| {
+        format!(
+            "SELECT DISTINCT b.event,e.kind FROM ({}) b JOIN event e ON e.id=b.event WHERE \
+             b.event>?2 ORDER BY b.event",
+            bearing::stream(phase, "?1")
         )
-    };
-}
+    })
+});
 
-const fn notices(phase: Phase) -> &'static str {
-    crate::store::work::tasks::per_phase!(phase, notices)
-}
+/// The subjects agent `?1`'s tasks began on that changed since, each from `?2` if that is later:
+/// a merged subject follows the survivor from its retirement on, and one read from the earliest
+/// such cursor covers every visit. Only environments can bear on work after its kept basis.
+static VISITED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH visits AS (SELECT tn.phase,coalesce(n.merged_into,n.id) AS node,\
+         max(t.began,ifnull(?2,0),ifnull({},0)-1) AS since FROM agent a JOIN task t ON \
+         t.job=a.owner_job JOIN task_node tn ON tn.task=t.id JOIN node n ON n.id=tn.node WHERE \
+         a.id=?1) SELECT v.phase,v.node,min(v.since) FROM visits v LEFT JOIN subject_basis b \
+         USING(node,phase) WHERE v.since<b.latest OR v.since<(SELECT max(event) FROM \
+         environment) GROUP BY v.phase,v.node",
+        bearing::retirement("n.id")
+    )
+});
 
 /// An event that moved what a subject's work rests on, with its actor's note and the nodes it
 /// moved most.
@@ -46,7 +59,7 @@ pub(crate) struct Notice {
 }
 
 /// A node an event moved, by its title.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema, Selected)]
 pub(crate) struct Touched {
     pub(crate) node: NodeId,
     pub(crate) title: String,
@@ -82,29 +95,8 @@ fn changes(
     since: Option<EventId>,
 ) -> Result<Option<(EventId, ResearchChanges)>> {
     let agent = agent_row(db, actor)?;
-    // Merged subjects follow the survivor from retirement on. One read from the earliest
-    // such cursor covers every visit. Only environments can bear on work after its kept basis.
-    let mut subjects = rows(
-        db,
-        concat!(
-            "WITH visits AS (SELECT tn.phase,coalesce(n.merged_into,n.id) AS node,\
-             max(t.began,ifnull(?2,0),ifnull(",
-            crate::store::ledger::bearing::retirement!("n.id"),
-            ",0)-1) AS since FROM agent a JOIN task t ON t.job=a.owner_job JOIN task_node tn ON \
-             tn.task=t.id JOIN node n ON n.id=tn.node WHERE a.id=?1) \
-             SELECT v.phase,v.node,min(v.since) FROM visits v LEFT JOIN subject_basis b \
-             USING(node,phase) WHERE v.since<b.latest OR v.since<(SELECT max(event) FROM \
-             environment) GROUP BY v.phase,v.node"
-        ),
-        params![agent, since],
-        |row| {
-            Ok((
-                enum_column::<Phase>(row, 0)?,
-                NodeId(row.get(1)?),
-                EventId(row.get(2)?),
-            ))
-        },
-    )?;
+    let mut subjects: Vec<(Phase, NodeId, EventId)> =
+        db.select(VISITED.as_str(), params![agent, since])?;
     subjects.sort_unstable();
     let (mut research_changes, mut read) = (Vec::new(), Read::default());
     for (phase, node, after) in subjects {
@@ -115,9 +107,7 @@ fn changes(
     if research_changes.is_empty() {
         return Ok(None);
     }
-    let through = stored(db, "SELECT max(id) FROM event", Vec::new(), |row| {
-        Ok(EventId(row.get(0)?))
-    })?;
+    let through = stored(db, "SELECT max(id) FROM event", Vec::new())?;
     Ok(Some((through, ResearchChanges { research_changes })))
 }
 
@@ -128,9 +118,7 @@ pub(in crate::store) fn noticed(
     node: NodeId,
     after: EventId,
 ) -> Result<Vec<(EventId, EventKind)>> {
-    rows(db, notices(phase), params![node, after], |row| {
-        Ok((EventId(row.get(0)?), enum_column::<EventKind>(row, 1)?))
-    })
+    Ok(db.select(NOTICES[phase].as_str(), params![node, after])?)
 }
 
 /// What the digests of one call read of the events they name, each read once: an event that
@@ -159,14 +147,12 @@ impl Read {
             Some(earlier) => earlier.clone(),
             None if older.is_empty() => Vec::new(),
             None => {
-                let earlier = rows(
-                    db,
+                let earlier: Vec<Touched> = db.select(
                     "SELECT en.node,n.title,en.effect,max(k.rank) FROM json_each(?1) j JOIN \
                      event_node en ON en.event=j.value JOIN event_effect k ON k.name=en.effect \
                      JOIN node n ON n.id=en.node WHERE en.effect!='concerns' GROUP BY en.node \
                      ORDER BY max(k.rank) DESC,en.node",
                     params![json_list(&older)?],
-                    touched,
                 )?;
                 self.earlier.insert(older, earlier.clone());
                 earlier
@@ -178,21 +164,14 @@ impl Read {
                 recent.push(notice.clone());
                 continue;
             }
-            let nodes = first_rows(
-                db,
+            let nodes = db.select_up_to(
                 "SELECT en.node,n.title,en.effect FROM event_node en JOIN event_effect k ON \
                  k.name=en.effect JOIN node n ON n.id=en.node WHERE en.event=?1 AND \
                  en.effect!='concerns' ORDER BY k.rank DESC,en.node",
                 params![id],
                 NODES,
-                touched,
             )?;
-            let note = stored(
-                db,
-                "SELECT note FROM event WHERE id=?1",
-                params![id],
-                |row| Ok(row.get::<Option<String>>(0)?),
-            )?;
+            let note = stored(db, "SELECT note FROM event WHERE id=?1", params![id])?;
             let notice = Notice {
                 id,
                 kind,
@@ -202,12 +181,7 @@ impl Read {
             self.notices.insert(id, notice.clone());
             recent.push(notice);
         }
-        let title = stored(
-            db,
-            "SELECT title FROM node WHERE id=?1",
-            params![node],
-            |row| Ok(row.get::<String>(0)?),
-        )?;
+        let title = stored(db, "SELECT title FROM node WHERE id=?1", params![node])?;
         Ok(Some(SubjectChanges {
             phase,
             node,
@@ -219,15 +193,6 @@ impl Read {
             earlier,
         }))
     }
-}
-
-/// A node an event moved, as a row of its id, title and effect.
-fn touched(row: &libsql::Row) -> Result<Touched> {
-    Ok(Touched {
-        node: NodeId(row.get(0)?),
-        title: row.get(1)?,
-        effect: enum_column(row, 2)?,
-    })
 }
 
 impl Store {

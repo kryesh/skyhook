@@ -868,10 +868,7 @@ mod tests {
             let store = Store::of_session(session.store().extension()).unwrap();
             let count = |db: &skyhook::db::Db, table: &str| -> crate::store::Result<i64> {
                 let sql = format!("SELECT count(*) FROM {table}");
-                let row = db.query_row_as(sql, Vec::new(), |row| {
-                    Ok::<_, crate::store::Error>(row.get::<i64>(0)?)
-                })?;
-                Ok(row.unwrap())
+                crate::store::stored(db, sql, Vec::new())
             };
             let read = |db: &_| Ok((count(db, "run_phase")?, count(db, "run_location")?));
             store.read(read).unwrap()
@@ -1053,13 +1050,12 @@ mod tests {
         let script = session.run_script("return (await tool.agent({prompt: 'Sweep.'})).state;");
         let working = async {
             bounded(provider.invoked.notified()).await;
-            let index = store
+            let index: u32 = store
                 .read(|db| {
                     crate::store::stored(
                         db,
                         "SELECT child_index FROM agent ORDER BY id DESC LIMIT 1",
                         Vec::new(),
-                        |row| Ok(row.get::<u32>(0)?),
                     )
                 })
                 .unwrap();

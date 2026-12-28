@@ -43,24 +43,23 @@ impl Store {
         self.write(|db| {
             let root = live(db, new.root)?;
             audit(db, actor, EventKind::Reported, None, |event| {
-                let existing = optional(
-                    db,
-                    "SELECT node FROM finding WHERE root=?1",
-                    params![root],
-                    |row| Ok(FindingId(row.get(0)?)),
-                )?;
+                let existing =
+                    db.select_one("SELECT node FROM finding WHERE root=?1", params![root])?;
                 let finding = match existing {
                     Some(finding) => {
                         db.execute(
-                            "UPDATE node SET title=?2,body=?3 WHERE id=?1",
-                            params![finding, &new.title, &new.summary],
+                            "UPDATE node SET title=?2 WHERE id=?1",
+                            params![finding, &new.title],
+                        )?;
+                        db.execute(
+                            "UPDATE node_body SET body=?2 WHERE node=?1",
+                            params![finding, &new.summary],
                         )?;
                         finding
                     }
-                    None => FindingId(db.insert(
-                        "INSERT INTO node(kind,title,body) VALUES (?1,?2,?3)",
-                        params![NodeKind::Finding, &new.title, &new.summary],
-                    )?),
+                    None => FindingId(
+                        insert_node(db, NodeKind::Finding, &new.title, &new.summary)?.0,
+                    ),
                 };
                 db.execute(
                     "INSERT INTO finding(node,root,affected,cause,reproduction,fix,not_shown,reported) \
@@ -82,12 +81,10 @@ impl Store {
                 crate::store::ledger::bearing::record_scenarios(db, event, root)?;
                 let mut marks = Marks::of(finding, EventEffect::Changed);
                 marks.text(finding, SearchParts::Words);
-                for candidate in rows(
-                    db,
+                for candidate in db.select::<NodeId>(
                     "SELECT r.candidate FROM candidate_root r JOIN node n ON n.id=r.candidate WHERE \
                      r.root=?1 AND n.merged_into IS NULL",
                     params![root],
-                    |row| Ok(NodeId(row.get(0)?)),
                 )? {
                     marks.mark(candidate, EventEffect::Concerns);
                 }

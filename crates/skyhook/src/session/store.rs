@@ -10,7 +10,7 @@ use std::{
 
 use super::{
     Command, CoreState, ExtensionDb, JobRow, Plan, Reads, Schema, SessionError, SharedDb, Wait,
-    core, db, schema::Format,
+    core, db,
 };
 use crate::db::DbError;
 use crate::session::observation::Sent;
@@ -322,7 +322,7 @@ impl SessionStore {
 
     /// What no agent of a session `host` made, of `schema`, is granted, and where `ran`
     /// asks, the mode its root runs in as it recorded it: read without decoding the session
-    /// or taking its lock unless it first needs an upgrade.
+    /// or taking its lock.
     pub(crate) async fn reopening(
         root: &Path,
         id: SessionId,
@@ -334,22 +334,7 @@ impl SessionStore {
             let mode = ran.then(|| db::root_mode(db)).transpose()?.flatten();
             Ok((db::blocked(db)?, mode))
         };
-        let probe = move |db: &crate::db::Db, format| match format {
-            Format::Current => read(db).map(Some),
-            Format::Earlier(_) => Ok(None),
-        };
-        if let Some(state) = Self::probe(root, id, host, schema, probe).await? {
-            return Ok(state);
-        }
-        // Launch needs current projections before it can prepare the product. Upgrade
-        // under the same ownership lock as an ordinary open, without starting the core.
-        let (directory, host) = (root.join(id.to_string()), host.clone());
-        blocking(move || {
-            let _lock = lock_session(&directory, id)?;
-            let db = schema.open(&directory.join(DATABASE_FILE), id, &host)?;
-            Ok(read(&db)?)
-        })
-        .await
+        Self::read_only(root, id, host, schema, read).await
     }
 
     /// A session list row of a session `host` made, of `schema`, without decoding the
@@ -360,36 +345,20 @@ impl SessionStore {
         host: &HostName,
         schema: Schema,
     ) -> Result<SessionSummary, SessionError> {
-        let read = move |db: &crate::db::Db| Ok(db::summary(db, schema.presentation(), false)?.0);
-        Self::read_only(root, id, host, schema, read).await
+        Ok(Self::found(root, id, host, schema, false).await?.0)
     }
 
-    /// [`summary`](Self::summary), with the first text the session's
-    /// root was sent, which a search finds the session by.
+    /// [`summary`](Self::summary), and with `prompts` the first text the session's root was
+    /// sent, which a search finds the session by.
     pub async fn found(
-        root: &Path,
-        id: SessionId,
-        host: &HostName,
-        schema: Schema,
-    ) -> Result<(SessionSummary, Option<FirstPrompt>), SessionError> {
-        let read = move |db: &crate::db::Db| db::summary(db, schema.presentation(), true);
-        Self::read_only(root, id, host, schema, read).await
-    }
-
-    /// An ephemeral local list row, including an earlier session the user can resume
-    /// to upgrade. Its partial row must not replace an indexed summary.
-    pub(crate) async fn discover(
         root: &Path,
         id: SessionId,
         host: &HostName,
         schema: Schema,
         prompts: bool,
     ) -> Result<(SessionSummary, Option<FirstPrompt>), SessionError> {
-        Self::probe(root, id, host, schema, move |db, format| match format {
-            Format::Current => db::summary(db, schema.presentation(), prompts),
-            Format::Earlier(_) => db::candidate(db, prompts),
-        })
-        .await
+        let read = move |db: &crate::db::Db| db::summary(db, schema.presentation(), prompts);
+        Self::read_only(root, id, host, schema, read).await
     }
 
     /// Run `read` against one snapshot of a session `host` made, of `schema`, that may
@@ -401,28 +370,14 @@ impl SessionStore {
         schema: Schema,
         read: impl FnOnce(&crate::db::Db) -> Result<T, DbError> + Send + 'static,
     ) -> Result<T, SessionError> {
-        Self::probe(root, id, host, schema, move |db, format| {
-            format.current()?;
-            read(db)
-        })
-        .await
-    }
-
-    pub(super) async fn probe<T: Send + 'static>(
-        root: &Path,
-        id: SessionId,
-        host: &HostName,
-        schema: Schema,
-        read: impl FnOnce(&crate::db::Db, Format) -> Result<T, DbError> + Send + 'static,
-    ) -> Result<T, SessionError> {
         let (path, host) = (root.join(id.to_string()).join(DATABASE_FILE), host.clone());
         blocking(move || {
             if !path.is_file() {
                 return Err(SessionError::NotFound(id));
             }
             crate::db::Own::new(path, db::opener()).read(|db| {
-                let format = schema.inspect(db, id, &host)?;
-                Ok(read(db, format)?)
+                schema.inspect(db, id, &host)?;
+                Ok(read(db)?)
             })
         })
         .await
@@ -508,8 +463,8 @@ impl SessionStore {
         // other reads.
         let pool = crate::db::ReadPool::new(path.clone(), db::opener());
         let own = crate::db::Own::new(path, db::opener());
-        let reads = Reads::Pool(Arc::new(pool), schema.latest());
-        let core_reads = Reads::Own(Arc::new(own), schema.latest());
+        let reads = Reads::Pool(Arc::new(pool));
+        let core_reads = Reads::Own(Arc::new(own));
         let state = (state, observed);
         let core_journal = Journal {
             session: id,
@@ -863,7 +818,6 @@ mod tests {
         let image = ProductImage::layered(
             "notes",
             "CREATE TABLE note(agent INTEGER REFERENCES agent(id)) STRICT;",
-            &[],
         );
         // Foreign keys must already be enforced when the product seeds its tables,
         // before any agent has been journaled.

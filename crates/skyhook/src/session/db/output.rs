@@ -5,8 +5,8 @@
 use std::{io::Write as _, path::PathBuf};
 
 use super::{
-    Db, DbError, DbResult, Reads, SharedDb, SqlText, corrupt, decode::parsed, enum_column,
-    optional_enum_column, params, rejected, u64_of as integer,
+    Cells, Db, DbError, DbResult, Reads, Selected, SharedDb, corrupt, params, rejected,
+    u64_of as integer,
 };
 use skyhook_base::path::TargetPath;
 use skyhook_config::target::Revisions;
@@ -71,10 +71,8 @@ fn write_chunks(
     for piece in data.chunks(CHUNK_BYTES) {
         let body = BlobDigest::of(piece);
         db.execute(
-            SqlText::Once(
-                "INSERT INTO job_capture_body (sha256, data) VALUES (?1, ?2) \
-                 ON CONFLICT (sha256) DO NOTHING",
-            ),
+            "INSERT INTO job_capture_body (sha256, data) VALUES (?1, ?2) \
+             ON CONFLICT (sha256) DO NOTHING",
             params![body, piece],
         )?;
         db.execute(
@@ -232,9 +230,14 @@ pub(crate) struct Product {
     pub inspection: bool,
 }
 
-/// The schema checks pointer spelling on insert; a row that fails here is corrupt.
-fn pointer(row: &libsql::Row, index: i32) -> DbResult<FieldPointer> {
-    FieldPointer::try_from(row.get::<String>(index)?).map_err(|error| corrupt(error.to_string()))
+impl Selected for CaptureExtent {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            bytes: integer(cells.integer()?),
+            newlines: integer(cells.integer()?),
+            ends_line: cells.read()?,
+        })
+    }
 }
 
 /// The file the session moved `capture` to, and how much of it the capture holds.
@@ -243,12 +246,8 @@ fn spilled(db: &Db, capture: i64) -> DbResult<Option<(PathBuf, CaptureExtent)>> 
         "SELECT path, bytes, newlines, ends_line FROM job_capture_spill WHERE capture = ?1",
         params![capture],
         |row| {
-            let extent = CaptureExtent {
-                bytes: integer(row.get(1)?),
-                newlines: integer(row.get(2)?),
-                ends_line: row.get(3)?,
-            };
-            Ok((PathBuf::from(row.get::<String>(0)?), extent))
+            let mut cells = Cells::of(row);
+            Ok((PathBuf::from(cells.text()?), cells.read()?))
         },
     )
 }
@@ -269,12 +268,13 @@ fn last_chunk(db: &Db, capture: i64) -> DbResult<Option<(CaptureExtent, Chunk)>>
          WHERE k.capture = ?1 ORDER BY k.byte_offset DESC LIMIT 1",
         params![capture],
         |row| {
+            let mut cells = Cells::of(row);
             let start = CaptureExtent {
-                bytes: integer(row.get(0)?),
-                newlines: integer(row.get(1)?),
+                bytes: integer(cells.integer()?),
+                newlines: integer(cells.integer()?),
                 ends_line: false,
             };
-            let data = row.get::<Vec<u8>>(2)?;
+            let data = cells.read::<Vec<u8>>()?;
             Ok((start.after(&data), (start.bytes, data)))
         },
     )
@@ -290,12 +290,11 @@ impl SharedDb {
     ) -> Result<Option<i64>, DbError> {
         let (job, generation) = run.key();
         let created = self.write(|db| {
-            db.query_row(
+            db.select_one::<i64>(
                 "INSERT INTO job_capture (job, generation, pointer, capture_kind) \
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT (job, generation, pointer) DO NOTHING \
                  RETURNING id",
                 params![job, generation, pointer, kind],
-                |row| Ok(row.get::<i64>(0)?),
             )
         });
         Ok(created?)
@@ -357,12 +356,11 @@ impl SharedDb {
         extent: CaptureExtent,
         (file, path): (&mut std::fs::File, &TargetPath),
     ) -> std::io::Result<()> {
-        let rows = self.lock().query(
+        let rows = self.lock().select::<Vec<u8>>(
             "SELECT b.data FROM job_capture_chunk k \
                JOIN job_capture_body b ON b.sha256 = k.sha256 \
              WHERE k.capture = ?1 ORDER BY k.byte_offset",
             params![capture],
-            |row| Ok(row.get::<Vec<u8>>(0)?),
         );
         let rows = rows.map_err(std::io::Error::other)?;
         let copied =
@@ -473,7 +471,10 @@ fn route(db: &Db, (job, generation): (u64, i64)) -> DbResult<Revisions> {
            JOIN target_revision r ON r.id = o.revision JOIN target t ON t.id = r.target \
          WHERE o.job = ?1 AND o.generation = ?2 ORDER BY o.position",
         params![job, generation],
-        |row| Ok((parsed(row.get(0)?)?, integer(row.get(1)?))),
+        |row| {
+            let mut cells = Cells::of(row);
+            Ok((cells.read()?, integer(cells.integer()?)))
+        },
     )
 }
 
@@ -486,8 +487,9 @@ pub(in crate::session) fn own_spills(db: &Db) -> DbResult<Vec<(Revisions, Vec<St
          ORDER BY job, generation, file, position",
         Vec::new(),
         |row| {
-            let file = (integer(row.get(0)?), row.get(1)?, row.get(2)?);
-            Ok((file, row.get::<String>(3)?))
+            let mut cells = Cells::of(row);
+            let file = (integer(cells.integer()?), cells.read()?, cells.read()?);
+            Ok((file, cells.read::<String>()?))
         },
     )? {
         match files.last_mut() {
@@ -522,23 +524,22 @@ fn captures(db: &Db, key @ (job, generation): (u64, i64)) -> DbResult<Vec<Captur
          ORDER BY c.pointer",
         params![job, generation],
         |row| {
-            let text = |index| row.get::<Option<String>>(index);
-            let extent = |index| {
-                Ok::<_, DbError>(CaptureExtent {
-                    bytes: integer(row.get(index)?),
-                    newlines: integer(row.get(index + 1)?),
-                    ends_line: row.get(index + 2)?,
-                })
+            let mut cells = Cells::of(row);
+            let (id, pointer, referenced, detection) = cells.read()?;
+            let spilled = match cells.read::<Option<String>>()? {
+                Some(path) => Some((path.into(), cells.read::<CaptureExtent>()?)),
+                None => {
+                    cells.skip(3);
+                    None
+                }
             };
-            let (bytes, filed) = match (text(4)?, text(8)?) {
+            let (bytes, filed) = match (spilled, cells.read::<Option<TargetPath>>()?) {
                 (None, None) => (CaptureBytes::Rows, 0),
-                (Some(path), None) => {
-                    let (path, extent) = (path.into(), extent(5)?);
+                (Some((path, extent)), None) => {
                     (CaptureBytes::Spilled { path, extent }, extent.bytes)
                 }
                 (None, Some(path)) => {
-                    let (path, extent) = (TargetPath::new(path), extent(9)?);
-                    let tail = row.get(12)?;
+                    let (extent, tail) = cells.read()?;
                     (
                         on_target(SpilledStream { path, extent, tail }),
                         extent.bytes,
@@ -547,12 +548,12 @@ fn captures(db: &Db, key @ (job, generation): (u64, i64)) -> DbResult<Vec<Captur
                 _ => return Err(corrupt("a capture is in more than one file")),
             };
             Ok(CaptureRow {
-                id: row.get(0)?,
-                pointer: pointer(row, 1)?,
-                referenced: row.get::<i64>(2)? != 0,
-                detection: optional_enum_column(row, 3)?,
+                id,
+                pointer,
+                referenced,
+                detection,
                 bytes,
-                empty: filed == 0 && row.get::<i64>(13)? == 0,
+                empty: filed == 0 && !Cells::from(row, 13).read::<bool>()?,
             })
         },
     )
@@ -577,15 +578,15 @@ fn product(db: &Db, (job, generation): (u64, i64)) -> DbResult<Option<(Product, 
         "SELECT result, captures_complete, inspection FROM job_output WHERE job = ?1 AND generation = ?2",
         params![job, generation],
         |row| {
-            let result = row.get::<Option<String>>(0)?;
-            let bytes = result.as_ref().map_or(0, String::len);
+            let mut cells = Cells::of(row);
+            let result = if cells.null() { cells.skip(1); None } else { Some(cells.text()?) };
+            let bytes = result.map_or(0, str::len);
             let product = Product {
                 result: result
-                    .as_deref()
                     .map(super::decode::parse_json)
                     .transpose()?,
-                captures_complete: row.get(1)?,
-                inspection: row.get(2)?,
+                captures_complete: cells.read()?,
+                inspection: cells.read()?,
             };
             Ok((product, bytes))
         },
@@ -593,11 +594,10 @@ fn product(db: &Db, (job, generation): (u64, i64)) -> DbResult<Option<(Product, 
 }
 
 fn presented(db: &Db, (job, generation): (u64, i64)) -> DbResult<Presented> {
-    let fields = db.query(
+    let fields = db.select(
         "SELECT pointer, presentation FROM job_field_presentation \
          WHERE job = ?1 AND generation = ?2",
         params![job, generation],
-        |row| Ok((pointer(row, 0)?, enum_column(row, 1)?)),
     )?;
     Ok(fields.into_iter().collect())
 }
@@ -615,7 +615,10 @@ fn chunks(db: &Db, capture: i64, offset: u64, length: u64) -> DbResult<Vec<Chunk
            AND k.byte_offset < ?2 + ?3 \
          ORDER BY k.byte_offset",
         params![capture, offset, length],
-        |row| Ok((integer(row.get(0)?), row.get::<Vec<u8>>(1)?)),
+        |row| {
+            let mut cells = Cells::of(row);
+            Ok((integer(cells.integer()?), cells.read()?))
+        },
     )
 }
 
@@ -628,12 +631,11 @@ impl Reads {
     ) -> DbResult<std::collections::BTreeMap<FieldPointer, i64>> {
         let (job, generation) = run.key();
         let rows = self.read(|db| {
-            db.query(
+            db.select(
                 "SELECT c.pointer, c.id FROM job_capture c \
                  WHERE c.job = ?1 AND c.generation = ?2 \
                    AND NOT EXISTS (SELECT 1 FROM job_capture_staged s WHERE s.capture = c.id)",
                 params![job, generation],
-                |row| Ok((pointer(row, 0)?, row.get(1)?)),
             )
         })?;
         Ok(rows.into_iter().collect())
@@ -682,7 +684,10 @@ impl Reads {
                  WHERE capture = ?1 AND first_line <= ?2 \
                  ORDER BY first_line DESC, byte_offset DESC LIMIT 1",
                 params![capture, line - 2],
-                |row| Ok((integer(row.get(0)?), integer(row.get::<i64>(1)?) + 1)),
+                |row| {
+                    let (offset, line) = Cells::of(row).read()?;
+                    Ok((integer(offset), integer(line) + 1))
+                },
             )
         })?;
         Ok(chunk.unwrap_or((0, 1)))

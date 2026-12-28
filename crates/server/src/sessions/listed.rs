@@ -56,12 +56,12 @@ impl Told {
         };
         let was = index::watched(db, key, read)?;
         if let Some((row, held)) = &self.row {
-            let before = was.as_ref().map(|old| &old.row.summary.turn);
-            index::write(db, key, row, *held, before)?;
+            index::write(db, key, row, *held)?;
         }
-        if let Some(prompt) = &self.prompt {
-            index::prompted(db, key.0, key.1, prompt)?;
-        }
+        let prompt = match &self.prompt {
+            Some(prompt) => Some(index::prompted(db, key.0, key.1, prompt)?),
+            None => None,
+        };
         let Some(mut was) = was else {
             return Ok(None);
         };
@@ -88,7 +88,7 @@ impl Told {
             }
             None => was.row.clone(),
         };
-        let prompt = self.prompt.as_ref().or(was.prompt.as_ref()).cloned();
+        let prompt = prompt.map(Arc::new).or_else(|| was.prompt.clone());
         Ok(RowChange::between(
             Some(was),
             Some(skyhook_display::Told { row, prompt }),
@@ -233,9 +233,11 @@ impl Server {
         for (account, session, product, last) in unsettled {
             let sessions = self.layers.sessions(account);
             let read = match products.get(&product) {
-                Ok(hosted) => SessionStore::found(&sessions, session, &product, hosted.schema())
-                    .await
-                    .ok(),
+                Ok(hosted) => {
+                    SessionStore::found(&sessions, session, &product, hosted.schema(), true)
+                        .await
+                        .ok()
+                }
                 Err(_) => None,
             };
             let (summary, held, prompt) = match (read, last) {
@@ -531,7 +533,7 @@ pub(super) mod tests {
                 let key = (alice, session);
                 index::insert(db, key, &product, &Rooted::Scratch)?;
                 if reported {
-                    index::write(db, key, &left, Some(Held::Here), None)?;
+                    index::write(db, key, &left, Some(Held::Here))?;
                 }
                 Ok::<_, DbError>(())
             };

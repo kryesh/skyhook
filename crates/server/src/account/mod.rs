@@ -4,8 +4,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use libsql::Row;
-use skyhook::db::{Db, DbResult, corrupt, enum_column, params};
+use skyhook::db::{Cell, Cells, Db, DbResult, Selected, corrupt, params, spelled, spelling};
 use skyhook_base::{enums::Kinds, label};
 pub(crate) use skyhook_display::accounts::{Access, Role};
 use skyhook_display::accounts::{AccountDelta, AccountRecord};
@@ -34,7 +33,7 @@ pub(crate) use sign_in::{Asker, Caller, Leave, SignIn, SignInId};
 pub use skyhook_display::accounts::{AccountName, InvalidAccountName};
 
 /// The account name the store holds as `name`.
-pub(crate) fn stored_name(name: String) -> DbResult<AccountName> {
+pub(crate) fn stored_name(name: &str) -> DbResult<AccountName> {
     (name.parse()).map_err(|_| corrupt(format!("{name:?} is no account name")))
 }
 
@@ -60,9 +59,13 @@ impl Nickname {
     pub(crate) fn reported(text: &str) -> Option<Self> {
         label::nearest(text).map(Self)
     }
+}
 
-    fn stored(text: String) -> DbResult<Self> {
-        (text.try_into()).map_err(|_| corrupt("a stored nickname is no label"))
+impl Cell for Nickname {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        String::take(cells)?
+            .try_into()
+            .map_err(|_| corrupt("a stored nickname is no label"))
     }
 }
 
@@ -75,8 +78,16 @@ pub(crate) enum Made {
     Oidc(Identity),
 }
 
+spelled!(Kind);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AccountId(pub(crate) i64);
+
+impl Cell for AccountId {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        cells.integer().map(Self)
+    }
+}
 
 impl AccountId {
     /// The account whose rows are `layer` as this account has it: none for the system's.
@@ -115,7 +126,7 @@ pub(crate) struct AccountChange {
     pub(crate) delta: AccountDelta,
 }
 
-/// The columns [`Account::read`] reads, of an `account a`.
+/// The columns [`Account`] reads, of an `account a`.
 macro_rules! account_columns {
     () => {
         "a.id, a.name, a.role, a.created, a.nickname, a.kind, \
@@ -124,25 +135,28 @@ macro_rules! account_columns {
 }
 use account_columns;
 
-impl Account {
-    fn read(row: &Row, first: i32) -> DbResult<Self> {
-        let access = match enum_column(row, first + 5)? {
-            Kind::Local => Access::Local {
-                password: row.get::<i64>(first + 6)? != 0,
-            },
-            Kind::Oidc => Access::Oidc,
-        };
-        let nickname = row.get::<Option<String>>(first + 4)?;
+impl Selected for Account {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
         Ok(Self {
-            id: AccountId(row.get(first)?),
-            name: crate::account::stored_name(row.get(first + 1)?)?,
-            role: enum_column(row, first + 2)?,
-            created: row.get(first + 3)?,
-            nickname: nickname.map(Nickname::stored).transpose()?,
-            access,
+            id: cells.read()?,
+            name: stored_name(cells.text()?)?,
+            role: spelling(cells)?,
+            created: cells.read()?,
+            nickname: cells.read()?,
+            access: match cells.read()? {
+                Kind::Local => Access::Local {
+                    password: cells.read()?,
+                },
+                Kind::Oidc => {
+                    cells.skip(1);
+                    Access::Oidc
+                }
+            },
         })
     }
+}
 
+impl Account {
     /// Its record, as it crosses to whoever is shown it.
     pub(crate) fn record(&self) -> AccountRecord {
         AccountRecord {
@@ -171,7 +185,8 @@ impl Account {
     pub(crate) fn others(db: &Db, except: AccountId) -> DbResult<Vec<(AccountId, AccountName)>> {
         let sql = "SELECT id, name FROM account WHERE id != ?1 ORDER BY name";
         db.query(sql, params![except.0], |row| {
-            Ok((AccountId(row.get(0)?), stored_name(row.get(1)?)?))
+            let mut cells = Cells::of(row);
+            Ok((cells.read()?, stored_name(cells.text()?)?))
         })
     }
 
@@ -181,7 +196,7 @@ impl Account {
             account_columns!(),
             " FROM account a WHERE a.name = ?1"
         );
-        db.query_row(sql, params![name.as_str()], |row| Self::read(row, 0))
+        db.select_one(sql, params![name.as_str()])
     }
 
     fn named(db: &Db, name: &AccountName) -> Result<Self, Error> {
@@ -194,7 +209,7 @@ impl Account {
             account_columns!(),
             " FROM account a WHERE a.id = ?1"
         );
-        db.query_row(sql, params![id.0], |row| Self::read(row, 0))
+        db.select_one(sql, params![id.0])
     }
 
     /// Every account, by name.
@@ -204,7 +219,7 @@ impl Account {
             account_columns!(),
             " FROM account a ORDER BY a.name"
         );
-        db.query(sql, Vec::new(), |row| Self::read(row, 0))
+        db.select(sql, Vec::new())
     }
 
     fn insert(db: &Db, name: AccountName, role: Role, made: Made) -> Result<Self, Error> {
@@ -245,7 +260,7 @@ impl Account {
             return Ok(());
         }
         let sql = "SELECT 1 FROM account WHERE role = ?1 AND id != ?2";
-        let another = db.query_row(sql, params![Role::Admin, self.id.0], |_| Ok(()))?;
+        let another = db.select_one(sql, params![Role::Admin, self.id.0])?;
         another.ok_or_else(|| Error::LastAdmin(self.name.clone()))
     }
 
@@ -456,9 +471,7 @@ impl Accounts {
         let account = caller.account.id.0;
         let read = move |db: &Db| {
             let sql = "SELECT hash FROM password WHERE account = ?1";
-            db.query_row(sql, params![account], |row| {
-                PasswordHash::stored(&row.get::<String>(0)?)
-            })
+            db.select_one(sql, params![account])
         };
         let hash = self.db.read(read).await?;
         let proven = hasher.proves(current, hash).await;

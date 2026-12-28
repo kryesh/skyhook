@@ -95,10 +95,10 @@ impl ExtensionDb {
                 return Err(SessionError::NotFound(id));
             }
             let own = Own::new(path, db::opener());
-            own.read(|db| Ok::<_, SessionError>(schema.inspect(db, id, &host)?.current()?))?;
+            own.read(|db| schema.inspect(db, id, &host))?;
             Ok(Self {
                 session: id,
-                reads: Reads::Own(Arc::new(own), schema.latest()),
+                reads: Reads::Own(Arc::new(own)),
                 access: Access::Inspecting,
             })
         })
@@ -143,13 +143,8 @@ impl ExtensionDb {
     /// connection or the inspector's own.
     fn reads(&self) -> Reads {
         match (&self.reads, &self.access) {
-            (Reads::Pool(pool, _), _) if pool.holds() => self.reads.clone(),
-            (
-                _,
-                Access::Session {
-                    db, turn, shared, ..
-                },
-            ) => Reads::Writer(db.clone(), turn.clone(), shared.schema.latest()),
+            (Reads::Pool(pool), _) if pool.holds() => self.reads.clone(),
+            (_, Access::Session { db, turn, .. }) => Reads::Writer(db.clone(), turn.clone()),
             (reads, Access::Inspecting) => reads.clone(),
         }
     }
@@ -280,10 +275,8 @@ pub(crate) mod tests {
     const DDL: &str = "CREATE TABLE fixture_kind(name TEXT PRIMARY KEY) STRICT; \
          CREATE TABLE fixture(id INTEGER PRIMARY KEY, note TEXT NOT NULL) STRICT;";
 
-    pub(crate) const TABLES: Schema = Schema::extended(
-        crate::session::ProductImage::layered("fixture", DDL, &[]),
-        seed,
-    );
+    pub(crate) const TABLES: Schema =
+        Schema::extended(crate::session::ProductImage::layered("fixture", DDL), seed);
 
     /// Products share a session format; the singleton names the owning product.
     #[tokio::test]
@@ -352,20 +345,11 @@ pub(crate) mod tests {
         reopened.close().await.unwrap();
         drop(reopened);
 
-        // The inspector and both kinds of retained reader predate this change. A
-        // later snapshot must not pass the new format to the old product.
         let path = sessions.join(id.to_string()).join(DATABASE_FILE);
         let raw = Db::connect(&path, crate::db::OpenMode::Open).unwrap();
         raw.batch(&format!("PRAGMA user_version = {}", ours + 1))
             .unwrap();
         drop(raw);
-        let pooled = tables.clone();
-        let held = tables.reading(move || pooled.read(note)).await;
-        for read in [inspected.read(note), tables.read(note), held] {
-            assert!(
-                matches!(read, Err(SessionError::Unsupported(Foreign::Version(v))) if v == ours + 1)
-            );
-        }
         for schema in [TABLES, Schema::JOURNAL] {
             assert!(matches!(
                 SessionStore::open(sessions, id, &host, schema).await,

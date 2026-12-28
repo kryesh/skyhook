@@ -136,7 +136,7 @@ mod tests {
         let child = start_child(&store, &agent, 0, None, root.path()).await;
         let prompt = async || {
             let live = store.read(CoreState::prompt);
-            let read = SessionStore::found(&sessions, store.id(), &product, Schema::JOURNAL);
+            let read = SessionStore::found(&sessions, store.id(), &product, Schema::JOURNAL, true);
             assert_eq!(read.await.unwrap().1, live);
             live.map(String::from)
         };

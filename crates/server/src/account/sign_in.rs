@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
-use skyhook::db::{Db, DbResult, params};
+use skyhook::db::{Cell, Cells, Db, DbResult, params, spelling};
 
 use super::{
     Account, AccountId, Accounts, Error, Password, PasswordHash, Proven, Role, account_columns,
@@ -31,6 +31,12 @@ const DISPLAYED: TimeDelta = TimeDelta::days(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub(crate) struct SignInId(pub(super) i64);
+
+impl Cell for SignInId {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        cells.integer().map(Self)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct SignIn {
@@ -141,23 +147,21 @@ impl Asker {
     /// The account it asks as, as the store holds it now, unless it no longer may: a
     /// leave as [`Leave::stands`] finds it, a peer while it is enrolled.
     pub(crate) fn stands(self, db: &Db) -> DbResult<Result<Account, Denied>> {
-        self.check(db, standing!(account_columns!()), |row| {
-            let account = Account::read(row, 0)?;
+        self.check(db, standing!(account_columns!()), |cells| {
+            let account: Account = cells.read()?;
             Ok((account.role, account))
         })
     }
 
     pub(crate) fn admit(self, db: &Db) -> DbResult<Result<(), Denied>> {
-        self.check(db, standing!("a.role"), |row| {
-            Ok((skyhook::db::enum_column(row, 0)?, ()))
-        })
+        self.check(db, standing!("a.role"), |cells| Ok((spelling(cells)?, ())))
     }
 
     fn check<T>(
         self,
         db: &Db,
         (signed, enrolled): (&'static str, &'static str),
-        read: impl FnOnce(&libsql::Row) -> DbResult<(Role, T)>,
+        read: impl FnOnce(&mut Cells<'_>) -> DbResult<(Role, T)>,
     ) -> DbResult<Result<T, Denied>> {
         let (sql, values, asking, absent) = match self {
             Self::Signed(leave) => (
@@ -173,7 +177,8 @@ impl Asker {
                 Denied::Revoked,
             ),
         };
-        Ok(match db.query_row(sql, values, read)? {
+        let found = db.query_row(sql, values, |row| read(&mut Cells::of(row)))?;
+        Ok(match found {
             None => Err(absent),
             Some((role, _)) if matches!(asking, Asking::Admin) && role != Role::Admin => {
                 Err(Denied::NotAdmin)
@@ -208,7 +213,7 @@ pub(super) fn end(
     sql: &'static str,
     values: Vec<libsql::Value>,
 ) -> DbResult<usize> {
-    let ended = db.query(sql, values, |row| Ok(SignInId(row.get(0)?)))?;
+    let ended = db.select(sql, values)?;
     online.signed_out(&ended);
     Ok(ended.len())
 }
@@ -257,13 +262,9 @@ impl Accounts {
                 account_columns!(),
                 " FROM account a LEFT JOIN password p ON p.account = a.id WHERE a.name = ?1"
             );
-            db.query_row(sql, params![sought], |row| -> DbResult<_> {
-                let hash = row.get::<Option<String>>(0)?;
-                let hash = hash.as_deref().map(PasswordHash::stored).transpose()?;
-                Ok((Account::read(row, 1)?, hash))
-            })
+            db.select_one::<(Option<PasswordHash>, Account)>(sql, params![sought])
         };
-        let (account, hash) = self.db.read(read).await?.unzip();
+        let (hash, account) = self.db.read(read).await?.unzip();
         let proven = hasher.proves(password, hash.flatten()).await;
         match (account, proven) {
             (Some(account), Some(proven)) => Ok((account, proven)),
@@ -290,7 +291,7 @@ impl Accounts {
             // Nothing is inserted for an account deleted, or a password replaced,
             // since it was read.
             let sql = "SELECT 1 FROM password WHERE account = ?1 AND hash = ?2";
-            let held = db.query_row(sql, params![id.0, proven.stored()], |_| Ok(()))?;
+            let held = db.select_one::<()>(sql, params![id.0, proven.stored()])?;
             held.ok_or(Error::Credentials)?;
             record(db, &online, id, hash, Utc::now())
         };
@@ -312,21 +313,15 @@ impl Accounts {
                 " FROM sign_in s JOIN account a ON a.id = s.account \
                  WHERE s.token_hash = ?1 AND s.used > ?2"
             );
-            db.query_row(sql, params![hash, stale(now)], |row| {
-                let caller = Caller {
-                    account: Account::read(row, 2)?,
-                    sign_in: SignInId(row.get(0)?),
-                };
-                Ok((caller, row.get::<i64>(1)?))
-            })
+            db.select_one::<(SignInId, i64, Account)>(sql, params![hash, stale(now)])
         };
-        let Some((caller, used)) = self.db.read(read).await? else {
+        let Some((sign_in, used, account)) = self.db.read(read).await? else {
             return Ok(None);
         };
         if now.timestamp_millis() - used >= REFRESH.num_milliseconds() {
-            self.used(caller.sign_in, now).await?;
+            self.used(sign_in, now).await?;
         }
-        Ok(Some(caller))
+        Ok(Some(Caller { sign_in, account }))
     }
 
     /// Record a use of `sign_in`, which holds a display connection open, each day for as
@@ -361,11 +356,12 @@ impl Accounts {
             let sql = "SELECT id, created, used FROM sign_in \
                        WHERE account = ?1 AND used > ?2 ORDER BY id";
             db.query(sql, params![account.0, stale(now)], |row| {
-                let id = SignInId(row.get(0)?);
+                let mut cells = Cells::of(row);
+                let id = cells.read()?;
                 Ok(SignIn {
                     id,
-                    created: time(row.get(1)?)?,
-                    used: time(row.get(2)?)?,
+                    created: time(cells.integer()?)?,
+                    used: time(cells.integer()?)?,
                     current: id == current,
                 })
             })

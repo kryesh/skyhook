@@ -1,13 +1,12 @@
 //! Personal preferences shared by the server and standalone stores. The caller
 //! supplies the account and place and owns the transaction for each operation.
 
-use libsql::Row;
 use skyhook_display::{
     Preferences, Selection, config::delegation::ModelChoice, identity::HostName,
     provider::model::ModelRef,
 };
 
-use super::{Db, DbResult, corrupt, params, utf8};
+use super::{Cells, Db, DbResult, Selected, corrupt, params, utf8};
 
 /// The host supplies the foreign key clauses for the identities it owns.
 pub fn install(db: &Db, account: &str, peer: &str) -> DbResult<()> {
@@ -25,23 +24,33 @@ where
     T::try_from(utf8(bytes, field)?).map_err(|error| corrupt(error.to_string()))
 }
 
-fn choice(row: &Row) -> DbResult<ModelChoice> {
-    let item = row.get(1)?;
-    Ok(match row.get::<Option<Vec<u8>>>(0)? {
-        Some(provider) => ModelChoice::Model(ModelRef::new(
-            name(provider, "provider")?,
-            name(item, "model")?,
-        )),
-        None => ModelChoice::Delegation(name(item, "delegation")?),
-    })
+impl Selected for ModelChoice {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let (provider, item) = cells.read()?;
+        Ok(match provider {
+            Some(provider) => ModelChoice::Model(ModelRef::new(
+                name(provider, "provider")?,
+                name(item, "model")?,
+            )),
+            None => ModelChoice::Delegation(name(item, "delegation")?),
+        })
+    }
+}
+
+impl Selected for Selection {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            choice: cells.read()?,
+            mode: name(cells.read()?, "mode")?,
+        })
+    }
 }
 
 pub fn recent(db: &Db, user: i64) -> DbResult<Vec<ModelChoice>> {
-    db.query(
+    db.select(
         "SELECT CAST(provider AS BLOB), CAST(name AS BLOB) FROM preference_choice \
          WHERE account = ?1 ORDER BY last_used DESC",
         params![user],
-        choice,
     )
 }
 
@@ -52,27 +61,20 @@ pub fn selection(
     path: &str,
     product: &HostName,
 ) -> DbResult<Option<Selection>> {
-    db.query_row(
+    db.select_one(
         "SELECT CAST(c.provider AS BLOB), CAST(c.name AS BLOB), CAST(s.mode AS BLOB) \
          FROM preference_selection s JOIN preference_choice c \
          ON c.account = s.account AND c.id = s.choice \
          WHERE s.account = ?1 AND ifnull(s.peer, 0) = ifnull(?2, 0) \
          AND s.path = ?3 AND s.product = ?4",
         params![user, peer, path, product.as_str()],
-        |row| {
-            Ok(Selection {
-                choice: choice(row)?,
-                mode: name(row.get(2)?, "mode")?,
-            })
-        },
     )
 }
 
 pub fn shown(db: &Db, user: i64) -> DbResult<bool> {
-    let sidebar = db.query_row(
+    let sidebar = db.select_one(
         "SELECT shown FROM preference_sidebar WHERE account = ?1",
         params![user],
-        |row| Ok(row.get(0)?),
     )?;
     Ok(sidebar.unwrap_or(Preferences::default().sidebar))
 }
@@ -91,14 +93,13 @@ pub fn submit(
         ModelChoice::Delegation(name) => (None, name.as_str()),
     };
     let choice = db
-        .query_row(
+        .select_one::<i64>(
             "INSERT INTO preference_choice (account, provider, name, last_used) \
              SELECT ?1, ?2, ?3, ifnull(max(last_used), 0) + 1 \
              FROM preference_choice WHERE account = ?1 \
              ON CONFLICT (account, ifnull(provider, ''), name) \
              DO UPDATE SET last_used = excluded.last_used RETURNING id",
             params![user, provider, name],
-            |row| Ok(row.get::<i64>(0)?),
         )?
         .ok_or_else(|| corrupt("missing preference choice"))?;
     db.execute(

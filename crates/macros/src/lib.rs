@@ -1,5 +1,4 @@
-//! Derives for Skyhook's enums and configuration types, which `skyhook_base` exports
-//! beside the traits they implement.
+//! Derives for Skyhook's enums, configuration types and database rows.
 
 mod decode;
 
@@ -63,6 +62,63 @@ pub fn decode(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     decode::derive(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
+}
+
+/// Read a row in field order. Each field reads as its type, unless marked
+/// `#[select(default)]` to take its default without consuming a column or
+/// `#[select(with = function)]` to be read by `fn(&mut Cells) -> DbResult<T>`.
+#[proc_macro_derive(Selected, attributes(select))]
+pub fn selected(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as DeriveInput);
+    row(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn row(input: &DeriveInput) -> syn::Result<TokenStream> {
+    let name = &input.ident;
+    let Data::Struct(syn::DataStruct {
+        fields: Fields::Named(fields),
+        ..
+    }) = &input.data
+    else {
+        return Err(syn::Error::new_spanned(
+            name,
+            "a selected row is a struct of named fields",
+        ));
+    };
+    let mut reads = Vec::new();
+    for field in &fields.named {
+        let ident = &field.ident;
+        let read = match field.attrs.iter().find(|a| a.path().is_ident("select")) {
+            None => quote!(cells.read()?),
+            Some(attr) => attr.parse_args_with(|input: syn::parse::ParseStream<'_>| {
+                let word: Ident = input.parse()?;
+                if word == "default" {
+                    return Ok(quote!(::std::default::Default::default()));
+                }
+                if word != "with" {
+                    return Err(syn::Error::new(
+                        word.span(),
+                        "expected `default` or `with = function`",
+                    ));
+                }
+                input.parse::<Token![=]>()?;
+                let with: syn::Path = input.parse()?;
+                Ok(quote!(#with(cells)?))
+            })?,
+        };
+        reads.push(quote!(#ident: #read));
+    }
+    let (generics, types, bounds) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #generics ::skyhook::db::Selected for #name #types #bounds {
+            #[inline]
+            fn select(cells: &mut ::skyhook::db::Cells<'_>) -> ::skyhook::db::DbResult<Self> {
+                ::std::result::Result::Ok(Self { #(#reads),* })
+            }
+        }
+    })
 }
 
 /// A data enum's kinds: a unit enum, as visible as the data enum, with a variant of the same

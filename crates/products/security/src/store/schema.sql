@@ -91,6 +91,9 @@ CREATE TABLE event(
 ) STRICT;
 CREATE INDEX event_agent ON event(agent);
 CREATE INDEX event_examined ON event(id) WHERE kind='examined';
+CREATE INDEX event_answered ON event(id) WHERE kind='answered';
+-- When the run's latest record was made: a clock can step back, so the last id's time is not it.
+CREATE INDEX event_at ON event(at);
 
 -- Every graph object; per-kind detail tables share its id. A merged node points at the live
 -- one it was merged into, one hop.
@@ -98,13 +101,19 @@ CREATE TABLE node(
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL REFERENCES node_kind(name),
     title TEXT NOT NULL,
-    body TEXT NOT NULL,
     merged_into INTEGER,
     UNIQUE(id,kind),
     CHECK(merged_into!=id),
     FOREIGN KEY(merged_into,kind) REFERENCES node(id,kind)
 ) STRICT;
-CREATE INDEX node_live ON node(kind) WHERE merged_into IS NULL;
+-- Each node's body, apart from its row: nearly every read passes over a node's kind, title or
+-- merge, few read its body, and a body is several times as long as the rest.
+CREATE TABLE node_body(
+    node INTEGER PRIMARY KEY REFERENCES node(id),
+    body TEXT NOT NULL
+) STRICT;
+-- A kind's live nodes by id. It holds `merged_into` so that a statement testing it reads no row.
+CREATE INDEX node_live ON node(kind,merged_into) WHERE merged_into IS NULL;
 CREATE INDEX node_merged ON node(merged_into) WHERE merged_into IS NOT NULL;
 
 -- The nodes an event of `kind` names, each with the strongest way it bears on it, directly or by

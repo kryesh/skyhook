@@ -7,7 +7,7 @@ use argon2::{
     password_hash::phc::{self, Output, Salt},
 };
 use serde::Deserialize;
-use skyhook::db::{DbResult, Turn, corrupt};
+use skyhook::db::{Cell, Cells, DbResult, Turn, corrupt};
 use zeroize::Zeroizing;
 
 /// A password as someone presents it, to sign in or to make it an account's: any text
@@ -63,17 +63,19 @@ impl FromStr for PasswordHash {
     }
 }
 
+impl Cell for PasswordHash {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let hash = cells.text()?.parse();
+        hash.map_err(|error| corrupt(format!("a stored password hash: {error}")))
+    }
+}
+
 impl PasswordHash {
     /// The hash of `password` at [`COST`], with a new salt. It blocks for as long as
     /// hashing takes.
     pub fn of(password: &Password) -> Result<Self, HashError> {
         let hash = argon2id().hash_password(password.0.as_bytes());
         hash.map(Self).map_err(HashError)
-    }
-
-    pub(crate) fn stored(text: &str) -> DbResult<Self> {
-        let hash = text.parse();
-        hash.map_err(|error| corrupt(format!("a stored password hash: {error}")))
     }
 
     pub fn text(&self) -> String {

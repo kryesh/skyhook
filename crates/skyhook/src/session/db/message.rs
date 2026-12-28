@@ -29,7 +29,7 @@ impl Encoder {
             return self.message(db, message, entry.todos);
         };
         let (call, name) = db
-            .query_row(
+            .select_one::<(i64, String)>(
                 "SELECT c.item, c.name FROM tool_call c \
                  JOIN assistant_item i ON i.id = c.item \
                  JOIN message_commit m ON m.message = i.message \
@@ -38,7 +38,6 @@ impl Encoder {
                  AND NOT EXISTS (SELECT 1 FROM tool_result r WHERE r.call = c.item) \
                  ORDER BY m.entry DESC LIMIT 1",
                 params![entry.agent, &result.call_id],
-                |row| Ok((row.get::<i64>(0)?, row.get::<String>(1)?)),
             )?
             .ok_or_else(|| rejected("tool result answers no open committed call"))?;
         if name != result.name {
@@ -313,10 +312,10 @@ pub(super) fn editions(db: &Db, scope: &Scope<String>, owner: Owner) -> DbResult
         "SELECT entry, text, status FROM todo_item {scope} ORDER BY entry, position",
         owner,
     );
-    grouped(db, query, |row| {
+    grouped(db, query, |_, cells| {
         Ok(TodoItem {
-            text: parsed(row.get(1)?)?,
-            status: enum_column(row, 2)?,
+            text: cells.read()?,
+            status: cells.read()?,
         })
     })
 }
@@ -324,20 +323,33 @@ pub(super) fn editions(db: &Db, scope: &Scope<String>, owner: Owner) -> DbResult
 #[derive(Default)]
 pub(super) struct Messages(HashMap<i64, Message>);
 
-fn blob(sha256: Vec<u8>, bytes: u64) -> DbResult<BlobRef> {
-    Ok(BlobRef {
-        sha256: BlobDigest::from_bytes(crate::db::bytes(sha256)?),
-        bytes,
-    })
+impl Cell for BlobDigest {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let digest = cells
+            .bytes()?
+            .try_into()
+            .map_err(|_| corrupt("stored value is not 32 bytes"))?;
+        Ok(Self::from_bytes(digest))
+    }
 }
 
-/// An image slot selected as (blob, length(blob bytes), format, file) from column `at`.
-pub(super) fn image(row: &Row, at: i32) -> DbResult<ImageRef> {
-    Ok(ImageRef {
-        blob: blob(row.get(at)?, row.get(at + 1)?)?,
-        format: enum_column(row, at + 2)?,
-        file: row.get(at + 3)?,
-    })
+impl Selected for BlobRef {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            sha256: cells.read()?,
+            bytes: cells.read()?,
+        })
+    }
+}
+
+impl Selected for ImageRef {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            blob: cells.read()?,
+            format: cells.read()?,
+            file: cells.read()?,
+        })
+    }
 }
 
 pub(super) fn position(value: i64) -> DbResult<Position> {
@@ -346,56 +358,76 @@ pub(super) fn position(value: i64) -> DbResult<Position> {
         .map_err(|_| corrupt("position does not fit"))
 }
 
-fn state_job(row: &Row) -> DbResult<StateJob> {
-    let agent = (row.get(7)?, row.get(8)?, row.get(9)?);
-    let kind = match (row.get::<Option<String>>(2)?, agent) {
-        (None, (Some(turns), Some(tool_calls), Some(agents))) => StateJobKind::Agent {
-            progress: AgentProgress { turns, tool_calls },
-            agents,
-        },
-        (Some(tool), (None, None, None)) => StateJobKind::Tool { tool },
-        _ => return Err(corrupt("state job progress does not match its tool")),
-    };
-    Ok(StateJob {
-        job: job(row.get(1)?)?,
-        kind,
-        name: parsed_at(row, 3)?,
-        state: enum_column(row, 4)?,
-        target: parsed_at(row, 5)?,
-        age_seconds: row.get(6)?,
-    })
+impl Selected for StateJob {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let (job, tool, name, state, target, age_seconds) = cells.read()?;
+        let kind = match (tool, cells.read()?) {
+            (None, (Some(turns), Some(tool_calls), Some(agents))) => StateJobKind::Agent {
+                progress: AgentProgress { turns, tool_calls },
+                agents,
+            },
+            (Some(tool), (None, None, None)) => StateJobKind::Tool { tool },
+            _ => return Err(corrupt("state job progress does not match its tool")),
+        };
+        Ok(Self {
+            job,
+            kind,
+            name,
+            state,
+            target,
+            age_seconds,
+        })
+    }
 }
 
-/// The event a row of `user_part_job_event` holds, an edited one with its paths, which
-/// it takes from `edited`, where they are held by part and position.
-fn job_event(row: &Row, edited: &mut HashMap<(i64, i64), Vec<TargetPath>>) -> DbResult<JobEvent> {
-    Ok(match enum_column(row, 1)? {
+/// An edited event takes its paths from `edited`, by part and position.
+fn job_event(
+    part: i64,
+    cells: &mut Cells<'_>,
+    edited: &mut HashMap<(i64, i64), Vec<TargetPath>>,
+) -> DbResult<JobEvent> {
+    Ok(match cells.read()? {
         JobEventKind::Message => JobEvent::Message(AgentMessage {
-            id: job(row.get(2)?)?,
-            name: parsed_at(row, 3)?,
-            message: message_at(row, 4)?.ok_or_else(|| corrupt("child message has no source"))?,
-            text: row
-                .get::<Option<String>>(5)?
+            id: cells.read()?,
+            name: cells.read()?,
+            message: cells
+                .read::<Option<MessageSeq>>()?
+                .ok_or_else(|| corrupt("child message has no source"))?,
+            text: cells
+                .read::<Option<String>>()?
                 .ok_or_else(|| corrupt("child message has no text"))?,
         }),
-        JobEventKind::Job => JobEvent::Job(Box::new(parse_json(
-            &row.get::<Option<String>>(6)?
-                .ok_or_else(|| corrupt("job view has no document"))?,
-        )?)),
-        JobEventKind::Host => JobEvent::Host(HostEvent {
-            through: HostCursor::try_from(
-                (row.get::<Option<i64>>(7)?).ok_or_else(|| corrupt("host event has no cursor"))?,
-            )
-            .map_err(|error| corrupt(error.to_string()))?,
-            view: parse_json(
-                &row.get::<Option<String>>(6)?
-                    .ok_or_else(|| corrupt("host event has no view"))?,
-            )?,
-        }),
-        JobEventKind::Edited => JobEvent::Edited {
-            paths: (edited.remove(&(row.get(0)?, row.get(8)?)))
-                .ok_or_else(|| corrupt("an edited event names no file"))?,
-        },
+        JobEventKind::Job => {
+            cells.skip(4);
+            if cells.null() {
+                return Err(corrupt("job view has no document"));
+            }
+            JobEvent::Job(Box::new(parse_json(cells.text()?)?))
+        }
+        JobEventKind::Host => {
+            cells.skip(4);
+            if cells.null() {
+                return Err(corrupt("host event has no view"));
+            }
+            let view = cells.text()?;
+            JobEvent::Host(HostEvent {
+                through: HostCursor::try_from(
+                    cells
+                        .read::<Option<i64>>()?
+                        .ok_or_else(|| corrupt("host event has no cursor"))?,
+                )
+                .map_err(|error| corrupt(error.to_string()))?,
+                view: parse_json(view)?,
+            })
+        }
+        JobEventKind::Edited => {
+            cells.skip(6);
+            JobEvent::Edited {
+                paths: edited
+                    .remove(&(part, cells.read()?))
+                    .ok_or_else(|| corrupt("an edited event names no file"))?,
+            }
+        }
     })
 }
 
@@ -404,11 +436,10 @@ pub(in crate::session) fn committed(
     db: &Db,
     commits: &[MessageSeq],
 ) -> DbResult<HashMap<MessageSeq, Message>> {
-    let rows = db.query(
+    let rows = db.select::<(MessageSeq, i64)>(
         "SELECT entry, message FROM message_commit \
          WHERE entry IN (SELECT value FROM json_each(?1))",
         params![json(&commits)?],
-        |row| Ok((sequence(row.get(0)?).message(), row.get::<i64>(1)?)),
     )?;
     let ids: Vec<_> = rows.iter().map(|(_, id)| *id).collect();
     let mut messages = Messages::load(db, &ids)?;
@@ -454,8 +485,9 @@ impl Scope<String> {
         };
         let mut present = [false; N];
         db.query_row(sql, params![ids], |row| {
-            for (i, found) in present.iter_mut().enumerate() {
-                *found = row.get(i as i32)?;
+            let mut cells = Cells::of(row);
+            for found in &mut present {
+                *found = cells.read()?;
             }
             Ok(())
         })?;
@@ -505,9 +537,7 @@ impl Messages {
              WHERE t.request IN (SELECT entry FROM model_request {scope})",
             "entry",
         );
-        let ids = events
-            .db
-            .query(query.sql, query.params, |row| Ok(row.get(0)?))?;
+        let ids = events.db.select(query.sql, query.params)?;
         Self::load(events.db, &ids)
     }
 
@@ -534,9 +564,8 @@ impl Messages {
         let mut assistants = read(assistants, || self::assistants(db, &scope, true))?;
         let mut results = read(results, || self::results(db, &scope))?;
         let roles = scope.query("SELECT id, role FROM message {scope}", Owner::Column("id"));
-        let messages = keyed(db, roles, |row| {
-            let id = row.get(0)?;
-            Ok(match enum_column(row, 1)? {
+        let messages = keyed(db, roles, |id, cells| {
+            Ok(match cells.read()? {
                 MessageRole::User => Message::User(take(&mut users, id)),
                 MessageRole::State => Message::State(
                     states
@@ -574,9 +603,9 @@ impl Messages {
 
     pub(super) fn commits(mut self, events: &mut Events) -> DbResult<()> {
         let sql = "SELECT entry, message FROM message_commit {scope}";
-        events.load(sql, "entry", |row| {
+        events.load(sql, "entry", |_, cells| {
             Ok(SessionEvent::MessageCommitted {
-                message: self.take(row.get(1)?)?,
+                message: self.take(cells.read()?)?,
             })
         })
     }
@@ -591,12 +620,7 @@ pub(super) fn users(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec
              ORDER BY e.part, e.position, e.ordinal",
         PART,
     );
-    let paths = db.query(sql, params, |row| {
-        Ok((
-            (row.get(0)?, row.get(1)?),
-            TargetPath::new(row.get::<String>(2)?),
-        ))
-    })?;
+    let paths = db.select(sql, params)?;
     for (event, path) in paths {
         edited.entry(event).or_default().push(path);
     }
@@ -607,7 +631,7 @@ pub(super) fn users(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec
                  e.position FROM user_part_job_event e {scope} ORDER BY e.part, e.position",
             PART,
         ),
-        |row| job_event(row, &mut edited),
+        |part, cells| job_event(part, cells, &mut edited),
     )?;
     if !edited.is_empty() {
         return Err(corrupt("a saved file belongs to another kind of job event"));
@@ -620,25 +644,28 @@ pub(super) fn users(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec
                      {scope} ORDER BY p.message, p.position",
             Owner::Column("p.message"),
         ),
-        |row| {
-            let text = || {
-                let bytes = row
-                    .get::<Option<Vec<u8>>>(3)?
+        |_, cells| {
+            let (id, kind) = cells.read()?;
+            let mut text = || {
+                let bytes = cells
+                    .read::<Option<Vec<u8>>>()?
                     .ok_or_else(|| corrupt("text part has no text"))?;
                 utf8(bytes, "a user message part")
             };
-            Ok(match enum_column(row, 2)? {
+            Ok(match kind {
                 UserPartKind::Text => UserPart::Text { text: text()? },
                 UserPartKind::ParentInput => UserPart::ParentInput { text: text()? },
                 UserPartKind::Compaction => UserPart::Compaction { text: text()? },
                 UserPartKind::JobEvents => UserPart::JobEvents {
-                    events: take(&mut job_events, row.get(1)?),
+                    events: take(&mut job_events, id),
                 },
                 UserPartKind::Attachment => {
-                    let digest = (row.get::<Option<Vec<u8>>>(4)?)
-                        .ok_or_else(|| corrupt("attachment has no blob"))?;
-                    let (blob, file) = (blob(digest, row.get(5)?)?, row.get(7)?);
-                    let attachment = match optional_enum_column(row, 6)? {
+                    cells.skip(1);
+                    if cells.null() {
+                        return Err(corrupt("attachment has no blob"));
+                    }
+                    let (blob, format, file) = cells.read()?;
+                    let attachment = match format {
                         Some(format) => AttachmentRef::Image(ImageRef { file, format, blob }),
                         None => AttachmentRef::Text(TextRef { file, blob }),
                     };
@@ -663,7 +690,7 @@ fn states(
                      {scope} ORDER BY j.message, j.position",
             Owner::Column("j.message"),
         ),
-        state_job,
+        |_, cells| cells.read(),
     )?;
     // An archive already has every edition. A page may refer to editions outside
     // its entries; read each once even if many states share it.
@@ -682,20 +709,20 @@ fn states(
             "SELECT message, time, host, todos FROM message_state {scope}",
             Owner::Column("message"),
         ),
-        |row| {
-            let id = row.get(0)?;
+        |id, cells| {
+            let (time, host, edition) = cells.read()?;
             Ok(RuntimeState {
-                time: chrono::DateTime::from_timestamp_millis(row.get(1)?)
+                time: chrono::DateTime::from_timestamp_millis(time)
                     .ok_or_else(|| corrupt("state time is out of range"))?,
                 jobs: take(&mut jobs, id),
-                todos: match row.get::<Option<i64>>(3)? {
+                todos: match edition {
                     Some(entry) => todos
                         .get(&entry)
                         .ok_or_else(|| corrupt("state todo edition is missing"))?
                         .clone(),
                     None => Vec::new(),
                 },
-                host: parsed_at(row, 2)?,
+                host,
             })
         },
     )
@@ -716,15 +743,15 @@ pub(super) fn assistants(
                      {scope}",
                 ITEM,
             ),
-            |row| {
+            |_, cells| {
                 Ok(Replay {
                     provenance: Provenance {
-                        format: enum_column(row, 1)?,
-                        model: row.get(2)?,
-                        scope: parsed(row.get(3)?)?,
+                        format: cells.read()?,
+                        model: cells.read()?,
+                        scope: cells.read()?,
                     },
-                    payload: parse_json(&row.get::<String>(4)?)?,
-                    binding: enum_column(row, 5)?,
+                    payload: parse_json(cells.text()?)?,
+                    binding: cells.read()?,
                 })
             },
         )?
@@ -738,11 +765,11 @@ pub(super) fn assistants(
                      {scope} ORDER BY item, position",
             ITEM,
         ),
-        |row| {
+        |_, cells| {
             Ok(TextBlock {
-                id: parsed(row.get(2)?)?,
-                position: position(row.get(1)?)?,
-                text: row.get(3)?,
+                position: position(cells.integer()?)?,
+                id: cells.read()?,
+                text: cells.read()?,
             })
         },
     )?;
@@ -761,11 +788,11 @@ pub(super) fn assistants(
                 )
             },
         ),
-        |row| {
-            let item = row.get(1)?;
-            let position = position(row.get(2)?)?;
-            let id = parsed(row.get(3)?)?;
-            Ok(match (enum_column(row, 4)?, row.get::<Option<String>>(5)?) {
+        |_, cells| {
+            let item = cells.read()?;
+            let position = position(cells.read()?)?;
+            let id = cells.read()?;
+            Ok(match (cells.read()?, cells.read::<Option<String>>()?) {
                 (ItemKind::Text, None) => AssistantItem::Text {
                     id,
                     position,
@@ -778,8 +805,9 @@ pub(super) fn assistants(
                     replay: replays.remove(&item),
                 },
                 (ItemKind::ToolCall, Some(call_id)) => {
-                    let arguments = parse_json(&row.get::<String>(7)?)?;
-                    let call = ToolCall::new(call_id, row.get::<String>(6)?, arguments)
+                    let name = cells.read::<String>()?;
+                    let arguments = parse_json(cells.text()?)?;
+                    let call = ToolCall::new(call_id, name, arguments)
                         .map_err(|error| corrupt(error.to_string()))?;
                     AssistantItem::ToolCall { id, position, call }
                 }
@@ -802,7 +830,7 @@ pub(super) fn results(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, T
                      {scope} ORDER BY i.result, i.position",
             Owner::Column("i.result"),
         ),
-        |row| image(row, 1),
+        |_, cells| cells.read(),
     )?;
     keyed(
         db,
@@ -811,13 +839,13 @@ pub(super) fn results(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, T
                      JOIN tool_call c ON c.item = r.call {scope}",
             Owner::Column("r.message"),
         ),
-        |row| {
+        |id, cells| {
             Ok(ToolResult {
-                call_id: row.get(1)?,
-                name: row.get(2)?,
-                result: parse_json(&row.get::<String>(3)?)?,
-                images: take(&mut images, row.get(0)?),
-                is_error: row.get(4)?,
+                call_id: cells.read()?,
+                name: cells.read()?,
+                result: parse_json(cells.text()?)?,
+                images: take(&mut images, id),
+                is_error: cells.read()?,
             })
         },
     )

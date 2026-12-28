@@ -57,7 +57,7 @@ Podman. Builds that include daemons [accept Microsoft's license](#prerequisites)
 - `just image` builds the [server image](../guide/server.md#the-image) and the
   [daemon image](../guide/daemon.md#running-it-in-a-container) and tags them `skyhook-server`
   and `skyhook-daemon` in the machine's image store, each with the workspace's version from
-  `Cargo.toml`, such as `skyhook-server:0.8.4`, and with `latest`. It passes `--load`, so the
+  `Cargo.toml`, such as `skyhook-server:0.9.0`, and with `latest`. It passes `--load`, so the
   images reach the image store whichever Buildx builder makes them; Podman, which always
   stores what it builds, accepts the option from 3.4. No recipe pushes an image anywhere.
   The daemon image sets `SKYHOOK_AUTO_UPDATE=false`: replace the image to update the daemon.

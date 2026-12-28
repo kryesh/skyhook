@@ -58,9 +58,7 @@ impl Accounts {
         // meanwhile is signed in to.
         let write = move |db: &Db| {
             let sql = "SELECT account FROM oidc_identity WHERE issuer = ?1 AND subject = ?2";
-            let found = db.query_row(sql, params![&identity.issuer, &identity.subject], |row| {
-                Ok(AccountId(row.get(0)?))
-            })?;
+            let found = db.select_one(sql, params![&identity.issuer, &identity.subject])?;
             // Read for the subscriptions that hold the account alone, where any does.
             let was = match found {
                 Some(id) if notices.following_account(id) => Some(Account::with_id(db, id)?),

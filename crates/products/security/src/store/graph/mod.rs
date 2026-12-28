@@ -5,6 +5,7 @@ mod artifacts;
 mod evidence;
 mod findings;
 mod links;
+pub(in crate::store) mod loaded;
 mod locations;
 mod nodes;
 mod review;

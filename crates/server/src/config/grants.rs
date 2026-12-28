@@ -40,7 +40,7 @@ macro_rules! central {
 
 /// The id of the system's central server named `name`, where the system layer has one.
 fn entry(db: &Db, name: &str) -> DbResult<Option<i64>> {
-    db.query_row(central!(), params![MCP, name], |row| Ok(row.get(0)?))
+    db.select_one(central!(), params![MCP, name])
 }
 
 /// The id of `row`, a central server the turn's earlier steps leave in the system layer.
@@ -98,15 +98,14 @@ pub(super) fn access(db: &Db, name: &str) -> DbResult<Option<Access>> {
         ") c LEFT JOIN mcp_grant g ON g.entry = c.id LEFT JOIN account a ON a.id = g.account \
          ORDER BY a.name"
     );
-    let granted = |row: &libsql::Row| {
-        let every = row.get::<i64>(0)? != 0;
-        let name = row.get::<Option<String>>(1)?;
-        Ok((every, name.map(crate::account::stored_name).transpose()?))
-    };
-    let read = db.query(sql, params![MCP, name], granted)?;
+    let read = db.select::<(bool, Option<String>)>(sql, params![MCP, name])?;
     let Some(&(every, _)) = read.first() else {
         return Ok(None);
     };
-    let accounts = read.into_iter().filter_map(|(_, name)| name).collect();
+    let accounts = read
+        .into_iter()
+        .filter_map(|(_, name)| name)
+        .map(|name| crate::account::stored_name(&name))
+        .collect::<DbResult<_>>()?;
     Ok(Some(Access { every, accounts }))
 }

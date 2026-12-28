@@ -9,9 +9,8 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use libsql::Row;
 use skyhook::{
-    db::{Db, DbError, corrupt, params},
+    db::{Cells, Db, DbError, DbResult, Selected, SqlText, corrupt, params},
     session::ExtensionDb,
 };
 use skyhook_display::identity::AgentId;
@@ -137,9 +136,14 @@ fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-fn time(millis: i64) -> Result<DateTime<Utc>> {
+fn time(millis: i64) -> DbResult<DateTime<Utc>> {
     DateTime::from_timestamp_millis(millis)
-        .ok_or_else(|| corrupt(format!("timestamp {millis} out of range")).into())
+        .ok_or_else(|| corrupt(format!("timestamp {millis} out of range")))
+}
+
+/// The next cell's milliseconds as the time they are.
+fn moment(cells: &mut Cells<'_>) -> DbResult<DateTime<Utc>> {
+    time(cells.integer()?)
 }
 
 /// `values` as one JSON array parameter, which SQL reads with `json_each`.
@@ -147,54 +151,19 @@ fn json_list<T: serde::Serialize>(values: &[T]) -> Result<String> {
     serde_json::to_string(values).map_err(|error| corrupt(error.to_string()).into())
 }
 
-/// The row a query always yields: an aggregate, or a key the transaction just wrote.
-pub(super) fn stored<T>(
+/// What a query selects that always yields a row: an aggregate, or a key the transaction just
+/// wrote.
+pub(super) fn stored<S: Selected>(
     db: &Db,
-    sql: impl Into<skyhook::db::SqlText>,
+    sql: impl Into<SqlText>,
     params: Vec<libsql::Value>,
-    map: impl FnOnce(&Row) -> Result<T>,
-) -> Result<T> {
-    optional(db, sql, params, map)?.ok_or_else(|| corrupt("a stored row is missing").into())
+) -> Result<S> {
+    db.select_one(sql, params)?
+        .ok_or_else(|| corrupt("a stored row is missing").into())
 }
 
-fn optional<T>(
-    db: &Db,
-    sql: impl Into<skyhook::db::SqlText>,
-    params: Vec<libsql::Value>,
-    map: impl FnOnce(&Row) -> Result<T>,
-) -> Result<Option<T>> {
-    db.query_row_as(sql, params, map)
-}
-
-fn rows<T>(
-    db: &Db,
-    sql: impl Into<skyhook::db::SqlText>,
-    params: Vec<libsql::Value>,
-    map: impl FnMut(&Row) -> Result<T>,
-) -> Result<Vec<T>> {
-    db.query_as(sql, params, map)
-}
-
-fn first_rows<T>(
-    db: &Db,
-    sql: impl Into<skyhook::db::SqlText>,
-    params: Vec<libsql::Value>,
-    limit: usize,
-    map: impl FnMut(&Row) -> Result<T>,
-) -> Result<Vec<T>> {
-    db.query_up_to(sql, params, limit, map)
-}
-
-fn exists(
-    db: &Db,
-    sql: impl Into<skyhook::db::SqlText>,
-    params: Vec<libsql::Value>,
-) -> Result<bool> {
-    Ok(optional(db, sql, params, |_| Ok(()))?.is_some())
-}
-
-fn count(db: &Db, sql: impl Into<skyhook::db::SqlText>, params: Vec<libsql::Value>) -> Result<u64> {
-    stored(db, sql, params, |row| Ok(row.get(0)?))
+fn exists(db: &Db, sql: impl Into<SqlText>, params: Vec<libsql::Value>) -> Result<bool> {
+    Ok(db.select_one::<()>(sql, params)?.is_some())
 }
 
 /// The journal's row for `actor`, which records an agent before it acts.
@@ -206,11 +175,9 @@ fn agent_row(db: &Db, actor: &AgentId) -> Result<i64> {
 /// The live node `id` names, with its kind: a node merged away resolves to the one it was
 /// merged into.
 fn live_node(db: &Db, id: NodeId) -> Result<(NodeId, NodeKind)> {
-    optional(
-        db,
+    db.select_one(
         "SELECT coalesce(merged_into,id),kind FROM node WHERE id=?1",
         params![id],
-        |row| Ok((NodeId(row.get(0)?), skyhook::db::enum_column(row, 1)?)),
     )?
     .ok_or(Error::NotFound {
         record: Record::Node(None),
@@ -377,7 +344,7 @@ pub(crate) mod tests {
         let models = [(model.clone(), entry)].into();
         let mut config = HarnessConfig::new(root, sessions, product.host, models, model);
         config.host_capabilities = product.capabilities;
-        config.schema = SCHEMA;
+        config.schema = schema();
         config.questions = Some(gone());
         config
     }
@@ -847,7 +814,7 @@ pub(crate) mod tests {
     pub(crate) fn verdict(store: &Store, id: CandidateId, verdict: Verdict) {
         let vector: String = (store.read(|db| {
             let sql = "SELECT vector FROM candidate_result WHERE candidate=?1";
-            stored(db, sql, params![id], |row| Ok(row.get(0)?))
+            stored(db, sql, params![id])
         }))
         .unwrap();
         review_at(store, id, &vector, verdict);
@@ -997,11 +964,10 @@ pub(crate) mod tests {
                      name='local'),'')",
                     params![parent, PAST],
                 )?;
-                let index = stored(
+                let index: i64 = stored(
                     db,
                     "SELECT max(coalesce(max(child_index),-1),?2)+1 FROM agent WHERE parent=?1",
                     params![parent, PAST],
-                    |row| Ok(row.get::<i64>(0)?),
                 )?;
                 db.execute(
                     "INSERT INTO agent(parent,child_index,owner_job,available_depth) VALUES \
@@ -1068,12 +1034,10 @@ pub(crate) mod tests {
     pub(crate) fn marks(store: &Store, event: EventId) -> Vec<(NodeId, EventEffect)> {
         store
             .read(|db| {
-                rows(
-                    db,
+                Ok(db.select(
                     "SELECT node,effect FROM event_node WHERE event=?1 ORDER BY node",
                     params![event],
-                    |row| Ok((NodeId(row.get(0)?), skyhook::db::enum_column(row, 1)?)),
-                )
+                )?)
             })
             .unwrap()
     }
@@ -1081,11 +1045,7 @@ pub(crate) mod tests {
     /// The latest event.
     pub(crate) fn last_event(store: &Store) -> EventId {
         store
-            .read(|db| {
-                stored(db, "SELECT max(id) FROM event", Vec::new(), |row| {
-                    Ok(EventId(row.get(0)?))
-                })
-            })
+            .read(|db| stored(db, "SELECT max(id) FROM event", Vec::new()))
             .unwrap()
     }
 }

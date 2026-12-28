@@ -1,6 +1,6 @@
 -- The server's system store. Tables are STRICT, every connection that writes enforces
 -- foreign keys, and times are milliseconds since the Unix epoch. Any change here is a
--- new format in `store/mod.rs`. Supported earlier formats are upgraded at startup.
+-- new format in `store/mod.rs`.
 
 -- Each filled from its Rust enum when the store is created and checked against it at
 -- every open.
@@ -147,21 +147,31 @@ CREATE TABLE outdated (
 -- it, by its host name, and where its root works. Its journal and files are in
 -- `users/<account>/sessions/<id>/`, which go with the account or the session.
 --
+-- `peer` is the machine a session in the machine place is rooted on, or the client whose
+-- terminal roots an `own` one, by its id, which no other peer ever takes. `workspace` is
+-- the directory there: as the machine resolved it, or as the terminal served it, which a
+-- terminal of that client serving the same directory resumes the session in. A peer is
+-- deleted only once its sessions here name none: one in either place without a peer is
+-- kept and read as it was, and never runs again.
+--
 -- With it, its list row as the session last told it: what its journal says once it is
--- closed. `first_prompt` is the first text its root was sent, as the session tells it,
--- which a search finds it by. `state` is the row's group, by its rank,
--- as `StateGroup::of` reads it from the turn and what the session asks. `root_name` and
--- `root_path` are where it stands in a list sorted by place, as `PlaceOrder::of` reads
--- where its row says its root works: written in the turn that keeps it, and in each that
--- changes what its row says there. `open` is whether it is open here as it last told,
--- NULL for a provisional row: before its first report or when its journal could not be
--- read at startup. A provisional row shows as free but still needs settling.
+-- closed. `state` is the row's group, by its rank, as `StateGroup::of` reads it from the
+-- turn and what the session asks. `stop` is why a stopped turn stopped: interrupted,
+-- cancelled, or failed with a failure of `failure`'s kind. `root_name` and `root_path`
+-- are where it stands in a list sorted by place, as `PlaceOrder::of` reads where its row
+-- says its root works: written in the turn that keeps it, and in each that changes what
+-- its row says there. `open` is whether it is open here as it last told, NULL for a
+-- provisional row: before its first report or when its journal could not be read at
+-- startup. A provisional row shows as free but still needs settling.
 CREATE TABLE session (
   recorded INTEGER PRIMARY KEY,
   id TEXT NOT NULL UNIQUE CHECK (length(id) = 32),
   account INTEGER NOT NULL REFERENCES account (id) ON DELETE CASCADE,
   product TEXT NOT NULL,
   place TEXT NOT NULL REFERENCES place (name),
+  peer INTEGER CHECK (place <> 'scratch' OR peer IS NULL),
+  peer_kind TEXT GENERATED ALWAYS AS (iif(place = 'machine', 'machine', 'client')) VIRTUAL,
+  workspace TEXT CHECK ((peer IS NULL) = (workspace IS NULL)),
   created INTEGER NOT NULL,
   title TEXT,
   title_source TEXT REFERENCES title_source (name),
@@ -169,23 +179,24 @@ CREATE TABLE session (
   title_order TEXT GENERATED ALWAYS AS (lower(ifnull(title, ''))) VIRTUAL,
   root_name TEXT,
   root_path TEXT,
-  first_prompt TEXT,
   last_activity INTEGER NOT NULL,
   entries INTEGER NOT NULL CHECK (entries >= 0),
   mode TEXT,
   turn TEXT NOT NULL REFERENCES root_turn (name),
   working_since INTEGER CHECK ((turn = 'working') = (working_since IS NOT NULL)),
+  stop TEXT REFERENCES turn_failure (name) CHECK ((turn = 'stopped') = (stop IS NOT NULL)),
+  failure TEXT REFERENCES failure_kind (name) CHECK ((stop IS 'failed') = (failure IS NOT NULL)),
+  provider TEXT REFERENCES provider_error_kind (name)
+    CHECK ((failure IS 'provider') = (provider IS NOT NULL)),
+  detail TEXT
+    CHECK (coalesce(failure IN ('refused', 'provider', 'other'), 0) = (detail IS NOT NULL)),
   approvals INTEGER NOT NULL CHECK (approvals >= 0),
   questions INTEGER NOT NULL CHECK (questions >= 0),
   reply TEXT,
   state INTEGER NOT NULL REFERENCES state_group (rank),
   open INTEGER CHECK (open IN (0, 1)),
   CHECK ((title IS NULL) = (title_source IS NULL)),
-  -- What a table that holds sessions of one place, or of one turn, alone refers to.
-  UNIQUE (id, place),
-  UNIQUE (id, turn),
-  -- What a table that holds an account's sessions refers to.
-  UNIQUE (id, account)
+  FOREIGN KEY (peer, peer_kind) REFERENCES peer (id, kind)
 ) STRICT;
 -- One per order a list is sorted in, each within one account and each again within one
 -- state, as a list filtered by state reads it; rows alike sort by last activity, then id.
@@ -193,78 +204,34 @@ CREATE INDEX session_by_last ON session (account, last_activity, id);
 CREATE INDEX session_by_title ON session (account, title_order, last_activity, id);
 CREATE INDEX session_by_product ON session (account, product, last_activity, id);
 CREATE INDEX session_by_place ON session (account, root_name, root_path, last_activity, id);
--- Holding the product too, it counts each state's sessions of a list, whatever chats it
--- holds, from itself alone.
-CREATE INDEX session_by_state ON session (account, state, last_activity, id, product);
+CREATE INDEX session_by_state ON session (account, state, last_activity, id);
 CREATE INDEX session_by_state_title ON session (account, state, title_order, last_activity, id);
 CREATE INDEX session_by_state_product ON session (account, state, product, last_activity, id);
 CREATE INDEX session_by_state_place ON session (account, state, root_name, root_path, last_activity, id);
--- The sessions in the server's own place, which a list counts.
-CREATE INDEX session_by_kind ON session (account, place);
+-- What a list counts, in the groups it counts them in, from itself alone.
+CREATE INDEX session_counted ON session (account, place, peer, state, product);
+-- What a search reads and counts beside the first prompts, in the order they are kept in.
+CREATE INDEX session_searched
+  ON session (account, recorded, title_order, place, peer, state, product);
+-- Those of one peer: as it changes, and as one account lists them.
+CREATE INDEX session_by_peer ON session (peer, account, workspace);
 -- The few open or provisional, which a start settles.
 CREATE INDEX session_unsettled ON session (id) WHERE open IS NOT 0;
 
--- Why the turn of a session whose root's turn stopped stopped: interrupted, cancelled,
--- or failed with a failure of `failure`'s kind.
-CREATE TABLE session_stopped (
-  session TEXT PRIMARY KEY,
-  turn TEXT NOT NULL DEFAULT 'stopped' CHECK (turn = 'stopped'),
-  stop TEXT NOT NULL REFERENCES turn_failure (name),
-  failure TEXT REFERENCES failure_kind (name) CHECK ((stop = 'failed') = (failure IS NOT NULL)),
-  provider TEXT REFERENCES provider_error_kind (name)
-    CHECK ((failure IS 'provider') = (provider IS NOT NULL)),
-  detail TEXT
-    CHECK (coalesce(failure IN ('refused', 'provider', 'other'), 0) = (detail IS NOT NULL)),
-  FOREIGN KEY (session, turn) REFERENCES session (id, turn) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
--- The machine a session in the machine place is rooted on, by its id, which no other
--- machine ever takes, and the directory there it works in, as the machine resolved it. A
--- machine is deleted only once its sessions here are moved to `session_root_deleted`.
--- With it, the session's account, held to the session's own, so the workspaces one
--- account worked in on a machine are read from that account's sessions there alone.
-CREATE TABLE session_machine (
-  session TEXT PRIMARY KEY,
-  place TEXT NOT NULL DEFAULT 'machine' CHECK (place = 'machine'),
-  account INTEGER NOT NULL,
-  machine INTEGER NOT NULL,
-  kind TEXT NOT NULL DEFAULT 'machine' CHECK (kind = 'machine'),
-  workspace TEXT NOT NULL,
-  FOREIGN KEY (session, place) REFERENCES session (id, place) ON DELETE CASCADE,
-  FOREIGN KEY (session, account) REFERENCES session (id, account) ON DELETE CASCADE,
-  FOREIGN KEY (machine, kind) REFERENCES peer (id, kind)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX session_machine_machine ON session_machine (machine, kind);
-CREATE INDEX session_machine_account ON session_machine (account, machine, workspace);
-
--- The client whose terminal roots an `own` session, and the directory that terminal
--- served, which a terminal of that client serving the same directory resumes it in. A
--- client is deleted only once its sessions here are moved likewise.
-CREATE TABLE session_client (
-  session TEXT PRIMARY KEY,
-  place TEXT NOT NULL DEFAULT 'own' CHECK (place = 'own'),
-  client INTEGER NOT NULL,
-  kind TEXT NOT NULL DEFAULT 'client' CHECK (kind = 'client'),
-  owner TEXT NOT NULL DEFAULT 'account' CHECK (owner = 'account'),
-  workspace TEXT NOT NULL,
-  FOREIGN KEY (session, place) REFERENCES session (id, place) ON DELETE CASCADE,
-  FOREIGN KEY (client, kind, owner) REFERENCES peer (id, kind, owner)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX session_client_root ON session_client (client, workspace);
-
--- A session in the machine place whose machine was deleted, or in the own place whose
--- client was: it is kept and read as it was, and never runs again.
-CREATE TABLE session_root_deleted (
-  session TEXT PRIMARY KEY,
-  place TEXT NOT NULL CHECK (place IN ('machine', 'own')),
-  FOREIGN KEY (session, place) REFERENCES session (id, place) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
+-- The first text a session's root was sent, as the session tells it, its ASCII letters in
+-- lower case: a search finds the session by it, and nothing shows it. A session's changing
+-- list row need not rewrite it. It can be long, so it is found by a number: a table with a
+-- text key would read whole texts on the way to one.
+CREATE TABLE session_prompt (
+  session INTEGER PRIMARY KEY REFERENCES session (recorded) ON DELETE CASCADE,
+  text TEXT NOT NULL
+) STRICT;
 
 -- A session being deleted: from its mark on it is neither listed nor opened, and its
 -- record goes once its files have. A server that stopped first finishes it as it starts.
 CREATE TABLE session_deleting (
-  session TEXT PRIMARY KEY REFERENCES session (id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
+  session INTEGER PRIMARY KEY REFERENCES session (recorded) ON DELETE CASCADE
+) STRICT;
 
 -- A layer: the system's, whose rows name no account, or an account's, laid over it and
 -- deleted with it. Its configuration rows are the documents' entries and values, each as
@@ -391,3 +358,14 @@ CREATE TABLE provider_login (
   entry INTEGER PRIMARY KEY REFERENCES named_entry (id) ON DELETE CASCADE,
   body BLOB NOT NULL
 ) STRICT;
+
+-- An account's saved directories, independent of any sessions there. A replacement
+-- peer with the same name or key must not inherit the old one's directories.
+CREATE TABLE workspace (
+  account INTEGER NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+  peer INTEGER NOT NULL REFERENCES peer (id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  title TEXT,
+  PRIMARY KEY (account, peer, path)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX workspace_peer ON workspace (peer);

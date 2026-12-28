@@ -357,17 +357,13 @@ for a hosted product). It combines `Product::tables` with the presentation in th
 profile. `Product::tables` returns a `session::Schema`, by default `Schema::JOURNAL`.
 A product with tables of its own returns `Schema::extended(image, seed)`: a `ProductImage`
 and a function that fills their dictionaries in a new session (`Seeding::Fill`) and checks
-them on opening at the current format (`Seeding::Check`).
+them on opening (`Seeding::Check`).
 
-`ProductImage::layered(name, ddl, migrations)` takes a stable name for your family of tables,
-the DDL for a new session and a static slice of `(destination, change)` pairs for existing ones.
-Choose a name distinct from other table families and keep it as the DDL changes. It is not a
-revision: all products share one [session format](architecture.md#database-formats-and-upgrades).
-
-Give one `fn(&Db) -> DbResult<()>` for each step that changes your tables, persistent views
-or dictionaries. Omit the other steps. `layered` checks that destinations are unique, above
-the first supported format and no higher than `Schema::version()`. Each change runs after
-that step's journal change in the same transaction, not on creation.
+`ProductImage::layered(name, ddl)` takes a stable name for your family of tables and the DDL
+that creates them in a new session. Choose a name distinct from other table families and keep
+it as the DDL changes. It is not a revision: all products share one
+[session format](architecture.md#database-formats), `Schema::version()`. The DDL runs only
+on creation.
 
 Before using product tables the harness checks the session's application, format, host,
 public id and table family. `SessionError::Unsupported` distinguishes another application,
@@ -376,10 +372,23 @@ corrupt data.
 
 The harness hands the extension's state and events the tables as an `ExtensionDb` on the
 session's own writer and read pool. Tools reach them through `ToolContext::extension()`,
-and the extension's terminal hooks through `SessionStore::extension()`. A write whose commit
-failed reports `Unconfirmed`, since it may have committed. `ExtensionDb::inspect` reads them
-without opening the session. `HookFuture` is a boxed `Send` future returning
-`Result<T, skyhook::product::Error>`.
+and the extension's terminal hooks through `SessionStore::extension()`. `HookFuture` is a
+boxed `Send` future returning `Result<T, skyhook::product::Error>`.
+
+`ExtensionDb::read` and `write` take synchronous closures over `&skyhook::db::Db`. A read
+takes one snapshot. On an open session, run read-only work with `ExtensionDb::reading` to
+use a pooled reader; outside it, `read` uses the writer's connection. A `write` runs in one
+transaction and reports `Unconfirmed` if the commit failed but may have taken effect.
+`ExtensionDb::inspect` gives read-only access on a separate connection without opening the
+session for writing.
+
+A statement binds, in order, the parameters it names: a value past those is ignored, and a
+parameter given no value is NULL. `Db::query` calls your mapper with a borrowed
+`skyhook::db::Row` for each result. Read borrowed text or bytes inside the callback.
+`Db::select` decodes rows by type (`Selected`) in column order, not by name. For example, a
+query selecting an integer followed by text can yield `(i64, String)`. Use `Option<String>`
+for nullable text. A text read ends at the first NUL. To preserve embedded NULs in a column
+such as `name`, select `CAST(name AS BLOB)` and decode the bytes as UTF-8.
 
 Inside `ExtensionDb::read`, `session::agent_job_briefs(db, jobs, project)` reads launch
 briefs in the same snapshot as the product's rows. It returns the projection of each brief
@@ -545,33 +554,28 @@ file as its name.
     those whose host was deleted. To match a row's workspace, use
     `Some(WorkspaceScope::of(&row.site))`.
 
-  The remaining filters narrow only the rows: `groups` (`Groups` holds at least one
-  `StateGroup`), `host` (an `OnHost`, even when `OnHost::Workspace` names a directory
-  on a machine) and `session` (one session by id). The query also specifies where it
-  starts (`Start::First` in an `Order`, a `SortKey` and a direction, or
-  `Start::After` a cursor, in that page's order) and how many rows a page holds at most
-  (`PageRows`, at least one; `PageRows::EVERY` every row). The groups are `NeedsYou`, a
-  session asking what nobody has answered, then `Working`, `Stopped` and `Idle` by its
-  root's turn, which a list sorted by state shows in that order; a list sorts by title,
-  product, place (as the list names where a row's root works, `Shelter`: its host's name,
-  then its directory there, `PlaceOrder`, in any case, accents counting), state or last
-  activity, rows alike in that by
-  last activity, then by id. `List::newest()` is every session, the newest first. Each row is a `SessionRow`:
-  the product that created it, its
-  `Site` (where its root works: the own place, the scratch place, a machine by id, with its
-  name while the account may use it, and the workspace there, a command line by id and name
-  with the directory its terminal served, or `Deleted` with what was deleted, a machine or a
-  command line), its `SessionSummary`, and who held it
-  open when the list was read (`Held::Here` for this process, while it is opened, live or
-  closing, `Elsewhere` for another, `Free`, or `Unknown`). A session live here has its row as
-  its session holds it now: its title, its mode, its root's `turn` as its activity says
-  (`Idle`, `Working` since its turn began, or `Stopped` with how), not as its journal leaves
-  it, which reads a turn still running as one a resume would continue, and how many
-  approvals and questions it is `asking` that stand unanswered. Any other session's root is
-  `Idle` or `Stopped`, and it asks nothing. Local discovery leaves out unreadable journals and
-  other products' sessions. For a session awaiting upgrade it reads just the title, entry count,
-  last activity and, for search, the first prompt; `Idle` stands in for the unknown turn. A
-  server lists from its index instead, even where it cannot read the journal.
+  The remaining filters narrow only the rows: `groups` (`Groups` holds at least one `StateGroup`),
+  `host` (an `OnHost`, even when `OnHost::Workspace` names a directory on a machine) and `session`
+  (one session by id). The query also specifies where it starts (`Start::First` in an `Order`, a
+  `SortKey` and a direction, or `Start::After` a cursor, in that page's order) and how many rows a
+  page holds at most (`PageRows`, at least one; `PageRows::EVERY` every row). The groups are
+  `NeedsYou`, a session asking what nobody has answered, then `Working`, `Stopped` and `Idle` by its
+  root's turn, which a list sorted by state shows in that order; a list sorts by title, product,
+  place (as the list names where a row's root works, `Shelter`: its host's name, then its directory
+  there, `PlaceOrder`, in any case, accents counting), state or last activity, rows alike in that by
+  last activity, then by id. `List::newest()` is every session, the newest first. Each row is a
+  `SessionRow`: the product that created it, its `Site` (where its root works: the own place, the
+  scratch place, a machine by id, with its name while the account may use it, and the workspace
+  there, a command line by id and name with the directory its terminal served, or `Deleted` with
+  what was deleted, a machine or a command line), its `SessionSummary`, and who held it open when
+  the list was read (`Held::Here` for this process, while it is opened, live or closing, `Elsewhere`
+  for another, `Free`, or `Unknown`). A session live here has its row as its session holds it now:
+  its title, its mode, its root's `turn` as its activity says (`Idle`, `Working` since its turn
+  began, or `Stopped` with how), not as its journal leaves it, which reads a turn still running as
+  one a resume would continue, and how many approvals and questions it is `asking` that stand
+  unanswered. Any other session's root is `Idle` or `Stopped`, and it asks nothing. Local discovery
+  leaves out unreadable journals and other products' sessions. A server lists from its index
+  instead, even where it cannot read the journal.
 - `subscribe_list(query)`, a list kept current: the page `query` asks for, and a
   `ListSubscription`
   whose `recv` yields each `ListPush` after it. The subscriber holds every row the query
@@ -1576,10 +1580,6 @@ commit that activates it. Job deliveries that would wake the root before then be
 fails as any failed turn does, journaled, and stay pending for the input that names a model. A child whose own model is gone restarts
 on the root's, journaled as a model change; with the root's gone too, its restart fails alone.
 
-Opening a saved session upgrades a supported older database under the session's writer lock.
-On a launch this happens before the check of the recorded blocks and mode, before `prepare`.
-The upgrade adds no journal record and is durable even if the launch is later refused.
-
 Await `SessionHandle::shutdown()` before releasing the host's session owner. Shutdown stops runtime
 producers, drains accepted job and journal work, and closes MCP and remote resources. It interrupts
 the session as a crash would: child agents still running end interrupted and can be continued once
@@ -1625,10 +1625,11 @@ behavior.
 `host` made, of `schema`, in sequence order, from a
 read-only database snapshot without acquiring the session's writer lock: an explicit export of the
 whole journal. A live owner may continue writing; archive inspection neither takes ownership nor
-resumes unfinished work. `SessionStore::is_open(root, id).await` reports whether a store in any
-process holds the session. It takes the session lock shared for an instant; an open racing it
-retries once before failing with `AlreadyOpen`. `SessionStore::summary(root, id, host, schema).await`
-reads a session list row of such a session without decoding it, including its title as `SessionStore::title`
+resumes unfinished work. These archive reads check the [session format](architecture.md#database-formats)
+just as opening the session does.
+
+`SessionStore::summary(root, id, host, schema).await` reads a session list row without
+decoding the whole journal, including its title as `SessionStore::title`
 reads it, in `last_millis` the time of its newest record that `SessionEvent::is_activity` (closing
 a session is not), and, in `turn`, the failed or interrupted turn that resuming the root agent
 would continue, as `Stopped`, or else `Idle`. `turn` reads only the root's journaled turns, so a
@@ -1636,24 +1637,21 @@ session that closed idle with job deliveries pending is `Idle`, yet resumes inte
 `SessionStore::stats(root, id, host, schema).await` reads, the same way, the statistics `skyhook stats` reports:
 aggregates over the whole journal, with memory for the agents, models and tools it reports, not
 for the requests it counts. `SessionStore::stats_row(root, id, host, schema).await` reads
-just that session's `stats --list` row, without the breakdowns, even for a session in a
-supported older format.
+just that session's `stats --list` row, without the breakdowns. `SessionStore::found` reads
+the summary and, when asked for prompts, the first prompt, if any.
 
-None of these reads upgrades a database. `read_records`, `summary`, `found` (the summary with
-the first prompt), `stats` and `ExtensionDb::inspect` require the current format. Use the
-display's `List` to find sessions awaiting upgrade.
+`SessionStore::is_open(root, id).await` checks the lock, not the journal or its format. It
+reports whether a store in any process holds the session. It takes the session lock shared
+for an instant; an open racing it retries once before failing with `AlreadyOpen`.
 
-Before its first connection the library turns off SQLite's allocation statistics for the
-process, whose global mutex serialises parallel readers. That also disables SQLite memory
-accounting and heap limits for any other SQLite user sharing the process; such a user must not
-start SQLite before the library's first connection opens.
+If you build the host in a separate workspace, copy the `LIBSQLITE3_FLAGS` setting from
+Skyhook's `.cargo/config.toml` into yours so [SQLite connections](architecture.md#sqlite-connections)
+use separate page caches and do not contend over allocation counts.
 
 ## Reconstructing model calls
 
-Within one session format, reconstruction reproduces the exact inputs at the shared `Provider`
-boundary, not codec-specific request bodies or authentication headers. After a
-[format upgrade](architecture.md#database-formats-and-upgrades), saved state uses the current
-rendering, so the text of an earlier request can differ.
+Reconstruction reproduces the exact inputs at the shared `Provider` boundary, not
+codec-specific request bodies or authentication headers.
 
 - `model_context` stores a `ModelContext`: the purpose, named model-profile snapshot, assembled
   system segments (including harness instructions and location), tool descriptions and schemas,

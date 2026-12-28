@@ -139,9 +139,7 @@ fn read(db: &Db, owner: Option<AccountId>, provider: &str) -> DbResult<Option<Ve
                JOIN named_entry e ON e.id = l.entry JOIN document d ON d.id = e.document \
                WHERE d.account IS ?1 AND d.product IS NULL \
                AND e.section = 'providers' AND e.name = ?2";
-    db.query_row(sql, params![owner, provider], |row| {
-        Ok(row.get::<Vec<u8>>(0)?)
-    })
+    db.select_one(sql, params![owner, provider])
 }
 
 /// Keep `login` for `owner`'s entry `provider`: a sign-in's where the entry's text is

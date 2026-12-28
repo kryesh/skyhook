@@ -3,6 +3,7 @@
 //! merge, rewritten past the prefix they keep, or one flaw replaced in place.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -51,41 +52,38 @@ enum Verb {
 /// The statements adding and removing one kind of edge between two nodes `?1` and `?2`, and how
 /// an edit of one bears on its first end.
 struct Pair {
-    link: &'static str,
-    unlink: &'static str,
+    link: String,
+    unlink: String,
     effect: EventEffect,
 }
 
-macro_rules! pair {
-    ($table:literal, $first:literal, $second:literal, $effect:ident) => {
-        Pair {
-            link: concat!(
-                "INSERT INTO ",
-                $table,
-                "(",
-                $first,
-                ",",
-                $second,
-                ") VALUES (?1,?2) ON CONFLICT DO NOTHING"
+impl Pair {
+    /// The edges `table` holds between its columns `first` and `second`.
+    fn of(table: &str, first: &str, second: &str, effect: EventEffect) -> Self {
+        Self {
+            link: format!(
+                "INSERT INTO {table}({first},{second}) VALUES (?1,?2) ON CONFLICT DO NOTHING"
             ),
-            unlink: concat!(
-                "DELETE FROM ",
-                $table,
-                " WHERE ",
-                $first,
-                "=?1 AND ",
-                $second,
-                "=?2"
-            ),
-            effect: EventEffect::$effect,
+            unlink: format!("DELETE FROM {table} WHERE {first}=?1 AND {second}=?2"),
+            effect,
         }
-    };
+    }
 }
 
-const PATH_PREMISE: Pair = pair!("path_premise", "path", "premise", Standing);
-const FLAW_PREMISE: Pair = pair!("flaw_premise", "flaw", "premise", Standing);
-const PREMISE_BASIS: Pair = pair!("premise_basis", "premise", "rests_on", Concerns);
-const FLAW_STATE: Pair = pair!("flaw_state", "flaw", "state", Standing);
+static PATH_PREMISE: LazyLock<Pair> =
+    LazyLock::new(|| Pair::of("path_premise", "path", "premise", EventEffect::Standing));
+static FLAW_PREMISE: LazyLock<Pair> =
+    LazyLock::new(|| Pair::of("flaw_premise", "flaw", "premise", EventEffect::Standing));
+static PREMISE_BASIS: LazyLock<Pair> = LazyLock::new(|| {
+    Pair::of(
+        "premise_basis",
+        "premise",
+        "rests_on",
+        EventEffect::Concerns,
+    )
+});
+static FLAW_STATE: LazyLock<Pair> =
+    LazyLock::new(|| Pair::of("flaw_state", "flaw", "state", EventEffect::Standing));
 
 /// How an edit bears on its two ends: the first end changes, or its standing moves, while the
 /// edit only concerns the second.
@@ -106,7 +104,7 @@ fn ends(
 }
 
 fn edge(db: &Db, event: EventId, verb: Verb, edge: &Edge, marks: &mut Marks) -> Result<()> {
-    let (pair, first, second): (_, NodeId, NodeId) = match *edge {
+    let (pair, first, second): (&'static Pair, NodeId, NodeId) = match *edge {
         Edge::PathState {
             path,
             state,
@@ -134,26 +132,28 @@ fn edge(db: &Db, event: EventId, verb: Verb, edge: &Edge, marks: &mut Marks) -> 
             return Ok(());
         }
         Edge::PathPremise { path, premise } => (
-            &PATH_PREMISE,
+            &*PATH_PREMISE,
             live(db, path)?.into(),
             live(db, premise)?.into(),
         ),
         Edge::FlawPremise { flaw, premise } => (
-            &FLAW_PREMISE,
+            &*FLAW_PREMISE,
             live(db, flaw)?.into(),
             live(db, premise)?.into(),
         ),
         Edge::PremiseBasis { premise, rests_on } => {
             let (premise, rests_on) = basis_ends(db, premise, rests_on)?;
-            (&PREMISE_BASIS, premise.into(), rests_on.into())
+            (&*PREMISE_BASIS, premise.into(), rests_on.into())
         }
-        Edge::FlawState { flaw, state } => {
-            (&FLAW_STATE, live(db, flaw)?.into(), live(db, state)?.into())
-        }
+        Edge::FlawState { flaw, state } => (
+            &*FLAW_STATE,
+            live(db, flaw)?.into(),
+            live(db, state)?.into(),
+        ),
     };
     let sql = match verb {
-        Verb::Link => pair.link,
-        Verb::Unlink => pair.unlink,
+        Verb::Link => pair.link.as_str(),
+        Verb::Unlink => pair.unlink.as_str(),
     };
     let edited = db.execute(sql, params![first, second])? > 0;
     ends(marks, edited, first, pair.effect, second);
@@ -196,51 +196,83 @@ pub(crate) struct Merge {
     pub(crate) note: Text,
 }
 
-/// The statements moving one kind of edge from node `?1` to node `?2`: the nodes at their
-/// other ends, the move, and, where `?2` already had such an edge, the duplicates left behind.
+/// The edges a merge of two nodes of a kind moves from the duplicate to the survivor: the rows
+/// of a table naming the node in a column, each with the column or expression that gives the
+/// node at its other end, which the move marks, and whether the survivor may already hold such
+/// an edge, so that the duplicates left behind are deleted.
+const REPOINTED: [(NodeKind, &str, &str, &str, bool); 15] = [
+    (NodeKind::Component, "path_step", "component", "path", false),
+    (NodeKind::Component, "flaw", "component", "node", false),
+    (NodeKind::State, "path_state", "state", "path", true),
+    (NodeKind::State, "flaw_state", "state", "flaw", true),
+    (NodeKind::Path, "path_state", "path", "NULL", true),
+    (NodeKind::Path, "path_premise", "path", "premise", true),
+    (
+        NodeKind::Path,
+        "candidate_action",
+        "path",
+        "candidate",
+        false,
+    ),
+    (NodeKind::Premise, "flaw_premise", "premise", "flaw", true),
+    (NodeKind::Premise, "path_premise", "premise", "path", true),
+    (NodeKind::Premise, "state_premise", "premise", "NULL", true),
+    (
+        NodeKind::Premise,
+        "premise_basis",
+        "premise",
+        "rests_on",
+        true,
+    ),
+    (
+        NodeKind::Premise,
+        "premise_basis",
+        "rests_on",
+        "premise",
+        true,
+    ),
+    (NodeKind::Flaw, "flaw_premise", "flaw", "premise", true),
+    (NodeKind::Flaw, "flaw_state", "flaw", "NULL", true),
+    (
+        NodeKind::Candidate,
+        "environment",
+        "candidate",
+        "NULL",
+        false,
+    ),
+];
+
+/// The statements moving one of [`REPOINTED`]'s edges from node `?1` to node `?2`: the nodes at
+/// their other ends, the move, and the duplicates left behind.
 struct Repoint {
-    others: &'static str,
-    moved: &'static str,
-    duplicates: Option<&'static str>,
+    kind: NodeKind,
+    others: String,
+    moved: String,
+    duplicates: Option<String>,
 }
 
-macro_rules! repoint {
-    ($table:literal, $column:literal, $other:literal) => {
-        repoint!(@ $table, $column, $other, None)
-    };
-    ($table:literal, $column:literal, $other:literal, duplicates) => {
-        repoint!(@ $table, $column, $other,
-            Some(concat!("DELETE FROM ", $table, " WHERE ", $column, "=?1")))
-    };
-    (@ $table:literal, $column:literal, $other:literal, $duplicates:expr) => {
-        Repoint {
-            others: concat!("SELECT ", $other, " FROM ", $table, " WHERE ", $column, "=?1"),
-            moved: concat!("UPDATE OR IGNORE ", $table, " SET ", $column, "=?2 WHERE ", $column, "=?1"),
-            duplicates: $duplicates,
-        }
-    };
-}
+static REPOINTS: LazyLock<Vec<Repoint>> = LazyLock::new(|| {
+    Vec::from_iter(
+        REPOINTED.map(|(kind, table, column, other, duplicates)| Repoint {
+            kind,
+            others: format!("SELECT {other} FROM {table} WHERE {column}=?1"),
+            moved: format!("UPDATE OR IGNORE {table} SET {column}=?2 WHERE {column}=?1"),
+            duplicates: duplicates.then(|| format!("DELETE FROM {table} WHERE {column}=?1")),
+        }),
+    )
+});
 
-/// Move every edge of `repoints` from `from` to `into`, marking the nodes at their other ends.
-fn repoint(
-    db: &Db,
-    repoints: &[Repoint],
-    from: NodeId,
-    into: NodeId,
-    marks: &mut Marks,
-) -> Result<()> {
-    for repoint in repoints {
-        for other in rows(db, repoint.others, params![from], |row| {
-            Ok(row.get::<Option<i64>>(0)?)
-        })?
-        .into_iter()
-        .flatten()
-        {
-            marks.mark(NodeId(other), EventEffect::Standing);
+/// Move every edge a merge of two nodes of `kind` moves from `from` to `into`, marking the nodes
+/// at their other ends.
+fn repoint(db: &Db, kind: NodeKind, from: NodeId, into: NodeId, marks: &mut Marks) -> Result<()> {
+    for repoint in REPOINTS.iter().filter(|repoint| repoint.kind == kind) {
+        let others = db.select::<Option<NodeId>>(repoint.others.as_str(), params![from])?;
+        for other in others.into_iter().flatten() {
+            marks.mark(other, EventEffect::Standing);
         }
-        db.execute(repoint.moved, params![from, into])?;
-        if let Some(duplicates) = repoint.duplicates {
-            db.execute(duplicates, params![from])?;
+        db.execute(repoint.moved.as_str(), params![from, into])?;
+        if let Some(duplicates) = &repoint.duplicates {
+            db.execute(duplicates.as_str(), params![from])?;
         }
     }
     Ok(())
@@ -258,11 +290,9 @@ fn absorb(db: &Db, event: EventId, from: NodeId, into: NodeId, marks: &mut Marks
          id=?2 OR merged_into=?2",
         params![event, from, into],
     )?;
-    let repointed = rows(
-        db,
+    let repointed: Vec<NodeId> = db.select(
         "UPDATE node SET merged_into=?2 WHERE merged_into=?1 RETURNING id",
         params![from, into],
-        |row| Ok(NodeId(row.get(0)?)),
     )?;
     db.execute(
         "UPDATE node SET merged_into=?2 WHERE id=?1",
@@ -282,12 +312,10 @@ fn absorb(db: &Db, event: EventId, from: NodeId, into: NodeId, marks: &mut Marks
 /// so its root stays the flaw it was or the one that flaw became. The root's finding follows
 /// it, or is absorbed by `into`'s.
 fn rechain(db: &Db, event: EventId, from: FlawId, into: FlawId, marks: &mut Marks) -> Result<()> {
-    let held = rows(
-        db,
+    let held: Vec<(NodeId, bool)> = db.select(
         "SELECT candidate,EXISTS (SELECT 1 FROM candidate_flaw WHERE candidate=f.candidate AND \
          flaw=?2) FROM candidate_flaw f WHERE flaw=?1",
         params![from, into],
-        |row| Ok((NodeId(row.get(0)?), row.get::<bool>(1)?)),
     )?;
     for (candidate, collides) in held {
         marks.mark(candidate, EventEffect::Standing);
@@ -308,12 +336,7 @@ fn rechain(db: &Db, event: EventId, from: FlawId, into: FlawId, marks: &mut Mark
         FLAWS.set(db, candidate, &chain, marks)?;
     }
     let finding = |root: FlawId| {
-        optional(
-            db,
-            "SELECT node FROM finding WHERE root=?1",
-            params![root],
-            |row| Ok(NodeId(row.get(0)?)),
-        )
+        db.select_one::<NodeId>("SELECT node FROM finding WHERE root=?1", params![root])
     };
     match (finding(from)?, finding(into)?) {
         (Some(absorbed), Some(kept)) => {
@@ -375,22 +398,14 @@ fn fold(
                  component WHERE node=?1)",
                 params![from, into],
             )?;
-            let edges = [
-                repoint!("path_step", "component", "path"),
-                repoint!("flaw", "component", "node"),
-            ];
-            repoint(db, &edges, from, into, marks)
+            repoint(db, kind, from, into, marks)
         }
         NodeKind::State => {
             db.execute(
                 "UPDATE path_state SET event=?2 WHERE state=?1",
                 params![from, event],
             )?;
-            let edges = [
-                repoint!("path_state", "state", "path", duplicates),
-                repoint!("flaw_state", "state", "flaw", duplicates),
-            ];
-            repoint(db, &edges, from, into, marks)?;
+            repoint(db, kind, from, into, marks)?;
             marks.vacates(db, from)?;
             marks.releases(db, from)?;
             for sql in [
@@ -406,34 +421,15 @@ fn fold(
             marks.accesses(db, PathId::of(from))?;
             marks.rerouted(from);
             marks.rerouted(into);
-            let edges = [
-                repoint!("path_state", "path", "NULL", duplicates),
-                repoint!("path_premise", "path", "premise", duplicates),
-                repoint!("candidate_action", "path", "candidate"),
-            ];
-            repoint(db, &edges, from, into, marks)
+            repoint(db, kind, from, into, marks)
         }
-        NodeKind::Premise => {
-            let edges = [
-                repoint!("flaw_premise", "premise", "flaw", duplicates),
-                repoint!("path_premise", "premise", "path", duplicates),
-                repoint!("state_premise", "premise", "NULL", duplicates),
-                repoint!("premise_basis", "premise", "rests_on", duplicates),
-                repoint!("premise_basis", "rests_on", "premise", duplicates),
-            ];
-            repoint(db, &edges, from, into, marks)
-        }
+        NodeKind::Premise => repoint(db, kind, from, into, marks),
         NodeKind::Flaw => {
-            let edges = [
-                repoint!("flaw_premise", "flaw", "premise", duplicates),
-                repoint!("flaw_state", "flaw", "NULL", duplicates),
-            ];
-            repoint(db, &edges, from, into, marks)?;
+            repoint(db, kind, from, into, marks)?;
             rechain(db, event, FlawId::of(from), FlawId::of(into), marks)
         }
         NodeKind::Candidate => {
-            let edges = [repoint!("environment", "candidate", "NULL")];
-            repoint(db, &edges, from, into, marks)?;
+            repoint(db, kind, from, into, marks)?;
             let mut actions: Vec<PathId> = ACTIONS.held(db, into)?;
             let mut unmatched = BTreeMap::<NodeId, usize>::new();
             for path in &actions {
@@ -446,11 +442,9 @@ fn fold(
                 }
             }
             ACTIONS.set(db, into, &actions, marks)?;
-            let root = optional(
-                db,
+            let root = db.select_one(
                 "SELECT root FROM candidate_root WHERE candidate=?1",
                 params![from],
-                |row| Ok(FlawId(row.get(0)?)),
             )?;
             marks.rerooted(root, None);
             Ok(())

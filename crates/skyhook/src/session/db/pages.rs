@@ -26,19 +26,18 @@ use skyhook_display::{
 
 /// How many entries `agent`'s transcript holds: the ordinal its next one takes.
 pub(super) fn transcript_length(db: &Db, agent: i64) -> DbResult<u64> {
-    let next = db.query_row(
+    let next = db.select_one(
         "SELECT coalesce(max(agent_ordinal) + 1, 0) FROM entry WHERE agent = ?1",
         params![agent],
-        |row| Ok(u64_of(row.get(0)?)),
     )?;
-    Ok(next.unwrap_or_default())
+    Ok(u64_of(next.unwrap_or_default()))
 }
 
 /// The four index scans: from either end and past a bound in either direction.
 /// In a sorted list the key breaks ties, in the same direction as the column.
 macro_rules! paged_sql {
-    ($select:literal, $filter:literal, $key:literal, $bound:literal) => {
-        paged_sql!(@ concat!($select, " WHERE ", $filter), $key, $bound)
+    ($select:literal, $filter:literal, $key:literal) => {
+        paged_sql!(@ concat!($select, " WHERE ", $filter), $key, "?")
     };
     (request $(, $column:literal)?) => {
         paged_sql!(sorted "request", "request_state WHERE agent = ?1" $(, $column)?)
@@ -80,12 +79,12 @@ macro_rules! paged_sql {
 pub(super) use paged_sql;
 
 /// Up to `limit` rows `page` reads, in ascending order, by whichever [`paged_sql!`] query
-/// reads its way: each binds the page's bound, then `params`.
+/// reads its way: a bound, if present, follows `params`.
 pub(super) fn paged<K: Sql<How>, How, T>(
     db: &Db,
     page: Page<K>,
     [first, after, before, last]: [&'static str; 4],
-    params: Vec<Value>,
+    mut params: Vec<Value>,
     limit: usize,
     map: impl FnMut(&Row) -> DbResult<T>,
 ) -> DbResult<Vec<T>> {
@@ -95,9 +94,10 @@ pub(super) fn paged<K: Sql<How>, How, T>(
         Page::Before(key) => (before, Some(key), true),
         Page::Last => (last, None, true),
     };
-    let mut bound = params![bound];
-    bound.extend(params);
-    let mut rows = db.query_up_to(sql, bound, limit, map)?;
+    if let Some(key) = bound {
+        params.push(key.sql());
+    }
+    let mut rows = db.query_up_to(sql, params, limit, map)?;
     if descending {
         rows.reverse();
     }
@@ -106,7 +106,7 @@ pub(super) fn paged<K: Sql<How>, How, T>(
 
 /// A position in an agent's list, read from and bound to the very same index.
 pub(super) trait Bound: Sized {
-    type Key: Copy;
+    type Key: Copy + Cell;
     type Column: Copy;
 
     fn queries(
@@ -115,8 +115,7 @@ pub(super) trait Bound: Sized {
         params: &mut Vec<Value>,
     ) -> [&'static str; 4];
     fn bind(self, agent: i64) -> (Self::Column, Vec<Value>);
-    fn key(row: &Row) -> DbResult<Self::Key>;
-    fn at(column: Self::Column, key: Self::Key, row: &Row) -> DbResult<Self>;
+    fn at(column: Self::Column, key: Self::Key, cells: &mut Cells<'_>) -> DbResult<Self>;
 }
 
 /// Return keys in display order and the boundary in scan order. Only the last row
@@ -150,10 +149,11 @@ pub(super) fn sorted_keys<B: Bound>(
             more = true;
             return Ok(ControlFlow::Break(()));
         }
-        let key = B::key(row)?;
+        let mut cells = Cells::of(row);
+        let key = cells.read()?;
         keys.push(key);
         if keys.len() == limit {
-            boundary = Some(B::at(column, key, row)?);
+            boundary = Some(B::at(column, key, &mut cells)?);
         }
         Ok(ControlFlow::Continue(()))
     })?;
@@ -164,8 +164,8 @@ pub(super) fn sorted_keys<B: Bound>(
 }
 
 /// The generated time columns index a missing time as -1.
-fn time(row: &Row) -> DbResult<Option<i64>> {
-    let millis = row.get::<i64>(1)?;
+fn time(cells: &mut Cells<'_>) -> DbResult<Option<i64>> {
+    let millis = cells.integer()?;
     Ok((millis != -1).then_some(millis))
 }
 
@@ -219,18 +219,14 @@ impl Bound for RequestAt {
         (column, params)
     }
 
-    fn key(row: &Row) -> DbResult<RequestSeq> {
-        Ok(entry(row)?.request())
-    }
-
-    fn at(column: RequestColumn, request: RequestSeq, row: &Row) -> DbResult<Self> {
+    fn at(column: RequestColumn, request: RequestSeq, cells: &mut Cells<'_>) -> DbResult<Self> {
         let value = match column {
             RequestColumn::Number => RequestValue::Number,
-            RequestColumn::State => RequestValue::State(enum_column(row, 1)?),
-            RequestColumn::Attempts => RequestValue::Attempts(row.get(1)?),
-            RequestColumn::Input => RequestValue::Input(row.get(1)?),
-            RequestColumn::Output => RequestValue::Output(row.get(1)?),
-            RequestColumn::Took => RequestValue::Took(time(row)?),
+            RequestColumn::State => RequestValue::State(cells.read()?),
+            RequestColumn::Attempts => RequestValue::Attempts(cells.read()?),
+            RequestColumn::Input => RequestValue::Input(cells.read()?),
+            RequestColumn::Output => RequestValue::Output(cells.read()?),
+            RequestColumn::Took => RequestValue::Took(time(cells)?),
         };
         Ok(Self { request, value })
     }
@@ -268,13 +264,15 @@ fn transcript_page(
         page,
         paged_sql!(
             "SELECT seq, agent_ordinal FROM entry",
-            "agent = ?2",
-            "agent_ordinal",
-            "?1"
+            "agent = ?1",
+            "agent_ordinal"
         ),
         params![row],
         limit,
-        |row| Ok((entry(row)?, u64_of(row.get(1)?))),
+        |row| {
+            let (seq, ordinal) = Cells::of(row).read()?;
+            Ok((seq, u64_of(ordinal)))
+        },
     )?;
     let first = first_ordinal(entries.first().map(|(_, ordinal)| *ordinal), page);
     let seqs: Vec<_> = entries.into_iter().map(|(seq, _)| seq).collect();
@@ -308,11 +306,12 @@ pub(in crate::session) fn transcript_at(
 ) -> DbResult<(Page<u64>, TranscriptPage)> {
     let row = agent_row(db, agent)?;
     let ordinal = match row {
-        Some(row) => db.query_row(
-            "SELECT agent_ordinal FROM entry WHERE seq = ?1 AND agent = ?2",
-            params![record, row],
-            |row| Ok(u64_of(row.get(0)?)),
-        )?,
+        Some(row) => db
+            .select_one(
+                "SELECT agent_ordinal FROM entry WHERE seq = ?1 AND agent = ?2",
+                params![record, row],
+            )?
+            .map(u64_of),
         None => None,
     };
     let page = match ordinal {
@@ -366,28 +365,28 @@ pub(in crate::session) fn conversation(
         page,
         paged_sql!(
             "SELECT e.seq, e.agent_ordinal, e.kind, e.created_millis, c.message, m.role, j.id, \
-               CASE e.kind WHEN ?3 THEN (SELECT text FROM entry_text WHERE entry = e.seq) \
-                 WHEN ?4 THEN (SELECT mc.entry FROM model_response r \
+               CASE e.kind WHEN ?2 THEN (SELECT text FROM entry_text WHERE entry = e.seq) \
+                 WHEN ?3 THEN (SELECT mc.entry FROM model_response r \
                    JOIN message_commit mc ON mc.message = r.message WHERE r.entry = e.seq) END \
              FROM entry e LEFT JOIN message_commit c ON c.entry = e.seq \
              LEFT JOIN message m ON m.id = c.message LEFT JOIN job j ON j.created = e.seq AND j.root",
-            "e.agent = ?2",
-            "e.agent_ordinal",
-            "?1"
+            "e.agent = ?1",
+            "e.agent_ordinal"
         ),
         params![row, EntryKind::Status, EntryKind::ResponseCompleted],
         limit,
         |row| {
-            let seq = entry(row)?;
-            let kind = enum_column(row, 2)?;
+            let mut cells = Cells::of(row);
+            let (entry, ordinal, kind, millis) = cells.read()?;
+            let seq = sequence(entry);
             let role = match kind {
-                EntryKind::MessageCommitted => Some(enum_column(row, 5)?),
+                EntryKind::MessageCommitted => Some(Cells::from(row, 5).read()?),
                 _ => None,
             };
             selected.include(seq, kind, role);
             let content = match (kind, role) {
                 (EntryKind::ModelRequested, _) => Content::Request,
-                (EntryKind::JobCreated, _) => match job_at(row, 6)? {
+                (EntryKind::JobCreated, _) => match Cells::from(row, 6).read()? {
                     Some(id) => {
                         selected.jobs.push(seq);
                         Content::Job(id)
@@ -395,20 +394,19 @@ pub(in crate::session) fn conversation(
                     None => Content::Position,
                 },
                 (_, Some(MessageRole::User)) => {
-                    let id = row.get(4)?;
+                    let id = cells.integer()?;
                     users.push(id);
                     Content::User(id)
                 }
                 (_, Some(MessageRole::Assistant)) => {
-                    let id = row.get(4)?;
+                    let id = cells.integer()?;
                     assistants.push(id);
                     Content::Assistant(id)
                 }
-                (EntryKind::Status, _) => Content::Status(row.get(7)?),
+                (EntryKind::Status, _) => Content::Status(Cells::from(row, 7).read()?),
                 (EntryKind::ResponseCompleted, _) => {
-                    let entry = row.get::<i64>(0)?;
                     completed.push(entry);
-                    Content::Completed(entry, sequence(row.get(7)?).message())
+                    Content::Completed(entry, Cells::from(row, 7).read()?)
                 }
                 (
                     EntryKind::AgentFailed | EntryKind::Compaction | EntryKind::CompactionFailed,
@@ -419,7 +417,7 @@ pub(in crate::session) fn conversation(
                 }
                 _ => Content::Position,
             };
-            Ok((seq, u64_of(row.get(1)?), row.get::<i64>(3)?, content))
+            Ok((seq, u64_of(ordinal), millis, content))
         },
     )?;
     let first = first_ordinal(entries.first().map(|entry| entry.1), page);
@@ -520,12 +518,11 @@ impl Selected {
         };
         // Only the last request before this page can still change. Include it if this
         // page moved it to its phase or superseded it, even without an assistant reply.
-        let previous = db.query_row(
+        let previous = db.select_one::<RecordSeq>(
             "SELECT request FROM request_state WHERE request = (\
                SELECT request FROM request_state WHERE agent = ?1 AND request < ?2 \
                ORDER BY request DESC LIMIT 1) AND (?4 OR phased BETWEEN ?2 AND ?3)",
             params![row, first, last, !self.requests.is_empty()],
-            entry,
         )?;
         self.requests.extend(previous);
         let assistant = json(&self.assistant)?;
@@ -536,9 +533,10 @@ impl Selected {
                  LEFT JOIN entry t ON t.seq = a.turn WHERE a.answer IN (SELECT value FROM json_each(?1))",
                 params![&assistant],
                 |row| {
-                    let answer = Answer { request: sequence(row.get(1)?).request(), turn: row.get(2)? };
+                    let (message, request, turn) = Cells::of(row).read()?;
+                    let answer = Answer { request, turn };
                     self.requests.push(answer.request.into());
-                    facts.answers.insert(entry(row)?.message(), answer);
+                    facts.answers.insert(message, answer);
                     DbResult::Ok(ControlFlow::Continue(()))
                 },
             )?;
@@ -570,10 +568,12 @@ impl Selected {
                  WHERE j.created IN (SELECT value FROM json_each(?3)) AND mc.entry < ?4",
                 params![assistant, json(&self.tools)?, json(&self.jobs)?, first, history.is_some()],
                 |row| {
-                    let at = entry(row)?;
-                    let call = (at.message(), row.get::<String>(1)?);
-                    let result = row.get::<Option<i64>>(3)?;
-                    if let Some(position) = row.get::<Option<i64>>(2)? {
+                    let mut cells = Cells::of(row);
+                    let at = cells.read::<RecordSeq>()?;
+                    let call = (at.message(), cells.read::<String>()?);
+                    let position = cells.read::<Option<i64>>()?;
+                    let result = cells.read::<Option<RecordSeq>>()?;
+                    if let Some(position) = position {
                         if history.is_none() && at >= first {
                             let position = message::position(position)?;
                             let leading = first_admitted.entry(at).or_insert(position);
@@ -585,15 +585,14 @@ impl Selected {
                         }
                         facts.admitted.insert(call.clone());
                     }
-                    if let Some(result) = result {
-                        let sequence = sequence(result);
+                    if let Some(sequence) = result {
                         if let Some(records) = history
                             && let Ok(at) = records.binary_search_by_key(&sequence, |record| record.sequence)
                             && let SessionEvent::MessageCommitted { message: Message::Tool(result) } = &records[at].event
                         {
                             facts.results.insert(call, result.clone());
                         } else {
-                            missing.push((call, row.get::<i64>(4)?));
+                            missing.push((call, cells.integer()?));
                         }
                     }
                     DbResult::Ok(ControlFlow::Continue(()))
@@ -609,9 +608,9 @@ impl Selected {
             }
         }
         if !self.failed.is_empty() {
-            facts.reported = db.query(
+            facts.reported = db.select(
                 "SELECT entry FROM failed_turn WHERE entry IN (SELECT value FROM json_each(?1))",
-                params![json(&self.failed)?], entry,
+                params![json(&self.failed)?],
             )?.into_iter().collect();
         }
         Ok((facts, first_admitted))
@@ -666,19 +665,15 @@ impl Bound for JobAt {
         (column, params)
     }
 
-    fn key(row: &Row) -> DbResult<JobId> {
-        job(row.get(0)?)
-    }
-
-    fn at(column: JobColumn, job: JobId, row: &Row) -> DbResult<Self> {
+    fn at(column: JobColumn, job: JobId, cells: &mut Cells<'_>) -> DbResult<Self> {
         let value = match column {
             JobColumn::Number => JobValue::Number,
-            JobColumn::Tool => JobValue::Tool(row.get(1)?),
-            JobColumn::State => JobValue::State(enum_column(row, 1)?),
-            JobColumn::Started => JobValue::Started(time(row)?),
+            JobColumn::Tool => JobValue::Tool(cells.read()?),
+            JobColumn::State => JobValue::State(cells.read()?),
+            JobColumn::Started => JobValue::Started(time(cells)?),
             JobColumn::Took(now) => JobValue::Took {
                 now,
-                millis: time(row)?,
+                millis: time(cells)?,
             },
         };
         Ok(Self { job, value })
@@ -709,10 +704,10 @@ pub(in crate::session) fn child_jobs(
     paged(
         db,
         page,
-        paged_sql!("SELECT id FROM job", "parent = ?2", "id", "?1"),
+        paged_sql!("SELECT id FROM job", "parent = ?1", "id"),
         params![parent],
         limit,
-        |row| job(row.get(0)?),
+        |row| Cells::of(row).read(),
     )
 }
 
@@ -751,8 +746,9 @@ pub(in crate::session) fn newest_jobs(
             limit
         ],
         |row| {
-            older = usize::try_from(row.get::<i64>(1)?).unwrap_or_default();
-            job(row.get(0)?)
+            let (job, count) = Cells::of(row).read::<(JobId, i64)>()?;
+            older = usize::try_from(count).unwrap_or_default();
+            Ok(job)
         },
     )?;
     Ok((jobs, older))
@@ -782,17 +778,17 @@ pub(in crate::session) fn agent_summaries(db: &Db, session: SessionId) -> DbResu
             skyhook_display::session::UserPartKind::Text
         ],
         |row| {
-            let mut records: Vec<_> = (1..=6)
-                .filter_map(|at| row.get::<Option<i64>>(at).transpose())
-                .map(|seq| Ok(sequence(seq?)))
-                .collect::<DbResult<_>>()?;
+            let mut cells = Cells::of(row);
+            let agent = agents.get(&cells.integer()?).cloned();
+            let mut records = Vec::with_capacity(6);
+            for _ in 0..6 {
+                records.extend(cells.read::<Option<RecordSeq>>()?);
+            }
             records.sort_unstable();
             records.dedup();
-            let since = row.get::<Option<i64>>(7)?;
-            let finished = since.zip(row.get::<Option<i64>>(8)?);
-            let agent = agents.get(&row.get(0)?).cloned();
+            let finished = cells.read::<Option<i64>>()?.zip(cells.read()?);
             let agent = agent.ok_or_else(|| corrupt("an agent's state names no agent"))?;
-            Ok((agent, records, finished, row.get(9)?))
+            Ok((agent, records, finished, cells.read()?))
         },
     )?;
     let mut wanted: Vec<_> = rows

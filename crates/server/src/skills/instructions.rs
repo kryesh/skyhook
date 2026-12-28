@@ -4,7 +4,7 @@
 use serde::Serialize;
 use skyhook::{
     agent::HostInstructions,
-    db::{Db, params},
+    db::{Cells, Db, params},
 };
 use skyhook_base::limits::MAX_TEXT_BYTES;
 
@@ -132,7 +132,8 @@ pub(crate) fn other_instruction_texts(
     let sql = "SELECT a.name, i.body FROM instruction i JOIN account a ON a.id = i.account \
                WHERE i.account IS NOT ?1 ORDER BY a.name";
     db.query(sql, params![except.0], |row| {
-        Ok((crate::account::stored_name(row.get(0)?)?, row.get(1)?))
+        let mut cells = Cells::of(row);
+        Ok((crate::account::stored_name(cells.text()?)?, cells.read()?))
     })
 }
 
@@ -142,7 +143,7 @@ pub(crate) fn instruction_text(
     owner: Option<AccountId>,
 ) -> skyhook::db::DbResult<Option<String>> {
     let sql = "SELECT body FROM instruction WHERE account IS ?1";
-    db.query_row(sql, params![owner], |row| Ok(row.get(0)?))
+    db.select_one(sql, params![owner])
 }
 
 #[cfg(test)]

@@ -1,11 +1,12 @@
 //! A failure as the columns every store that keeps one holds it in: its kind, a provider
 //! failure's class, and the text a refusal, a provider failure or another failure says.
 
-use libsql::Row;
 use skyhook_display::provider::ProviderErrorKind;
 use skyhook_display::session::{Failure, FailureKind};
 
-use super::{DbResult, corrupt, enum_column, optional_enum_column};
+use super::{Cells, DbResult, Selected, corrupt, spelled};
+
+spelled!(FailureKind, ProviderErrorKind);
 
 /// The columns of `failure`: its kind, its provider class and its text.
 pub fn failure_cells(failure: &Failure) -> (FailureKind, Option<ProviderErrorKind>, Option<&str>) {
@@ -17,14 +18,15 @@ pub fn failure_cells(failure: &Failure) -> (FailureKind, Option<ProviderErrorKin
     (failure.kind(), provider, detail.map(String::as_str))
 }
 
-/// The failure whose kind, provider class and text are the columns from `at`.
-pub fn failure_at(row: &Row, at: i32) -> DbResult<Failure> {
-    let (provider, detail) = (optional_enum_column(row, at + 1)?, row.get(at + 2)?);
-    Ok(match (enum_column(row, at)?, detail, provider) {
-        (FailureKind::Refused, Some(detail), None) => Failure::Refused(detail),
-        (FailureKind::OutputLimit, None, None) => Failure::OutputLimit,
-        (FailureKind::Provider, Some(message), Some(kind)) => Failure::Provider(message, kind),
-        (FailureKind::Other, Some(detail), None) => Failure::Other(detail),
-        _ => return Err(corrupt("failure detail does not match its kind")),
-    })
+impl Selected for Failure {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let (kind, provider, detail) = cells.read()?;
+        Ok(match (kind, detail, provider) {
+            (FailureKind::Refused, Some(detail), None) => Failure::Refused(detail),
+            (FailureKind::OutputLimit, None, None) => Failure::OutputLimit,
+            (FailureKind::Provider, Some(message), Some(kind)) => Failure::Provider(message, kind),
+            (FailureKind::Other, Some(detail), None) => Failure::Other(detail),
+            _ => return Err(corrupt("failure detail does not match its kind")),
+        })
+    }
 }

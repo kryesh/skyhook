@@ -22,6 +22,7 @@ libsql.workspace = true
 memchr.workspace = true
 reqwest.workspace = true
 rmp-serde.workspace = true
+rustc-hash = "2"
 rmcp = { version = "3.7", default-features = false, features = [
     "client",
     "transport-async-rw",
@@ -41,6 +42,7 @@ skyhook-script.workspace = true
 skyhook-tools.workspace = true
 skyhook-worker.workspace = true
 skyhook-base.workspace = true
+skyhook-macros.workspace = true
 skyhook-media.workspace = true
 sha2.workspace = true
 # Must match rmcp's sse-stream minor version: its transport API exposes these types.

@@ -1,10 +1,10 @@
 //! The run's report as its records stand at one moment: the document every format renders.
 
-use std::{collections::BTreeMap, ops::ControlFlow};
+use std::{collections::BTreeMap, ops::ControlFlow, sync::LazyLock};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use skyhook::db::{Db, enum_column, optional_enum_column, params};
+use skyhook::db::{Cells, Db, Selected, params};
 use skyhook::session::ModelUse;
 use skyhook_display::identity::SessionId;
 
@@ -12,7 +12,7 @@ use crate::cvss::{AttackRequirements, Cvss40, Severity};
 use crate::store::work::synthesis::{self, Uncovered};
 use crate::store::*;
 
-use super::{references::References, vector_column};
+use super::{references::References, unmerged};
 
 /// A run's report.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,14 +54,16 @@ pub(crate) struct Document {
     pub(crate) other_defects: Vec<OtherDefect>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct Revision {
+    #[select(with = moment)]
     pub(crate) recorded: DateTime<Utc>,
     pub(crate) revision: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct Answer {
+    #[select(with = moment)]
     pub(crate) recorded: DateTime<Utc>,
     pub(crate) answer: String,
     /// Nothing was recorded after it.
@@ -69,7 +71,7 @@ pub(crate) struct Answer {
 }
 
 /// A component in the run's scope, with the paths that step through it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct InScope {
     pub(crate) id: ComponentId,
     pub(crate) title: String,
@@ -78,7 +80,7 @@ pub(crate) struct InScope {
     pub(crate) swept: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct ExaminedPath {
     pub(crate) id: PathId,
     pub(crate) title: String,
@@ -90,7 +92,7 @@ pub(crate) struct ExaminedPath {
 }
 
 /// A deployment premise, as the run took it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct Assumption {
     #[serde(flatten)]
     pub(crate) premise: PremiseRef,
@@ -115,7 +117,7 @@ pub(crate) struct Finding {
 }
 
 /// What a report agent wrote of a finding.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct WriteUp {
     pub(crate) summary: String,
     pub(crate) affected: String,
@@ -171,14 +173,14 @@ pub(crate) struct ReportedScenario {
     pub(crate) tested: Option<Tested>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct PathRef {
     pub(crate) id: PathId,
     pub(crate) title: String,
 }
 
 /// A flaw and where it is.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct FlawSite {
     pub(crate) id: FlawId,
     pub(crate) title: String,
@@ -208,7 +210,7 @@ pub(crate) struct Shared {
 }
 
 /// A scenario the deployment premises listed with it exclude, each failing.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct RuledOut {
     pub(crate) id: CandidateId,
     pub(crate) title: String,
@@ -216,11 +218,12 @@ pub(crate) struct RuledOut {
     /// Its score, had it been reviewed before a premise of it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) severity: Option<Severity>,
+    #[select(default)]
     pub(crate) premises: Vec<PremiseRef>,
 }
 
 /// A scenario standing disproved.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct Disproved {
     pub(crate) id: CandidateId,
     pub(crate) title: String,
@@ -257,7 +260,7 @@ pub(crate) struct Tried {
 }
 
 /// A confirmed flaw no finding holds.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct OtherDefect {
     #[serde(flatten)]
     pub(crate) flaw: FlawSite,
@@ -267,12 +270,13 @@ pub(crate) struct OtherDefect {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) confirmation: Option<String>,
     /// The scenarios holding it, the most severe first.
+    #[select(default)]
     pub(crate) scenarios: Vec<Holding>,
     /// Its chain is owed: an attack from it is still to be looked for, first or again.
     pub(crate) chain_owed: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Selected)]
 pub(crate) struct Holding {
     pub(crate) id: CandidateId,
     pub(crate) title: String,
@@ -425,46 +429,47 @@ impl Document {
     }
 }
 
+static SCENARIOS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT s.root,s.candidate,n.title,b.body,s.vector,s.standing,s.demonstrated,e.note,\
+         s.stale FROM candidate_held h CROSS JOIN candidate_state s ON s.candidate=h.candidate \
+         CROSS JOIN node n ON n.id=s.candidate CROSS JOIN node_body b ON b.node=n.id LEFT JOIN \
+         event e ON e.id=s.reviewed WHERE {}",
+        crate::store::ledger::views::scenario("h.standing")
+    )
+});
+
 /// The findings, then the roots with nothing established, each in the order they are listed.
 fn findings(db: &Db) -> Result<(Vec<Finding>, Vec<Finding>)> {
     let mut roots = BTreeMap::<FlawId, Vec<ReportedScenario>>::new();
-    db.scan(
-        concat!(
-            "SELECT s.root,s.candidate,n.title,n.body,s.vector,s.standing,s.demonstrated,e.note,\
-             s.stale FROM candidate_state s JOIN node n ON n.id=s.candidate LEFT JOIN event e ON \
-             e.id=s.reviewed WHERE ",
-            crate::store::ledger::views::scenarios!("s.standing")
-        ),
-        Vec::new(),
-        |row| -> Result<_> {
-            let vector = vector_column(row, 4)?;
-            let evidence = match (enum_column(row, 5)?, row.get(6)?) {
-                (Status::Unproven, _) => Evidence::NotEstablished,
-                (_, true) => Evidence::Demonstrated,
-                (_, false) => Evidence::Reviewed,
-            };
-            roots
-                .entry(FlawId(row.get(0)?))
-                .or_default()
-                .push(ReportedScenario {
-                    id: CandidateId(row.get(1)?),
-                    title: row.get(2)?,
-                    body: row.get(3)?,
-                    evidence,
-                    reopened: row.get(8)?,
-                    vector,
-                    severity: vector.severity(),
-                    score: vector.score(),
-                    paths: Vec::new(),
-                    chain: Vec::new(),
-                    premises: Vec::new(),
-                    unrecorded_condition: false,
-                    review: row.get(7)?,
-                    tested: None,
-                });
-            Ok(ControlFlow::Continue(()))
-        },
-    )?;
+    db.scan(SCENARIOS.as_str(), Vec::new(), |row| -> Result<_> {
+        let mut cells = Cells::of(row);
+        let root = cells.read()?;
+        let (id, title, body, vector): (_, _, _, Cvss40) = cells.read()?;
+        let (standing, demonstrated, review, reopened) = cells.read()?;
+        let evidence = match (standing, demonstrated) {
+            (Status::Unproven, _) => Evidence::NotEstablished,
+            (_, true) => Evidence::Demonstrated,
+            (_, false) => Evidence::Reviewed,
+        };
+        roots.entry(root).or_default().push(ReportedScenario {
+            id,
+            title,
+            body,
+            evidence,
+            reopened,
+            vector,
+            severity: vector.severity(),
+            score: vector.score(),
+            paths: Vec::new(),
+            chain: Vec::new(),
+            premises: Vec::new(),
+            unrecorded_condition: false,
+            review,
+            tested: None,
+        });
+        Ok(ControlFlow::Continue(()))
+    })?;
     let ids = roots.values().flatten().map(|scenario| scenario.id);
     let mut premises = super::chain_premises(db, ids)?;
     let mut findings = Vec::new();
@@ -490,28 +495,16 @@ fn findings(db: &Db) -> Result<(Vec<Finding>, Vec<Finding>)> {
         .partition(|finding| finding.heading().evidence != Evidence::NotEstablished))
 }
 
+static WRITTEN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT n.title,b.body,f.affected,f.cause,f.reproduction,f.fix,f.not_shown,{} FROM \
+         finding f JOIN node n ON n.id=f.node JOIN node_body b ON b.node=f.node WHERE f.root=?1",
+        queues::current_finding("f.node")
+    )
+});
+
 fn finding(db: &Db, root: FlawId, scenarios: Vec<ReportedScenario>) -> Result<Finding> {
-    let written = optional(
-        db,
-        concat!(
-            "SELECT n.title,n.body,f.affected,f.cause,f.reproduction,f.fix,f.not_shown,",
-            crate::store::work::queues::current_finding!("f.node"),
-            " FROM finding f JOIN node n ON n.id=f.node WHERE f.root=?1"
-        ),
-        params![root],
-        |row| {
-            let write_up = WriteUp {
-                summary: row.get(1)?,
-                affected: row.get(2)?,
-                cause: row.get(3)?,
-                reproduction: row.get(4)?,
-                fix: row.get(5)?,
-                not_shown: row.get(6)?,
-                current: row.get(7)?,
-            };
-            Ok((row.get(0)?, write_up))
-        },
-    )?;
+    let written = db.select_one(WRITTEN.as_str(), params![root])?;
     let (title, write_up) = match written {
         Some((title, write_up)) => (title, Some(write_up)),
         None => (scenarios[0].title.clone(), None),
@@ -528,65 +521,41 @@ fn finding(db: &Db, root: FlawId, scenarios: Vec<ReportedScenario>) -> Result<Fi
 }
 
 fn paths(db: &Db, candidate: CandidateId) -> Result<Vec<PathRef>> {
-    rows(
-        db,
+    Ok(db.select(
         "SELECT a.path,n.title FROM candidate_action a JOIN node n ON n.id=a.path WHERE \
          a.candidate=?1 ORDER BY a.position",
         params![candidate],
-        |row| {
-            Ok(PathRef {
-                id: PathId(row.get(0)?),
-                title: row.get(1)?,
-            })
-        },
-    )
+    )?)
 }
+
+static CHAIN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT f.node,n.title,f.cwe,{LOCATION_COLUMNS} FROM candidate_flaw cf JOIN flaw f ON \
+         f.node=cf.flaw JOIN node n ON n.id=f.node{} WHERE cf.candidate=?1 ORDER BY cf.position",
+        location_joins("f.location")
+    )
+});
 
 fn chain(db: &Db, candidate: CandidateId) -> Result<Vec<FlawSite>> {
-    rows(
-        db,
-        concat!(
-            "SELECT f.node,n.title,f.cwe,",
-            location_columns!(),
-            " FROM candidate_flaw cf JOIN flaw f ON f.node=cf.flaw JOIN node n ON n.id=f.node",
-            location_joins!("f.location"),
-            " WHERE cf.candidate=?1 ORDER BY cf.position"
-        ),
-        params![candidate],
-        flaw_site,
-    )
+    Ok(db.select(CHAIN.as_str(), params![candidate])?)
 }
 
-/// A flaw's id, title and CWE, then its [`location_columns`].
-fn flaw_site(row: &libsql::Row) -> Result<FlawSite> {
-    Ok(FlawSite {
-        id: FlawId(row.get(0)?),
-        title: row.get(1)?,
-        cwe: row.get(2)?,
-        location: located(row, 3)?,
-    })
-}
+static TESTED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT (SELECT result FROM test WHERE id={}),EXISTS(SELECT 1 FROM test t WHERE \
+         t.candidate=?1 AND (t.result='confirmed' OR EXISTS(SELECT 1 FROM test_artifact a WHERE \
+         a.test=t.id)))",
+        crate::store::ledger::facts::settling_test("?1")
+    )
+});
 
 fn tested(db: &Db, candidate: CandidateId) -> Result<Option<Tested>> {
-    stored(
-        db,
-        concat!(
-            "SELECT (SELECT result FROM test WHERE id=",
-            crate::store::ledger::facts::settling_test!("?1"),
-            "),EXISTS(SELECT 1 FROM test t WHERE t.candidate=?1 AND (t.result='confirmed' OR \
-             EXISTS(SELECT 1 FROM test_artifact a WHERE a.test=t.id)))"
-        ),
-        params![candidate],
-        |row| {
-            Ok(match optional_enum_column(row, 0)? {
-                Some(TestResult::Confirmed) => Some(Tested::Confirmed),
-                Some(TestResult::Failed) => Some(Tested::Failed),
-                Some(TestResult::Unavailable) | None => {
-                    row.get::<bool>(1)?.then_some(Tested::Partly)
-                }
-            })
-        },
-    )
+    let (settled, tried): (_, bool) = stored(db, TESTED.as_str(), params![candidate])?;
+    Ok(match settled {
+        Some(TestResult::Confirmed) => Some(Tested::Confirmed),
+        Some(TestResult::Failed) => Some(Tested::Failed),
+        Some(TestResult::Unavailable) | None => tried.then_some(Tested::Partly),
+    })
 }
 
 /// The flaws established scenarios of more than one of `findings` hold.
@@ -611,88 +580,54 @@ fn shared(findings: &[Finding]) -> Vec<Shared> {
         .collect()
 }
 
-fn scope(db: &Db) -> Result<Vec<InScope>> {
-    rows(
-        db,
-        concat!(
-            "SELECT c.node,n.title,count(DISTINCT p.node),count(DISTINCT p.node) FILTER (WHERE \
-             p.status='swept') FROM (SELECT c.node",
-            crate::store::work::scope::scoped_components!(),
-            ") c JOIN node n ON n.id=c.node LEFT JOIN path_step s ON s.component=c.node LEFT JOIN \
-             (path p JOIN node pn ON pn.id=p.node AND pn.merged_into IS NULL) ON p.node=s.path \
-             AND p.status!='retracted' GROUP BY c.node ORDER BY n.title,c.node"
-        ),
-        Vec::new(),
-        |row| {
-            Ok(InScope {
-                id: ComponentId(row.get(0)?),
-                title: row.get(1)?,
-                paths: row.get(2)?,
-                swept: row.get(3)?,
-            })
-        },
+static IN_SCOPE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT c.node,n.title,count(DISTINCT p.node),count(DISTINCT p.node) FILTER (WHERE \
+         p.status='swept') FROM (SELECT c.node{}) c JOIN node n ON n.id=c.node LEFT JOIN \
+         path_step s ON s.component=c.node LEFT JOIN path p ON p.node=s.path AND \
+         p.status!='retracted' AND {} GROUP BY c.node ORDER BY n.title,c.node",
+        crate::store::work::scope::SCOPED,
+        unmerged("p.node")
     )
+});
+
+fn scope(db: &Db) -> Result<Vec<InScope>> {
+    Ok(db.select(IN_SCOPE.as_str(), Vec::new())?)
 }
 
-fn examined_paths(db: &Db) -> Result<Vec<ExaminedPath>> {
-    rows(
-        db,
-        concat!(
-            "SELECT p.node,n.title,n.body,(SELECT sn.title FROM path_step f JOIN node sn ON \
-             sn.id=f.component WHERE f.path=p.node ORDER BY f.position LIMIT 1),p.status='swept' \
-             FROM path p JOIN node n ON n.id=p.node WHERE p.status!='retracted' AND n.merged_into \
-             IS NULL AND p.node IN (SELECT s.path FROM path_step s WHERE s.component IN (SELECT \
-             c.node",
-            crate::store::work::scope::scoped_components!(),
-            ")) ORDER BY n.title,p.node"
-        ),
-        Vec::new(),
-        |row| {
-            Ok(ExaminedPath {
-                id: PathId(row.get(0)?),
-                title: row.get(1)?,
-                body: row.get(2)?,
-                component: row.get(3)?,
-                read: row.get(4)?,
-            })
-        },
+static EXAMINED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT p.node,n.title,b.body,(SELECT sn.title FROM path_step f JOIN node sn ON \
+         sn.id=f.component WHERE f.path=p.node ORDER BY f.position LIMIT 1),p.status='swept' \
+         FROM path p JOIN node n ON n.id=p.node JOIN node_body b ON b.node=p.node WHERE \
+         p.status!='retracted' AND n.merged_into IS NULL AND p.node IN (SELECT s.path FROM \
+         path_step s WHERE s.component IN (SELECT c.node{})) ORDER BY n.title,p.node",
+        crate::store::work::scope::SCOPED
     )
+});
+
+fn examined_paths(db: &Db) -> Result<Vec<ExaminedPath>> {
+    Ok(db.select(EXAMINED.as_str(), Vec::new())?)
 }
 
 fn assumptions(db: &Db) -> Result<Vec<Assumption>> {
-    rows(
-        db,
-        "SELECT p.node,n.title,p.scope,p.status,n.body,e.note FROM premise_standing p JOIN node n \
-         ON n.id=p.node LEFT JOIN event e ON e.id=p.decided AND (p.status!='undecided' OR \
-         p.left_open) WHERE p.scope='deployment' AND n.merged_into IS NULL ORDER BY p.node",
+    Ok(db.select(
+        "SELECT p.node,n.title,p.scope,p.status,b.body,e.note FROM premise_standing p JOIN node n \
+         ON n.id=p.node JOIN node_body b ON b.node=p.node LEFT JOIN event e ON e.id=p.decided AND \
+         (p.status!='undecided' OR p.left_open) WHERE p.scope='deployment' AND n.merged_into IS \
+         NULL ORDER BY p.node",
         Vec::new(),
-        |row| {
-            Ok(Assumption {
-                premise: super::premise_ref(row)?,
-                body: row.get(4)?,
-                reason: row.get(5)?,
-            })
-        },
-    )
+    )?)
 }
 
 /// The scenarios standing excluded, the most severe first.
 fn ruled_out(db: &Db) -> Result<Vec<RuledOut>> {
-    let mut scenarios = rows(
-        db,
-        "SELECT s.candidate,n.title,s.severity,n.body FROM candidate_state s JOIN node n ON \
-         n.id=s.candidate WHERE s.state='excluded' AND s.merged_into IS NULL ORDER BY s.rank \
-         DESC,s.candidate",
+    let mut scenarios: Vec<RuledOut> = db.select(
+        "SELECT s.candidate,n.title,b.body,s.severity FROM candidate_held h CROSS JOIN \
+         candidate_state s ON s.candidate=h.candidate CROSS JOIN node n ON n.id=s.candidate CROSS \
+         JOIN node_body b ON b.node=n.id WHERE h.state='excluded' AND s.merged_into IS NULL ORDER \
+         BY s.rank DESC,s.candidate",
         Vec::new(),
-        |row| {
-            Ok(RuledOut {
-                id: CandidateId(row.get(0)?),
-                title: row.get(1)?,
-                severity: optional_enum_column(row, 2)?,
-                body: row.get(3)?,
-                premises: Vec::new(),
-            })
-        },
     )?;
     let mut premises = super::chain_premises(db, scenarios.iter().map(|scenario| scenario.id))?;
     for scenario in &mut scenarios {
@@ -705,46 +640,30 @@ fn ruled_out(db: &Db) -> Result<Vec<RuledOut>> {
 }
 
 fn disproved(db: &Db) -> Result<Vec<Disproved>> {
-    rows(
-        db,
-        "SELECT s.candidate,n.title,n.body,s.severity,e.note FROM candidate_state s JOIN node n ON \
-         n.id=s.candidate LEFT JOIN event e ON e.id=s.reviewed WHERE s.state='disproved' AND \
-         s.merged_into IS NULL ORDER BY s.rank DESC,s.candidate",
+    Ok(db.select(
+        "SELECT s.candidate,n.title,b.body,s.severity,e.note FROM candidate_held h CROSS JOIN \
+         candidate_state s ON s.candidate=h.candidate CROSS JOIN node n ON n.id=s.candidate CROSS \
+         JOIN node_body b ON b.node=n.id LEFT JOIN event e ON e.id=s.reviewed WHERE \
+         h.state='disproved' AND s.merged_into IS NULL ORDER BY s.rank DESC,s.candidate",
         Vec::new(),
-        |row| {
-            Ok(Disproved {
-                id: CandidateId(row.get(0)?),
-                title: row.get(1)?,
-                body: row.get(2)?,
-                severity: enum_column(row, 3)?,
-                review: row.get(4)?,
-            })
-        },
+    )?)
+}
+
+/// Scenario `s` of `candidate_held` heads or joins a finding.
+const ESTABLISHED: &str = "s.standing IN ('validated','noted','conditional')";
+
+/// The live flaws, as `f` with their standing `h` and node `n`, standing at the status bound
+/// as `?1` that no established scenario holds.
+fn unreported(joins: &str) -> String {
+    format!(
+        " FROM flaw_held h CROSS JOIN flaw f ON f.node=h.flaw CROSS JOIN node n ON \
+         n.id=f.node{joins} WHERE h.status=?1 AND n.merged_into IS NULL AND NOT EXISTS (SELECT 1 \
+         FROM candidate_flaw cf CROSS JOIN candidate_held s ON s.candidate=cf.candidate WHERE \
+         cf.flaw=f.node AND {ESTABLISHED})"
     )
 }
 
-/// Scenario `s` of `candidate_state` heads or joins a finding.
-macro_rules! established {
-    () => {
-        "s.standing IN ('validated','noted','conditional')"
-    };
-}
-
-/// The live flaws, as `f`, standing at the status bound as `?1` that no established scenario
-/// holds.
-macro_rules! unreported {
-    ($joins:expr) => {
-        concat!(
-            " FROM flaw_standing f JOIN node n ON n.id=f.node",
-            $joins,
-            " WHERE f.status=?1 AND n.merged_into IS NULL AND NOT EXISTS (SELECT 1 FROM \
-             candidate_flaw cf JOIN candidate_state s ON s.candidate=cf.candidate WHERE \
-             cf.flaw=f.node AND ",
-            established!(),
-            ")"
-        )
-    };
-}
+static SUSPECTED: LazyLock<String> = LazyLock::new(|| format!("SELECT count(*){}", unreported("")));
 
 fn unexamined(db: &Db) -> Result<Unexamined> {
     let work = synthesis::synthesis(db, &queues::Spent::default())?.0;
@@ -753,9 +672,7 @@ fn unexamined(db: &Db) -> Result<Unexamined> {
         *left.entry(phase).or_default() += running;
     }
     left.retain(|_, subjects| *subjects > 0);
-    let workable: Vec<Phase> = rows(db, "SELECT phase FROM run_phase", Vec::new(), |row| {
-        Ok(enum_column(row, 0)?)
-    })?;
+    let workable: Vec<Phase> = db.select("SELECT phase FROM run_phase", Vec::new())?;
     Ok(Unexamined {
         left,
         exhausted: (work.exhausted.into_iter())
@@ -770,39 +687,24 @@ fn unexamined(db: &Db) -> Result<Unexamined> {
             .collect(),
         asked: work.asked,
         uncovered: work.uncovered,
-        suspected: count(
-            db,
-            concat!("SELECT count(*)", unreported!("")),
-            params![FlawStatus::Suspected],
-        )?,
+        suspected: stored(db, SUSPECTED.as_str(), params![FlawStatus::Suspected])?,
     })
 }
 
+static DEFECTS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT f.node,n.title,f.cwe,{LOCATION_COLUMNS},b.body,e.note,{}{} ORDER BY f.node",
+        queues::owing(Phase::Chain, "f.node"),
+        unreported(&format!(
+            " CROSS JOIN node_body b ON b.node=f.node CROSS JOIN event e ON e.id=h.judged{}",
+            location_joins("f.location")
+        ))
+    )
+});
+
 fn other_defects(db: &Db) -> Result<Vec<OtherDefect>> {
-    let mut defects = rows(
-        db,
-        concat!(
-            "SELECT f.node,n.title,f.cwe,",
-            location_columns!(),
-            ",n.body,e.note,",
-            queues::owing!("chain", "f.node"),
-            unreported!(concat!(
-                " JOIN event e ON e.id=f.judged",
-                location_joins!("f.location")
-            )),
-            " ORDER BY f.node"
-        ),
-        params![FlawStatus::Confirmed],
-        |row| {
-            Ok(OtherDefect {
-                flaw: flaw_site(row)?,
-                body: row.get(14)?,
-                confirmation: row.get(15)?,
-                scenarios: Vec::new(),
-                chain_owed: row.get(16)?,
-            })
-        },
-    )?;
+    let mut defects: Vec<OtherDefect> =
+        db.select(DEFECTS.as_str(), params![FlawStatus::Confirmed])?;
     let ids: Vec<_> = defects.iter().map(|defect| defect.flaw.id).collect();
     let mut holding = BTreeMap::<FlawId, Vec<Holding>>::new();
     db.scan(
@@ -812,12 +714,8 @@ fn other_defects(db: &Db) -> Result<Vec<OtherDefect>> {
          ON n.id=s.candidate WHERE s.merged_into IS NULL ORDER BY s.rank DESC,s.candidate",
         params![json_list(&ids)?],
         |row| -> Result<_> {
-            (holding.entry(FlawId(row.get(0)?)).or_default()).push(Holding {
-                id: CandidateId(row.get(1)?),
-                title: row.get(2)?,
-                severity: skyhook::db::optional_enum_column(row, 3)?,
-                status: enum_column(row, 4)?,
-            });
+            let (flaw, scenario) = Cells::of(row).read()?;
+            holding.entry(flaw).or_default().push(scenario);
             Ok(ControlFlow::Continue(()))
         },
     )?;
@@ -841,48 +739,37 @@ fn workspace(db: &Db) -> Result<String> {
         "SELECT s.location_workspace FROM agent_start s JOIN entry e ON e.seq=s.entry JOIN agent \
          a ON a.id=e.agent WHERE a.parent IS NULL",
         Vec::new(),
-        |row| Ok(row.get(0)?),
     )
 }
 
 fn revisions(db: &Db) -> Result<Vec<Revision>> {
-    rows(
-        db,
+    Ok(db.select(
         "SELECT min(at),note FROM event WHERE kind=?1 GROUP BY note ORDER BY min(id)",
         params![EventKind::Examined],
-        |row| {
-            Ok(Revision {
-                recorded: time(row.get(0)?)?,
-                revision: row.get(1)?,
-            })
-        },
-    )
+    )?)
 }
 
 fn answer(db: &Db) -> Result<Option<Answer>> {
-    optional(
-        db,
+    Ok(db.select_one(
         "SELECT at,note,id=(SELECT max(id) FROM event) FROM event WHERE kind=?1 ORDER BY id DESC \
          LIMIT 1",
         params![EventKind::Answered],
-        |row| {
-            Ok(Answer {
-                recorded: time(row.get(0)?)?,
-                answer: row.get(1)?,
-                current: row.get(2)?,
-            })
-        },
-    )
+    )?)
 }
+
+static FINDINGS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT count(DISTINCT r.root) FROM candidate_held s CROSS JOIN candidate_root r ON \
+         r.candidate=s.candidate WHERE {ESTABLISHED}"
+    )
+});
 
 impl Store {
     /// The run's report, read at once.
     pub(crate) fn document(&self) -> Result<Document> {
         self.read(|db| {
             let run = runs::run(db)?;
-            let through = stored(db, "SELECT max(at) FROM event", Vec::new(), |row| {
-                row.get::<Option<i64>>(0)?.map(time).transpose()
-            })?;
+            let through: Option<i64> = stored(db, "SELECT max(at) FROM event", Vec::new())?;
             let (findings, not_established) = findings(db)?;
             let workspace = workspace(db)?;
             let name = (workspace.rsplit(['/', '\\'])).find(|part| !part.is_empty());
@@ -893,7 +780,7 @@ impl Store {
                 target: target.clone(),
                 requests: skyhook::session::prompts(db)?,
                 began: run.created,
-                through: through.unwrap_or(run.created),
+                through: through.map(time).transpose()?.unwrap_or(run.created),
                 models: skyhook::session::models(db)?,
                 revisions: revisions(db)?,
                 answer: answer(db)?,
@@ -918,15 +805,6 @@ impl Store {
 
     /// How many findings its report lists.
     pub(crate) fn findings(&self) -> Result<u64> {
-        self.read(|db| {
-            count(
-                db,
-                concat!(
-                    "SELECT count(DISTINCT s.root) FROM candidate_state s WHERE ",
-                    established!()
-                ),
-                Vec::new(),
-            )
-        })
+        self.read(|db| stored(db, FINDINGS.as_str(), Vec::new()))
     }
 }

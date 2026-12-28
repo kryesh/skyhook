@@ -81,7 +81,7 @@ struct Deferred {
 
 /// What the journal's newest records leave, kept as each applies rather than read
 /// back from the records.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, crate::db::Selected)]
 pub(in crate::session) struct Counters {
     /// The newest record's sequence: journal sequences have no gaps.
     pub(in crate::session) newest: RecordSeq,

@@ -3,20 +3,20 @@
 //! it. A task is live while its job is; its work is done once its subject no longer owes the
 //! phase.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
-use libsql::Row;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skyhook::db::{Db, enum_column, params};
+use skyhook::db::{Cells, Db, DbResult, Selected, params};
 use skyhook_base::enums::Kinds;
 use skyhook_base::job::JobId;
 use skyhook_display::Direction;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::job::JobState;
 
+use crate::store::graph::loaded::Graph;
 use crate::store::*;
 
 /// Work to begin: one phase and the subjects it takes, typed by phase.
@@ -98,22 +98,33 @@ impl Phase {
     }
 }
 
-/// What `$sql!` writes for `$phase`, given the phase's name.
-macro_rules! per_phase {
-    ($phase:expr, $sql:ident) => {
-        match $phase {
-            crate::store::Phase::Inventory => $sql!("inventory"),
-            crate::store::Phase::Sweep => $sql!("sweep"),
-            crate::store::Phase::Check => $sql!("check"),
-            crate::store::Phase::Settle => $sql!("settle"),
-            crate::store::Phase::Chain => $sql!("chain"),
-            crate::store::Phase::Review => $sql!("review"),
-            crate::store::Phase::Test => $sql!("test"),
-            crate::store::Phase::Report => $sql!("report"),
-        }
-    };
+/// One of `T` for each phase.
+pub(in crate::store) struct ByPhase<T>([T; Phase::ALL.len()]);
+
+impl<T> ByPhase<T> {
+    pub(in crate::store) fn of(each: impl FnMut(Phase) -> T) -> Self {
+        Self(Phase::ALL.map(each))
+    }
 }
-pub(in crate::store) use per_phase;
+
+impl<T: Default> Default for ByPhase<T> {
+    fn default() -> Self {
+        Self::of(|_| T::default())
+    }
+}
+
+impl<T> std::ops::Index<Phase> for ByPhase<T> {
+    type Output = T;
+    fn index(&self, phase: Phase) -> &T {
+        &self.0[phase as usize]
+    }
+}
+
+impl<T> std::ops::IndexMut<Phase> for ByPhase<T> {
+    fn index_mut(&mut self, phase: Phase) -> &mut T {
+        &mut self.0[phase as usize]
+    }
+}
 
 impl Begin {
     fn subjects(&self) -> Vec<NodeId> {
@@ -133,23 +144,16 @@ impl Begin {
 
 /// The live node `id` names, of `phase`'s subject kind, with what `phase`'s work on it rests
 /// on now.
-fn basis(db: &Db, phase: Phase, id: NodeId) -> Result<(NodeId, EventId)> {
-    let (node, kind, basis) = optional(
-        db,
-        crate::store::ledger::bearing::lookup(phase),
-        params![id],
-        |row| {
-            Ok((
-                NodeId(row.get(0)?),
-                enum_column::<NodeKind>(row, 1)?,
-                EventId(row.get(2)?),
-            ))
-        },
-    )?
-    .ok_or(Error::NotFound {
-        record: Record::Node(Some(phase.subject())),
-        id: Some(id.0),
-    })?;
+fn basis(graph: &mut Graph, phase: Phase, id: NodeId) -> Result<(NodeId, EventId)> {
+    let (node, kind) = match live_node(graph.db, id) {
+        Err(Error::NotFound { .. }) => {
+            return Err(Error::NotFound {
+                record: Record::Node(Some(phase.subject())),
+                id: Some(id.0),
+            });
+        }
+        found => found?,
+    };
     if kind != phase.subject() {
         return Err(Error::WrongKind {
             id,
@@ -157,18 +161,27 @@ fn basis(db: &Db, phase: Phase, id: NodeId) -> Result<(NodeId, EventId)> {
             found: kind,
         });
     }
-    Ok((node, basis))
+    graph.load_bases(phase, &[node])?;
+    Ok((node, graph.basis_of(phase, node)))
 }
 
 /// One begun task as the log shows it: its phase and subjects, and its job's state and times.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct Task {
     pub(crate) id: TaskId,
     pub(crate) phase: Phase,
+    #[select(default)]
     pub(crate) subjects: Vec<NodeId>,
     pub(crate) state: JobState,
+    #[select(with = moment)]
     pub(crate) began: DateTime<Utc>,
+    #[select(with = ended)]
     pub(crate) ended: Option<DateTime<Utc>>,
+}
+
+/// When a task's job ended, if it has.
+fn ended(cells: &mut Cells<'_>) -> DbResult<Option<DateTime<Utc>>> {
+    cells.read::<Option<i64>>()?.map(time).transpose()
 }
 
 impl Keyed for Task {
@@ -200,89 +213,96 @@ pub(crate) struct TaskDetail {
     pub(crate) more: bool,
 }
 
-/// Tasks decoded by [`task_row`] without their subjects, followed by their job ids.
-macro_rules! task_select {
-    (order $by:literal) => {
-        task_select!(concat!("ORDER BY j.terminal,", $by))
-    };
-    ($clause:expr) => {
-        concat!(
-            "SELECT t.id,j.state,e.at,j.ended_millis,t.phase,t.job FROM task t JOIN job_status j \
-             ON j.job=t.job JOIN event e ON e.id=t.began ",
-            $clause
-        )
-    };
+/// The tasks of `tasks`, each `t` with its job's status `j`, that `clause` selects: each a
+/// [`Task`] without its subjects, followed by its job's id.
+fn task_select(tasks: &str, clause: &str) -> String {
+    format!(
+        "SELECT t.id,t.phase,j.state,e.at,j.ended_millis,t.job FROM {tasks} CROSS JOIN event e \
+         ON e.id=t.began {clause}"
+    )
 }
 
-fn task_row(row: &Row) -> Result<Task> {
-    Ok(Task {
-        id: TaskId(row.get(0)?),
-        phase: enum_column(row, 4)?,
-        subjects: Vec::new(),
-        state: enum_column(row, 1)?,
-        began: time(row.get(2)?)?,
-        ended: row.get::<Option<i64>>(3)?.map(time).transpose()?,
+const TASKS: &str = "task t JOIN job_status j ON j.job=t.job";
+
+/// Per order, by id, by state and by when, each ascending then descending: the tasks whose job
+/// is live, found from the journal's live jobs, then those whose job ended, read down the task
+/// log. An order by id reads the rows down the key, and its reader stops at those it takes: a
+/// limit bound to it would have the statement compiled again at every call. Another orders the
+/// ids on the task's and its job's rows alone, keeps the first `?1` and reads only those whole.
+static ORDERED: LazyLock<[[String; 2]; 6]> = LazyLock::new(|| {
+    [
+        "t.id",
+        "t.id DESC",
+        "j.state,t.id",
+        "j.state DESC,t.id DESC",
+        "coalesce(j.ended_millis,(SELECT at FROM event WHERE id=t.began)),t.id",
+        "coalesce(j.ended_millis,(SELECT at FROM event WHERE id=t.began)) DESC,t.id DESC",
+    ]
+    .map(|by| {
+        [
+            (
+                "job_status j CROSS JOIN task t ON t.job=j.job",
+                "NOT j.terminal",
+            ),
+            (
+                "task t CROSS JOIN job_status j ON j.job=t.job",
+                "j.terminal",
+            ),
+        ]
+        .map(|(of, filter)| match by {
+            "t.id" | "t.id DESC" => task_select(of, &format!("WHERE {filter} ORDER BY {by}")),
+            _ => task_select(
+                &format!(
+                    "(SELECT t.id AS id FROM {of} WHERE {filter} ORDER BY {by} LIMIT ?1) k CROSS \
+                     JOIN task t ON t.id=k.id CROSS JOIN job_status j ON j.job=t.job"
+                ),
+                &format!("ORDER BY {by}"),
+            ),
+        })
     })
-}
-
-fn task_with_job(row: &Row) -> Result<(Task, i64)> {
-    Ok((task_row(row)?, row.get(5)?))
-}
+});
+static PAGE: LazyLock<String> = LazyLock::new(|| task_select(TASKS, "WHERE t.id>?1 ORDER BY t.id"));
+static ONE: LazyLock<String> = LazyLock::new(|| task_select(TASKS, "WHERE t.id=?1"));
 
 /// Each subject of a live task, a merged one as the node it was merged into, as `task`, `phase`,
 /// `node` and `began` rows: driven by the journal's live jobs, read down their index, never by the
 /// task log's history, whatever statistics the planner lacks. The node keeps an integer's
 /// affinity, so that a relation of these rows is sought by phase and node.
-macro_rules! live {
-    () => {
-        "SELECT t.id AS task,tn.phase,CAST(coalesce(n.merged_into,n.id) AS INTEGER) AS node,\
-         t.began FROM job_status j CROSS JOIN task t ON t.job=j.job JOIN task_node tn ON \
-         tn.task=t.id JOIN node n ON n.id=tn.node WHERE NOT j.terminal"
-    };
-}
-pub(in crate::store) use live;
+pub(in crate::store) const LIVE: &str = "SELECT t.id AS task,tn.phase,CAST(coalesce(n.merged_into,n.id) AS INTEGER) AS node,t.began \
+     FROM job_status j CROSS JOIN task t ON t.job=j.job JOIN task_node tn ON tn.task=t.id JOIN \
+     node n ON n.id=tn.node WHERE NOT j.terminal";
 
-/// The latest `$limit` tasks of node `$n`, or of a node merged into it, newest first, as `task`
-/// rows: the newest of its own and of those merged into it, each read down its index, a task
-/// on several merged nodes counted once.
-macro_rules! newest_tasks {
-    ($n:expr, $limit:expr) => {
-        concat!(
-            "SELECT task FROM (SELECT task FROM task_node WHERE node=",
-            $n,
-            " ORDER BY task DESC LIMIT ",
-            $limit,
-            ") UNION SELECT task FROM (SELECT DISTINCT tn.task FROM node m JOIN task_node tn ON \
-             tn.node=m.id WHERE m.merged_into=",
-            $n,
-            " ORDER BY tn.task DESC LIMIT ",
-            $limit,
-            ") ORDER BY task DESC LIMIT ",
-            $limit
-        )
-    };
-}
-pub(in crate::store) use newest_tasks;
-
-/// The latest five tasks of node `?1`, or of a node merged into it, newest first: as many as a
-/// node view names.
-const OF_NODE: &str = newest_tasks!("?1", "5");
+/// The latest five tasks of node `?1`, or of a node merged into it, newest first, as many as a
+/// node view names: the newest of its own and of those merged into it, each read down its
+/// index, a task on several merged nodes counted once.
+const OF_NODE: &str = "SELECT task FROM (SELECT task FROM task_node WHERE node=?1 ORDER BY task \
+    DESC LIMIT 5) UNION SELECT task FROM (SELECT DISTINCT tn.task FROM node m JOIN task_node tn \
+    ON tn.node=m.id WHERE m.merged_into=?1 ORDER BY tn.task DESC LIMIT 5) ORDER BY task DESC \
+    LIMIT 5";
 
 /// The latest tasks of node `node`, or of a node merged into it, newest first.
 pub(in crate::store) fn of_node(db: &Db, node: NodeId) -> Result<Vec<TaskId>> {
-    rows(db, OF_NODE, params![node], |row| Ok(TaskId(row.get(0)?)))
+    Ok(db.select(OF_NODE, params![node])?)
+}
+
+/// The latest task of node `n`, or of a node merged into it, the first of [`of_node`]'s, or 0
+/// where it has none: the end of its own tasks' index and of each merged node's, with nothing
+/// to merge or sort.
+pub(in crate::store) fn newest_task(n: &str) -> String {
+    format!(
+        "max(ifnull((SELECT max(task) FROM task_node WHERE node={n}),0),ifnull((SELECT \
+         max(tn.task) FROM node m JOIN task_node tn ON tn.node=m.id WHERE m.merged_into={n}),0))"
+    )
 }
 
 /// `tasks` with their subjects.
 fn with_subjects(db: &Db, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
     let ids: Vec<i64> = tasks.iter().map(|task| task.id.0).collect();
     let mut subjects = BTreeMap::<i64, Vec<NodeId>>::new();
-    for (task, node) in rows(
-        db,
+    for (task, node) in db.select(
         "SELECT tn.task,tn.node FROM json_each(?1) j JOIN task_node tn ON tn.task=j.value ORDER \
          BY tn.task,tn.node",
         params![json_list(&ids)?],
-        |row| Ok((row.get::<i64>(0)?, NodeId(row.get(1)?))),
     )? {
         subjects.entry(task).or_default().push(node);
     }
@@ -290,11 +310,6 @@ fn with_subjects(db: &Db, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
         task.subjects = subjects.remove(&task.id.0).unwrap_or_default();
     }
     Ok(tasks)
-}
-
-/// A journal job id as the store holds it.
-pub(in crate::store) fn journal_job(id: i64) -> Result<JobId> {
-    JobId::new(id as u64).map_err(|_| corrupt("invalid job id").into())
 }
 
 /// A begun task, with the run's scope, what changed of its subjects' work since each was last
@@ -346,13 +361,15 @@ pub(crate) struct SubjectProposal {
 /// The live task of phase `?2` holding live node `?3` that the agent of journal row `?1`, or the
 /// nearest agent above it, began: one try of it, which work beneath it continues. A task is live
 /// while its job is; one that ended holds nothing, so work beneath it is a try of its own.
-const HELD: &str = concat!(
-    crate::store::ledger::events::line!("?1"),
-    " SELECT t.id FROM line l JOIN agent a ON a.id=l.agent JOIN task t ON t.job=a.owner_job AND \
-     t.phase=?2 JOIN job_status j ON j.job=t.job AND NOT j.terminal JOIN task_node tn ON \
-     tn.task=t.id JOIN node n ON n.id=tn.node WHERE coalesce(n.merged_into,n.id)=?3 ORDER BY \
-     l.depth LIMIT 1"
-);
+static HELD: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} SELECT t.id FROM line l JOIN agent a ON a.id=l.agent JOIN task t ON t.job=a.owner_job \
+         AND t.phase=?2 JOIN job_status j ON j.job=t.job AND NOT j.terminal JOIN task_node tn ON \
+         tn.task=t.id JOIN node n ON n.id=tn.node WHERE coalesce(n.merged_into,n.id)=?3 ORDER BY \
+         l.depth LIMIT 1",
+        crate::store::ledger::events::line("?1")
+    )
+});
 
 impl Store {
     /// Begin `work` as the task of `actor`'s job, each subject at the basis its phase's work
@@ -371,25 +388,21 @@ impl Store {
             let agent = agent_row(db, actor)?;
             let (mut bases, mut held) = (Vec::<(NodeId, EventId)>::new(), None);
             let mut seen = IndexMap::with_capacity(subjects.len());
+            let graph = &mut Graph::new(db);
             for id in subjects {
-                let (node, basis) = basis(db, phase, id)?;
+                let (node, basis) = basis(graph, phase, id)?;
                 if seen.insert(node, basis).is_some() {
                     continue;
                 }
-                let holder = optional(db, HELD, params![agent, phase, node], |row| {
-                    Ok(TaskId(row.get(0)?))
-                })?;
-                match holder {
+                match db.select_one(HELD.as_str(), params![agent, phase, node])? {
                     Some(task) => held = held.or(Some(task)),
                     None => bases.push((node, basis)),
                 }
             }
-            let job = optional(
-                db,
+            let job: i64 = (db.select_one(
                 "SELECT owner_job FROM agent WHERE id=?1 AND owner_job IS NOT NULL",
                 params![agent],
-                |row| Ok(row.get::<i64>(0)?),
-            )?
+            )?)
             .ok_or(Error::TaskNeedsJob)?;
             let (mut changed, mut proposals) = (Vec::new(), Vec::new());
             let mut read = crate::store::work::changes::Read::default();
@@ -414,12 +427,11 @@ impl Store {
                         proposal,
                     });
                 }
-                let previous = stored(
+                let previous: Option<EventId> = stored(
                     db,
                     "SELECT max((SELECT max(tn.basis) FROM task_node tn WHERE tn.phase=?1 AND \
                      tn.node=m.id)) FROM node m WHERE m.id=?2 OR m.merged_into=?2",
                     params![phase, *node],
-                    |row| Ok(row.get::<Option<i64>>(0)?.map(EventId)),
                 )?;
                 // No event of its bearing is newer than the basis its work rests on now.
                 if let Some(previous) = previous.filter(|previous| basis > previous) {
@@ -470,26 +482,22 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<ListedTask>> {
         self.read(|db| {
-            let sql = match order.unwrap_or((TaskOrder::Id, Direction::Descending)) {
-                (TaskOrder::Id, Direction::Ascending) => task_select!(order "t.id"),
-                (TaskOrder::Id, Direction::Descending) => task_select!(order "t.id DESC"),
-                (TaskOrder::Status, Direction::Ascending) => task_select!(order "j.state,t.id"),
-                (TaskOrder::Status, Direction::Descending) => {
-                    task_select!(order "j.state DESC,t.id DESC")
-                }
-                (TaskOrder::When, Direction::Ascending) => {
-                    task_select!(order "coalesce(j.ended_millis,e.at),t.id")
-                }
-                (TaskOrder::When, Direction::Descending) => {
-                    task_select!(order "coalesce(j.ended_millis,e.at) DESC,t.id DESC")
-                }
+            let [id, id_last, state, state_last, when, when_last] = &*ORDERED;
+            let parts = match order.unwrap_or((TaskOrder::Id, Direction::Descending)) {
+                (TaskOrder::Id, Direction::Ascending) => id,
+                (TaskOrder::Id, Direction::Descending) => id_last,
+                (TaskOrder::Status, Direction::Ascending) => state,
+                (TaskOrder::Status, Direction::Descending) => state_last,
+                (TaskOrder::When, Direction::Ascending) => when,
+                (TaskOrder::When, Direction::Descending) => when_last,
             };
-            let (tasks, jobs): (Vec<_>, Vec<_>) = first_rows(db, sql, Vec::new(), limit, |row| {
-                let (task, job) = task_with_job(row)?;
-                Ok((task, journal_job(job)?))
-            })?
-            .into_iter()
-            .unzip();
+            let mut listed = Vec::<(Task, JobId)>::new();
+            for sql in parts {
+                let left = limit - listed.len();
+                let bound = params![i64::try_from(left).unwrap_or(i64::MAX)];
+                listed.extend(db.select_up_to(sql.as_str(), bound, left)?);
+            }
+            let (tasks, jobs): (Vec<_>, Vec<_>) = listed.into_iter().unzip();
             let tasks = with_subjects(db, tasks)?;
             let briefs = skyhook::session::agent_job_briefs(db, &jobs, |brief| {
                 brief
@@ -511,13 +519,7 @@ impl Store {
     /// A page of tasks, oldest first.
     pub(crate) fn task_page(&self, page: Page) -> Result<Listing<Task>> {
         self.read(|db| {
-            let tasks = first_rows(
-                db,
-                task_select!("WHERE t.id>?1 ORDER BY t.id"),
-                params![page.after],
-                page.limit(),
-                task_row,
-            )?;
+            let tasks = db.select_up_to(PAGE.as_str(), params![page.after], page.limit())?;
             Ok(Listing::keyset(with_subjects(db, tasks)?, page))
         })
     }
@@ -527,24 +529,22 @@ impl Store {
     pub(crate) fn task(&self, id: TaskId, limit: usize) -> Result<TaskDetail> {
         let session = self.id();
         let (task, job, mut events) = self.read(|db| {
-            let (task, job) = optional(
-                db,
-                task_select!("WHERE t.id=?1"),
-                params![id],
-                task_with_job,
-            )?
-            .ok_or(Error::NotFound {
+            let found: Option<(Task, JobId)> = db.select_one(ONE.as_str(), params![id])?;
+            let (task, job) = found.ok_or(Error::NotFound {
                 record: Record::Task,
                 id: Some(id.0),
             })?;
             let task = with_subjects(db, vec![task])?.remove(0);
-            let events =
-                crate::store::ledger::events::of_job(db, session, job, limit.saturating_add(1))?;
+            let events = crate::store::ledger::events::of_job(
+                db,
+                session,
+                job.get() as i64,
+                limit.saturating_add(1),
+            )?;
             Ok((task, job, events))
         })?;
         let more = events.len() > limit;
         events.truncate(limit);
-        let job = journal_job(job)?;
         let texts = self.0.agent_job_texts(job)?;
         Ok(TaskDetail {
             task,
@@ -572,14 +572,11 @@ impl Store {
                         AND EXISTS (SELECT 1 FROM task WHERE job=f.job)),\
                        (SELECT max((SELECT max(entry) FROM job_finish WHERE job=t.job)) FROM task t))",
                     Vec::new(),
-                    |row| Ok(row.get(0)?),
                 )?,
-                live: rows(
-                    db,
+                live: db.select(
                     "SELECT t.id,j.state FROM job_status j CROSS JOIN task t ON t.job=j.job WHERE \
                      NOT j.terminal ORDER BY t.id",
                     Vec::new(),
-                    |row| Ok((TaskId(row.get(0)?), enum_column(row, 1)?)),
                 )?,
             })
         })
@@ -661,14 +658,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let bases = store
+        let bases: Vec<(NodeId, EventId)> = store
             .read(|db| {
-                rows(
-                    db,
-                    "SELECT node,basis FROM task_node WHERE task=?1",
-                    params![task],
-                    |row| Ok((NodeId(row.get(0)?), EventId(row.get(1)?))),
-                )
+                let sql = "SELECT node,basis FROM task_node WHERE task=?1";
+                Ok(db.select(sql, params![task])?)
             })
             .unwrap();
         assert_eq!(bases, [(second.candidate.into(), merged)]);

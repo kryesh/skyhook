@@ -10,7 +10,7 @@ use serde::Serialize;
 use skyhook::{
     config::Config,
     config::layer::{Merged, Written},
-    db::{Db, DbResult, corrupt, params},
+    db::{Cells, Db, DbResult, Selected, corrupt, params},
 };
 use skyhook_base::decode::{Bound, Entry, Map, Node, Path, Shape, Source, Value, json};
 use skyhook_config::target::MachineName;
@@ -106,7 +106,7 @@ impl Rows {
         let sql = "SELECT machine_name, section, name, body, revision FROM configuration_row \
                    WHERE account IS ?1 AND product IS ?2 ORDER BY section IS NULL, id";
         let layer = params![owner, product.map(HostName::as_str)];
-        Ok(Self::stored(db.query(sql, layer, stored_row)?))
+        Ok(Self::stored(db.select(sql, layer)?))
     }
 
     /// A launch reads only its root's rows alongside the top level. Match the id,
@@ -123,7 +123,7 @@ impl Rows {
                    ORDER BY section IS NULL, id";
         let layer = |owner: Option<AccountId>| {
             let params = params![owner, root.map(|id| id.0), account];
-            db.query(sql, params, stored_row).map(Self::stored)
+            db.select(sql, params).map(Self::stored)
         };
         let mut system = layer(None)?;
         for row in Self::withheld(db, account)? {
@@ -144,11 +144,10 @@ impl Rows {
                    JOIN peer p ON p.id = r.machine JOIN account a ON a.id = r.account \
                    WHERE r.machine = ?1 AND (?2 IS NULL OR a.id = ?2)";
         let keys = db.query(sql, params![machine.0, account], |row| {
-            let account = (
-                AccountId(row.get(3)?),
-                crate::account::stored_name(row.get(4)?)?,
-            );
-            Ok((account, stored_key(row)?))
+            let mut cells = Cells::of(row);
+            let key = stored_key(&mut cells)?;
+            let account = (cells.read()?, crate::account::stored_name(cells.text()?)?);
+            Ok((account, key))
         })?;
         let mut accounts = HashMap::new();
         for (account, mut row) in keys {
@@ -168,20 +167,19 @@ impl Rows {
 
     /// Only the system's top-level targets can affect an account's listed routes.
     pub(super) fn system_targets(db: &Db) -> DbResult<Self> {
-        let entries = db.query(
+        let entries = db.select(
             "SELECT NULL, e.section, e.name, e.body, e.revision FROM named_entry e \
              JOIN document d ON d.id = e.document WHERE d.account IS NULL AND d.product IS NULL \
              AND e.machine IS NULL AND e.section = ?1",
             params![super::document::TARGETS],
-            stored_row,
         )?;
         Ok(Self::stored(entries))
     }
 
-    fn stored(entries: impl IntoIterator<Item = (Row, String, i64)>) -> Self {
+    fn stored(entries: Vec<Stored>) -> Self {
         let mut rows = Self::default();
-        for (row, body, revision) in entries {
-            rows.insert(row, body, Some(revision));
+        for entry in entries {
+            rows.insert(entry.row, entry.body, Some(entry.revision));
         }
         rows
     }
@@ -194,22 +192,21 @@ impl Rows {
         product: Option<&HostName>,
     ) -> DbResult<Vec<(AccountName, Self)>> {
         let layers = params![except.0, product.map(HostName::as_str)];
-        let entries = db.query(
+        let entries = db.select::<(Stored, String)>(
             "SELECT r.machine_name, r.section, r.name, r.body, r.revision, a.name \
              FROM configuration_row r JOIN account a ON a.id = r.account \
              WHERE r.account IS NOT ?1 AND r.product IS ?2",
             layers,
-            |row| Ok((row.get::<String>(5)?, stored_row(row)?)),
         )?;
         let mut others = std::collections::BTreeMap::<String, Self>::new();
         // These rows are shown by key, not composed in placement order.
-        for (name, (row, body, revision)) in entries {
+        for (entry, name) in entries {
             let rows = others.entry(name).or_default();
-            rows.insert(row, body, Some(revision));
+            rows.insert(entry.row, entry.body, Some(entry.revision));
         }
         let named = others
             .into_iter()
-            .map(|(name, layer)| Ok((crate::account::stored_name(name)?, layer)));
+            .map(|(name, layer)| Ok((crate::account::stored_name(&name)?, layer)));
         named.collect()
     }
 
@@ -242,7 +239,7 @@ impl Rows {
              AND NOT EXISTS (SELECT 1 FROM mcp_grant g WHERE g.entry = e.id AND g.account = ?2) \
              AND NOT EXISTS (SELECT 1 FROM mcp_grant_every g WHERE g.entry = e.id)",
             params![MCP, account, Role::Admin],
-            stored_key,
+            |row| stored_key(&mut Cells::of(row)),
         )
     }
 
@@ -476,19 +473,25 @@ pub(super) fn provider(
                JOIN document d ON d.id = e.document WHERE d.account IS ?1 AND d.product IS NULL \
                AND e.section = 'providers' AND e.name = ?2 AND e.machine IS NULL";
     db.query_row(sql, params![owner, provider.as_str()], |row| {
-        Ok((stored_key(row)?, row.get(3)?))
+        let mut cells = Cells::of(row);
+        Ok((stored_key(&mut cells)?, cells.read()?))
     })
 }
 
 /// Entries and whole values share the same columns in `configuration_row`.
-fn stored_row(row: &libsql::Row) -> DbResult<(Row, String, i64)> {
-    Ok((stored_key(row)?, row.get(3)?, row.get(4)?))
+#[derive(Selected)]
+struct Stored {
+    #[select(with = stored_key)]
+    row: Row,
+    body: String,
+    revision: i64,
 }
 
-fn stored_key(row: &libsql::Row) -> DbResult<Row> {
-    let machine = machine(row.get(0)?)?;
-    let name = stored(row.get(2)?)?;
-    let row_key = match row.get::<Option<String>>(1)? {
+fn stored_key(cells: &mut Cells<'_>) -> DbResult<Row> {
+    let machine = machine(cells.read()?)?;
+    let section = cells.read()?;
+    let name = stored(cells.read()?)?;
+    let row_key = match section {
         Some(section) => Row::Entry {
             machine,
             section: stored(section)?,
@@ -605,8 +608,7 @@ fn counted(db: &Db, owner: Option<AccountId>, product: Option<&HostName>) -> DbR
     let product = product.map(HostName::as_str);
     let sql = "UPDATE document SET revision = revision + 1 \
                WHERE account IS ?1 AND product IS ?2 RETURNING id, revision";
-    let read = |row: &libsql::Row| Ok((row.get(0)?, row.get(1)?));
-    if let Some(counted) = db.query_row(sql, params![owner, product], read)? {
+    if let Some(counted) = db.select_one(sql, params![owner, product])? {
         return Ok(counted);
     }
     let sql = "INSERT INTO document (account, product, revision) VALUES (?1, ?2, 1)";

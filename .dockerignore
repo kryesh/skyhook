@@ -2,6 +2,7 @@
 # documentation, with the example configuration it includes, for the web client's build.
 *
 !Cargo.toml
+!.cargo/config.toml
 !Cargo.lock
 !justfile
 !.config/xwin.json

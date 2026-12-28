@@ -11,8 +11,9 @@ them. The server process hosts every session. A [connected root](#a-connected-ro
 Whoever reads the data directory or a backup of it reads, unencrypted: password and sign-in
 hashes, enrolment tokens, literal credentials, provider logins, every layer's configuration,
 instruction text and skills, saved workspace paths and titles, personal preferences, every
-session's journal, output spilled on the server and the files of scratch sessions. The
-server directory does not include snapshots kept on other machines. Server settings: those
+session's journal, output spilled on the server and the files of scratch sessions. Even without
+the journals, `system.db` holds session summaries and a searchable copy of first prompts.
+The server directory does not include snapshots kept on other machines. Server settings: those
 of what it enrols with each [enrolment token](#an-enrolment-token) it reads, until that token
 is replaced.
 

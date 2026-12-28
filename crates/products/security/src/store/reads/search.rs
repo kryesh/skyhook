@@ -7,14 +7,14 @@
 //! only the nodes, and of each only the part, holding them. The index only narrows: the
 //! matching decides every hit.
 
-use std::{borrow::Cow, fmt, ops::ControlFlow};
+use std::{borrow::Cow, fmt, ops::ControlFlow, sync::LazyLock};
 
 use ignore::overrides::{Override, OverrideBuilder};
 use regex::{Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_with::SerializeDisplay;
-use skyhook::db::{enum_column, params};
+use skyhook::db::{Cells, enum_column, params};
 use skyhook_base::enums::NamedEnum;
 use skyhook_worker::op::REGEX_SIZE_LIMIT;
 
@@ -287,41 +287,41 @@ const NARROWED: &str = "SELECT n.id,s.rowid&1 FROM search_text s CROSS JOIN node
 /// Rows sharing a place come in the order of the one index each lookup can use, which is the
 /// order their hits are listed in: an access's locations by id, a component's files and
 /// interfaces by the event giving them, then by name.
-const SEARCHED: &str = concat!(
-    "WITH n(slot,id,kind,words,sites) AS MATERIALIZED (\
-       SELECT j.key,n.id,n.kind,?2 AND j.value&1,j.value&2 FROM json_each(?1) j CROSS JOIN node n \
-         ON n.id=j.value>>2 WHERE n.merged_into IS NULL UNION ALL \
-       SELECT j.key,m.id,m.kind,?2 AND j.value&1,j.value&2 FROM json_each(?1) j CROSS JOIN node m \
-         ON m.merged_into=j.value>>2),\
-     f(slot,id,field,number,access,text,body,at) AS (\
-       SELECT n.slot,n.id,'head',NULL,NULL,h.title,h.body,NULL FROM n CROSS JOIN node h \
-         ON h.id=n.id WHERE n.words UNION ALL \
-       SELECT n.slot,n.id,'step',s.position,NULL,iif(n.words,s.note,NULL),NULL,\
-         iif(n.sites,s.location,NULL) FROM n CROSS JOIN path_step s ON s.path=n.id WHERE \
-         n.kind='path' UNION ALL \
-       SELECT n.slot,n.id,'evidence',e.id,NULL,iif(n.words,e.note,NULL),NULL,\
-         iif(n.sites,e.location,NULL) FROM n CROSS JOIN evidence e ON e.node=n.id UNION ALL \
-       SELECT n.slot,n.id,'access',a.state,a.access,NULL,NULL,a.location FROM n CROSS JOIN \
-         path_state a ON a.path=n.id WHERE n.kind='path' AND n.sites UNION ALL \
-       SELECT n.slot,n.id,'accessed',a.path,a.access,NULL,NULL,a.location FROM n CROSS JOIN \
-         path_state a ON a.state=n.id WHERE n.kind='state' AND n.sites UNION ALL \
-       SELECT n.slot,n.id,'location',NULL,NULL,NULL,NULL,i.location FROM n CROSS JOIN \
-         input_state i ON i.state=n.id WHERE n.kind='state' AND n.sites UNION ALL \
-       SELECT n.slot,n.id,'location',NULL,NULL,NULL,NULL,p.location FROM n CROSS JOIN \
-         premise p ON p.node=n.id WHERE n.kind='premise' AND n.sites UNION ALL \
-       SELECT n.slot,n.id,'location',NULL,NULL,NULL,NULL,x.location FROM n CROSS JOIN \
-         flaw x ON x.node=n.id WHERE n.kind='flaw' AND n.sites UNION ALL \
-       SELECT n.slot,n.id,'file',NULL,NULL,c.file,NULL,NULL FROM n CROSS JOIN component_file c \
-         ON c.component=n.id WHERE n.kind='component' AND ?3 AND n.sites UNION ALL \
-       SELECT n.slot,n.id,'interface',NULL,NULL,c.interface,NULL,NULL FROM n CROSS JOIN \
-         component_interface c ON c.component=n.id WHERE n.kind='component' AND n.words) \
-     SELECT f.slot,f.id,f.field,f.number,f.access,f.text,f.body,",
-    location_columns!(),
-    " FROM f",
-    location_joins!("f.at"),
-    " WHERE f.text IS NOT NULL OR (?2 AND f.at IS NOT NULL) OR ?4 BETWEEN lc.start_line AND \
-     lc.end_line OR (?4 IS NULL AND lc.location IS NOT NULL)"
-);
+static SEARCHED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH n(slot,id,kind,words,sites) AS MATERIALIZED (\
+           SELECT j.key,n.id,n.kind,?2 AND j.value&1,j.value&2 FROM json_each(?1) j CROSS JOIN node n \
+             ON n.id=j.value>>2 WHERE n.merged_into IS NULL UNION ALL \
+           SELECT j.key,m.id,m.kind,?2 AND j.value&1,j.value&2 FROM json_each(?1) j CROSS JOIN node m \
+             ON m.merged_into=j.value>>2),\
+         f(slot,id,field,number,access,text,body,at) AS (\
+           SELECT n.slot,n.id,'head',NULL,NULL,h.title,b.body,NULL FROM n CROSS JOIN node h \
+             ON h.id=n.id CROSS JOIN node_body b ON b.node=n.id WHERE n.words UNION ALL \
+           SELECT n.slot,n.id,'step',s.position,NULL,iif(n.words,s.note,NULL),NULL,\
+             iif(n.sites,s.location,NULL) FROM n CROSS JOIN path_step s ON s.path=n.id WHERE \
+             n.kind='path' UNION ALL \
+           SELECT n.slot,n.id,'evidence',e.id,NULL,iif(n.words,e.note,NULL),NULL,\
+             iif(n.sites,e.location,NULL) FROM n CROSS JOIN evidence e ON e.node=n.id UNION ALL \
+           SELECT n.slot,n.id,'access',a.state,a.access,NULL,NULL,a.location FROM n CROSS JOIN \
+             path_state a ON a.path=n.id WHERE n.kind='path' AND n.sites UNION ALL \
+           SELECT n.slot,n.id,'accessed',a.path,a.access,NULL,NULL,a.location FROM n CROSS JOIN \
+             path_state a ON a.state=n.id WHERE n.kind='state' AND n.sites UNION ALL \
+           SELECT n.slot,n.id,'location',NULL,NULL,NULL,NULL,i.location FROM n CROSS JOIN \
+             input_state i ON i.state=n.id WHERE n.kind='state' AND n.sites UNION ALL \
+           SELECT n.slot,n.id,'location',NULL,NULL,NULL,NULL,p.location FROM n CROSS JOIN \
+             premise p ON p.node=n.id WHERE n.kind='premise' AND n.sites UNION ALL \
+           SELECT n.slot,n.id,'location',NULL,NULL,NULL,NULL,x.location FROM n CROSS JOIN \
+             flaw x ON x.node=n.id WHERE n.kind='flaw' AND n.sites UNION ALL \
+           SELECT n.slot,n.id,'file',NULL,NULL,c.file,NULL,NULL FROM n CROSS JOIN component_file c \
+             ON c.component=n.id WHERE n.kind='component' AND ?3 AND n.sites UNION ALL \
+           SELECT n.slot,n.id,'interface',NULL,NULL,c.interface,NULL,NULL FROM n CROSS JOIN \
+             component_interface c ON c.component=n.id WHERE n.kind='component' AND n.words) \
+         SELECT f.slot,f.id,f.field,f.number,f.access,f.text,f.body,{LOCATION_COLUMNS} FROM f{} WHERE f.text IS NOT NULL OR (?2 AND f.at IS NOT \
+         NULL) OR ?4 BETWEEN lc.start_line AND lc.end_line OR (?4 IS NULL AND lc.location IS NOT \
+         NULL)",
+        location_joins("f.at")
+    )
+});
 
 /// A text a search reads of a node: words of its own, or a location, searched as displayed.
 enum Searched<'a> {
@@ -345,7 +345,7 @@ fn searched(
         .map(|(node, parts)| node.0 << 2 | *parts as i64)
         .collect();
     let params = params![json_list(&keys)?, words, files, line];
-    db.scan(SEARCHED, params, |row| -> Result<_> {
+    db.scan(SEARCHED.as_str(), params, |row| -> Result<_> {
         let slot = row.get::<i64>(0)? as usize;
         let source = NodeId(row.get(1)?);
         let merged = (source != ids[slot].0).then_some(source);
@@ -364,10 +364,10 @@ fn searched(
             Field::File => Within::File,
             Field::Interface => Within::Interface,
         };
-        if let Some(text) = row.get::<Option<String>>(5)? {
-            each(slot, place(within), Searched::Words(&text));
+        if !row.null(5) {
+            each(slot, place(within), Searched::Words(row.get_str(5)?));
         }
-        if let Some(location) = location_column(row, 7)? {
+        if let Some(location) = any_location(&mut Cells::from(row, 7))? {
             each(slot, place(within), Searched::At(&location));
         }
         Ok(ControlFlow::Continue(()))
@@ -483,10 +483,10 @@ impl Search {
         let mut ids: Vec<(NodeId, SearchParts)> = Vec::with_capacity(limit);
         let (mut size, mut read) = (limit, 0);
         db.scan(sql, params, |row| -> Result<_> {
-            let node = NodeId(row.get(0)?);
+            let (node, part): (_, Option<i64>) = Cells::of(row).read()?;
             // A pattern alone reads the parts holding what it needs. A site's location or
             // file lies in the sites wherever the pattern's line does, so both are read.
-            let part = match (&self.site, row.get::<Option<i64>>(1)?) {
+            let part = match (&self.site, part) {
                 (None, Some(0)) => SearchParts::Words,
                 (None, Some(_)) => SearchParts::Sites,
                 _ => SearchParts::Both,
@@ -571,7 +571,7 @@ impl Search {
     fn page(&self, db: &Db, page: Page) -> Result<Listing<Found>> {
         let found = self.find(db, page)?;
         let ids: Vec<NodeId> = found.iter().map(|node| node.id).collect();
-        let summaries = rows(db, SUMMARIES, params![json_list(&ids)?], |row| {
+        let summaries = db.query(SUMMARIES, params![json_list(&ids)?], |row| {
             let kind = enum_column(row, 3)?;
             Ok((summary(row, kind)?, kind))
         })?;
@@ -598,8 +598,8 @@ impl Store {
 const SUMMARIES: &str = "SELECT n.id,n.title,CASE n.kind WHEN 'component' THEN (SELECT status \
      FROM component WHERE node=n.id) WHEN 'path' THEN (SELECT status FROM path WHERE node=n.id) \
      WHEN 'state' THEN (SELECT status FROM state WHERE node=n.id) WHEN 'premise' THEN (SELECT \
-     status FROM premise_standing WHERE node=n.id) WHEN 'flaw' THEN (SELECT status FROM \
-     flaw_standing WHERE node=n.id) WHEN 'candidate' THEN (SELECT state FROM candidate_state \
+     status FROM premise_held WHERE premise=n.id) WHEN 'flaw' THEN (SELECT status FROM \
+     flaw_held WHERE flaw=n.id) WHEN 'candidate' THEN (SELECT state FROM candidate_held \
      WHERE candidate=n.id) END,n.kind FROM json_each(?1) j JOIN node n ON n.id=j.value ORDER BY \
      n.id";
 
@@ -997,17 +997,16 @@ mod tests {
         )?;
         let held = || {
             let sql = "SELECT term,doc FROM temp.held ORDER BY term,doc";
-            rows(db, sql, Vec::new(), |row| {
-                Ok((row.get::<String>(0)?, row.get::<i64>(1)?))
-            })
+            db.select::<(String, i64)>(sql, Vec::new())
         };
         let kept = held()?;
         db.execute("DELETE FROM search_text", Vec::new())?;
         let live = "SELECT id FROM node WHERE merged_into IS NULL ORDER BY id";
-        let live = rows(db, live, Vec::new(), |row| {
-            Ok((NodeId(row.get(0)?), SearchParts::Both))
-        })?;
-        reindex(db, &live)?;
+        let live = db.select::<NodeId>(live, Vec::new())?;
+        reindex(
+            db,
+            &Vec::from_iter(live.into_iter().map(|node| (node, SearchParts::Both))),
+        )?;
         let rebuilt = held()?;
         for (term, expected) in kept.iter().zip(&rebuilt) {
             assert_eq!(term, expected, "incremental index differs from rebuild");
@@ -1097,9 +1096,7 @@ mod tests {
                       SELECT count(*) FROM file_transfer UNION ALL \
                       SELECT count(*) FROM finding UNION ALL \
                       SELECT count(*) FROM event WHERE kind='unlinked'";
-        let written = store
-            .read(|db| rows(db, counts, Vec::new(), |row| Ok(row.get::<i64>(0)?)))
-            .unwrap();
+        let written: Vec<i64> = store.read(|db| Ok(db.select(counts, Vec::new())?)).unwrap();
         assert!(
             narrowed > 100 && found > 40 && written.iter().all(|writes| *writes > 5),
             "{narrowed} searches narrowed, {found} of them found a node; merges, transfers, \

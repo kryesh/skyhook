@@ -8,8 +8,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use libsql::Row;
-use skyhook::db::{Db, DbResult, params};
+use skyhook::db::{Cells, Db, DbResult, Selected, params, spelling};
 use skyhook_display::{self as display, HostDelta, Hosts, MachineOwner};
 
 use super::{
@@ -30,6 +29,16 @@ struct Lister {
     admin: bool,
 }
 
+impl Selected for Lister {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            id: cells.read()?,
+            name: account::stored_name(cells.text()?)?,
+            admin: spelling::<account::Role>(cells)? == account::Role::Admin,
+        })
+    }
+}
+
 impl Lister {
     fn of(account: &Account) -> Self {
         Self {
@@ -37,15 +46,6 @@ impl Lister {
             name: account.name.clone(),
             admin: account.role == account::Role::Admin,
         }
-    }
-
-    fn read(row: &Row) -> DbResult<Self> {
-        let role: account::Role = skyhook::db::enum_column(row, 2)?;
-        Ok(Self {
-            id: AccountId(row.get(0)?),
-            name: crate::account::stored_name(row.get(1)?)?,
-            admin: role == account::Role::Admin,
-        })
     }
 
     /// Whether it may root sessions on `machine`, granted to `grantees`, and the names of
@@ -196,11 +196,9 @@ fn grants(
         Some(machine) => (grants!(" WHERE g.machine = ?1"), params![machine.0]),
     };
     let granted = db.query(sql, values, |row| {
-        let grantee = (
-            AccountId(row.get(1)?),
-            crate::account::stored_name(row.get(2)?)?,
-        );
-        Ok((PeerId(row.get(0)?), grantee))
+        let mut cells = Cells::of(row);
+        let (machine, account) = cells.read()?;
+        Ok((machine, (account, account::stored_name(cells.text()?)?)))
     })?;
     let mut grants = HashMap::<_, Vec<_>>::new();
     for (machine, grantee) in granted {
@@ -257,8 +255,9 @@ fn clients(db: &Db, among: Clients, online: &Online) -> DbResult<Vec<Client>> {
         Clients::Peer(peer) => (clients!(" AND p.id = ?2"), params![Role::Client, peer.0]),
     };
     db.query(sql, values, |row| {
-        let account = crate::account::stored_name(row.get(0)?)?;
-        let peer = Peer::read(row, 1, |peer| online.present(peer))?;
+        let mut cells = Cells::of(row);
+        let account = account::stored_name(cells.text()?)?;
+        let peer = Peer::read(&mut cells, |peer| online.present(peer))?;
         let terminals = peer.terminals(online);
         let totals = if terminals.is_empty() {
             None
@@ -308,7 +307,7 @@ fn audience(db: &Db, peer: PeerId) -> DbResult<Vec<Lister>> {
                WHERE p.id = ?1 \
                UNION SELECT a.id, a.name, a.role FROM machine_grant g \
                JOIN account a ON a.id = g.account WHERE g.machine = ?1";
-    db.query(sql, params![peer.0, account::Role::Admin], Lister::read)
+    db.select(sql, params![peer.0, account::Role::Admin])
 }
 
 /// Each account's row of one peer, as it lists it.
@@ -492,9 +491,10 @@ impl Watched {
                    JOIN account a ON a.id = g.account WHERE a.name = ?1";
         let values = params![name.as_str(), Role::Machine];
         let peers = db.query(sql, values, |row| {
-            let kind = skyhook::db::enum_column(row, 0)?;
-            let class = Class::stored(kind, row.get(2)?)?;
-            Ok((class, PeerId(row.get(1)?)))
+            let mut cells = Cells::of(row);
+            let kind = spelling(&mut cells)?;
+            let (id, account) = cells.read()?;
+            Ok((Class::stored(kind, account)?, id))
         })?;
         Self::before(db, notices, online, &peers)
     }

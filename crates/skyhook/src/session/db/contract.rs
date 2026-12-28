@@ -40,10 +40,9 @@ fn digest(value: &impl serde::Serialize) -> DbResult<Vec<u8>> {
 }
 
 fn known(db: &Db, table: &str, digest: Vec<u8>) -> DbResult<Option<i64>> {
-    db.query_row(
+    db.select_one::<i64>(
         format!("SELECT id FROM {table} WHERE digest = ?1"),
         params![digest],
-        |row| Ok(row.get::<i64>(0)?),
     )
 }
 
@@ -315,10 +314,9 @@ fn model(db: &Db, model: &ModelRef) -> DbResult<i64> {
         "INSERT INTO model (provider, name) VALUES (?1, ?2) ON CONFLICT (provider, name) DO NOTHING",
         named(),
     )?;
-    let row = db.query_row(
+    let row = db.select_one::<i64>(
         "SELECT id FROM model WHERE provider = ?1 AND name = ?2",
         named(),
-        |row| Ok(row.get::<i64>(0)?),
     )?;
     row.ok_or_else(|| corrupt("model row is missing"))
 }
@@ -382,10 +380,9 @@ impl Encoder {
 /// The row of `tool`, inserted unless a context recorded it before.
 fn tool(db: &Db, tool: &ToolDefinition) -> DbResult<i64> {
     let digest = digest(tool)?;
-    let known = db.query_row(
+    let known = db.select_one::<i64>(
         "SELECT id FROM tool_definition WHERE digest = ?1",
         params![digest.clone()],
-        |row| Ok(row.get::<i64>(0)?),
     )?;
     // Most contexts repeat known tools: only a new one's schema is serialized.
     match known {
@@ -452,16 +449,16 @@ pub(super) fn profiles_for(
              FROM model_profile p JOIN model m ON m.id = p.model {scope}",
             selected,
         ),
-        |row| {
+        |_, cells| {
             Ok(ProfileSnapshot {
-                name: model_ref(&row.get::<String>(1)?, &row.get::<String>(2)?)?,
+                name: cells.read()?,
                 profile: ModelProfile {
-                    model: parsed(row.get(3)?)?,
-                    reasoning: optional_enum_column(row, 4)?,
-                    max_context: limit(row.get(5)?)?,
-                    max_output: limit(row.get(6)?)?,
-                    supports_images: row.get(7)?,
-                    state_mode: enum_column(row, 8)?,
+                    model: cells.read()?,
+                    reasoning: cells.read()?,
+                    max_context: limit(cells.read()?)?,
+                    max_output: limit(cells.read()?)?,
+                    supports_images: cells.read()?,
+                    state_mode: cells.read()?,
                 },
             })
         },
@@ -475,8 +472,8 @@ pub(super) fn pins(events: &Events) -> DbResult<HashMap<i64, Revisions>> {
          JOIN target t ON t.id = r.target {scope} ORDER BY r.entry, r.id",
         "r.entry",
     );
-    grouped(events.db, pins, |row| {
-        Ok((parsed(row.get(1)?)?, u64_of(row.get(2)?)))
+    grouped(events.db, pins, |_, cells| {
+        Ok((cells.read()?, u64_of(cells.integer()?)))
     })
 }
 
@@ -488,8 +485,8 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
         "SELECT revision, key, value FROM target_ssh_option \
          WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target) \
          ORDER BY revision, key",
-        |row| {
-            let (key, value) = (row.get::<String>(1)?.parse(), row.get::<String>(2)?.parse());
+        |_, cells| {
+            let (key, value) = (cells.text()?.parse(), cells.text()?.parse());
             key.ok()
                 .zip(value.ok())
                 .ok_or_else(|| corrupt("SSH option is invalid"))
@@ -500,24 +497,24 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
         "SELECT revision, value FROM target_password_argument \
          WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target) \
          ORDER BY revision, position",
-        |row| Ok(row.get::<String>(1)?),
+        |_, cells| cells.read::<String>(),
     )?;
     let passwords = keyed(
         db,
         "SELECT revision, source, text, file FROM target_password \
          WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target)",
-        |row| {
-            let Some(kind) = optional_enum_column(row, 1)? else {
+        |revision, cells| {
+            let Some(kind) = cells.read()? else {
                 return Ok(Password::Configured);
             };
-            let file = row.get::<Option<String>>(3)?.map(TargetPath::from);
-            let argv = (arguments.get(&row.get::<i64>(0)?).cloned()).unwrap_or_default();
-            (Credential::from_parts(kind, row.get(2)?, file, argv).map(Password::Given))
+            let (text, file) = cells.read()?;
+            let argv = (arguments.get(&revision).cloned()).unwrap_or_default();
+            (Credential::from_parts(kind, text, file, argv).map(Password::Given))
                 .ok_or_else(|| corrupt("target password is inconsistent"))
         },
     )?;
-    let port = |row: &Row, index| -> DbResult<_> {
-        let port = row.get::<Option<u32>>(index)?;
+    let port = |cells: &mut Cells<'_>| -> DbResult<_> {
+        let port = cells.read::<Option<u32>>()?;
         Ok(port
             .and_then(|port| u16::try_from(port).ok())
             .and_then(std::num::NonZeroU16::new))
@@ -526,11 +523,11 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
         db,
         "SELECT revision, user, port, auth, key_path, forward_agent FROM target_ssh \
          WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target)",
-        |row| {
-            let revision = row.get::<i64>(0)?;
+        |revision, cells| {
+            let user = cells.read::<Option<String>>()?;
+            let port = port(cells)?;
             let password = passwords.get(&revision).cloned();
-            let key = row.get::<Option<String>>(4)?;
-            let auth = match (enum_column(row, 3)?, key, password) {
+            let auth = match (cells.read()?, cells.read::<Option<String>>()?, password) {
                 (SshAuthKind::Agent, None, None) => SshAuth::Agent,
                 (SshAuthKind::Key, Some(key), password) => SshAuth::Key {
                     path: key.into(),
@@ -540,12 +537,12 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
                 _ => return Err(corrupt("target authentication is inconsistent")),
             };
             Ok(SshOptions {
-                user: (row.get::<Option<String>>(1)?)
+                user: user
                     .map(|user| user.parse().map_err(|_| corrupt("SSH user is invalid")))
                     .transpose()?,
-                port: port(row, 2)?,
+                port,
                 auth,
-                forward_agent: row.get(5)?,
+                forward_agent: cells.read()?,
                 options: (options.get(&revision).into_iter().flatten().cloned()).collect(),
             })
         },
@@ -554,13 +551,14 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
         db,
         "SELECT revision, user, auth, kdc, tls, ca_path, fingerprint, port FROM target_winrm \
          WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target)",
-        |row| {
+        |revision, cells| {
             let inconsistent = || corrupt("target authentication is inconsistent");
-            let password =
-                (passwords.get(&row.get::<i64>(0)?).cloned()).ok_or_else(inconsistent)?;
-            let user = row.get::<String>(1)?;
-            let kdc = parsed_at(row, 3)?;
-            let auth = match (enum_column(row, 2)?, kdc) {
+            let password = (passwords.get(&revision).cloned()).ok_or_else(inconsistent)?;
+            let user = cells.read()?;
+            let auth = match (
+                cells.read()?,
+                cells.read::<Option<String>>()?.map(parsed).transpose()?,
+            ) {
                 (AuthKind::Kerberos, kdc) => Auth::Kerberos {
                     principal: parsed(user)?,
                     password,
@@ -570,8 +568,11 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
                 (AuthKind::Basic, None) => Auth::Basic { user, password },
                 _ => return Err(inconsistent()),
             };
-            let (ca, fingerprint) = (row.get::<Option<String>>(5)?, row.get(6)?);
-            let tls = match (enum_column(row, 4)?, ca, fingerprint) {
+            let tls = match (
+                cells.read()?,
+                cells.read::<Option<String>>()?,
+                cells.read()?,
+            ) {
                 (TlsKind::System, None, None) => Tls::System,
                 (TlsKind::Insecure, None, None) => Tls::Insecure,
                 (TlsKind::Off, None, None) => Tls::Off,
@@ -581,7 +582,7 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
                 }
                 _ => return Err(corrupt("target TLS is inconsistent")),
             };
-            let port = port(row, 7)?;
+            let port = port(cells)?;
             Ok(WinrmOptions { auth, tls, port })
         },
     )?;
@@ -589,7 +590,7 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
         db,
         "SELECT revision, machine FROM target_daemon \
          WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target)",
-        |row| Ok(MachineId(row.get(1)?)),
+        |_, cells| Ok(MachineId(cells.integer()?)),
     )?;
     let latest = "SELECT r.id, t.name, r.revision, r.source, r.host, r.workspace, v.name, \
          o.name, r.os, r.transport, r.origin_machine \
@@ -597,11 +598,16 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
          LEFT JOIN target v ON v.id = r.via LEFT JOIN target o ON o.id = r.origin \
          WHERE r.id IN (SELECT max(id) FROM target_revision GROUP BY target)";
     db.query(latest, Vec::new(), |row| {
-        let revision = row.get::<i64>(0)?;
-        let (ssh, winrm) = (ssh.remove(&revision), winrm.remove(&revision));
-        let (machine, host) = (daemon.remove(&revision), row.get::<Option<String>>(4)?);
+        let mut cells = Cells::of(row);
+        let id = cells.integer()?;
+        let (name, revision, source) = cells.read()?;
+        let host = cells.read::<Option<String>>()?;
+        let workspace = cells.read()?;
+        let (ssh, winrm, machine) = (ssh.remove(&id), winrm.remove(&id), daemon.remove(&id));
+        let (os, transport) = Cells::from(row, 8).read()?;
         let remote = |connection| -> DbResult<_> {
-            let origin = match (parsed_at(row, 7)?, row.get::<Option<i64>>(10)?) {
+            let (via, origin) = cells.read()?;
+            let origin = match (origin, Cells::from(row, 10).read()?) {
                 (Some(name), Some(id)) => Origin::Machine {
                     name,
                     id: MachineId(id),
@@ -611,7 +617,6 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
                 (None, Some(_)) => return Err(corrupt("a machine origin has no name")),
             };
             let host = host.ok_or_else(|| corrupt("a remote target has no host"))?;
-            let via = parsed_at(row, 6)?;
             let remote = Remote {
                 host,
                 connection,
@@ -620,19 +625,19 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
             };
             Ok(Endpoint::Remote(Box::new(remote)))
         };
-        let endpoint = match (enum_column(row, 9)?, ssh, winrm, machine) {
+        let endpoint = match (transport, ssh, winrm, machine) {
             (TargetType::Ssh, Some(ssh), None, None) => remote(Connection::Ssh(ssh))?,
             (TargetType::Winrm, None, Some(winrm), None) => remote(Connection::Winrm(winrm))?,
             (TargetType::Daemon, None, None, Some(machine)) => Endpoint::Daemon(machine),
             _ => return Err(corrupt("target settings are not its transport's")),
         };
         Ok(TargetDefinition {
-            name: parsed(row.get(1)?)?,
-            os: enum_column(row, 8)?,
-            workspace: row.get::<String>(5)?.into(),
+            name,
+            os,
+            workspace,
             endpoint,
-            source: enum_column(row, 3)?,
-            revision: row.get(2)?,
+            source,
+            revision,
         })
     })
 }
@@ -672,7 +677,7 @@ pub(super) fn events(
                 "SELECT entry, capability FROM agent_capability {scope}",
                 "entry",
             ),
-            |row| parsed(row.get(1)?),
+            |_, cells| cells.read(),
         )?;
         // Mode editions by the entry that recorded them.
         let mut mode_capabilities = grouped(
@@ -682,29 +687,29 @@ pub(super) fn events(
                  JOIN mode m ON m.name = c.mode_name AND m.version = c.mode_version {scope}",
                 "m.entry",
             ),
-            |row| parsed(row.get(1)?),
+            |_, cells| cells.read(),
         )?;
         let editions = events.scoped(
             "SELECT entry, instructions, hint FROM mode {scope}",
             "entry",
         );
-        let mut editions = keyed(db, editions, |row| {
-            let capabilities = take(&mut mode_capabilities, row.get(0)?);
+        let mut editions = keyed(db, editions, |entry, cells| {
+            let capabilities = take(&mut mode_capabilities, entry);
             Ok(Edition {
                 capabilities: capabilities
                     .into_iter()
                     .collect::<CapabilitySet>()
                     .try_into()
                     .map_err(|error: InteractiveListed| corrupt(error.to_string()))?,
-                instructions: parsed_at(row, 1)?,
-                hint: parsed_at(row, 2)?,
+                instructions: cells.read()?,
+                hint: cells.read()?,
             })
         })?;
         let modes = events.scoped("SELECT entry, mode_name FROM agent_mode {scope}", "entry");
-        let mut modes = keyed(db, modes, |row| {
+        let mut modes = keyed(db, modes, |entry, cells| {
             Ok(ModeSelection {
-                name: parsed(row.get(1)?)?,
-                definition: editions.remove(&row.get(0)?),
+                name: cells.read()?,
+                definition: editions.remove(&entry),
             })
         })?;
         if starts {
@@ -714,16 +719,16 @@ pub(super) fn events(
                  JOIN entry e ON e.seq = s.entry JOIN agent a ON a.id = e.agent \
                  JOIN target t ON t.id = s.location_target {scope}",
                 "s.entry",
-                |row| {
-                    let entry = row.get(0)?;
+                |entry, cells| {
+                    let (owner_job, available_depth, location, id) = cells.read()?;
                     Ok(SessionEvent::AgentStarted {
-                        owner_job: job_at(row, 1)?,
-                        profile: profile(row.get(5)?)?,
-                        available_depth: row.get(2)?,
+                        owner_job,
+                        profile: profile(id)?,
+                        available_depth,
                         mode: modes.remove(&entry),
                         delegation: offers.remove(&entry),
                         capabilities: take(&mut capabilities, entry).into_iter().collect(),
-                        location: location(row.get(3)?, row.get(4)?)?,
+                        location,
                     })
                 },
             )?;
@@ -739,10 +744,10 @@ pub(super) fn events(
     }
     if models {
         let selections = "SELECT entry, profile FROM model_selection {scope}";
-        events.load(selections, "entry", |row| {
+        events.load(selections, "entry", |entry, cells| {
             Ok(SessionEvent::ModelChanged {
-                profile: profile(row.get(1)?)?,
-                delegation: offers.remove(&row.get(0)?),
+                profile: profile(cells.read()?)?,
+                delegation: offers.remove(&entry),
             })
         })?;
     }
@@ -762,10 +767,10 @@ pub(super) fn events(
              ORDER BY prompt, position",
             "c.entry",
         ),
-        |row| {
+        |_, cells| {
             Ok(SystemSegment {
-                text: row.get(1)?,
-                cache: row.get(2)?,
+                text: cells.read()?,
+                cache: cells.read()?,
             })
         },
     )?;
@@ -780,15 +785,15 @@ pub(super) fn events(
              ORDER BY t.context, t.position",
             "c.entry",
         ),
-        |row| {
-            let id = row.get::<i64>(1)?;
+        |_, cells| {
+            let id = cells.integer()?;
             if let Some(tool) = decoded.get(&id) {
                 return Ok(std::sync::Arc::clone(tool));
             }
             let tool = std::sync::Arc::new(ToolDefinition {
-                name: row.get(2)?,
-                description: row.get(3)?,
-                input_schema: parse_json(&row.get::<String>(4)?)?,
+                name: cells.read()?,
+                description: cells.read()?,
+                input_schema: parse_json(cells.text()?)?,
             });
             decoded.insert(id, tool.clone());
             Ok(tool)
@@ -798,21 +803,21 @@ pub(super) fn events(
         "SELECT c.entry, c.purpose, c.profile, c.system_prompt, c.response_schema_name, \
          c.response_schema FROM model_context c {scope}",
         "c.entry",
-        |row| {
-            let response_schema =
-                match (row.get::<Option<String>>(4)?, row.get::<Option<String>>(5)?) {
-                    (Some(name), Some(schema)) => Some(
-                        ResponseSchema::new(name, parse_json(&schema)?)
-                            .map_err(|error| corrupt(error.to_string()))?,
-                    ),
-                    _ => None,
-                };
+        |entry, cells| {
+            let (purpose, id, prompt) = cells.read()?;
+            let response_schema = match cells.read::<(Option<String>, Option<String>)>()? {
+                (Some(name), Some(schema)) => Some(
+                    ResponseSchema::new(name, parse_json(&schema)?)
+                        .map_err(|error| corrupt(error.to_string()))?,
+                ),
+                _ => None,
+            };
             Ok(SessionEvent::ModelContext {
                 context: ModelContext {
-                    purpose: enum_column(row, 1)?,
-                    profile: profile(row.get(2)?)?,
-                    system: (prompts.get(&row.get::<i64>(3)?).cloned()).unwrap_or_default(),
-                    tools: take(&mut tools, row.get(0)?),
+                    purpose,
+                    profile: profile(id)?,
+                    system: (prompts.get(&prompt).cloned()).unwrap_or_default(),
+                    tools: take(&mut tools, entry),
                     response_schema,
                 },
             })
@@ -831,20 +836,17 @@ fn offers(events: &Events) -> DbResult<HashMap<i64, DelegationSelection>> {
              JOIN model m ON m.id = c.model {scope} ORDER BY d.entry, c.position",
             "d.entry",
         ),
-        |row| {
-            let model = model_ref(&row.get::<String>(1)?, &row.get::<String>(2)?)?;
-            Ok((model, parsed(row.get(3)?)?))
-        },
+        |_, cells| cells.read(),
     )?;
     let delegations = events.scoped("SELECT entry FROM delegation {scope}", "entry");
-    let mut delegations: HashMap<_, Delegates> = keyed(db, delegations, |row| {
-        Ok(take(&mut children, row.get(0)?).into_iter().collect())
+    let mut delegations: HashMap<_, Delegates> = keyed(db, delegations, |entry, _| {
+        Ok(take(&mut children, entry).into_iter().collect())
     })?;
     let offers = "SELECT entry, delegation_name FROM agent_delegation {scope}";
-    let offers = keyed(db, events.scoped(offers, "entry"), |row| {
+    let offers = keyed(db, events.scoped(offers, "entry"), |entry, cells| {
         Ok(Edited {
-            name: parsed(row.get(1)?)?,
-            definition: delegations.remove(&row.get(0)?),
+            name: cells.read()?,
+            definition: delegations.remove(&entry),
         })
     })?;
     if !delegations.is_empty() || !children.is_empty() {

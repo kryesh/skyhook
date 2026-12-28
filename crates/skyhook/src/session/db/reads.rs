@@ -10,16 +10,16 @@ use crate::db::{Own, ReadPool, Turn};
 /// whose holds take turns.
 #[derive(Clone)]
 pub(crate) enum Reads {
-    Pool(Arc<ReadPool>, i64),
-    Own(Arc<Own>, i64),
-    Writer(SharedDb, Arc<Turn>, i64),
+    Pool(Arc<ReadPool>),
+    Own(Arc<Own>),
+    Writer(SharedDb, Arc<Turn>),
 }
 
 impl Reads {
     #[cfg(test)]
     /// Reads on the session's writer's connection.
     pub(crate) fn writer(db: SharedDb) -> Self {
-        Self::Writer(db, Arc::default(), crate::session::Schema::JOURNAL.latest())
+        Self::Writer(db, Arc::default())
     }
 
     /// Run `read` against one snapshot of the committed session. It blocks; a pool
@@ -28,22 +28,13 @@ impl Reads {
         &self,
         read: impl FnOnce(&Db) -> Result<T, E>,
     ) -> Result<T, E> {
-        // Even a writer's handles can outlive its ownership lock. Verify inside
-        // the snapshot that will supply the data, never before BEGIN.
-        let read = |db: &Db, expected| {
-            let version = db.version()?;
-            if version != expected {
-                return Err(DbError::Unsupported(version).into());
-            }
-            read(db)
-        };
         match self {
-            Self::Pool(pool, version) => pool.read(|db| read(db, *version)),
-            Self::Own(own, version) => own.read(|db| read(db, *version)),
-            Self::Writer(db, _, version) => {
+            Self::Pool(pool) => pool.read(read),
+            Self::Own(own) => own.read(read),
+            Self::Writer(db, _) => {
                 let db = db.lock();
                 db.execute("BEGIN", Vec::new())?;
-                let result = read(&db, *version);
+                let result = read(&db);
                 match &result {
                     Ok(_) => db.commit()?,
                     Err(_) => drop(db.rollback()),
@@ -62,9 +53,9 @@ impl Reads {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
         match self {
-            Self::Pool(pool, _) => pool.hold(work).await,
-            Self::Own(own, _) => own.hold(work).await,
-            Self::Writer(_, turn, _) => turn.take(work).await,
+            Self::Pool(pool) => pool.hold(work).await,
+            Self::Own(own) => own.hold(work).await,
+            Self::Writer(_, turn) => turn.take(work).await,
         }
     }
 }

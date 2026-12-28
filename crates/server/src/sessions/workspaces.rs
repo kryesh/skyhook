@@ -1,7 +1,7 @@
 //! Directories an account has explicitly saved, distinct from the roots its sessions
 //! happen to use. Neither a title nor a saved directory gives access to the host.
 
-use skyhook::db::{Db, DbResult, enum_column, params, utf8};
+use skyhook::db::{Cells, Db, DbResult, params, spelling, utf8};
 use skyhook::display::local::WorkspaceListing;
 use skyhook_display::{ForgetWorkspace, HostId, SaveWorkspace, SavedWorkspace, WorkspacePush};
 
@@ -31,14 +31,11 @@ fn known(db: &Db, account: AccountId, workspace: &SaveWorkspace) -> DbResult<boo
     let sql = "SELECT 1 FROM workspace w JOIN peer p ON p.id = w.peer
                WHERE w.account = ?1 AND w.peer = ?2 AND w.path = ?3 AND p.kind = ?4
                UNION ALL
-               SELECT 1 FROM session_machine WHERE account = ?1 AND machine = ?2
-                 AND workspace = ?3 AND kind = ?4
-               UNION ALL
-               SELECT 1 FROM session_client c JOIN session s ON s.id = c.session
-               WHERE s.account = ?1 AND c.client = ?2 AND c.workspace = ?3 AND c.kind = ?4
+               SELECT 1 FROM session WHERE account = ?1 AND peer = ?2 AND workspace = ?3
+                 AND peer_kind = ?4
                LIMIT 1";
     let values = params![account.0, id.0, workspace.path.as_str(), kind];
-    Ok(db.query_row(sql, values, |_| Ok(()))?.is_some())
+    Ok(db.select_one::<()>(sql, values)?.is_some())
 }
 
 fn save(db: &Db, account: AccountId, workspace: SaveWorkspace) -> DbResult<SavedWorkspace> {
@@ -51,9 +48,7 @@ fn save(db: &Db, account: AccountId, workspace: SaveWorkspace) -> DbResult<Saved
     let edit = title.is_some();
     let title = title.flatten().filter(|title| !title.trim().is_empty());
     let values = params![account.0, id.0, path.as_str(), title, edit];
-    let title = db
-        .query_row(sql, values, |row| stored_title(row.get(0)?))?
-        .flatten();
+    let title = stored_title(db.select_one(sql, values)?.flatten())?;
     Ok(SavedWorkspace { host, path, title })
 }
 
@@ -62,17 +57,19 @@ fn saved(db: &Db, account: AccountId) -> DbResult<Vec<SavedWorkspace>> {
                FROM workspace w JOIN peer p ON p.id = w.peer WHERE w.account = ?1
                ORDER BY w.peer, w.path";
     db.query(sql, params![account.0], |row| {
+        let mut cells = Cells::of(row);
+        let kind = spelling(&mut cells)?;
         Ok(SavedWorkspace {
-            host: PeerId(row.get(1)?).host(enum_column(row, 0)?),
-            path: utf8(row.get(2)?, "a workspace path")?,
-            title: stored_title(row.get(3)?)?,
+            host: cells.read::<PeerId>()?.host(kind),
+            path: utf8(cells.read()?, "a workspace path")?,
+            title: stored_title(cells.read()?)?,
         })
     })
 }
 
 pub(crate) fn saved_on(db: &Db, peer: PeerId) -> DbResult<Vec<AccountId>> {
     let sql = "SELECT DISTINCT account FROM workspace WHERE peer = ?1";
-    db.query(sql, params![peer.0], |row| Ok(AccountId(row.get(0)?)))
+    db.select(sql, params![peer.0])
 }
 
 impl Server {

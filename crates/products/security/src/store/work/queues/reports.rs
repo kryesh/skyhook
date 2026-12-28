@@ -2,95 +2,99 @@
 
 use super::*;
 
-/// Candidate `$c` has finding work that is not exhausted: a review or a test, or a live test
-/// task recorded no test since it began.
-macro_rules! finding_pending {
-    ($c:expr) => {
-        concat!(
-            "(",
-            pending!("review", $c),
-            " OR ",
-            pending!("test", $c),
-            " OR EXISTS (SELECT 1 FROM live ot WHERE ot.phase='test' AND ot.node=",
-            $c,
-            " AND ",
-            $crate::store::ledger::facts::untested_since!($c, "ot.began"),
-            "))"
-        )
-    };
-}
-
-/// Root `$f`'s finding reports its scenarios as they stand: its last write covered the
+/// Root `f`'s finding reports its scenarios as they stand: its last write covered the
 /// scenarios its group reports now, and none changed after what that write stands on, its task's
 /// basis or, written outside one, its own event, but for tasks offered other scenarios. Only a
 /// report write publishes it; evidence on the finding leaves its prose as old.
-macro_rules! reported {
-    ($f:expr) => {
-        concat!(
-            "ifnull((SELECT coalesce(",
-            $crate::store::ledger::standing::stamp!("report", "fd.reported", $f),
-            ",fd.reported)>=",
-            $crate::store::ledger::bearing::basis!(rested "report", $f),
-            " AND ",
-            $crate::store::ledger::bearing::reported_as!("fd.reported", "fd.root"),
-            " FROM finding fd WHERE fd.root=",
-            $f,
-            "),0)"
-        )
-    };
+fn reported(f: &str) -> String {
+    format!(
+        "ifnull((SELECT coalesce({},fd.reported)>={} AND {} FROM finding fd WHERE \
+         fd.root={f}),0)",
+        standing::stamp(Phase::Report, "fd.reported", f),
+        bearing::rested(Phase::Report, f),
+        bearing::reported_as("fd.reported", "fd.root")
+    )
 }
-pub(in crate::store) use reported;
 
-/// Finding `$f` is current, and published: unmerged, reporting its root's scenarios as they
+/// Finding `f` is current, and published: unmerged, reporting its root's scenarios as they
 /// stand, and with some to report.
-macro_rules! current_finding {
-    ($f:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM finding cu JOIN node cun ON cun.id=cu.node WHERE cu.node=",
-            $f,
-            " AND cun.merged_into IS NULL AND ",
-            $crate::store::work::queues::reported!("cu.root"),
-            " AND EXISTS (SELECT 1 FROM finding_scenario cus WHERE cus.root=cu.root))"
-        )
-    };
+pub(in crate::store) fn current_finding(f: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM finding cu JOIN node cun ON cun.id=cu.node WHERE cu.node={f} AND \
+         cun.merged_into IS NULL AND {} AND EXISTS (SELECT 1 FROM finding_scenario cus WHERE \
+         cus.root=cu.root))",
+        reported("cu.root")
+    )
 }
-pub(in crate::store) use current_finding;
 
-/// Root `$f` owes a report: some scenario of its group starting within the scope is reportable
+/// Root `f` owes a report: some scenario of its group starting within the scope is reportable
 /// and its finding does not report them as they stand.
-macro_rules! report_owed {
-    ($f:expr) => {
-        concat!(
-            "(EXISTS (SELECT 1 FROM finding_scenario fx WHERE fx.root=",
-            $f,
-            " AND NOT ",
-            $crate::store::work::scope::candidate_outside!("fx.candidate"),
-            ") AND NOT ",
-            reported!($f),
-            ")"
-        )
-    };
+pub(super) fn owed(f: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM finding_scenario fx WHERE fx.root={f} AND NOT {}) AND NOT {})",
+        scope::candidate_outside("fx.candidate"),
+        reported(f)
+    )
 }
 
-/// Ready once no member owes unexhausted finding work and none stands unproven while a
-/// premise of its chain is [`settling`], whose decision sends it back to review.
-pub(super) const REPORT: Sql = phase_sql!(
-    "report",
-    "flaw",
-    report_owed!("n.id"),
-    concat!(
-        "NOT EXISTS (SELECT 1 FROM candidate_root rr JOIN node rn ON rn.id=rr.candidate WHERE \
-         rr.root=n.id AND rn.merged_into IS NULL AND (",
-        finding_pending!("rr.candidate"),
-        " OR (",
-        settling!("rr.candidate"),
-        " AND EXISTS (SELECT 1 FROM candidate_held rk WHERE rk.candidate=rr.candidate AND ",
-        unproven!("rk"),
-        "))))"
-    ),
-    "NULL",
-    "NULL"
-);
+/// The candidates a live test task has recorded no test of since it began. Materialized, the
+/// live tasks are read from the journal's live jobs.
+pub(super) static UNRECORDED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH lt AS MATERIALIZED ({}) SELECT lt.node FROM lt WHERE lt.phase='test' AND {}",
+        tasks::LIVE,
+        facts::untested_since("lt.node", "lt.began")
+    )
+});
+
+impl Queues<'_> {
+    /// The candidates a live test task has recorded no test of since it began.
+    fn testing(&mut self) -> Result<&HashSet<CandidateId>> {
+        if self.testing.is_none() {
+            let mut testing = HashSet::new();
+            if self.live().iter().any(|live| live.phase == Phase::Test) {
+                let found = self.graph.db.select(UNRECORDED.as_str(), Vec::new())?;
+                testing.extend::<Vec<CandidateId>>(found);
+            }
+            self.testing = Some(testing);
+        }
+        Ok(self.testing.as_ref().expect("just read"))
+    }
+
+    /// Those of `roots` whose report waits: a live member of one's group owes a pending review
+    /// or test, or a live test task has recorded no test of it since it began, or it stands
+    /// unproven within the scope while a settling look at a premise of its chain is pending,
+    /// whose decision sends it back to review.
+    pub(super) fn waiting_reports(&mut self, roots: &[NodeId]) -> Result<HashSet<NodeId>> {
+        self.testing()?;
+        let graph = &mut self.graph;
+        graph.rooted.load(typed(roots))?;
+        let members = typed(roots).flat_map(|root| graph.rooted.of(root));
+        let mut members = each(members.copied());
+        graph.candidate.load(members.iter().copied())?;
+        let standing = |graph: &Graph, id: CandidateId| graph.candidate.one(id).copied();
+        members.retain(|&id| standing(graph, id).is_some_and(|of| of.state != Status::Merged));
+        self.ask(Phase::Review, members.iter().copied())?;
+        self.ask(Phase::Test, members.iter().copied())?;
+        let mut unproven = members.clone();
+        unproven.retain(|&id| standing(&self.graph, id).is_some_and(|of| of.unproven));
+        let mut returning = self.settling(unproven)?;
+        self.graph.outside.load(returning.iter().copied())?;
+        returning.retain(|&id| !self.graph.outside.holds(id));
+        let testing = self.testing.as_ref().expect("just read");
+        members.retain(|&id| {
+            self.pending(Phase::Review, id)
+                || self.pending(Phase::Test, id)
+                || testing.contains(&id)
+                || returning.binary_search(&id).is_ok()
+        });
+        let waits = |root: &&NodeId| {
+            let mut group = self.graph.rooted.of(FlawId::of(**root)).iter();
+            group.any(|member| members.binary_search(member).is_ok())
+        };
+        Ok(roots.iter().filter(waits).copied().collect())
+    }
+}
 
 #[cfg(test)]
 mod tests {

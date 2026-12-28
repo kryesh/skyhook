@@ -17,16 +17,12 @@ for saved sessions only in `<workspace>/.skyhook/sessions`, where `--workspace` 
 workspace (default: the current directory). It does not search parent or sibling workspaces. A
 [tethered or attached](tethering.md) command line's sessions are kept by its server.
 
-Each product lists and opens only its own sessions. A session from before the
-[first supported format](../development/architecture.md#database-formats-and-upgrades) can't be
-resumed or upgraded. For any unsupported format, use the build that wrote the session. The local
-session list omits unsupported sessions, but a [server](server.md#where-sessions-are-kept) can
-still list them from its own records.
-
-When a build supports an older format, `/sessions` can list those sessions without changing
-them. Reopening upgrades the session in place, even if a later check stops it from starting.
-To keep a copy for the older build, back up the session before reopening it.
-[Statistics](../reference/cli.md#stats) and other inspections never upgrade a session.
+Each product opens only its own sessions in this build's
+[session format](../development/architecture.md#database-formats). **Version 0.9 cannot open
+0.8 sessions.** Use the build that wrote them to read or resume them. The local session list
+omits other products' sessions and those in other formats. A
+[server](server.md#where-sessions-are-kept) lists sessions from its own records, so a session
+can appear even if the server cannot read its journal.
 
 Skyhook's file tools never open a database this process holds open: searches skip an open
 session's `session.db` and its `-wal`, `-shm` and `-journal` files, and reading, replacing or
@@ -39,9 +35,9 @@ and `/sessions` lists the open and saved sessions: the current session first, th
 activated sessions, those still working first, then every other session by most recent activity.
 An open session is activated once it has run here: a new session from its first message, a reopened
 one from the first action that changes it. Activated sessions are shown in bold. Opening a session
-and closing it again with nothing running does not count as activity. The current session is marked `>`. Open sessions show their live status,
-and saved ones how they would resume: idle, interrupted, or failed. A local session awaiting
-upgrade shows as idle until reopened. Opening adds nothing to the history until you act on the
+and closing it again with nothing running does not count as activity. The current session is marked
+`>`. Open sessions show their live status, and saved ones how they would resume: idle, interrupted,
+or failed. Opening adds nothing to the history until you act on the
 session, by sending a message, continuing it, or anything else saved with it; notices about it
 meanwhile are shown, not saved. A session closed idle with results
 still waiting for its main agent is listed and opens as idle, as described below. A lock marks a session
@@ -107,7 +103,6 @@ pending results to the root without sending a new message. See
 After reopening, the next request uses the current workspace instructions and tool definitions,
 including the [MCP tools](../configuration/mcp.md#servers-a-session-gets) available under the
 agent's permissions. Previous requests keep their original instructions and tool definitions.
-After a session upgrade, Skyhook renders their saved state in the new format.
 Switching back to a session that is still open does not reload the workspace.
 
 ## Conversation compaction

@@ -533,8 +533,7 @@ mod tests {
     }
 
     /// Titles and locations name neither the machine the run was on nor its records' numbers, in
-    /// the text citing them too. A write-up of an earlier format, all summary, shows no empty
-    /// part.
+    /// the text citing them too.
     #[test]
     fn a_report_stands_apart_from_the_run() {
         let (session, store, actor) = fixture();
@@ -553,13 +552,13 @@ mod tests {
         .unwrap();
         review_at(&store, found.candidate, HIGH, Verdict::Validated);
         write_up(&store, &actor, found.flaw, "report");
-        let mut report = report(&store);
+        let report = report(&store);
         let document = serde_json::to_string(&report.0).unwrap();
         assert!(
             !document.contains(workspace.to_str().unwrap()),
             "{document}"
         );
-        let [finding] = report.0.findings.as_mut_slice() else {
+        let [finding] = report.0.findings.as_slice() else {
             panic!("one finding");
         };
         assert_eq!(finding.location.to_string(), "lib.c:3-3");
@@ -568,11 +567,6 @@ mod tests {
             title.starts_with("Overrun by flaw \u{201c}lib.c copies past path \u{201c}"),
             "{title}"
         );
-        let written = finding.write_up.as_mut().unwrap();
-        written.fix.clear();
-        assert!(!report.markdown().contains("### Fix") && report.markdown().contains("### Cause"));
-        let page = page(&report, "findings/1.html");
-        assert!(!page.contains("id=\"fix\"") && page.contains("id=\"cause\""));
     }
 
     /// One model reads as its name and effort; several each say how many agents ran on them.

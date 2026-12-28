@@ -108,7 +108,7 @@ mod tests {
         for name in ["attack.txt", "control.txt"] {
             let digest: Vec<u8> = (store.read(|db| {
                 let sql = "SELECT digest FROM test_artifact WHERE test=?1 AND path=?2";
-                stored(db, sql, params![recorded, name], |row| Ok(row.get(0)?))
+                stored(db, sql, params![recorded, name])
             }))
             .unwrap();
             assert_eq!(digest, skyhook_base::hex::Sha256::of(name).as_bytes());

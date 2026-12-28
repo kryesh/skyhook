@@ -238,11 +238,8 @@ fn section(text: &mut String, document: &Document, (number, finding): (usize, &F
     scenarios(text, finding);
 }
 
-/// A part of a finding's write-up under `heading`, unless an earlier format's had none.
+/// A part of a finding's write-up under `heading`.
 fn part(text: &mut String, heading: &str, written: &str) {
-    if written.is_empty() {
-        return;
-    }
     let _ = writeln!(text, "### {heading}\n\n{}", block(written, 3));
 }
 

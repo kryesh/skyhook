@@ -17,7 +17,6 @@ impl super::SessionStore {
     }
 
     /// The totals and prompt preview without the breakdowns in [`Self::stats`].
-    /// All supported formats share these fields, so a listing needs no upgrade.
     pub async fn stats_row(
         root: &std::path::Path,
         id: SessionId,
@@ -25,7 +24,7 @@ impl super::SessionStore {
         schema: super::Schema,
     ) -> Result<StatsRow, SessionError> {
         let product = host.clone();
-        Self::probe(root, id, host, schema, move |db, _| {
+        Self::read_only(root, id, host, schema, move |db| {
             db::stats::listing(db, id, product)
         })
         .await

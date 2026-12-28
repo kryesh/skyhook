@@ -818,14 +818,12 @@ fn finding_page(document: &Document, listed: &[&Finding], before: usize) -> Stri
             let told = |text: &str| format!("<div class=\"prose\">{}</div>", prose(text));
             summary.push_str(&told(&write_up.summary));
             sections.push(("summary", "Summary", summary));
-            // An earlier format's had no parts.
-            let part = |id, title, text: &str| (!text.is_empty()).then(|| (id, title, told(text)));
-            sections.extend(part("affected", "Affected", &write_up.affected));
+            sections.push(("affected", "Affected", told(&write_up.affected)));
             sections.extend(conditions);
-            sections.extend(part("cause", "Cause", &write_up.cause));
-            sections.extend(part("reproduction", "Reproduction", &write_up.reproduction));
-            sections.extend(part("fix", "Fix", &write_up.fix));
-            sections.extend(part("not-proven", "Not proven", &write_up.not_shown));
+            sections.push(("cause", "Cause", told(&write_up.cause)));
+            sections.push(("reproduction", "Reproduction", told(&write_up.reproduction)));
+            sections.push(("fix", "Fix", told(&write_up.fix)));
+            sections.push(("not-proven", "Not proven", told(&write_up.not_shown)));
         }
         None => {
             let body = format!(

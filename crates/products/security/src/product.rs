@@ -86,7 +86,7 @@ impl Product for Security {
     }
 
     fn tables(&self) -> Schema {
-        crate::store::SCHEMA
+        crate::store::schema()
     }
 
     async fn configure(

@@ -4,12 +4,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-use libsql::Row;
-use skyhook::db::{Db, DbResult, corrupt, params};
+use skyhook::db::{Cells, Db, DbResult, corrupt, params};
 use skyhook_display::{RowChange, Told, identity::SessionId, session::FirstPrompt};
 
-use super::row::{PROMPT, STOPPED, SUMMARY, row_at};
-use super::{Bound, deleted};
+use super::row::{PROMPT, SUMMARY, shown};
+use super::{Bound, NOT_DELETING, PEER, SITED, deleted};
 use crate::{
     account::AccountId,
     link::{PeerId, Role},
@@ -79,41 +78,23 @@ impl Watching {
 }
 
 impl Which {
-    /// The tables its sessions are read from, beginning with the columns `site_at` reads,
-    /// and what keeps them alone after `WHERE`, whatever is being done to them.
-    pub(super) fn sited(&self, bound: &mut Bound) -> (&'static str, String) {
-        let (from, found) = match self {
-            Self::Session(_, session) => (
-                sited!("session s"),
-                format!("s.id = {}", bound.bind(session.to_string())),
-            ),
-            // `CROSS JOIN` keeps the order: the peer's few, each looked up.
-            Self::Rooted {
-                kind: Role::Machine,
-                peer,
-                ..
-            } => (
-                sited!("session_machine r CROSS JOIN session s ON s.id = r.session"),
-                format!("r.machine = {}", bound.bind(peer.0)),
-            ),
-            Self::Rooted {
-                kind: Role::Client,
-                peer,
-                ..
-            } => (
-                sited!("session_client r CROSS JOIN session s ON s.id = r.session"),
-                format!("r.client = {}", bound.bind(peer.0)),
-            ),
+    /// What keeps its sessions of `session s` alone, after `WHERE`, whatever is being done
+    /// to them.
+    pub(super) fn found(&self, bound: &mut Bound) -> String {
+        let (found, account) = match self {
+            Self::Session(account, session) => {
+                let id = bound.bind(session.to_string());
+                (format!("s.id = {id}"), Some(account))
+            }
+            Self::Rooted { peer, account, .. } => {
+                let peer = bound.bind(peer.0);
+                (format!("s.peer = {peer}"), account.as_ref())
+            }
         };
-        let of = match self {
-            Self::Session(account, _)
-            | Self::Rooted {
-                account: Some(account),
-                ..
-            } => format!(" AND s.account = {}", bound.bind(account.0)),
-            Self::Rooted { account: None, .. } => String::new(),
-        };
-        (from, found + &of)
+        match account {
+            Some(account) => format!("{found} AND s.account = {}", bound.bind(account.0)),
+            None => found,
+        }
     }
 }
 
@@ -148,8 +129,8 @@ pub(in crate::sessions) fn watched(
         return Ok(None);
     };
     const FOUND: &str = "s.id = ?1 AND s.account = ?2";
-    static ROW: LazyLock<String> = LazyLock::new(|| select(sited!("session s"), FOUND, "NULL"));
-    static SEARCH: LazyLock<String> = LazyLock::new(|| select(sited!("session s"), FOUND, PROMPT));
+    static ROW: LazyLock<String> = LazyLock::new(|| select(FOUND, "NULL"));
+    static SEARCH: LazyLock<String> = LazyLock::new(|| select(FOUND, PROMPT));
     let sql = match listing {
         Listing::Rows => &ROW,
         Listing::Search => &SEARCH,
@@ -157,7 +138,7 @@ pub(in crate::sessions) fn watched(
     db.query_row(
         sql.as_str(),
         params![session.to_string(), account.0],
-        told_at,
+        |row| read(&mut Cells::from(row, 1)),
     )
 }
 
@@ -171,7 +152,7 @@ fn told(
         return Ok(Vec::new());
     }
     let mut bound = Bound::default();
-    let (from, mut found) = which.sited(&mut bound);
+    let mut found = which.found(&mut bound);
     let mut watched = Vec::new();
     let mut searched = Vec::new();
     if let Which::Rooted { account: None, .. } = which {
@@ -197,26 +178,27 @@ fn told(
             searched.join(", ")
         )
     };
-    db.query(select(from, &found, prompt), bound.0, |row| {
-        Ok((AccountId(row.get(0)?), told_at(row)?))
+    db.query(select(&found, prompt), bound.0, |row| {
+        let mut cells = Cells::of(row);
+        Ok((cells.read()?, read(&mut cells)?))
     })
 }
 
-fn select(from: &str, found: &str, prompt: &str) -> String {
+fn select(found: &str, prompt: &str) -> String {
     format!(
-        "SELECT s.account, {prompt}, {SUMMARY}, s.open, {from} {STOPPED} WHERE {found} \
-         AND NOT EXISTS (SELECT 1 FROM session_deleting x WHERE x.session = s.id)"
+        "SELECT s.account, {prompt}, {SUMMARY}, s.open, {SITED} \
+         FROM session s {PEER} WHERE {found}{NOT_DELETING}"
     )
 }
 
-fn told_at(row: &Row) -> DbResult<Told> {
-    let prompt = row.get::<Option<String>>(1)?;
+fn read(cells: &mut Cells<'_>) -> DbResult<Told> {
+    let prompt = cells.read::<Option<String>>()?;
     let prompt = prompt
         .map(FirstPrompt::try_from)
         .transpose()
         .map_err(|_| corrupt("a first prompt"))?;
     Ok(Told {
-        row: row_at(row, 2)?,
+        row: shown(cells)?,
         prompt: prompt.map(Arc::new),
     })
 }

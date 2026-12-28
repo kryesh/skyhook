@@ -353,7 +353,7 @@ where sessions take longer to stop.
 ## Running it in a container
 
 `just image` builds the daemon as a container image, `skyhook-daemon`, tagged with its version,
-such as `skyhook-daemon:0.8.4`, and `latest`; see
+such as `skyhook-daemon:0.9.0`, and `latest`; see
 [release builds](../development/setup.md#release-builds). The image is built for `linux/amd64`
 or `linux/arm64`. It holds `/bin/skyhook-daemon`, statically linked, and an empty `/state` that
 its user alone can use, and nothing else. It sets `SKYHOOK_STATE_DIR` to `/state` and

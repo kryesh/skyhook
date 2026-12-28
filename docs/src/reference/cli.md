@@ -163,11 +163,8 @@ row, then totals per model and per tool.
   per-tool totals and the session totals.
 
 `--list` prints one row per session: id, host, start time, the initial prompt's first 60 characters,
-and the same totals as a report's total row. It includes sessions in supported older formats
-but leaves out other products' sessions and unsupported formats. Statistics never upgrade a
-session. A report by id requires the current format:
-[reopen an older session](../guide/sessions-and-context.md#session-lifecycle) before asking
-for its full report.
+and the same totals as a report's total row. It leaves out other products' sessions and those of
+other [formats](../guide/sessions-and-context.md#session-lifecycle), which a report by id refuses.
 
 Agent paths are built from names like directories: the root agent is `/`, and an agent named
 `bar` spawned by `/foo` is `/foo/bar`; a later sibling with the same name is `/foo/bar#2`.
@@ -201,13 +198,9 @@ skyhook-security runs 94e934f0ee9c1e314c27d91977919462 -f json | jq '.findings[]
 skyhook-security runs 94e934f0ee9c1e314c27d91977919462 -o report && tar czf report.tar.gz report
 ```
 
-`runs` omits sessions awaiting upgrade as well as those in unsupported formats. The local
-`/sessions` list still shows sessions awaiting upgrade.
-[Reopen the session](../guide/sessions-and-context.md#session-lifecycle) to upgrade it.
-`runs SESSION` requires the current format and never upgrades a session.
-
-If Skyhook can't read a run in a current-format session, it lists the session at the end as
-**Run unavailable**, with the reason. Requesting the report returns an error explaining why.
+`runs` omits sessions of other [formats](../guide/sessions-and-context.md#session-lifecycle), and
+`runs SESSION` refuses them. If Skyhook can't read a run in a session of its own format, it lists
+the session at the end as **Run unavailable**, with the reason. Requesting the report returns an error explaining why.
 
 ## Authentication commands
 

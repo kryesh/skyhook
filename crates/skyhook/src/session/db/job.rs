@@ -1,13 +1,7 @@
 //! Jobs: creation, transitions, finishes with their diagnostics and images,
 //! deliveries to owners, and the status rows the job fold writes.
 
-use super::{
-    decode::*,
-    diagnostic,
-    encode::*,
-    message::{image, image_row},
-    *,
-};
+use super::{decode::*, diagnostic, encode::*, message::image_row, *};
 use std::{collections::HashMap, sync::Arc};
 
 use serde_json::Value;
@@ -136,19 +130,15 @@ pub(in crate::session) fn job_rows(
     agents: Option<&HashMap<i64, AgentId>>,
 ) -> DbResult<Vec<JobRow>> {
     let ids = json(&jobs.iter().map(|job| job.get()).collect::<Vec<_>>())?;
-    let mut replies: HashMap<i64, Vec<(MessageSeq, u64)>> = HashMap::new();
-    let queued = db.query(
-        "SELECT job, message, stamp FROM job_reply \
+    let mut replies = grouped(
+        db,
+        Query {
+            sql: "SELECT job, message, stamp FROM job_reply \
          WHERE job IN (SELECT value FROM json_each(?1)) ORDER BY job, stamp, message",
-        params![ids.clone()],
-        |row| {
-            let reply = (sequence(row.get(1)?).message(), u64_of(row.get(2)?));
-            Ok((row.get::<i64>(0)?, reply))
+            params: params![ids.clone()],
         },
+        |_, cells| Ok((cells.read()?, u64_of(cells.integer()?))),
     )?;
-    for (job, reply) in queued {
-        replies.entry(job).or_default().push(reply);
-    }
     let rows = db.query(
         "SELECT s.job, j.created, (SELECT max(f.entry) FROM job_finish f WHERE f.job = s.job), \
            a.child_index, s.state, s.invocation, s.background, s.cancel_recorded, s.pending, \
@@ -158,16 +148,22 @@ pub(in crate::session) fn job_rows(
          WHERE s.job IN (SELECT value FROM json_each(?1)) ORDER BY s.job",
         params![ids],
         |row| {
-            let state: skyhook_display::job::JobState = enum_column(row, 4)?;
-            let finish = row.get::<Option<i64>>(2)?.map(sequence);
-            let timing = match (row.get::<Option<i64>>(9)?, row.get::<Option<i64>>(10)?) {
+            let mut cells = Cells::of(row);
+            let id = cells.integer()?;
+            let created = cells.read()?;
+            let finish = cells.read::<Option<RecordSeq>>()?;
+            let child_index = cells.read::<Option<u32>>()?;
+            let state = cells.read::<skyhook_display::job::JobState>()?;
+            let (invocation, background, cancel_recorded) = cells.read()?;
+            let pending = cells.read::<Option<i64>>()?.map(u64_of);
+            let timing = match cells.read()? {
                 (None, _) => RunTiming::Unstarted,
                 (Some(since), None) => RunTiming::Since(since),
                 (Some(since), Some(until)) => RunTiming::Took { since, until },
             };
-            let answer = message_at(row, 11)?.zip(optional_enum_column(row, 12)?);
-            let replies = take(&mut replies, row.get(0)?);
-            let child = match (row.get::<Option<i64>>(13)?, row.get::<Option<i64>>(14)?) {
+            let answer = cells.read::<Option<MessageSeq>>()?.zip(cells.read()?);
+            let replies = take(&mut replies, id);
+            let child = match cells.read()? {
                 (Some(turns), Some(tool_calls)) => Some(ChildStatus {
                     progress: AgentProgress {
                         turns: u64_of(turns),
@@ -180,24 +176,17 @@ pub(in crate::session) fn job_rows(
             };
             let status = JobStatus {
                 state,
-                invocation: Invocation::nth(row.get(5)?),
-                background: row.get(6)?,
-                cancel_recorded: row.get(7)?,
-                pending: row.get::<Option<i64>>(8)?.map(u64_of),
+                invocation: Invocation::nth(invocation),
+                background,
+                cancel_recorded,
+                pending,
                 timing,
-                resident: row.get(15)?,
+                resident: cells.read()?,
                 child,
-                changing: row.get::<Option<i64>>(16)?.map(sequence),
+                changing: cells.read()?,
             };
             let finish = finish.filter(|_| state.is_terminal());
-            let created = sequence(row.get(1)?);
-            Ok((
-                job(row.get(0)?)?,
-                created,
-                finish,
-                row.get::<Option<u32>>(3)?,
-                status,
-            ))
+            Ok((job(id)?, created, finish, child_index, status))
         },
     )?;
     let mut entries = Vec::new();
@@ -259,13 +248,12 @@ impl Encoder {
                 let call = origin
                     .as_ref()
                     .map(|origin| {
-                        db.query_row(
+                        db.select_one::<(i64, String)>(
                             "SELECT c.item, c.arguments FROM tool_call c \
                              JOIN assistant_item i ON i.id = c.item \
                              JOIN message_commit m ON m.message = i.message \
                              WHERE m.entry = ?1 AND c.call_id = ?2",
                             params![origin.message, &origin.call_id],
-                            |row| Ok((row.get::<i64>(0)?, row.get::<String>(1)?)),
                         )?
                         .ok_or_else(|| rejected("job origin names no committed tool call"))
                     })
@@ -421,12 +409,11 @@ pub(in crate::session) fn creations(
     agent: i64,
 ) -> DbResult<Vec<(RecordSeq, SessionEvent)>> {
     let jobs: Vec<_> = jobs.iter().map(|job| job.get()).collect();
-    let entries = db.query(
+    let entries = db.select::<RecordSeq>(
         // Driven by the jobs: by the agent, the planner walks its whole history.
         "SELECT j.created FROM job j CROSS JOIN entry e ON e.seq = j.created \
          WHERE j.id IN (SELECT value FROM json_each(?1)) AND e.agent = ?2",
         params![json(&jobs)?, agent],
-        entry,
     )?;
     let records = decode_records(db, session, Entries::Only(&entries))?;
     Ok((records.iter())
@@ -471,8 +458,9 @@ pub fn agent_job_briefs<T>(
         ),
         params![json(&jobs)?],
         |row| -> DbResult<_> {
-            let index = row.get::<i64>(0)? as usize;
-            briefs[index] = Some(project(&prompt(row.get_str(1)?)?));
+            let mut cells = Cells::of(row);
+            let index = cells.read::<usize>()?;
+            briefs[index] = Some(project(&prompt(cells.text()?)?));
             Ok(std::ops::ControlFlow::Continue(()))
         },
     )?;
@@ -491,7 +479,10 @@ pub(in crate::session) fn agent_job(
             "WHERE j.id = ?1 AND j.role = 'agent'"
         ),
         params![job],
-        |row| Ok((row.get::<Option<u32>>(0)?, prompt(row.get_str(1)?)?)),
+        |row| {
+            let mut cells = Cells::of(row);
+            Ok((cells.read::<Option<u32>>()?, prompt(cells.text()?)?))
+        },
     )?
     else {
         return Ok(None);
@@ -507,15 +498,11 @@ pub(in crate::session) fn replies(
     session: SessionId,
     job: JobId,
 ) -> DbResult<Vec<(i64, skyhook_display::job::AgentMessage)>> {
-    let rows = db.query(
+    let rows = db.select::<(RecordSeq, i64, _)>(
         "SELECT d.source, s.created_millis, j.name FROM job_delivery d \
          JOIN entry s ON s.seq = d.source JOIN job j ON j.id = d.job \
          WHERE d.job = ?1 AND d.source IS NOT NULL ORDER BY d.entry",
         params![job],
-        |row| {
-            let name = parsed_at(row, 2)?;
-            Ok((sequence(row.get(0)?), row.get::<i64>(1)?, name))
-        },
     )?;
     let sources: Vec<_> = rows.iter().map(|(source, ..)| *source).collect();
     let records = decode_records(db, session, Entries::Only(&sources))?;
@@ -554,49 +541,46 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
          LEFT JOIN assistant_item i ON i.id = c.item \
          LEFT JOIN message_commit m ON m.message = i.message {scope}"
     );
-    events.load(creations, "j.created", |row| {
-        let origin = match (
-            row.get::<Option<i64>>(3)?,
-            row.get::<Option<i64>>(4)?,
-            row.get(5)?,
-        ) {
+    events.load(creations, "j.created", |_, cells| {
+        let (job, parent) = cells.read()?;
+        let origin = match (cells.read::<Option<i64>>()?, cells.read()?, cells.read()?) {
             (None, _, _) => None,
-            (Some(_), Some(message), Some(call_id)) => Some(ModelCallOrigin {
-                message: sequence(message).message(),
-                call_id,
-            }),
+            (Some(_), Some(message), Some(call_id)) => Some(ModelCallOrigin { message, call_id }),
             _ => return Err(corrupt("job origin call is not committed")),
         };
+        let (tool, name, role) = cells.read()?;
+        let output_schema = cells
+            .read::<Option<BlobDigest>>()?
+            .map(|digest| schemas.get(db, digest))
+            .transpose()?;
+        let (accepts_input, background, location) = cells.read()?;
+        let recorded = cells
+            .read::<Option<i64>>()?
+            .zip(cells.read()?)
+            .map(|(started, ended)| RecordedRun { started, ended });
         let spec = JobSpec {
-            parent: job_at(row, 2)?,
+            parent,
             origin,
-            tool: row.get(6)?,
-            role: enum_column(row, 8)?,
-            name: parsed_at(row, 7)?,
-            arguments: parse_json(&row.get::<String>(16)?)?,
-            output_schema: row
-                .get::<Option<Vec<u8>>>(9)?
-                .map(|digest| schemas.get(db, BlobDigest::from_bytes(bytes(digest)?)))
-                .transpose()?,
-            accepts_input: row.get(10)?,
-            background: row.get(11)?,
-            location: location(row.get(12)?, row.get(13)?)?,
+            tool,
+            name,
+            role,
+            output_schema,
+            accepts_input,
+            background,
+            location,
+            arguments: parse_json(cells.text()?)?,
         };
-        let job = job(row.get(1)?)?;
         Ok(SessionEvent::JobCreated {
             job,
             spec: Arc::new(spec),
-            recorded: row
-                .get::<Option<i64>>(14)?
-                .zip(row.get(15)?)
-                .map(|(started, ended)| RecordedRun { started, ended }),
+            recorded,
         })
     })?;
     let transitions = "SELECT entry, job, state FROM job_transition {scope}";
-    events.load(transitions, "entry", |row| {
+    events.load(transitions, "entry", |_, cells| {
         Ok(SessionEvent::JobStateChanged {
-            job: job(row.get(1)?)?,
-            state: enum_column(row, 2)?,
+            job: cells.read()?,
+            state: cells.read()?,
         })
     })?;
     let diagnostics = diagnostic::load(events)?;
@@ -607,17 +591,17 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
              JOIN blob b ON b.sha256 = f.blob {scope} ORDER BY f.finish, f.position",
             "f.finish",
         ),
-        |row| image(row, 1),
+        |_, cells| cells.read(),
     )?;
     let finishes = "SELECT f.entry, f.job, f.state, x.kind, x.value FROM job_finish f \
         LEFT JOIN job_exit x ON x.finish = f.entry {scope}";
-    events.load(finishes, "f.entry", |row| {
+    events.load(finishes, "f.entry", |seq, cells| {
         use skyhook_base::process::{ExitKind, ExitStatus};
-        let seq = row.get::<i64>(0)?;
-        let exit = optional_enum_column::<ExitKind>(row, 3)?;
+        let (job, state) = cells.read()?;
+        let exit = cells.read::<Option<ExitKind>>()?;
         let outcome = exit
             .map(|kind| {
-                let value = row.get::<i32>(4)?;
+                let value = cells.read::<i32>()?;
                 Ok::<_, DbError>(Outcome::Exit(match kind {
                     ExitKind::Exited => ExitStatus::Exited(value),
                     ExitKind::Terminated => ExitStatus::Terminated(value),
@@ -625,8 +609,8 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
             })
             .transpose()?;
         Ok(SessionEvent::JobFinished {
-            job: job(row.get(1)?)?,
-            state: enum_column(row, 2)?,
+            job,
+            state,
             diagnostic: diagnostics.get(&seq).cloned(),
             images: images.get(&seq).cloned().unwrap_or_default(),
             outcome,
@@ -635,8 +619,8 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
     events.load(
         "SELECT entry, job FROM job_cancel {scope}",
         "entry",
-        |row| {
-            let job = job(row.get(1)?)?;
+        |_, cells| {
+            let job = cells.read()?;
             Ok(SessionEvent::JobCancelRequested { job })
         },
     )?;
@@ -644,18 +628,19 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
         "SELECT d.entry, e.kind, d.job, d.notification, d.source FROM job_delivery d \
          JOIN entry e ON e.seq = d.entry {scope}",
         "d.entry",
-        |row| {
-            let job = job(row.get(2)?)?;
-            Ok(match enum_column(row, 1)? {
+        |_, cells| {
+            let (kind, job) = cells.read()?;
+            Ok(match kind {
                 EntryKind::JobClaimed => SessionEvent::JobClaimed { job },
                 EntryKind::JobReleased => SessionEvent::JobReleased { job },
                 EntryKind::JobMessageReleased => SessionEvent::JobMessageReleased { job },
                 EntryKind::JobInjected => SessionEvent::JobInjected { job },
                 EntryKind::JobMessageDelivered => SessionEvent::JobMessageDelivered {
                     job,
-                    source: message_at(row, 4)?
+                    notification: cells.read()?,
+                    source: cells
+                        .read::<Option<MessageSeq>>()?
                         .ok_or_else(|| corrupt("message delivery has no source"))?,
-                    notification: message_at(row, 3)?,
                 },
                 kind => return Err(corrupt(format!("{kind} entry has a delivery row"))),
             })

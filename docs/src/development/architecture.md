@@ -402,7 +402,7 @@ for the authority of each credential.
 | Owner | Responsibility |
 | --- | --- |
 | `settings::Settings` | Parse deployment settings at startup, including sign-in methods and first-admin settings. |
-| `store::Database` | Admit and upgrade the system store, serialize writes, and apply the seed and first-admin settings once. |
+| `store::Database` | Admit the system store, serialize writes, and apply the seed and first-admin settings once. |
 | `account::Accounts` | Manage local and OIDC accounts, passwords and sign-ins. Account kind is fixed at creation. |
 | `oidc::Provider` | Handle OIDC discovery, code exchange and token validation. |
 | `link::Links` | Manage [peer enrolment, control connections and streams](remote-transport-and-shims.md#links). |
@@ -412,14 +412,14 @@ for the authority of each credential.
 | `http` | Route and authorize requests and upgrade display and link connections. |
 | `http::web` | Serve the web client and identify its assets by build digest. |
 
-The system store syncs every commit so revoked sign-ins stay revoked after a crash.
-Under the data directory lock the server [upgrades](#database-formats-and-upgrades) the store
-before reconciling files. It refuses to initialize a missing or empty store over existing
-users. Only a recorded deletion authorizes removal of account or session directories. Startup
-compares directories with all account and session rows, even for products not hosted by this
-build. It logs and retains unrecorded account, session and spill directories without adopting
-them. Before serving, it must be able to list `users/` if present. It advances the account id
-sequence past retained account numbers so an older store cannot allocate them again.
+The system store syncs every commit so revoked sign-ins stay revoked after a crash. Under the data
+directory lock the server [admits](#database-formats) the store before reconciling files. It refuses
+to initialize a missing or empty store over existing users. Only a recorded deletion authorizes
+removal of account or session directories. Startup compares directories with all account and session
+rows, even for products not hosted by this build. It logs and retains unrecorded account, session
+and spill directories without adopting them. Before serving, it must be able to list `users/` if
+present. It advances the account id sequence past retained account numbers so an older store cannot
+allocate them again.
 
 Whatever follows work done outside a transaction, hashing above all, names its account by id,
 which no later account of the same name has.
@@ -1046,14 +1046,13 @@ server's host for that display connection opens own sessions on the control conn
 set holds under the same client and terminal, sought through `Links::reach` as a machine is
 (`Sought::Terminal`, which checks the client's enrolment in place of a machine's use), so it
 picks among one client's terminals and never across clients. The host lists only own sessions
-of that client, directory and product (`session_client`: session, client, workspace, keyed to
-`session`'s own place by a composite foreign key) and resumes one only for that client and
+of that client, directory and product (`session`'s peer and workspace) and resumes one only for that client and
 directory, refusing another product's as the session store refuses it, and the same whether
 the session is open or not. A signed-in front end lists its account's sessions across
 products and joins an open one on its existing root. It can reopen a closed terminal session
 to read, without choosing a terminal or changing which client and directory may resume it.
 A session whose machine or client was deleted keeps only its kind of place
-(`session_root_deleted`) and reopens only for such a reader. In both cases `Root::Gone`
+and names no peer, and reopens only for such a reader. In both cases `Root::Gone`
 refuses activation before anything is journaled. The opening's `ViewerFacts::read_only`
 tells every viewer why, independently of whether a client is online. Once the last viewer
 leaves, a new opening settles its own root as usual.
@@ -1076,36 +1075,38 @@ order, one more than the page holds telling whether another follows. A workspace
 (`Filter::workspace`) narrows both counts and rows, including pushes, to the exact directory
 on one machine or client by id, or to sessions without a host (`WorkspaceScope::Other`,
 including deleted roots). Chat visibility still applies within that scope. A host filter
-(`OnHost`), even one naming a machine's directory, narrows only rows. Both read a host's
-sessions from its own index (`session_machine_account` by account and machine,
-`session_client_root` by client, each then by directory). For a bounded host page the index
-sorts the keys first and reads the details of only the page and its lookahead. A list filtered
-to a session reads that row by its id.
+(`OnHost`), even one naming a machine's directory, narrows only rows, as do a filter by
+state group and a lookup by session id.
+
 Every listing and lookup of the index, a page and `kept` alike, a resume's lookup
 (`index::find`, by `Scope::looked_up`, which a terminal's narrowing leaves to
 `Front::resumed` so it can say where a session is rooted) too, reads by one rule
 (`index::Scope`): the account's sessions, not being deleted, of the products the server
 hosts, and for a connection narrowed (`index::Narrowed`), for a terminal its client's in its
-directory, of its product, and for an attached command line its product's on its machine,
-read from the account's index of its sessions on machines, each named in the SQL.
-Each order has an index within an account, and each again within a
-state (`session_by_*`): a row's state group is kept as the rank `StateGroup::of` gives it,
-why a stopped root's turn stopped beside it (`session_stopped`),
-a title sorts by all its bytes after folding ASCII case, even past a NUL, a place by columns of
-what `PlaceOrder::of` reads of the row's `Site`, every letter in lower case and accents kept
-(`index::placed`, which writes them in the turn that keeps a session and in each that
-renames a machine, grants or withdraws it, or deletes a machine or a client, as each changes
-what the rows rooted there say), and rows
-alike sort by last activity, then id, so a page starts with a range of its index. Which sessions are
-chats is read from the hosted products' profiles as each list is read: the scope binds the
-products the list admits (`Chats::admits`, which the SQL follows), so no stored copy can
-disagree with a profile. A list that hides chats reads its order's index past them without
-searching their text. Without a search, a whole account's state counts are read from the
-state index, which holds each row's product, and the host counts from the account's sessions
-on machines and its clients' sessions, unless every match is in the scratch place. A search
-matches in any ASCII case (`instr` on the title and on the first prompt). A search, a
-workspace scope or a narrowed connection groups the matches once for all counts. A deleted
-root counts towards its state but not towards any host or the scratch place.
+directory, of its product, and for an attached command line its product's on its machine.
+
+Each order has an index within an account, and each again within a state (`session_by_*`).
+Rows alike sort by last activity, then id. A row's state group is the rank `StateGroup::of`
+gives it. A title sorts by all its bytes after folding ASCII case, even past a NUL. A place
+sorts by the name and path `PlaceOrder::of` reads from the row's `Site`, in lower case with
+accents kept. `index::placed` writes both when a session is recorded and when a machine is
+renamed, granted or withdrawn. Deleting a machine or client sets both to the sort keys of a
+deleted root in the same update that clears the peer and workspace (`index::uproot`).
+
+The hosted products' profiles determine which sessions are chats at list time. The scope
+binds the products the list admits (`Chats::admits`, which the SQL follows). A search matches
+the title and, only if that misses, the first prompt (`session_prompt`), using `instr` with
+ASCII case folded on write. One statement groups matches by place, peer and state for all
+counts. A deleted root counts towards its state but not towards any host or the scratch place.
+A counted search passes the matching session numbers to the page query to avoid searching
+the same texts twice. A search without counts tests the text as it reads the rows.
+
+Across an account, `session_counted` covers the counts without a search. A counted search
+reads titles from `session_searched` in the order the prompts are kept. A connection narrowed
+to one host or a workspace scope on one host uses `session_by_peer` (peer, account, directory)
+for both counts and rows instead. A host filter alone uses it only for the rows. A bounded
+host page sorts keys first and fetches details only for the page and its lookahead; an
+account-wide page can stream from its order's index starting at the cursor.
 A row is held here while its session is open in the account's `OpenSessions`, and free
 otherwise.
 `Account::Configuration` answers, of a product the connection opens (`Viewing::kind`) and no
@@ -1161,14 +1162,12 @@ a frame, pieces within a link's message sent, a ping every 15 seconds, and 40 se
 silence, or of a client taking nothing sent, taken for a lost connection; the signed-in
 endpoint reads frames up to 1 MiB. A new session is
 written to the index (`session`: id, account, product, place kind from its seeded dictionary,
-and its list row as a session that has told nothing yet;
-`session_machine`: the machine by id and the workspace, for a session on a machine, its foreign
-keys holding it to a machine session and to a machine) in a turn that checks the leave,
+the peer it is rooted on by id and the workspace there, a foreign key holding the peer to the
+place's kind, and its list row as a session that has told nothing yet) in a turn that checks the leave,
 after the library creates it, and a session another account has
 is refused as unknown, by the index read under the asking account. A revoked machine or client
-is deleted in one turn that first moves the sessions rooted on it from `session_machine` or
-`session_client` to `session_root_deleted` (`sessions::uproot`); the root tables' foreign keys
-to `peer` have no cascade, so a peer with sessions still rooted on it cannot be deleted
+is deleted in one turn that first has the sessions rooted on it name no peer
+(`sessions::uproot`); their foreign key to `peer` has no cascade, so a peer with sessions still rooted on it cannot be deleted
 otherwise. Once that turn commits, each such session open is ended
 (`OpenSessions::end`, `Closure::MachineDeleted` or `Closure::ClientDeleted`); an open the store
 admitted before the commit holds its session by then and is ended with it. Such a session's
@@ -2030,43 +2029,47 @@ Skyhook inherited provides a way to answer; only Skyhook's own SSH processes get
 which types configured target passwords; see
 [authentication](remote-transport-and-shims.md#authentication).
 
-## Database formats and upgrades
+## Database formats
 
-SQLite's `application_id` identifies the kind of database, `user_version` its format. These
-are the first supported layouts. Earlier development snapshots are not upgrade sources,
-even if their format numbers match.
+SQLite's `application_id` identifies the kind of database, `user_version` its format.
 
-| Database | `application_id` | First supported `user_version` |
+| Database | `application_id` | `user_version` |
 | --- | --- | --- |
-| Server `system.db` | `0x53485359` (`SHSY`) | 1 |
-| `session.db`, every product | `0x53484A52` (`SHJR`) | 2 |
+| Server `system.db` | `0x53485359` (`SHSY`) | 4 |
+| `session.db`, every product | `0x53484A52` (`SHJR`) | 5 |
 | Standalone `state.db` | `0x53485354` (`SHST`) | 1 |
 
-The three databases evolve independently. The journal and every product's tables share a
-single session format. The host checks database identity and format before making changes.
-For sessions it also checks the product, directory ID and table family.
+A build refuses other formats without changing the database. The journal and every
+product's tables share one session format. Opening or inspecting a session checks the database
+identity and format, the session ID against its directory, the product and table family, then
+the dictionaries. The server checks its own store before reconciling files; listing sessions
+from that store does not check their journals.
 
-The server upgrades its system store at startup before reconciling files. A session upgrades
-under its writer lock on reopen, before the host prepares the product. Inspection never
-upgrades a file. Local discovery and `stats --list` can read older supported formats;
-[full inspection](embedding.md#reading-a-session-archive) requires the current format.
+## SQLite connections
 
-Each database upgrades atomically. Journal changes precede the corresponding product
-changes. The host validates identity, dictionaries and foreign keys before committing the
-new format. Upgrades preserve ownership, grants, deletion marks, event order, IDs and saved
-tool output. [Request replay](embedding.md#reconstructing-model-calls) is exact within a
-format; after an upgrade, saved state uses the current rendering.
+`skyhook::db::Db` owns one synchronous connection to the SQLite library built by libsql. A
+connection can move between threads but only one thread can use it at a time (`Send`, not
+`Sync`), so it opens without a connection mutex (`SQLITE_OPEN_NOMUTEX`). Concurrent reads use
+separate connections. Each connection keeps the statements prepared from static SQL
+(`SqlText::Static`) and prepares other text at each use.
+
+The workspace builds SQLite with separate page caches and allocation counting off
+(`.cargo/config.toml`). Otherwise readers on different connections contend for process-wide
+locks on page access and allocation. Each connection requests a 32 MiB cache budget, not an
+up-front allocation, and the largest memory map SQLite allows. When a commit invalidates
+cached pages, a mapped read can use the kernel's cached page without a read call and a copy.
+SQLite reads beyond the map through the file. An I/O error on a mapped page or truncation
+by another program can raise `SIGBUS` and end the process instead of failing just the read.
 
 ## Session core and transaction boundaries
 
-Each durable session is one SQLite database, `session.db`, holding the append-only, normalized
-event ledger beside its blobs, saved job results and captures of at most 4 MiB each. Larger
-captures and [delegated script snapshots](#script-execution) use
-[spill files](../reference/job-output.md#spill-files), which a session never needs to open,
-resume or replay. The `schema` proc macro builds the current journal image at compile
-time from the first supported layout and the same SQL used for upgrades. The image already
-selects write-ahead logging. Creating a session writes it to a new `session.db`, creates any
-product tables and fills the dictionaries from Rust enums.
+Each durable session is one SQLite database, `session.db`, holding the append-only, normalized event
+ledger beside its blobs, saved job results and captures of at most 4 MiB each. Larger captures and
+[delegated script snapshots](#script-execution) use [spill
+files](../reference/job-output.md#spill-files), which a session never needs to open, resume or
+replay. The `schema` proc macro builds the current journal image at compile time from its DDL. The
+image already selects write-ahead logging. Creating a session writes it to a new `session.db`,
+creates any product tables and fills the dictionaries from Rust enums.
 
 Closing any descriptor of a file releases every POSIX lock the process holds on it, SQLite's
 included, so one registry under one lock (`skyhook_worker::fs::live`) records both
@@ -2201,23 +2204,14 @@ outer read ends. Overlapping snapshots can keep the writer from reusing the star
 even as copies make progress, so the log can grow across many short reads. A writer
 lock excludes competing session owners, not read-only inspection.
 
-Reads that do not belong to the core, such as job output, the blobs a request sends, an agent's
-history, history pages, request reconstruction, the title, the session list, statistics and
-exports, run on read-only connections, each in one snapshot, so they never wait on the writer's
-transactions. A session
-keeps a fixed few read connections, each on a thread of its own, and a read waits for one rather
-than opening another. Reads are async, and one waiting for
-a connection holds no thread. The core reads on a connection of its own, so its reads never wait
-behind other reads. Each connection to a session's database keeps a page cache larger than
-SQLite's default, sized for reads that revisit the same pages many times over, and the read-only
-ones also read through a memory map as large as the build of SQLite allows: after a commit
-empties a connection's cache, a mapped read takes the kernel's cached page for a page fault where
-an unmapped one pays a read call and a copy. A database larger than that map is read through the
-file past it, and a read I/O error on a mapped page, or the file truncated or rewritten in place
-by anything but SQLite, raises SIGBUS, ending the process, where it would fail only the read. The pool and the turn it takes are `db` primitives; the journal, the
-security store and the [server's stores](#the-server) each supply how their readers open. The library turns SQLite's allocation
-statistics off for the process before its first connection: counting takes one global mutex,
-which would serialise readers that otherwise run in parallel.
+Job output, request blobs, agent history, history pages, request reconstruction, titles,
+session lists, statistics and exports use read-only connections. Each read takes a snapshot
+without waiting on the writer's transactions. An open session starts a bounded pool of readers
+on demand, each on its own thread. Waiting for a reader holds no thread. The core has a
+reader of its own so it never queues behind pooled reads.
+The pool and the turn it takes are `db` primitives; the journal, the
+security store and the [server's stores](#the-server) each supply how their readers open. The
+[connection settings](#sqlite-connections) apply to readers and writers alike.
 
 ### Observation
 

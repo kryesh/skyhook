@@ -104,8 +104,8 @@ fn report(
     Ok(())
 }
 
-/// List this product's sessions in every supported format. Report a session that
-/// should be readable but is not.
+/// List this product's sessions of this build's format. Report a session that should
+/// be readable but is not.
 async fn list(sessions: &Path, host: &HostName, schema: Schema) -> Result<Vec<StatsRow>, Error> {
     let read = |session: SessionId| async move {
         (

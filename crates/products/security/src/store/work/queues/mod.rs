@@ -6,304 +6,87 @@
 //! two did and none is live it is exhausted until the basis moves, as is work the scheduler
 //! spent at that basis this run. A queue lists what is offered and ready now. For synthesis it
 //! counts all offered work, ready or not, and lists the exhausted subjects and their tasks.
+//!
+//! Whether a subject owes its phase as the research records leave it is kept (`work_owed`),
+//! each phase's predicate below deriving it. What one call applies to that is [`Queues`]: the
+//! session's modes, the journal's live tasks, the scheduler's spent work and, among the
+//! candidates a test may be owed for, which it goes to.
 
-use std::{collections::BTreeMap, ops::ControlFlow};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
-use libsql::Row;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skyhook::db::{Db, enum_column, params};
+use skyhook::db::{Db, Selected, params};
 use skyhook_base::job::JobId;
 use skyhook_display::config::mode::ModeName;
 
+use crate::store::graph::loaded::Graph;
+use crate::store::ledger::fold::unkept;
+use crate::store::ledger::{bearing, facts, standing, views};
+use crate::store::work::scope;
 use crate::store::*;
 
-use crate::store::ledger::{
-    bearing::{basis, bearing},
-    facts::{action_premises, chain_premises},
-};
-
-/// A task of `$phase` on node `$id`, or on a node merged into it since the task began, is live:
-/// `$id` is in the list of the phase's live subjects, which a statement reads once.
-macro_rules! task_live {
-    ($phase:tt, $id:expr) => {
-        concat!(
-            "(",
-            $id,
-            " IN (SELECT lt.node FROM live lt WHERE lt.phase='",
-            $phase,
-            "'))"
-        )
-    };
-}
-
-/// `$phase`'s work on node `$id` is not exhausted at its current basis: fewer than two of its
-/// tasks began there, and the scheduler has not [`Spent`] it there this run. The phase's spent
-/// work is read once, as a list each subject's basis is looked up in. Both keys are non-null;
-/// `IS NOT TRUE` spares SQLite a scan for partial NULL matches on each miss of a tuple `NOT IN`.
-macro_rules! retryable {
-    ($phase:tt, $id:expr) => {
-        retryable!($phase, $id, basis!($phase, $id))
-    };
-    ($phase:tt, $id:expr, $basis:expr) => {
-        concat!(
-            "((",
-            $id,
-            ",",
-            $basis,
-            ") IN (SELECT sw.node,sw.basis FROM spent sw WHERE sw.phase='",
-            $phase,
-            "') IS NOT TRUE AND (SELECT count(*) FROM task_node rt WHERE rt.phase='",
-            $phase,
-            "' AND rt.node=",
-            $id,
-            " AND rt.basis=",
-            $basis,
-            ")<2)"
-        )
-    };
-}
-
-/// `$phase`'s work on node `$id` is not exhausted: a task of it is live, or it may be tried
-/// again.
-macro_rules! unexhausted {
-    ($phase:tt, $id:expr) => {
-        concat!(
-            "(",
-            task_live!($phase, $id),
-            " OR ",
-            retryable!($phase, $id),
-            ")"
-        )
-    };
-}
-
-/// A kept subject holds other work back while it is owed and not exhausted.
-macro_rules! pending {
-    ($phase:tt, $id:expr) => {
-        concat!(
-            "(",
-            workable!($phase),
-            " AND ",
-            owing!($phase, $id),
-            phase_sql!(@selected $phase, $id),
-            " AND ",
-            unexhausted!($phase, $id),
-            ")"
-        )
-    };
-}
-
-/// A live subject kept for `$phase`: owed as the research records leave it, or for tests,
-/// a candidate one may be owed for. Each reader applies the session's modes, the journal's
-/// live tasks and a caller's spent work.
-macro_rules! owing {
-    ($phase:tt, $id:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM work_owed wo WHERE wo.phase='",
-            $phase,
-            "' AND wo.node=",
-            $id,
-            ")"
-        )
-    };
-}
-pub(in crate::store) use owing;
-
-/// The live nodes of `$kind` among those bound as `?1` that `$owed` holds for: a phase's owed
-/// predicate as the records derive it.
-macro_rules! raw {
-    ($kind:literal, $owed:expr) => {
-        concat!(
-            "SELECT n.id FROM json_each(?1) j CROSS JOIN node n ON n.id=j.value WHERE n.kind='",
-            $kind,
-            "' AND n.merged_into IS NULL AND ",
-            $owed
-        )
-    };
-}
-
-pub(in crate::store) use raw;
-
-/// The session's modes can work `$phase`: work they cannot do is not owed. What they can do is
-/// what the run recorded as the session last opened, so a session opened read-only owes what
-/// the run does.
-macro_rules! workable {
-    ($phase:tt) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM run_phase WHERE phase='",
-            $phase,
-            "')"
-        )
-    };
-}
-
-/// A phase derives its kept subjects with `$owed`, and reads them with the journal and
-/// scheduler's inputs: every subject without a live task, flagged when exhausted; or just
-/// those offered and `$ready`, in key order or ranked highest first, then by key.
-/// For bundled phases `$naming` selects at least the subjects about a node bound in `?1`,
-/// `$bundle` the bundle of the head bound in `?1`. An `inventoried` phase's paths are ready
-/// once no component they step through owes a pending look.
-macro_rules! phase_sql {
-    (inventoried; $phase:tt, $kind:literal, $owed:expr, $naming:expr, $bundle:expr) => {
-        Sql {
-            held: true,
-            ..phase_sql!($phase, $kind, $owed, inventoried!("n.id"), $naming, $bundle)
-        }
-    };
-    (ranked $rank:expr; $phase:tt, $kind:literal, $owed:expr, $ready:expr,
-        $naming:expr, $bundle:expr) => {
-        Sql {
-            // The result and both retry checks use the same basis.
-            page: concat!(
-                relations!(), ",subjects AS MATERIALIZED (SELECT w.node AS id,",
-                basis!($phase, "w.node"), " AS basis FROM work_owed w WHERE ", phase_sql!(@owed $phase),
-                "),ranked AS MATERIALIZED (SELECT n.id,n.basis,", $rank, " AS rank FROM subjects n \
-                 WHERE ", retryable!($phase, "n.id", "n.basis"), " AND ", $ready,
-                ") SELECT r.id,n.title,r.basis FROM ranked r CROSS JOIN node n ON n.id=r.id \
-                 ORDER BY r.rank DESC,r.id"),
-            ..phase_sql!($phase, $kind, $owed, $ready, $naming, $bundle)
-        }
-    };
-    ($phase:tt, $kind:literal, $owed:expr, $ready:expr, $naming:expr, $bundle:expr) => {
-        Sql {
-            predicate: raw!($kind, $owed),
-            page: phase_sql!(@entries $phase, $ready, relations!($phase, offered), "true"),
-            // Count every subject but only derive the basis of work tried or spent. Keep an
-            // exhausted subject even when the scheduler spent it before any task began.
-            owed: concat!(relations!($phase, all),
-                ",owed AS MATERIALIZED (SELECT w.node FROM work_owed w WHERE ", phase_sql!(@owed $phase),
-                "),tried AS MATERIALIZED (SELECT w.node,", basis!($phase, "w.node"),
-                " AS basis FROM owed w WHERE w.node IN (SELECT node FROM spent WHERE phase='", $phase,
-                "') OR EXISTS (SELECT 1 FROM task_node rt WHERE rt.phase='", $phase,
-                "' AND rt.node=w.node)) SELECT c.total,x.node,n.title,t.id,t.job FROM \
-                 (SELECT count(*) AS total FROM owed) c LEFT JOIN tried x ON NOT ",
-                retryable!($phase, "x.node", "x.basis"),
-                " LEFT JOIN node n ON n.id=x.node LEFT JOIN task_node tn ON tn.phase='", $phase,
-                "' AND tn.node=x.node AND tn.basis=x.basis LEFT JOIN task t ON t.id=tn.task \
-                 ORDER BY x.node,tn.task"),
-            // The summary has no scheduler-spent work. Only a basis tried twice can exhaust a
-            // subject; compare those with the current basis.
-            summary: concat!(relations!($phase, all),
-                " SELECT w.node,EXISTS (SELECT 1 FROM task_node rt WHERE rt.phase='", $phase,
-                "' AND rt.node=w.node GROUP BY rt.basis HAVING count(*)>=2 AND rt.basis=",
-                basis!($phase, "w.node"), ") FROM work_owed w WHERE ", phase_sql!(@owed $phase),
-                " ORDER BY w.node"),
-            naming: phase_sql!(@entries $phase, $ready, relations!(),
-                concat!("w.node IN (", $naming, ")")),
-            bundle: phase_sql!(@entries $phase, $ready, relations!(),
-                concat!("w.node!=?1 AND w.node IN (", $bundle, ")")),
-            held: false,
-        }
-    };
-    (@owed $phase:tt) => {
-        concat!("w.phase='", $phase, "' AND ", workable!($phase), " AND NOT ",
-            task_live!($phase, "w.node"), phase_sql!(@selected $phase, "w.node"))
-    };
-    // Of the candidates a test may be owed for, take those it goes to.
-    (@selected "test", $id:expr) => { concat!(" AND ", test_owed!($id)) };
-    (@selected $phase:tt, $id:expr) => { "" };
-    (@entries $phase:tt, $ready:expr, $relations:expr, $filter:expr) => {
-        concat!($relations, "SELECT n.id,n.title,", basis!($phase, "n.id"),
-            " FROM work_owed w CROSS JOIN node n ON n.id=w.node WHERE ", phase_sql!(@owed $phase),
-            " AND ", $filter, " AND ", retryable!($phase, "n.id"), " AND ", $ready, " ORDER BY w.node")
-    };
-}
-
-/// The relations a phase statement reads once, each when it first reads it: the [`Spent`] work
-/// bound as `?2`, which [`retryable`] lists by phase, the components whose pending looks hold
-/// back the work on the paths stepping through them and the looks owed only for leftovers, bound
-/// as `?3` by [`Ready`], the subjects of live tasks, which [`task_live`] lists by phase. Only
-/// tests and reports read group facts.
-macro_rules! relations {
-    () => {
-        concat!(
-            "WITH spent(phase,node,basis) AS MATERIALIZED (SELECT value->>0,value->>1,value->>2 \
-             FROM json_each(?2)),held(node) AS MATERIALIZED (SELECT value FROM \
-             json_each(?3)),live AS MATERIALIZED (",
-            $crate::store::work::tasks::live!(),
-            ") "
-        )
-    };
-    // A test's statements read the groups of the candidates one may be owed for.
-    ("test", $listing:ident) => {
-        relations!("test", "SELECT node FROM work_owed WHERE phase='test'")
-    };
-    ("test", $candidates:expr) => {
-        concat!(
-            relations!(),
-            ",",
-            tested!(concat!(
-                "SELECT DISTINCT root FROM candidate_root WHERE candidate IN (",
-                $candidates,
-                ")"
-            )),
-            " "
-        )
-    };
-    ("report", offered) => {
-        concat!(
-            relations!(),
-            ",",
-            tested!("SELECT node AS root FROM work_owed WHERE phase='report'"),
-            " "
-        )
-    };
-    ($phase:tt, $listing:ident) => {
-        relations!()
-    };
-}
-
-/// A phase's statements.
-struct Sql {
-    page: &'static str,
-    owed: &'static str,
-    summary: &'static str,
-    predicate: &'static str,
-    naming: &'static str,
-    bundle: &'static str,
-    /// Its readiness reads the components owing a pending look, which [`Ready`] binds.
-    held: bool,
+/// A live subject `id` is kept for `phase`: owed as the research records leave it, or for
+/// tests, a candidate one may be owed for. Each reader applies the session's modes, the
+/// journal's live tasks and a caller's spent work.
+pub(in crate::store) fn owing(phase: Phase, id: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM work_owed wo WHERE wo.phase='{phase}' AND wo.node={id})")
 }
 
 mod candidates;
 mod inventory;
-mod questions;
+pub(in crate::store) mod questions;
 mod reports;
 mod sweeps;
 
 pub(crate) use self::candidates::Behind;
 pub(crate) use self::inventory::{SubjectLeftover, SubjectOwned};
-use self::{candidates::*, inventory::*, questions::*, reports::*, sweeps::*};
 pub(in crate::store) use self::{
-    candidates::{behind, unproven},
+    candidates::{behind, settled, unproven},
     inventory::{leftover, owned, unlooked},
-    reports::{current_finding, reported},
-    sweeps::{check_stale, examinable, mode, unexaminable, unswept},
+    reports::current_finding,
+    sweeps::{EXAMINABLE, check_stale, unexaminable, unswept},
 };
+
+/// Per phase, the nodes bound as `?1` that it is kept owing against the records, or the reverse
+/// ([`unkept`]): it owes the live nodes `n` of its subject's kind that its owed predicate holds
+/// for.
+static OWED: LazyLock<ByPhase<String>> = LazyLock::new(|| {
+    ByPhase::of(|phase| {
+        let owed = match phase {
+            Phase::Inventory => inventory::owed("n.id"),
+            Phase::Sweep => sweeps::sweep_owed("n.id"),
+            Phase::Check => sweeps::check_owed("n.id"),
+            Phase::Settle => questions::settle_owed("n.id"),
+            Phase::Chain => questions::chain_owed("n.id"),
+            Phase::Review => candidates::review_owed("n.id"),
+            Phase::Test => candidates::test_open("n.id"),
+            Phase::Report => reports::owed("n.id"),
+        };
+        unkept(
+            &format!("work_owed k ON k.phase='{phase}'"),
+            &format!("n.kind='{}' AND {owed}", phase.subject()),
+        )
+    })
+});
+
+/// The subjects of the live tasks, in task order.
+static LIVE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT phase,node FROM ({}) ORDER BY task,node",
+        tasks::LIVE
+    )
+});
 
 /// Derive again whether `phase` owes each of `nodes`, and keep it.
 pub(in crate::store) fn keep(db: &Db, phase: Phase, nodes: &[NodeId]) -> Result<()> {
     const KEPT: [&str; 2] = [
-        "DELETE FROM work_owed WHERE phase=?1 AND node IN (SELECT value FROM json_each(?2)) AND \
-         node NOT IN (SELECT value FROM json_each(?3))",
+        "DELETE FROM work_owed WHERE phase=?1 AND node IN (SELECT value FROM json_each(?2))",
         "INSERT INTO work_owed(phase,node,kind) SELECT ?1,n.id,n.kind FROM json_each(?2) j CROSS \
-         JOIN node n ON n.id=j.value WHERE true ON CONFLICT DO NOTHING",
+         JOIN node n ON n.id=j.value",
     ];
-    crate::store::ledger::fold::keep_set(db, sql(phase).predicate, KEPT, phase.as_str(), nodes)
-}
-
-const fn sql(phase: Phase) -> Sql {
-    match phase {
-        Phase::Inventory => INVENTORY,
-        Phase::Sweep => SWEEP,
-        Phase::Check => CHECK,
-        Phase::Settle => SETTLE,
-        Phase::Chain => CHAIN,
-        Phase::Review => REVIEW,
-        Phase::Test => TEST,
-        Phase::Report => REPORT,
-    }
+    crate::store::ledger::fold::keep_set(db, OWED[phase].as_str(), KEPT, phase.as_str(), nodes)
 }
 
 /// An entry of a phase's queue: its subject, what its work rests on and the nodes it is about.
@@ -329,102 +112,45 @@ pub(crate) struct SpentWork {
     pub(crate) basis: EventId,
 }
 
-/// The scheduler's spent work bound as `[phase, node, basis]` rows at `?2`. The first
-/// parameter is the statement's own subjects, if any. Statements that never
-/// read scheduler input leave these parameters unbound (NULL).
+/// The scheduler's spent work: the bases it spent each subject's work at.
 #[derive(Default)]
-pub(in crate::store) struct Spent(Option<String>);
+pub(in crate::store) struct Spent(HashMap<(Phase, NodeId), Vec<EventId>>);
 
 impl Spent {
-    pub(in crate::store) fn of(spent: &[SpentWork]) -> Result<Self> {
-        if spent.is_empty() {
-            return Ok(Self::default());
+    pub(in crate::store) fn of(spent: &[SpentWork]) -> Self {
+        let mut bases = HashMap::<_, Vec<_>>::new();
+        for work in spent {
+            let at = bases.entry((work.phase, work.node)).or_default();
+            at.push(work.basis);
         }
-        let rows: Vec<(Phase, i64, i64)> = (spent.iter())
-            .map(|work| (work.phase, work.node.0, work.basis.0))
-            .collect();
-        Ok(Self(Some(json_list(&rows)?)))
+        Self(bases)
     }
 
-    fn bound(&self) -> Vec<libsql::Value> {
-        params![libsql::Value::Null, self.0.as_deref()]
+    fn at(&self, phase: Phase, node: NodeId) -> &[EventId] {
+        self.0.get(&(phase, node)).map_or(&[], Vec::as_slice)
     }
 }
 
-/// Read the components holding back paths once, when a statement first needs them.
-pub(in crate::store) struct Ready<'a> {
-    spent: &'a Spent,
-    held: std::cell::OnceCell<String>,
+/// A subject of a live task, a merged one as the node it was merged into.
+#[derive(Selected)]
+pub(in crate::store) struct Live {
+    pub(in crate::store) phase: Phase,
+    pub(in crate::store) node: NodeId,
 }
 
-impl<'a> Ready<'a> {
-    pub(in crate::store) fn new(spent: &'a Spent) -> Self {
-        Self {
-            spent,
-            held: std::cell::OnceCell::new(),
-        }
-    }
-
-    fn held(&self, db: &Db) -> Result<&str> {
-        if let Some(held) = self.held.get() {
-            return Ok(held);
-        }
-        let held = stored(db, HELD, self.spent.bound(), |row| Ok(row.get(0)?))?;
-        Ok(self.held.get_or_init(|| held))
-    }
-
-    fn bound(&self, db: &Db, sql: &Sql, key: impl skyhook::db::Sql) -> Result<Vec<libsql::Value>> {
-        let held = if sql.held { Some(self.held(db)?) } else { None };
-        Ok(params![key, self.spent.0.as_deref(), held])
-    }
-}
-
-fn entry_row(row: &Row) -> Result<QueueEntry> {
-    Ok(QueueEntry {
-        node: NodeId(row.get(0)?),
-        title: row.get(1)?,
-        basis: EventId(row.get(2)?),
-        about: Vec::new(),
-    })
-}
-
-/// Read what the entries are about in one batch.
-fn with_records(db: &Db, kind: NodeKind, mut entries: Vec<QueueEntry>) -> Result<Vec<QueueEntry>> {
-    if !is_about(kind) {
-        return Ok(entries);
-    }
-    let nodes: Vec<NodeId> = entries.iter().map(|entry| entry.node).collect();
-    let mut about = records(db, &nodes, nodes.iter().map(|node| (*node, kind)))?;
-    for entry in &mut entries {
-        entry.about = about
-            .remove(&entry.node)
-            .map(|(_, about)| about)
-            .unwrap_or_default();
-    }
-    Ok(entries)
-}
-
-/// Only prepare queues the run can work and which have at least one kept subject.
-pub(in crate::store) fn possible(db: &Db) -> Result<Vec<Phase>> {
-    rows(
-        db,
-        "SELECT r.phase FROM run_phase r WHERE EXISTS (SELECT 1 FROM work_owed w WHERE \
-         w.phase=r.phase)",
-        Vec::new(),
-        |row| Ok(enum_column(row, 0)?),
-    )
+/// The subjects of the live tasks, in task order.
+pub(in crate::store) fn live_subjects(db: &Db) -> Result<Vec<Live>> {
+    Ok(db.select(LIVE.as_str(), Vec::new())?)
 }
 
 /// The phases the run works whose results decide the status of `node`, and which it owes,
 /// tried or not. A flaw can owe a report too, which decides none.
 pub(in crate::store) fn undecided(db: &Db, node: NodeId) -> Result<Vec<Phase>> {
-    rows(
-        db,
+    Ok(db.select(
         "SELECT r.phase FROM run_phase r CROSS JOIN work_owed w ON w.phase=r.phase AND w.node=?1 \
          WHERE r.phase!='report'",
         params![node],
-        |row| Ok(enum_column(row, 0)?),
-    )
+    )?)
 }
 
 /// The count still offered by a phase and its exhausted subjects with their last jobs.
@@ -434,44 +160,6 @@ pub(in crate::store) struct Owed {
     pub(in crate::store) exhausted: Vec<(synthesis::Exhausted, Option<JobId>)>,
 }
 
-pub(in crate::store) fn owed(db: &Db, phase: Phase, spent: &Spent) -> Result<Owed> {
-    let mut work = Owed::default();
-    let mut total = 0;
-    db.scan(sql(phase).owed, spent.bound(), |row| -> Result<_> {
-        total = row.get::<u64>(0)?;
-        let Some(node) = row.get::<Option<i64>>(1)?.map(NodeId) else {
-            return Ok(ControlFlow::Continue(()));
-        };
-        let (entry, job) = match work.exhausted.last_mut() {
-            Some(pair) if pair.0.node == node => pair,
-            _ => work.exhausted.push_mut((
-                synthesis::Exhausted {
-                    phase,
-                    node,
-                    title: row.get(2)?,
-                    tasks: Vec::new(),
-                    reply: None,
-                },
-                None,
-            )),
-        };
-        if let Some(task) = row.get::<Option<i64>>(3)? {
-            entry.tasks.push(TaskId(task));
-            *job = Some(tasks::journal_job(row.get(4)?)?);
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    work.offered = total - work.exhausted.len() as u64;
-    Ok(work)
-}
-
-/// The subjects `phase` owes and whether each is exhausted, without the synthesis details.
-pub(in crate::store) fn summary(db: &Db, phase: Phase) -> Result<Vec<(NodeId, bool)>> {
-    rows(db, sql(phase).summary, Vec::new(), |row| {
-        Ok((NodeId(row.get(0)?), row.get(1)?))
-    })
-}
-
 /// Whether the root's question to the user is open.
 pub(in crate::store) fn asking(db: &Db) -> Result<bool> {
     stored(
@@ -479,63 +167,7 @@ pub(in crate::store) fn asking(db: &Db) -> Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM job_status s CROSS JOIN job j ON j.id=s.job JOIN agent a ON \
          a.id=j.agent WHERE NOT s.terminal AND a.parent IS NULL AND j.tool='ask')",
         Vec::new(),
-        |row| Ok(row.get(0)?),
     )
-}
-
-/// Read the offered and ready entries in one scan, so even a long run of waiting entries never
-/// repeats the ranking. Start with a batch of `width` and double it while work waits to avoid a
-/// relationship query per waiting entry.
-pub(in crate::store) fn scan(
-    db: &Db,
-    phase: Phase,
-    mut width: usize,
-    ready: &Ready,
-    mut visit: impl FnMut(Vec<QueueEntry>) -> Result<ControlFlow<()>>,
-) -> Result<()> {
-    let sql = &sql(phase);
-    let params = ready.bound(db, sql, libsql::Value::Null)?;
-    let mut submit = |entries| visit(with_records(db, phase.subject(), entries)?);
-    let mut batch = Vec::new();
-    db.scan(sql.page, params, |row| -> Result<_> {
-        batch.push(entry_row(row)?);
-        if batch.len() < width {
-            return Ok(ControlFlow::Continue(()));
-        }
-        width = (width * 2).min(1000);
-        submit(std::mem::take(&mut batch))
-    })?;
-    if !batch.is_empty() {
-        let _ = submit(batch)?;
-    }
-    Ok(())
-}
-
-/// The other ready entries of `head`'s bundle, in key order.
-pub(in crate::store) fn partners(
-    db: &Db,
-    phase: Phase,
-    head: NodeId,
-    ready: &Ready,
-) -> Result<Vec<QueueEntry>> {
-    let sql = &sql(phase);
-    let params = ready.bound(db, sql, head)?;
-    let entries = rows(db, sql.bundle, params, entry_row)?;
-    with_records(db, phase.subject(), entries)
-}
-
-/// The offered and ready entries of bundled `phase` about one of `nodes`, perhaps more, in key
-/// order.
-pub(in crate::store) fn naming(
-    db: &Db,
-    phase: Phase,
-    nodes: &[NodeId],
-    ready: &Ready,
-) -> Result<Vec<QueueEntry>> {
-    let sql = &sql(phase);
-    let params = ready.bound(db, sql, json_list(nodes)?)?;
-    let entries = rows(db, sql.naming, params, entry_row)?;
-    with_records(db, phase.subject(), entries)
 }
 
 /// Whether work on a node of `kind` is about anything: a premise, a flaw or a candidate is about
@@ -547,83 +179,473 @@ pub(in crate::store) const fn is_about(kind: NodeKind) -> bool {
     )
 }
 
-/// The kind of each of `nodes` and what work on it is about: a premise and the flaws depending
-/// on it, a flaw, or a candidate, its chain's flaws and the premises its chain rests on that are
-/// still open to decision, code premises undecided or owing a settle. The rest it only reads: a
-/// decided premise no settle owes, or a deployment premise, the user's to answer. One changing
-/// under the work moves its basis, so it is owed again.
-pub(in crate::store) fn about(
-    db: &Db,
-    nodes: &[NodeId],
-) -> Result<BTreeMap<NodeId, (NodeKind, Vec<NodeId>)>> {
-    if nodes.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let kinds: BTreeMap<NodeId, NodeKind> = rows(
-        db,
-        "SELECT n.id,n.kind FROM json_each(?1) j JOIN node n ON n.id=j.value",
-        params![json_list(nodes)?],
-        |row| Ok((NodeId(row.get(0)?), enum_column(row, 1)?)),
-    )?
-    .into_iter()
-    .collect();
-    records(db, nodes, kinds)
+/// `nodes` as the ids of their kind.
+fn typed<I: KindId>(nodes: &[NodeId]) -> impl Iterator<Item = I> + Clone {
+    nodes.iter().map(|&node| I::of(node))
 }
 
-/// What work on each of `nodes` is about, each of the kind `kinds` gives, as [`about`] reads it.
-fn records(
-    db: &Db,
-    nodes: &[NodeId],
-    kinds: impl IntoIterator<Item = (NodeId, NodeKind)>,
-) -> Result<BTreeMap<NodeId, (NodeKind, Vec<NodeId>)>> {
-    let mut about: BTreeMap<NodeId, (NodeKind, Vec<NodeId>)> = (kinds.into_iter())
-        .map(|(node, kind)| {
-            (
-                node,
-                (kind, is_about(kind).then_some(node).into_iter().collect()),
-            )
-        })
-        .collect();
-    if !about
-        .values()
-        .any(|(kind, _)| matches!(kind, NodeKind::Premise | NodeKind::Candidate))
-    {
-        return Ok(about);
+/// `nodes` in key order, each once.
+fn each<I: Ord>(nodes: impl IntoIterator<Item = I>) -> Vec<I> {
+    let mut nodes: Vec<I> = nodes.into_iter().collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    nodes
+}
+
+/// A phase's offered work, gone through in the order it goes out.
+pub(in crate::store) struct Scan {
+    phase: Phase,
+    order: std::vec::IntoIter<NodeId>,
+    /// The order holds only what is ready: a phase ranking its work reads it whole.
+    ready: bool,
+    /// How many to read next, doubled each time: a long run of waiting work takes few reads.
+    width: usize,
+}
+
+/// The work that goes out with each of some heads of one phase.
+pub(in crate::store) struct Bundles {
+    linked: HashMap<NodeId, Vec<NodeId>>,
+    entries: HashMap<NodeId, QueueEntry>,
+}
+
+impl Bundles {
+    /// The other ready entries of `head`'s bundle, in key order.
+    pub(in crate::store) fn of(&self, head: NodeId) -> impl Iterator<Item = &QueueEntry> {
+        let linked = self.linked.get(&head).into_iter().flatten();
+        linked.filter_map(|node| self.entries.get(node))
     }
-    for (node, record) in rows(
-        db,
-        concat!(
-            "SELECT fp.premise,fp.flaw FROM json_each(?1) j JOIN flaw_premise fp ON \
-             fp.premise=j.value UNION ALL SELECT cf.candidate,cf.flaw FROM json_each(?1) j JOIN \
-             candidate_flaw cf ON cf.candidate=j.value UNION ALL SELECT j.value,op.node FROM \
-             json_each(?1) j JOIN premise_standing op ON op.node IN (",
-            chain_premises!("j.value"),
-            ") WHERE op.scope='code' AND (op.status='undecided' OR ",
-            owing!("settle", "op.node"),
-            ")"
-        ),
-        params![json_list(nodes)?],
-        |row| Ok((NodeId(row.get(0)?), NodeId(row.get(1)?))),
-    )? {
-        if let Some((_, about)) = about.get_mut(&node) {
-            about.push(record);
+
+    /// The ready entries of every bundle, each once.
+    pub(in crate::store) fn entries(&self) -> impl Iterator<Item = &QueueEntry> + Clone {
+        self.entries.values()
+    }
+}
+
+/// The queues as one call reads them: the graph, and what the call applies to the work each
+/// phase is kept owing. A rule asks about the subjects it reads ([`Self::ask`]), then decides
+/// each from [`Self::pending`] and [`Self::offers`], which read nothing.
+pub(in crate::store) struct Queues<'a> {
+    pub(in crate::store) graph: Graph<'a>,
+    spent: &'a Spent,
+    /// The phases the session's modes can work: work they cannot do is not owed. What they can
+    /// do is what the run recorded as the session last opened, so a session opened read-only
+    /// owes what the run does.
+    workable: Vec<Phase>,
+    live: Vec<Live>,
+    running: HashSet<(Phase, NodeId)>,
+    /// The subjects each phase is kept owing, in key order, once read.
+    kept: ByPhase<Option<Vec<NodeId>>>,
+    /// Whether each phase's work on a subject asked about is exhausted at its current basis.
+    exhausted: ByPhase<HashMap<NodeId, bool>>,
+    tests: candidates::Tests,
+    /// The components owing a pending look, once read.
+    held: Option<Vec<NodeId>>,
+    /// The components a path owing a pending sweep steps through, once read.
+    swept: Option<HashSet<ComponentId>>,
+    /// The candidates a live test task has recorded no test of since it began, once read.
+    testing: Option<HashSet<CandidateId>>,
+}
+
+impl<'a> Queues<'a> {
+    pub(in crate::store) fn new(db: &'a Db, spent: &'a Spent) -> Result<Self> {
+        let live = live_subjects(db)?;
+        Ok(Self {
+            graph: Graph::new(db),
+            spent,
+            workable: db.select("SELECT phase FROM run_phase", Vec::new())?,
+            running: live.iter().map(|live| (live.phase, live.node)).collect(),
+            live,
+            kept: ByPhase::default(),
+            exhausted: ByPhase::default(),
+            tests: candidates::Tests::default(),
+            held: None,
+            swept: None,
+            testing: None,
+        })
+    }
+
+    fn workable(&self, phase: Phase) -> bool {
+        self.workable.contains(&phase)
+    }
+
+    /// Hold the subjects `phase` is kept owing.
+    fn open(&mut self, phase: Phase) -> Result<()> {
+        if self.kept[phase].is_none() {
+            // One row for them all: a row each costs more to fetch than a list does to read.
+            let kept: String = stored(
+                self.graph.db,
+                "SELECT json_group_array(node) FROM work_owed WHERE phase=?1",
+                params![phase],
+            )?;
+            let kept = serde_json::from_str::<Vec<NodeId>>(&kept);
+            self.kept[phase] = Some(each(kept.map_err(|error| corrupt(error.to_string()))?));
+        }
+        Ok(())
+    }
+
+    /// The subjects `phase` is kept owing, in key order: read before.
+    fn kept(&self, phase: Phase) -> &[NodeId] {
+        let kept = self.kept[phase].as_deref();
+        kept.unwrap_or_else(|| panic!("what {phase} is kept owing is read before it is loaded"))
+    }
+
+    /// `phase` is kept owing `node`, whatever this call applies: its kept work read before.
+    fn owes(&self, phase: Phase, node: impl Into<NodeId>) -> bool {
+        self.kept(phase).binary_search(&node.into()).is_ok()
+    }
+
+    /// Hold whether `phase`'s work on each of `nodes`, owed or not, is exhausted at its current
+    /// basis: two of its tasks began there, or the scheduler spent it there. Only work tried
+    /// twice at one basis or spent can be, so the basis of the rest is not read.
+    fn resolve(&mut self, phase: Phase, nodes: impl IntoIterator<Item = NodeId>) -> Result<()> {
+        let resolved = &self.exhausted[phase];
+        let unresolved = nodes
+            .into_iter()
+            .filter(|node| !resolved.contains_key(node));
+        let mut nodes = each(unresolved);
+        let (graph, spent) = (&mut self.graph, self.spent);
+        graph.tried[phase].load(nodes.iter().copied())?;
+        let tried = |graph: &Graph, node: NodeId, basis: EventId| {
+            let tried = graph.tried[phase].of(node).iter();
+            tried.filter(|(_, at)| *at == basis).count() >= 2
+        };
+        let resolved = &mut self.exhausted[phase];
+        resolved.extend(nodes.iter().map(|&node| (node, false)));
+        nodes.retain(|&node| {
+            let mut bases = graph.tried[phase].of(node).iter();
+            !spent.at(phase, node).is_empty() || bases.any(|&(_, basis)| tried(graph, node, basis))
+        });
+        graph.load_bases(phase, &nodes)?;
+        for node in nodes {
+            let basis = graph.basis_of(phase, node);
+            let spent = spent.at(phase, node).contains(&basis);
+            resolved.insert(node, spent || tried(graph, node, basis));
+        }
+        Ok(())
+    }
+
+    /// The tasks of `phase` that tried `node` at its current basis, oldest first: asked about
+    /// before, and exhausted.
+    fn tries(&self, phase: Phase, node: NodeId) -> Vec<TaskId> {
+        let basis = self.graph.basis_of(phase, node);
+        let tried = self.graph.tried[phase].of(node).iter();
+        each(tried.filter(|(_, at)| *at == basis).map(|&(task, _)| task))
+    }
+
+    /// The title of `node`, read before.
+    fn title(&self, node: NodeId) -> Result<String> {
+        let title = self.graph.title.one(node).cloned();
+        title.ok_or_else(|| corrupt("a subject kept owed is no node").into())
+    }
+
+    /// `phase`'s work on `node` is not exhausted: a task of it is live, or it may be tried
+    /// again. Resolved before.
+    fn unexhausted(&self, phase: Phase, node: impl Into<NodeId>) -> bool {
+        let node = node.into();
+        self.running.contains(&(phase, node)) || !self.exhausted[phase][&node]
+    }
+
+    /// Hold what [`Self::pending`] and [`Self::offers`] read of `phase`'s work on `nodes`.
+    fn ask(
+        &mut self,
+        phase: Phase,
+        nodes: impl IntoIterator<Item = impl Into<NodeId>>,
+    ) -> Result<()> {
+        if !self.workable(phase) {
+            return Ok(());
+        }
+        self.open(phase)?;
+        let nodes = nodes.into_iter().map(Into::into);
+        let owed: Vec<NodeId> = nodes.filter(|&node| self.owes(phase, node)).collect();
+        self.resolve(phase, owed.iter().copied())?;
+        match phase {
+            Phase::Test => self.select_tests(&owed),
+            _ => Ok(()),
         }
     }
-    Ok(about)
-}
 
-/// The phase and subject of each live task, a merged one as the node it was merged into.
-pub(in crate::store) fn live_subjects(db: &Db) -> Result<Vec<(Phase, NodeId)>> {
-    rows(
-        db,
-        concat!(
-            "SELECT phase,node FROM (",
-            tasks::live!(),
-            ") ORDER BY task,node"
-        ),
-        Vec::new(),
-        |row| Ok((enum_column(row, 0)?, NodeId(row.get(1)?))),
-    )
+    /// `phase`'s work goes to `node`, which it is kept owing: of the candidates a test may be
+    /// owed for, those it goes to.
+    fn selected(&self, phase: Phase, node: NodeId) -> bool {
+        phase != Phase::Test || self.tests.selected[&node]
+    }
+
+    /// `node` holds back the work waiting on what `phase` owes of it: while that is owed and
+    /// not exhausted, or a task of it is live. Asked about before.
+    fn pending(&self, phase: Phase, node: impl Into<NodeId>) -> bool {
+        let node = node.into();
+        self.workable(phase)
+            && self.owes(phase, node)
+            && self.selected(phase, node)
+            && self.unexhausted(phase, node)
+    }
+
+    /// `phase` owes `node` with no task of it live. Asked about before.
+    fn owed(&self, phase: Phase, node: NodeId) -> bool {
+        self.workable(phase)
+            && self.owes(phase, node)
+            && !self.running.contains(&(phase, node))
+            && self.selected(phase, node)
+    }
+
+    /// `phase` offers `node`: it may start once nothing it waits on holds it back. Asked about
+    /// before.
+    fn offers(&self, phase: Phase, node: impl Into<NodeId>) -> bool {
+        let node = node.into();
+        self.owed(phase, node) && !self.exhausted[phase][&node]
+    }
+
+    /// The subjects `phase` owes with no task of it live, in key order, and whether each is
+    /// exhausted.
+    pub(in crate::store) fn summary(&mut self, phase: Phase) -> Result<Vec<(NodeId, bool)>> {
+        if !self.workable(phase) {
+            return Ok(Vec::new());
+        }
+        self.open(phase)?;
+        let mut owed = self.kept(phase).to_vec();
+        self.ask(phase, owed.iter().copied())?;
+        owed.retain(|&node| self.owed(phase, node));
+        let exhausted = &self.exhausted[phase];
+        Ok(owed
+            .into_iter()
+            .map(|node| (node, exhausted[&node]))
+            .collect())
+    }
+
+    /// How many subjects `phase` still offers, and those exhausted, each with the tasks that
+    /// tried it at its current basis and the job of the last.
+    pub(in crate::store) fn work(&mut self, phase: Phase) -> Result<Owed> {
+        let owed = self.summary(phase)?;
+        let exhausted = owed.iter().filter(|(_, exhausted)| *exhausted);
+        let exhausted: Vec<(NodeId, Vec<TaskId>)> = exhausted
+            .map(|&(node, _)| (node, self.tries(phase, node)))
+            .collect();
+        let last = exhausted
+            .iter()
+            .filter_map(|(_, tasks)| tasks.last().copied());
+        self.graph.job.load(last)?;
+        self.graph
+            .title
+            .load(exhausted.iter().map(|(node, _)| *node))?;
+        let offered = (owed.len() - exhausted.len()) as u64;
+        let exhausted = exhausted.into_iter().map(|(node, tasks)| {
+            let job = tasks.last().and_then(|task| self.graph.job.one(*task));
+            let job = job.copied();
+            let entry = synthesis::Exhausted {
+                phase,
+                node,
+                title: self.title(node)?,
+                tasks,
+                reply: None,
+            };
+            Ok((entry, job))
+        });
+        Ok(Owed {
+            offered,
+            exhausted: exhausted.collect::<Result<_>>()?,
+        })
+    }
+
+    /// Go through what `phase` offers: ranked, where it ranks its work, then in key order.
+    pub(in crate::store) fn scan(&mut self, phase: Phase, width: usize) -> Result<Scan> {
+        let mut order = Vec::new();
+        if self.workable(phase) {
+            self.open(phase)?;
+            order = self.kept(phase).to_vec();
+        }
+        let ranked = matches!(phase, Phase::Inventory | Phase::Settle) && !order.is_empty();
+        if ranked {
+            order = self.ready(phase, order)?;
+            match phase {
+                Phase::Inventory => self.rank_looks(&mut order)?,
+                _ => self.rank_settles(&mut order)?,
+            }
+        }
+        Ok(Scan {
+            phase,
+            order: order.into_iter(),
+            ready: ranked,
+            width,
+        })
+    }
+
+    /// The next ready entries of `scan`: none at its end.
+    pub(in crate::store) fn next(&mut self, scan: &mut Scan) -> Result<Vec<QueueEntry>> {
+        loop {
+            let mut batch: Vec<NodeId> = scan.order.by_ref().take(scan.width).collect();
+            if batch.is_empty() {
+                return Ok(Vec::new());
+            }
+            scan.width = (scan.width * 2).min(1000);
+            if !scan.ready {
+                batch = self.ready(scan.phase, batch)?;
+            }
+            if !batch.is_empty() {
+                return self.entries(scan.phase, batch);
+            }
+        }
+    }
+
+    /// Those of `nodes` that `phase` offers and nothing their work waits on holds back, in the
+    /// order given.
+    fn ready(&mut self, phase: Phase, mut nodes: Vec<NodeId>) -> Result<Vec<NodeId>> {
+        self.ask(phase, nodes.iter().copied())?;
+        nodes.retain(|&node| self.offers(phase, node));
+        if nodes.is_empty() {
+            return Ok(nodes);
+        }
+        let waiting = match phase {
+            Phase::Inventory => self.waiting_looks(&nodes)?,
+            Phase::Sweep => self.waiting_sweeps(&nodes)?,
+            Phase::Check => self.waiting_checks(&nodes)?,
+            Phase::Settle => HashSet::new(),
+            Phase::Chain => self.waiting_chains(&nodes)?,
+            Phase::Review => self.waiting_reviews(&nodes)?,
+            Phase::Test => self.waiting_tests(&nodes)?,
+            Phase::Report => self.waiting_reports(&nodes)?,
+        };
+        nodes.retain(|node| !waiting.contains(node));
+        Ok(nodes)
+    }
+
+    /// The entries of `nodes`, which `phase` offers and are ready, in the order given.
+    fn entries(&mut self, phase: Phase, nodes: Vec<NodeId>) -> Result<Vec<QueueEntry>> {
+        self.graph.load_bases(phase, &nodes)?;
+        self.graph.title.load(nodes.iter().copied())?;
+        let kind = phase.subject();
+        let mut about = self.about(nodes.iter().map(|&node| (node, kind)))?;
+        let entries = nodes.into_iter().map(|node| {
+            Ok(QueueEntry {
+                node,
+                title: self.title(node)?,
+                basis: self.graph.basis_of(phase, node),
+                about: about.remove(&node).unwrap_or_default(),
+            })
+        });
+        entries.collect()
+    }
+
+    /// The bundle of each of `heads`, which `phase` offers.
+    pub(in crate::store) fn bundles(&mut self, phase: Phase, heads: &[NodeId]) -> Result<Bundles> {
+        let mut linked = match phase {
+            Phase::Sweep => self.sweeps_with(heads)?,
+            Phase::Check => self.checks_with(heads)?,
+            Phase::Settle => self.settles_with(heads)?,
+            Phase::Chain => self.chains_with(heads)?,
+            Phase::Review => self.reviews_with(heads)?,
+            Phase::Inventory | Phase::Test | Phase::Report => HashMap::new(),
+        };
+        for (head, linked) in &mut linked {
+            linked.sort_unstable();
+            linked.dedup();
+            linked.retain(|node| node != head);
+        }
+        let ready = self.ready(phase, each(linked.values().flatten().copied()))?;
+        let entries = self.entries(phase, ready)?;
+        Ok(Bundles {
+            linked,
+            entries: (entries.into_iter())
+                .map(|entry| (entry.node, entry))
+                .collect(),
+        })
+    }
+
+    /// The nodes that the ready entries of bundled `phase` about one of `nodes` are about: at
+    /// least those of `nodes` such an entry is about.
+    pub(in crate::store) fn touched(
+        &mut self,
+        phase: Phase,
+        nodes: &[NodeId],
+    ) -> Result<Vec<NodeId>> {
+        if nodes.is_empty() || !self.workable(phase) {
+            return Ok(Vec::new());
+        }
+        let graph = &mut self.graph;
+        let mut subjects = nodes.to_vec();
+        match phase {
+            Phase::Settle => {
+                graph.depends.load(typed(nodes))?;
+                let depended = typed(nodes).flat_map(|flaw| graph.depends.of(flaw));
+                subjects.extend(depended.map(|&premise| NodeId::from(premise)));
+            }
+            Phase::Review => {
+                graph.holding.load(typed(nodes))?;
+                let premises: Vec<PremiseId> = typed(nodes).collect();
+                graph.grounded.load(premises.iter().copied())?;
+                let holding = typed(nodes).flat_map(|flaw| graph.holding.of(flaw));
+                let resting = (premises.iter()).flat_map(|&premise| graph.grounded.of(premise));
+                subjects.extend(holding.chain(resting).map(|&id| NodeId::from(id)));
+            }
+            _ => {}
+        }
+        let ready = self.ready(phase, each(subjects))?;
+        let kind = phase.subject();
+        let about = self.about(ready.into_iter().map(|node| (node, kind)))?;
+        Ok(about.into_values().flatten().collect())
+    }
+
+    /// What work on each of `nodes`, each of the kind given with it, is about: a premise and
+    /// the flaws depending on it, a flaw, or a candidate, its chain's flaws and the premises its
+    /// chain rests on that are still open to decision, code premises undecided or owing a
+    /// settle. The rest it only reads: a decided premise no settle owes, or a deployment premise,
+    /// the user's to answer. One changing under the work moves its basis, so it is owed again.
+    /// Work on another node is about none: it holds and is held only by that node.
+    pub(in crate::store) fn about(
+        &mut self,
+        nodes: impl IntoIterator<Item = (NodeId, NodeKind)>,
+    ) -> Result<HashMap<NodeId, Vec<NodeId>>> {
+        let nodes: Vec<(NodeId, NodeKind)> = nodes.into_iter().collect();
+        let of = |kind| {
+            let of = nodes.iter().filter(move |(_, found)| *found == kind);
+            of.map(|&(node, _)| node)
+        };
+        let graph = &mut self.graph;
+        graph
+            .depending
+            .load(of(NodeKind::Premise).map(PremiseId::of))?;
+        let candidates: Vec<CandidateId> = of(NodeKind::Candidate).map(CandidateId::of).collect();
+        if !candidates.is_empty() {
+            graph.chain.load(candidates.iter().copied())?;
+            graph.grounds.load(candidates.iter().copied())?;
+            let premises = candidates.iter().flat_map(|&id| graph.grounds.of(id));
+            graph.premise.load(each(premises.copied()))?;
+            self.open(Phase::Settle)?;
+        }
+        let graph = &self.graph;
+        let open = |premise: &PremiseId| {
+            let standing = graph.premise.one(*premise);
+            standing.is_some_and(|standing| {
+                standing.code && (standing.undecided || self.owes(Phase::Settle, *premise))
+            })
+        };
+        let about = nodes.iter().map(|&(node, kind)| {
+            let mut about = Vec::new();
+            match kind {
+                NodeKind::Premise => {
+                    let flaws = graph.depending.of(PremiseId::of(node)).iter();
+                    about.push(node);
+                    about.extend(each(flaws.copied()).into_iter().map(NodeId::from));
+                }
+                NodeKind::Flaw => about.push(node),
+                NodeKind::Candidate => {
+                    let candidate = CandidateId::of(node);
+                    let flaws = graph.chain.of(candidate).iter().copied();
+                    let premises = graph.grounds.of(candidate).iter().copied().filter(open);
+                    about.push(node);
+                    about.extend(each(flaws).into_iter().map(NodeId::from));
+                    about.extend(premises.map(NodeId::from));
+                }
+                _ => {}
+            }
+            (node, about)
+        });
+        Ok(about.collect())
+    }
+
+    /// The subjects of live tasks.
+    pub(in crate::store) fn live(&self) -> &[Live] {
+        &self.live
+    }
 }
 
 #[cfg(test)]
@@ -640,17 +662,27 @@ pub(in crate::store) mod tests {
 
     /// Everything `phase` owes that can start now, in the order it is offered.
     pub(in crate::store) fn queued(store: &Store, phase: Phase) -> Vec<NodeId> {
-        let spent = &Spent::default();
-        store
-            .read(|db| {
-                let mut nodes = Vec::new();
-                scan(db, phase, 100, &Ready::new(spent), |entries| {
-                    nodes.extend(entries.into_iter().map(|entry| entry.node));
-                    Ok(ControlFlow::Continue(()))
-                })?;
-                Ok(nodes)
-            })
-            .unwrap()
+        let spent = Spent::default();
+        let queued = store.read(|db| {
+            let queues = &mut Queues::new(db, &spent)?;
+            let mut scan = queues.scan(phase, 100)?;
+            let mut nodes = Vec::new();
+            loop {
+                let entries = queues.next(&mut scan)?;
+                if entries.is_empty() {
+                    return Ok(nodes);
+                }
+                nodes.extend(entries.into_iter().map(|entry| entry.node));
+            }
+        });
+        queued.unwrap()
+    }
+
+    /// The subjects `phase` owes with no task of it live, and whether each is exhausted.
+    pub(in crate::store) fn summary(store: &Store, phase: Phase) -> Vec<(NodeId, bool)> {
+        let spent = Spent::default();
+        let summary = store.read(|db| Queues::new(db, &spent)?.summary(phase));
+        summary.unwrap()
     }
 
     pub(in crate::store) fn status(store: &Store, id: CandidateId) -> Status {
@@ -672,7 +704,7 @@ pub(in crate::store) mod tests {
             end_job(store, job);
             task
         });
-        let owed = store.read(|db| super::summary(db, phase)).unwrap();
+        let owed = summary(store, phase);
         assert!(
             owed.contains(&(subject, true)),
             "{phase} lists {subject} exhausted"

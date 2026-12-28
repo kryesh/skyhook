@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
-use libsql::Row;
+use crate::db::Cells;
 
 use super::{
     Db, DbResult, Encoder, corrupt,
-    decode::{Events, grouped, job_at, keyed, take},
-    enum_column, optional_enum_column, params,
+    decode::{Events, grouped, keyed, take},
+    params,
 };
 use skyhook_base::{
     failure::{IoKind, OsError, PathFact, Subject, SubjectKind},
@@ -17,7 +17,6 @@ use skyhook_base::{
 use skyhook_tools::diagnostic::{
     Cause, CauseKind, ConnectionFault, Diagnostic, DiagnosticContext, FailureSite, SiteKind,
 };
-use skyhook_tools::target::ExecutionLocation;
 
 /// The columns a [`Subject`] or [`Cause`] stores its fields in.
 #[derive(Default)]
@@ -196,42 +195,47 @@ impl Encoder {
     }
 }
 
-fn decode(row: &Row, paths: Vec<PathFact>) -> DbResult<Diagnostic> {
+fn decode(cells: &mut Cells<'_>, paths: Vec<PathFact>) -> DbResult<Diagnostic> {
+    let (operation, subject) = cells.read()?;
     let subject = Columns {
-        path: row.get::<Option<String>>(3)?.map(TargetPath::from),
-        text: row.get(4)?,
-        job: job_at(row, 5)?,
+        path: cells.read()?,
+        text: cells.read()?,
+        job: cells.read()?,
         ..Columns::default()
     }
-    .subject(enum_column(row, 2)?)
+    .subject(subject)
     .ok_or_else(|| corrupt("diagnostic subject does not match its columns"))?;
-    let site = match enum_column(row, 6)? {
-        SiteKind::Invocation => FailureSite::Invocation,
-        SiteKind::Host => FailureSite::Host,
-        SiteKind::Execution => FailureSite::Execution(ExecutionLocation {
-            target: super::decode::parsed(row.get(7)?)?,
-            workspace: row.get::<String>(8)?.into(),
-        }),
+    let site = match cells.read()? {
+        SiteKind::Invocation => {
+            cells.skip(2);
+            FailureSite::Invocation
+        }
+        SiteKind::Host => {
+            cells.skip(2);
+            FailureSite::Host
+        }
+        SiteKind::Execution => FailureSite::Execution(cells.read()?),
     };
+    let (effects, request, cause) = cells.read()?;
     let cause = Columns {
-        io_kind: optional_enum_column(row, 12)?,
-        io_code: row.get(13)?,
-        text: row.get(14)?,
-        io_detail: row.get(15)?,
-        job: job_at(row, 16)?,
-        native: row.get(17)?,
-        connection: optional_enum_column(row, 18)?,
+        io_kind: cells.read()?,
+        io_code: cells.read()?,
+        text: cells.read()?,
+        io_detail: cells.read()?,
+        job: cells.read()?,
+        native: cells.read()?,
+        connection: cells.read()?,
         ..Columns::default()
     }
-    .cause(enum_column(row, 11)?)
+    .cause(cause)
     .ok_or_else(|| corrupt("diagnostic cause does not match its columns"))?;
     Ok(Diagnostic {
         context: DiagnosticContext {
-            operation: enum_column(row, 1)?,
+            operation,
             subject,
             site,
-            effects: enum_column(row, 9)?,
-            request: enum_column(row, 10)?,
+            effects,
+            request,
             paths,
         },
         cause,
@@ -246,10 +250,10 @@ pub(super) fn load(events: &Events) -> DbResult<HashMap<i64, Diagnostic>> {
             "SELECT finish, role, path FROM diagnostic_path {scope} ORDER BY finish, position",
             "finish",
         ),
-        |row| {
+        |_, cells| {
             Ok(PathFact {
-                role: enum_column(row, 1)?,
-                path: row.get::<String>(2)?.into(),
+                role: cells.read()?,
+                path: cells.read()?,
             })
         },
     )?;
@@ -262,8 +266,8 @@ pub(super) fn load(events: &Events) -> DbResult<HashMap<i64, Diagnostic>> {
          LEFT JOIN target t ON t.id = d.location_target {scope}",
         "d.finish",
     );
-    keyed(events.db, query, |row| {
-        decode(row, take(&mut paths, row.get(0)?))
+    keyed(events.db, query, |entry, cells| {
+        decode(cells, take(&mut paths, entry))
     })
 }
 
@@ -275,6 +279,7 @@ mod tests {
     use skyhook_base::failure::{Effects, Operation, PathRole};
     use skyhook_display::{job::JobEnd, session::SessionEvent};
     use skyhook_tools::diagnostic::{PartialContext, RequestEffects};
+    use skyhook_tools::target::ExecutionLocation;
 
     fn finish(fixture: &mut Fixture, diagnostic: Option<Diagnostic>) {
         let root = fixture.records[0].agent.clone();

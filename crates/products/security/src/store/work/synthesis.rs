@@ -3,13 +3,16 @@
 //! which interfaces wait on an environment and what lies outside the scope.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skyhook::db::{Db, enum_column};
+use skyhook::db::{Cell, Db, Selected};
 use skyhook_base::enums::NamedEnum;
 use skyhook_base::job::JobId;
 
+use crate::store::ledger::facts;
+use crate::store::ledger::fold::unkept;
 use crate::store::*;
 
 /// A subject two tasks tried at its current basis, or the scheduler spent there, none live,
@@ -31,23 +34,24 @@ pub(crate) struct Exhausted {
 /// A deployment premise for the user to answer: undecided and not left open while a review
 /// waits on it or an unproven verdict stands on it, or carrying a status proposed within
 /// scheduled work.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Selected)]
 pub(crate) struct Asked {
     pub(crate) premise: PremiseId,
     pub(crate) title: String,
 }
 
 /// A candidate whose unproven verdict stands, with the undecided premises of its chain.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct Unproven {
     pub(crate) candidate: CandidateId,
     pub(crate) title: String,
+    #[select(default)]
     pub(crate) premises: Vec<PremiseRef>,
 }
 
 /// An interface that unswept paths wait on, with nothing on them a sweep can examine: no
 /// environment for any candidate serves it, or the session's sweeps cannot observe interfaces.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Selected)]
 pub(crate) struct Uncovered {
     pub(crate) interface: InterfaceName,
     /// How many paths wait on it.
@@ -69,29 +73,6 @@ pub(crate) struct Synthesis {
     pub(crate) outside: Outside,
 }
 
-/// Keep every phase in the result, even when it cannot owe any subjects.
-fn by_phase<T: Default>(db: &Db, read: impl Fn(Phase) -> Result<T>) -> Result<BTreeMap<Phase, T>> {
-    let mut work: BTreeMap<_, _> = Phase::ALL
-        .into_iter()
-        .map(|phase| (phase, T::default()))
-        .collect();
-    for phase in queues::possible(db)? {
-        work.insert(phase, read(phase)?);
-    }
-    Ok(work)
-}
-
-fn running(db: &Db) -> Result<BTreeMap<Phase, u64>> {
-    counts(
-        db,
-        concat!(
-            "SELECT phase,count(*) FROM (",
-            tasks::live!(),
-            ") GROUP BY phase"
-        ),
-    )
-}
-
 /// What a synthesis reports of single nodes beside the work owed, kept as the research
 /// records leave it and derived again for the nodes a write can move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, NamedEnum)]
@@ -107,114 +88,99 @@ pub(in crate::store) enum Fact {
     Asked,
 }
 
-impl Fact {
-    /// The nodes bound as `?1` the fact holds of.
-    const fn holds(self) -> &'static str {
-        match self {
-            Self::Outside => concat!(
-                queues::raw!(
-                    "path",
-                    concat!(
-                        "(SELECT status!='retracted' FROM path WHERE node=n.id) AND ",
-                        scope::unscoped!("n.id")
-                    )
-                ),
-                " UNION ALL ",
-                queues::raw!("candidate", scope::candidate_outside!("n.id"))
+/// Per fact, the nodes bound as `?1` it is kept of against the records, or the reverse
+/// ([`unkept`]).
+static UNKEPT: LazyLock<[String; Fact::ALL.len()]> = LazyLock::new(|| {
+    Fact::ALL.map(|fact| {
+        let holds = match fact {
+            Fact::Outside => format!(
+                "CASE n.kind WHEN 'path' THEN (SELECT status!='retracted' FROM path WHERE \
+                 node=n.id) AND {} WHEN 'candidate' THEN {} END",
+                scope::unscoped("n.id"),
+                scope::candidate_outside("n.id")
             ),
-            Self::Waiting => queues::raw!(
-                "path",
-                concat!(
-                    queues::unswept!("n.id"),
-                    " AND ",
-                    queues::unexaminable!("n.id")
-                )
+            Fact::Waiting => format!(
+                "n.kind='path' AND {} AND {}",
+                queues::unswept("n.id"),
+                queues::unexaminable("n.id")
             ),
-            Self::Asked => queues::raw!(
-                "premise",
-                concat!(
-                    "EXISTS (SELECT 1 FROM premise_standing p WHERE p.node=n.id AND \
-                     p.scope='deployment' AND EXISTS (SELECT 1 FROM (",
-                    crate::store::ledger::facts::premise_candidates!("p.node"),
-                    ") ap JOIN node an ON an.id=ap.candidate WHERE an.merged_into IS NULL AND \
-                     (p.proposed IS NOT NULL OR (p.status='undecided' AND NOT p.left_open AND (",
-                    queues::owing!("review", "ap.candidate"),
-                    " OR EXISTS (SELECT 1 FROM candidate_held ak WHERE ak.candidate=ap.candidate \
-                     AND ",
-                    queues::unproven!("ak"),
-                    "))))))"
-                )
+            Fact::Asked => format!(
+                "EXISTS (SELECT 1 FROM premise_standing p WHERE p.node=n.id AND \
+                 p.scope='deployment' AND EXISTS (SELECT 1 FROM ({}) ap JOIN node an ON \
+                 an.id=ap.candidate WHERE an.merged_into IS NULL AND (p.proposed IS NOT NULL OR \
+                 (p.status='undecided' AND NOT p.left_open AND ({} OR EXISTS (SELECT 1 FROM \
+                 candidate_held ak WHERE ak.candidate=ap.candidate AND {} AND NOT {}))))))",
+                facts::resting_on("p.node"),
+                queues::owing(Phase::Review, "ap.candidate"),
+                queues::unproven("ak"),
+                scope::candidate_outside("ak.candidate")
             ),
-        }
-    }
-}
+        };
+        unkept(&format!("node_fact k ON k.fact='{fact}'"), &holds)
+    })
+});
 
 /// Derive again whether `fact` holds of each of `nodes`, and keep it.
 pub(in crate::store) fn keep(db: &Db, fact: Fact, nodes: &[NodeId]) -> Result<()> {
     const KEPT: [&str; 2] = [
-        "DELETE FROM node_fact WHERE fact=?1 AND node IN (SELECT value FROM json_each(?2)) AND \
-         node NOT IN (SELECT value FROM json_each(?3))",
+        "DELETE FROM node_fact WHERE fact=?1 AND node IN (SELECT value FROM json_each(?2))",
         "INSERT INTO node_fact(fact,node,kind) SELECT ?1,n.id,n.kind FROM json_each(?2) j CROSS \
-         JOIN node n ON n.id=j.value WHERE true ON CONFLICT DO NOTHING",
+         JOIN node n ON n.id=j.value",
     ];
-    crate::store::ledger::fold::keep_set(db, fact.holds(), KEPT, fact.as_str(), nodes)
+    let unkept = UNKEPT[fact as usize].as_str();
+    crate::store::ledger::fold::keep_set(db, unkept, KEPT, fact.as_str(), nodes)
 }
 
 /// The deployment premises for the user to answer, oldest first.
 fn asked(db: &Db) -> Result<Vec<Asked>> {
-    rows(
-        db,
+    Ok(db.select(
         "SELECT f.node,n.title FROM node_fact f CROSS JOIN node n ON n.id=f.node WHERE \
          f.fact='asked' ORDER BY f.node",
         Vec::new(),
-        |row| {
-            Ok(Asked {
-                premise: PremiseId(row.get(0)?),
-                title: row.get(1)?,
-            })
-        },
-    )
+    )?)
 }
 
 /// The live recorded components in scope no live path steps through but a retracted one, as
 /// `c.node`.
-macro_rules! unreached {
-    () => {
-        concat!(
-            "SELECT c.node",
-            $crate::store::work::scope::scoped_components!(),
-            " AND NOT EXISTS (SELECT 1 FROM path_step s JOIN node sn ON sn.id=s.path JOIN path \
-             sp ON sp.node=s.path WHERE s.component=c.node AND sn.merged_into IS NULL AND \
-             sp.status!='retracted')"
-        )
-    };
+pub(in crate::store) fn unreached() -> String {
+    format!(
+        "SELECT c.node{} AND NOT EXISTS (SELECT 1 FROM path_step s JOIN node sn ON sn.id=s.path \
+         JOIN path sp ON sp.node=s.path WHERE s.component=c.node AND sn.merged_into IS NULL AND \
+         sp.status!='retracted')",
+        scope::SCOPED
+    )
 }
-pub(in crate::store) use unreached;
 
-/// Each waiting path, as `w.node`, with each interface it runs through, as `xi.interface`.
-macro_rules! waiting_on_uncovered {
-    () => {
-        concat!(
-            " FROM node_fact w CROSS JOIN interface_location xi ON xi.location IN (",
-            crate::store::ledger::facts::sites!("w.node"),
-            ") WHERE w.fact='waiting'",
-        )
-    };
-}
+/// What a synthesis reads beside the queues: how many interfaces waiting paths run through and
+/// how many paths wait on one, the components no path reaches, and each such interface with
+/// its waiting paths.
+static UNCOVERED: LazyLock<[String; 3]> = LazyLock::new(|| {
+    // Each waiting path, as `w.node`, with each interface it runs through, as `xi.interface`.
+    let waiting = format!(
+        " FROM node_fact w CROSS JOIN interface_location xi ON xi.location IN ({}) WHERE \
+         w.fact='waiting'",
+        facts::sites("w.node")
+    );
+    [
+        format!("SELECT count(DISTINCT xi.interface),count(DISTINCT w.node){waiting}"),
+        format!("{} ORDER BY c.node", unreached()),
+        format!(
+            "SELECT xi.interface,count(DISTINCT w.node){waiting} GROUP BY xi.interface ORDER BY \
+             xi.interface"
+        ),
+    ]
+});
 
 pub(in crate::store) fn summary(db: &Db) -> Result<Summary> {
-    let (uncovered, waiting) = stored(
-        db,
-        concat!(
-            "SELECT count(DISTINCT xi.interface),count(DISTINCT w.node)",
-            waiting_on_uncovered!()
-        ),
-        Vec::new(),
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (uncovered, waiting) = stored(db, UNCOVERED[0].as_str(), Vec::new())?;
+    let spent = queues::Spent::default();
+    let queues = &mut queues::Queues::new(db, &spent)?;
+    let owed = Phase::ALL
+        .into_iter()
+        .map(|phase| Ok((phase, queues.summary(phase)?)));
     Ok(Summary {
-        owed: by_phase(db, |phase| queues::summary(db, phase))?,
-        running: Summary::running_subjects(db)?,
+        owed: owed.collect::<Result<_>>()?,
+        running: Summary::running_subjects(queues.live()),
         asked: asked(db)?,
         uncovered,
         waiting,
@@ -227,24 +193,24 @@ pub(in crate::store) fn synthesis(
     db: &Db,
     spent: &queues::Spent,
 ) -> Result<(Synthesis, Vec<Option<JobId>>)> {
-    let work = by_phase(db, |phase| queues::owed(db, phase, spent))?;
+    let queues = &mut queues::Queues::new(db, spent)?;
+    let work = Phase::ALL
+        .into_iter()
+        .map(|phase| Ok((phase, queues.work(phase)?)));
+    let work: BTreeMap<Phase, queues::Owed> = work.collect::<Result<_>>()?;
     let owed = work
         .iter()
         .map(|(&phase, work)| (phase, work.offered))
         .collect();
     let (exhausted, jobs) = work.into_values().flat_map(|work| work.exhausted).unzip();
-    let mut unproven = rows(
-        db,
+    let mut running = BTreeMap::new();
+    for live in queues.live() {
+        *running.entry(live.phase).or_default() += 1;
+    }
+    let mut unproven: Vec<Unproven> = db.select(
         "SELECT h.candidate,n.title FROM candidate_held h CROSS JOIN node n ON n.id=h.candidate \
          WHERE h.state='unproven' ORDER BY h.candidate",
         Vec::new(),
-        |row| {
-            Ok(Unproven {
-                candidate: CandidateId(row.get(0)?),
-                title: row.get(1)?,
-                premises: Vec::new(),
-            })
-        },
     )?;
     let mut premises = reads::undecided_premises(db, unproven.iter().map(|entry| entry.candidate))?;
     for entry in &mut unproven {
@@ -253,43 +219,22 @@ pub(in crate::store) fn synthesis(
     let synthesis = Synthesis {
         owed,
         unproven,
-        running: running(db)?,
+        running,
         exhausted,
         asked: asked(db)?,
-        unreached: rows(
-            db,
-            concat!(unreached!(), " ORDER BY c.node"),
-            Vec::new(),
-            |row| Ok(ComponentId(row.get(0)?)),
-        )?,
-        uncovered: rows(
-            db,
-            concat!(
-                "SELECT xi.interface,count(DISTINCT w.node)",
-                waiting_on_uncovered!(),
-                " GROUP BY xi.interface ORDER BY xi.interface"
-            ),
-            Vec::new(),
-            |row| {
-                Ok(Uncovered {
-                    interface: row.get::<String>(0)?.parse()?,
-                    paths: row.get(1)?,
-                })
-            },
-        )?,
+        unreached: db.select(UNCOVERED[1].as_str(), Vec::new())?,
+        uncovered: db.select(UNCOVERED[2].as_str(), Vec::new())?,
         outside: scope::outside(db)?,
     };
     Ok((synthesis, jobs))
 }
 
 /// Counts per value of the enum in the first column.
-pub(in crate::store) fn counts<T: NamedEnum + Ord>(
+pub(in crate::store) fn counts<T: Cell + Ord>(
     db: &Db,
     sql: &'static str,
 ) -> Result<BTreeMap<T, u64>> {
-    let pairs = rows(db, sql, Vec::new(), |row| {
-        Ok((enum_column(row, 0)?, row.get::<u64>(1)?))
-    })?;
+    let pairs = db.select::<(T, u64)>(sql, Vec::new())?;
     Ok(pairs.into_iter().collect())
 }
 
@@ -298,7 +243,7 @@ impl Store {
     /// scheduler's `spent` work included, what the user is asked, what stands unproven, what no
     /// path reaches and what lies outside the scope.
     pub(crate) fn synthesis(&self, spent: &[SpentWork]) -> Result<Synthesis> {
-        let spent = &queues::Spent::of(spent)?;
+        let spent = &queues::Spent::of(spent);
         let (mut synthesis, jobs) = self.read(|db| synthesis(db, spent))?;
         for (exhausted, job) in synthesis.exhausted.iter_mut().zip(jobs) {
             let texts = job.map(|job| self.0.agent_job_texts(job)).transpose()?;

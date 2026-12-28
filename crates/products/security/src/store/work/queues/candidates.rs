@@ -1,283 +1,364 @@
 //! Candidate work: candidates owing a review or a test.
 
-use super::*;
+use std::cmp::Reverse;
 
-/// Candidate `$c` owes a review: it starts within the scope, no failing deployment premise
+use super::*;
+use crate::store::graph::loaded::Candidate;
+
+/// Candidate `c` owes a review: it starts within the scope, no failing deployment premise
 /// excludes it, and no assessment stands, or it is assessed at or above the threshold with no
 /// verdict standing; or a result recorded since outside its review proposes another. One
 /// assessed below the threshold needs no verdict.
 /// In a WHERE clause SQLite can skip the expensive verdict check in that case.
-macro_rules! review_owed {
-    ($c:expr) => {
-        concat!(
-            "(NOT ",
-            $crate::store::work::scope::candidate_outside!($c),
-            " AND EXISTS (SELECT 1 FROM candidate_state vk WHERE vk.candidate=",
-            $c,
-            " AND vk.state!='excluded' AND (NOT vk.assessed_current OR \
-             vk.assessment_proposed IS NOT NULL OR (vk.shortlisted AND (NOT vk.reviewed_current OR vk.verdict_proposed IS NOT NULL)))))"
-        )
-    };
+pub(super) fn review_owed(c: &str) -> String {
+    format!(
+        "(NOT {} AND EXISTS (SELECT 1 FROM candidate_state vk WHERE vk.candidate={c} AND \
+         vk.state!='excluded' AND (NOT vk.assessed_current OR vk.assessment_proposed IS NOT NULL \
+         OR (vk.shortlisted AND (NOT vk.reviewed_current OR vk.verdict_proposed IS NOT NULL)))))",
+        scope::candidate_outside(c)
+    )
 }
 
-/// Candidate `$c`'s settling test settles its testing: a confirmed one while its chain is
-/// uncontradicted, and an unavailable or failed one until an environment its tests rest on is
-/// recorded after it. A verdict of another value or a change of its chain or actions leaves it
-/// unsettled.
-macro_rules! settled {
-    ($c:expr, $demonstrated:expr) => {
-        concat!(
-            "ifnull((SELECT CASE st.result WHEN 'confirmed' THEN ",
-            $demonstrated,
-            " ELSE NOT EXISTS (SELECT 1 FROM (",
-            bearing!("test", "st.candidate"),
-            ") sb JOIN event se ON se.id=sb.event WHERE sb.event>st.event AND \
-             se.kind='environment') END FROM test st WHERE st.id=",
-            $crate::store::ledger::facts::settling_test!($c),
-            "),0)"
-        )
-    };
+/// Candidate `c`'s settling test settles its testing: a confirmed one while its chain is
+/// uncontradicted, which `demonstrated` reads, and an unavailable or failed one until an
+/// environment its tests rest on is recorded after it. A verdict of another value or a change
+/// of its chain or actions leaves it unsettled.
+pub(in crate::store) fn settled(c: &str, demonstrated: &str) -> String {
+    format!(
+        "ifnull((SELECT CASE st.result WHEN 'confirmed' THEN {demonstrated} ELSE NOT EXISTS \
+         (SELECT 1 FROM ({}) sb JOIN event se ON se.id=sb.event WHERE sb.event>st.event AND \
+         se.kind='environment') END FROM test st WHERE st.id={}),0)",
+        bearing::stream(Phase::Test, "st.candidate"),
+        facts::settling_test(c)
+    )
 }
 
-/// Each selected group's upheld or conditional members, the highest rank they demonstrate,
-/// and those still up for a test: a demonstration covers members of its rank or lower, even
-/// conditional ones that a demonstration does not mark noted. Rank the unexhausted contenders
-/// by severity, then age.
-macro_rules! tested {
-    ($roots:expr) => {
-        concat!(
-            "upheld AS MATERIALIZED (SELECT u.candidate,r.root,u.rank,u.state,u.demonstrated FROM (",
-            $roots,
-            ") r CROSS JOIN candidate_root cr ON cr.root=r.root CROSS JOIN candidate_state u ON \
-             u.candidate=cr.candidate WHERE ",
-            $crate::store::ledger::views::validated_or_conditional!("u"),
-            "),demonstration(root,rank) AS MATERIALIZED (SELECT root,max(rank) FROM upheld WHERE \
-             demonstrated GROUP BY root),unsettled AS MATERIALIZED (SELECT u.candidate,u.root,\
-             u.rank FROM upheld u LEFT JOIN demonstration d ON d.root=u.root WHERE \
-             (d.rank IS NULL OR d.rank<u.rank) AND ",
-            owing!("test", "u.candidate"),
-            "),contender AS MATERIALIZED (SELECT unsettled.*,row_number() OVER (PARTITION BY root \
-             ORDER BY rank DESC,candidate) AS place FROM unsettled WHERE ",
-            unexhausted!("test", "unsettled.candidate"),
-            ")"
-        )
-    };
+/// Row `k` of `candidate_held` has a standing unproven verdict.
+pub(in crate::store) fn unproven(k: &str) -> String {
+    format!("{k}.state IN ('unproven','conditional')")
 }
-pub(super) use tested;
-
-/// Row `$k` has a standing unproven verdict and starts within the scope.
-macro_rules! unproven {
-    ($k:literal) => {
-        concat!(
-            $k,
-            ".state IN ('unproven','conditional') AND NOT ",
-            $crate::store::work::scope::candidate_outside!(concat!($k, ".candidate"))
-        )
-    };
-}
-pub(in crate::store) use unproven;
-
-/// An unproven `candidate_state` row `tu` leads the test of a premise blocking it: an undecided
-/// code premise of its chain whose settle is exhausted, which no other unproven candidate resting
-/// on it comes before it for, more severe, or as severe and older, with a test not exhausted.
-/// What reading could not settle is tried by one test, and the rest wait for what it decides.
-macro_rules! premise_leads {
-    () => {
-        concat!(
-            "EXISTS (SELECT 1 FROM (",
-            chain_premises!("tu.candidate"),
-            ") cp JOIN premise_standing bq ON bq.node=cp.premise WHERE bq.status='undecided' AND ",
-            owing!("settle", "bq.node"),
-            " AND NOT ",
-            unexhausted!("settle", "bq.node"),
-            " AND NOT EXISTS (SELECT 1 FROM candidate_state bo WHERE bo.candidate IN (",
-            $crate::store::ledger::facts::premise_candidates!("bq.node"),
-            ") AND (bo.rank,-bo.candidate)>(tu.rank,-tu.candidate) AND ",
-            unproven!("bo"),
-            " AND ",
-            unexhausted!("test", "bo.candidate"),
-            "))"
-        )
-    };
-}
-pub(super) use premise_leads;
-
-/// An unsettled validated or conditional candidate owes a test unless a contender of its group
-/// precedes it. Keep exhausted candidates owed too: one can precede the first contender. Join
-/// each member to its group's leader once, not every leader to each candidate in turn.
-macro_rules! leads {
-    ($c:expr) => {
-        concat!(
-            $c,
-            " IN (SELECT lv.candidate FROM unsettled lv LEFT JOIN contender ll ON ll.root=lv.root \
-             AND ll.place=1 WHERE ll.candidate IS NULL OR \
-             (lv.rank,-lv.candidate)>=(ll.rank,-ll.candidate))"
-        )
-    };
-}
-pub(super) use leads;
-
-/// Of the candidates kept by [`test_open`], those leading their group or, for an unproven
-/// candidate, a blocking premise.
-macro_rules! test_owed {
-    ($c:expr) => {
-        concat!(
-            "(",
-            leads!($c),
-            " OR EXISTS (SELECT 1 FROM candidate_state tu WHERE tu.candidate=",
-            $c,
-            " AND tu.state='unproven' AND ",
-            premise_leads!(),
-            "))"
-        )
-    };
-}
-pub(super) use test_owed;
 
 /// A test may be owed for any in-scope, reportable candidate with no test settling it.
-/// [`test_owed`] decides which it goes to as the queue is read.
-macro_rules! test_open {
-    ($c:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM candidate_held tk WHERE tk.candidate=",
-            $c,
-            " AND ",
-            $crate::store::ledger::views::scenarios!("tk.state"),
-            " AND NOT ",
-            $crate::store::work::scope::candidate_outside!("tk.candidate"),
-            " AND NOT ",
-            settled!("tk.candidate", "tk.demonstrated"),
-            ")"
-        )
-    };
+/// [`Queues::select_tests`] decides which it goes to as the queue is read.
+pub(super) fn test_open(c: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM candidate_held tk WHERE tk.candidate={c} AND {} AND NOT {} AND \
+         NOT {})",
+        views::scenario("tk.state"),
+        scope::candidate_outside("tk.candidate"),
+        settled("tk.candidate", "tk.demonstrated")
+    )
 }
 
-/// The sweep of no path candidate `$c` performs is pending.
-macro_rules! structure_settled {
-    ($c:expr) => {
-        concat!(
-            "NOT EXISTS (SELECT 1 FROM candidate_action ra WHERE ra.candidate=",
-            $c,
-            " AND ",
-            pending!("sweep", "ra.path"),
-            ")"
-        )
-    };
+/// A candidate's place in line for a test: the most severe goes first, then the oldest, so the
+/// first in line has the greatest.
+type Place = (i64, Reverse<CandidateId>);
+
+/// How a root group's testing stands.
+#[derive(Clone, Copy)]
+struct Group {
+    /// The highest rank a member demonstrates: a demonstration covers members of its rank or
+    /// lower, even conditional ones that it does not mark noted.
+    demonstrated: Option<i64>,
+    /// The first in line of those contending for the group's test: the upheld members a test may
+    /// be owed for that no demonstration covers and no two tasks exhausted.
+    first: Option<(Option<i64>, Reverse<CandidateId>)>,
 }
 
-/// Ready once the sweep of no path it performs is pending, and no premise of its chain
-/// is undecided while the user is asked it, unless they left it open, or a settling look at it
-/// is pending. Bundled by root group: a candidate goes with every ready one sharing its root
-/// flaw.
-pub(super) const REVIEW: Sql = phase_sql!(
-    "review",
-    "candidate",
-    review_owed!("n.id"),
-    concat!(
-        structure_settled!("n.id"),
-        " AND NOT EXISTS (SELECT 1 FROM (",
-        chain_premises!("n.id"),
-        ") vp JOIN premise_standing vq ON vq.node=vp.premise WHERE vq.status='undecided' AND \
-         ((vq.scope='deployment' AND NOT vq.left_open) OR ",
-        pending!("settle", "vq.node"),
-        "))"
-    ),
-    concat!(
-        "SELECT value FROM json_each(?1) UNION SELECT candidate FROM candidate_flaw WHERE flaw IN \
-         (SELECT value FROM json_each(?1)) UNION SELECT cf.candidate FROM flaw_premise fp JOIN \
-         candidate_flaw cf ON cf.flaw=fp.flaw WHERE fp.premise IN (SELECT value FROM \
-         json_each(?1)) UNION SELECT pa.candidate FROM ",
-        action_premises!("pp.premise IN (SELECT value FROM json_each(?1))")
-    ),
-    "SELECT r.candidate FROM candidate_root h JOIN candidate_root r ON r.root=h.root WHERE \
-     h.candidate=?1"
-);
-
-/// A settling look at a premise candidate `$c`'s chain rests on is pending.
-macro_rules! settling {
-    ($c:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM (",
-            chain_premises!($c),
-            ") tp WHERE ",
-            pending!("settle", "tp.premise"),
-            ")"
-        )
-    };
+impl Group {
+    /// No demonstration covers `member`, whose validation or conditional verdict stands.
+    fn uncovered(&self, member: &Candidate) -> bool {
+        let above = |covered| member.rank.is_some_and(|rank| covered < rank);
+        member.upheld && self.demonstrated.is_none_or(above)
+    }
 }
-pub(super) use settling;
 
-/// Ready once no settling look at a premise its chain rests on is pending.
-pub(super) const TEST: Sql = phase_sql!(
-    "test",
-    "candidate",
-    test_open!("n.id"),
-    concat!("NOT ", settling!("n.id")),
-    "NULL",
-    "NULL"
-);
+/// Which of the candidates a test may be owed for it goes to, as one call learns it.
+#[derive(Default)]
+pub(super) struct Tests {
+    /// Whether a test goes to each candidate asked about.
+    pub(super) selected: HashMap<NodeId, bool>,
+    groups: HashMap<FlawId, Group>,
+    /// For each premise asked about that reading left undecided, its settle exhausted, the first
+    /// in line for the one test that tries it, of the unproven candidates resting on it that
+    /// start within the scope and whose test is not exhausted; none for another premise.
+    blocking: HashMap<PremiseId, Option<Option<Place>>>,
+}
 
-/// For each of the candidates bound as `?1`: the demonstrated member of its root group that
-/// notes it, the member its group's test goes to first while it contends for one ([`leads`]),
-/// and the more severe candidate tested for one of its blocking premises with that premise
-/// while no test of its own settles it ([`premise_leads`]).
-const BEHIND: &str = concat!(
-    relations!("test", "SELECT value FROM json_each(?1)"),
-    // Read each shared premise once, then join back to the displayed candidates.
-    ",premise_tests AS MATERIALIZED (SELECT bq.node,bo.candidate,bo.rank FROM premise_standing \
-     bq JOIN candidate_state bo ON bo.candidate IN (",
-    crate::store::ledger::facts::premise_candidates!("bq.node"),
-    ") WHERE bq.node IN (",
-    chain_premises!(in "SELECT value FROM json_each(?1)"),
-    ") AND bq.status='undecided' AND ",
-    owing!("settle", "bq.node"),
-    " AND NOT ",
-    unexhausted!("settle", "bq.node"),
-    " AND ",
-    unproven!("bo"),
-    " AND ",
-    unexhausted!("test", "bo.candidate"),
-    // Keep the lead and premise together. When the same lead covers several premises,
-    // preserve the ascending id order of chain_premises' UNION.
-    "),waiting AS (SELECT bc.candidate,p.candidate AS lead,p.node,row_number() OVER \
-     (PARTITION BY bc.candidate ORDER BY p.rank DESC,p.candidate,p.node) AS place FROM \
-     premise_tests p CROSS JOIN candidate_result bc ON bc.candidate IN (",
-    crate::store::ledger::facts::premise_candidates!("p.node"),
-    ") JOIN severity_kind bk ON bk.name=bc.severity WHERE bc.candidate IN (SELECT value FROM \
-     json_each(?1)) AND NOT ",
-    settled!(
-        "bc.candidate",
-        "(SELECT sk.demonstrated FROM candidate_held sk WHERE sk.candidate=st.candidate)"
-    ),
-    " AND p.candidate!=bc.candidate AND (p.rank,-p.candidate)>(bk.rank,-bc.candidate)) ",
-    "SELECT j.value,(SELECT d.candidate FROM upheld r JOIN upheld d ON d.root=r.root \
-     WHERE r.candidate=j.value AND r.state='noted' AND d.demonstrated AND d.rank>=r.rank \
-     ORDER BY d.rank DESC,d.candidate LIMIT 1),(SELECT ll.candidate FROM contender \
-     lv JOIN contender ll ON ll.root=lv.root AND ll.place=1 WHERE lv.candidate=j.value AND \
-     lv.place>1),w.lead,w.node FROM json_each(?1) j LEFT JOIN waiting w ON w.candidate=j.value \
-     AND w.place=1"
-);
+impl Queues<'_> {
+    /// Hold how the testing of the group of each of `roots` stands.
+    fn load_groups(&mut self, roots: impl IntoIterator<Item = FlawId>) -> Result<()> {
+        let groups = &self.tests.groups;
+        let roots = each(roots.into_iter().filter(|root| !groups.contains_key(root)));
+        self.open(Phase::Test)?;
+        let graph = &mut self.graph;
+        graph.rooted.load(roots.iter().copied())?;
+        let members = roots.iter().flat_map(|&root| graph.rooted.of(root));
+        graph.candidate.load(Vec::from_iter(members.copied()))?;
+        let graph = &self.graph;
+        let members = |graph: &'_ Graph<'_>, root: FlawId| {
+            let members = graph.rooted.of(root).iter();
+            let members = members.filter_map(|&id| Some((id, *graph.candidate.one(id)?)));
+            members.collect::<Vec<(CandidateId, Candidate)>>()
+        };
+        let mut groups = Vec::new();
+        for &root in &roots {
+            let mut members = members(graph, root);
+            let demonstrating = members
+                .iter()
+                .filter(|(_, of)| of.upheld && of.demonstrated);
+            let group = Group {
+                demonstrated: demonstrating.filter_map(|(_, of)| of.rank).max(),
+                first: None,
+            };
+            members.retain(|(id, of)| group.uncovered(of) && self.owes(Phase::Test, *id));
+            groups.push((root, group, members));
+        }
+        let unsettled = groups.iter().flat_map(|(_, _, members)| members);
+        self.resolve(
+            Phase::Test,
+            Vec::from_iter(unsettled.map(|&(id, _)| id.into())),
+        )?;
+        for (root, mut group, members) in groups {
+            let contending = members
+                .iter()
+                .filter(|(id, _)| self.unexhausted(Phase::Test, *id));
+            group.first = contending.map(|(id, of)| (of.rank, Reverse(*id))).max();
+            self.tests.groups.insert(root, group);
+        }
+        Ok(())
+    }
 
-/// Which other candidate each of `candidates` waits behind, and why; none for the rest.
+    /// Hold which of `premises` block their candidates, and the first in line to test each.
+    fn load_blocking(&mut self, premises: impl IntoIterator<Item = PremiseId>) -> Result<()> {
+        let blocking = &self.tests.blocking;
+        let premises = each(premises.into_iter().filter(|id| !blocking.contains_key(id)));
+        self.open(Phase::Settle)?;
+        self.graph.premise.load(premises.iter().copied())?;
+        let undecided = |id: &PremiseId| self.graph.premise.one(*id).is_some_and(|of| of.undecided);
+        let mut blocking = premises.clone();
+        blocking.retain(|id| undecided(id) && self.owes(Phase::Settle, *id));
+        self.resolve(Phase::Settle, blocking.iter().map(|&id| id.into()))?;
+        blocking.retain(|&id| !self.unexhausted(Phase::Settle, id));
+        let graph = &mut self.graph;
+        graph.grounded.load(blocking.iter().copied())?;
+        let resting = blocking.iter().flat_map(|&id| graph.grounded.of(id));
+        let mut contending = each(resting.copied());
+        graph.candidate.load(contending.iter().copied())?;
+        let place = |graph: &Graph, id: CandidateId| {
+            let unproven = graph.candidate.one(id).filter(|of| of.unproven);
+            Some((unproven?.rank?, Reverse(id)))
+        };
+        contending.retain(|&id| place(graph, id).is_some());
+        graph.outside.load(contending.iter().copied())?;
+        contending.retain(|&id| !graph.outside.holds(id));
+        self.resolve(Phase::Test, contending.iter().map(|&id| id.into()))?;
+        contending.retain(|&id| self.unexhausted(Phase::Test, id));
+        let graph = &self.graph;
+        let first = |premise| {
+            let resting = graph.grounded.of(premise).iter();
+            let contending = resting.filter(|id| contending.binary_search(id).is_ok());
+            contending.filter_map(|&id| place(graph, id)).max()
+        };
+        self.tests
+            .blocking
+            .extend(premises.into_iter().map(|premise| {
+                let blocks = blocking.binary_search(&premise).is_ok();
+                (premise, blocks.then(|| first(premise)))
+            }));
+        Ok(())
+    }
+
+    /// Of `candidates`, which a test may be owed for, take those it goes to: an unsettled
+    /// validated or conditional one unless a contender of its group precedes it, exhausted ones
+    /// too, which can precede the first; and an unproven one that leads the test of a premise
+    /// blocking it, which no other comes before it for, more severe, or as severe and older.
+    /// What reading could not settle is tried by one test, and the rest wait for what it decides.
+    pub(super) fn select_tests(&mut self, candidates: &[NodeId]) -> Result<()> {
+        let selected = &self.tests.selected;
+        let unasked =
+            typed(candidates).filter(|&id: &CandidateId| !selected.contains_key(&id.into()));
+        let candidates: Vec<CandidateId> = unasked.collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        self.graph.candidate.load(candidates.iter().copied())?;
+        let standing = |graph: &Graph, id: CandidateId| graph.candidate.one(id).copied();
+        let of = candidates
+            .iter()
+            .filter_map(|&id| standing(&self.graph, id));
+        self.load_groups(Vec::from_iter(of.filter_map(|of| of.root)))?;
+        let mut blocked = candidates.clone();
+        blocked
+            .retain(|&id| standing(&self.graph, id).is_some_and(|of| of.state == Status::Unproven));
+        self.graph.grounds.load(blocked.iter().copied())?;
+        let resting = blocked.iter().flat_map(|&id| self.graph.grounds.of(id));
+        self.load_blocking(Vec::from_iter(resting.copied()))?;
+        let (graph, tests) = (&self.graph, &mut self.tests);
+        for id in candidates {
+            let goes = standing(graph, id).is_some_and(|of| {
+                let group = of.root.and_then(|root| tests.groups.get(&root));
+                let leads = group.is_some_and(|group| {
+                    let precedes = |first: (Option<i64>, _)| match (of.rank, first.0) {
+                        (Some(_), Some(_)) => first > (of.rank, Reverse(id)),
+                        _ => true,
+                    };
+                    group.uncovered(&of) && !group.first.is_some_and(precedes)
+                });
+                let tries = |premise: &PremiseId| {
+                    let precedes = |first| of.rank.is_some_and(|rank| first > (rank, Reverse(id)));
+                    tests.blocking[premise].is_some_and(|first| !first.is_some_and(precedes))
+                };
+                leads || blocked.contains(&id) && graph.grounds.of(id).iter().any(tries)
+            });
+            tests.selected.insert(id.into(), goes);
+        }
+        Ok(())
+    }
+
+    /// Those of `candidates` whose review waits: a path one performs owes a pending sweep, or a
+    /// premise of its chain is undecided while the user is asked it, unless they left it open, or
+    /// a settling look at it is pending.
+    pub(super) fn waiting_reviews(&mut self, candidates: &[NodeId]) -> Result<HashSet<NodeId>> {
+        let ids: Vec<CandidateId> = typed(candidates).collect();
+        let graph = &mut self.graph;
+        graph.actions.load(ids.iter().copied())?;
+        graph.grounds.load(ids.iter().copied())?;
+        let resting = each(ids.iter().flat_map(|&id| graph.grounds.of(id)).copied());
+        graph.premise.load(resting.iter().copied())?;
+        let performed = ids.iter().flat_map(|&id| graph.actions.of(id));
+        let performed = each(performed.copied());
+        self.ask(Phase::Sweep, performed)?;
+        self.ask(Phase::Settle, resting)?;
+        let graph = &self.graph;
+        let blocks = |premise: &PremiseId| {
+            graph.premise.one(*premise).is_some_and(|of| {
+                of.undecided && (!of.code && !of.left_open || self.pending(Phase::Settle, *premise))
+            })
+        };
+        let waits = |id: &CandidateId| {
+            let mut performed = graph.actions.of(*id).iter();
+            performed.any(|&path| self.pending(Phase::Sweep, path))
+                || graph.grounds.of(*id).iter().any(blocks)
+        };
+        Ok(ids.into_iter().filter(waits).map(NodeId::from).collect())
+    }
+
+    /// Those of `candidates` whose test waits: a settling look at a premise its chain rests on is
+    /// pending.
+    pub(super) fn waiting_tests(&mut self, candidates: &[NodeId]) -> Result<HashSet<NodeId>> {
+        let settling = self.settling(typed(candidates).collect())?;
+        Ok(settling.into_iter().map(NodeId::from).collect())
+    }
+
+    /// Those of `candidates` whose chain rests on a premise with a settling look pending.
+    pub(super) fn settling(
+        &mut self,
+        mut candidates: Vec<CandidateId>,
+    ) -> Result<Vec<CandidateId>> {
+        self.graph.grounds.load(candidates.iter().copied())?;
+        let resting = candidates.iter().flat_map(|&id| self.graph.grounds.of(id));
+        self.ask(Phase::Settle, each(resting.copied()))?;
+        candidates.retain(|&id| {
+            let resting = self.graph.grounds.of(id);
+            resting
+                .iter()
+                .any(|&premise| self.pending(Phase::Settle, premise))
+        });
+        Ok(candidates)
+    }
+
+    /// The candidates bundled with each of `heads`, by root group: every one sharing its root
+    /// flaw.
+    pub(super) fn reviews_with(
+        &mut self,
+        heads: &[NodeId],
+    ) -> Result<HashMap<NodeId, Vec<NodeId>>> {
+        let graph = &mut self.graph;
+        graph.candidate.load(typed(heads))?;
+        let root = |graph: &Graph, head: NodeId| graph.candidate.one(CandidateId::of(head))?.root;
+        graph.rooted.load(Vec::from_iter(
+            heads.iter().filter_map(|&head| root(graph, head)),
+        ))?;
+        let group = |head: NodeId| {
+            let group = root(graph, head).map_or(&[][..], |root| graph.rooted.of(root));
+            group.iter().map(|&member| NodeId::from(member)).collect()
+        };
+        Ok(heads.iter().map(|&head| (head, group(head))).collect())
+    }
+}
+
+/// Which other candidate each of `candidates` waits behind, and why; none for the rest: the
+/// demonstrated member of its root group that notes it, the member its group's test goes to
+/// first while it contends for one, or the more severe candidate tested for one of its blocking
+/// premises, with that premise, while no test of its own settles it.
 pub(in crate::store) fn behind(db: &Db, candidates: &[NodeId]) -> Result<Vec<(NodeId, Behind)>> {
-    let found = rows(db, BEHIND, params![json_list(candidates)?], |row| {
-        let lead = |index| -> Result<Option<CandidateId>> {
-            Ok(row.get::<Option<i64>>(index)?.map(CandidateId))
-        };
-        let behind = match (lead(1)?, lead(2)?, lead(3)?) {
-            (Some(lead), _, _) => Some(Behind::Noted { lead }),
-            (None, Some(lead), _) => Some(Behind::Test { lead }),
-            (None, None, Some(lead)) => Some(Behind::PremiseTest {
-                lead,
-                premise: PremiseId(row.get(4)?),
-            }),
-            (None, None, None) => None,
-        };
-        Ok((NodeId(row.get(0)?), behind))
-    })?;
-    Ok(found
-        .into_iter()
-        .filter_map(|(node, behind)| behind.map(|behind| (node, behind)))
+    let spent = Spent::default();
+    let queues = &mut Queues::new(db, &spent)?;
+    let ids: Vec<CandidateId> = typed(candidates).collect();
+    queues.graph.candidate.load(ids.iter().copied())?;
+    let standing = |graph: &Graph, id: CandidateId| graph.candidate.one(id).copied();
+    let of = ids.iter().filter_map(|&id| standing(&queues.graph, id));
+    queues.load_groups(Vec::from_iter(of.filter_map(|of| of.root)))?;
+    queues.graph.grounds.load(ids.iter().copied())?;
+    let resting = ids.iter().flat_map(|&id| queues.graph.grounds.of(id));
+    queues.load_blocking(Vec::from_iter(resting.copied()))?;
+    // The candidate tested first for a premise blocking `id`, more severe or as severe and
+    // older, with the lowest such premise.
+    let tested = |queues: &Queues, id: CandidateId, of: &Candidate| {
+        let place = (of.rank?, Reverse(id));
+        let mut lead: Option<(Place, PremiseId)> = None;
+        for &premise in queues.graph.grounds.of(id) {
+            let first = queues.tests.blocking[&premise].flatten();
+            if let Some(first) = first.filter(|first| *first > place)
+                && lead.is_none_or(|(lead, _)| first > lead)
+            {
+                lead = Some((first, premise));
+            }
+        }
+        lead
+    };
+    let untested = ids.iter().filter(|&&id| {
+        standing(&queues.graph, id).is_some_and(|of| tested(queues, id, &of).is_some())
+    });
+    queues
+        .graph
+        .settled
+        .load(Vec::from_iter(untested.copied()))?;
+    let (graph, tests) = (&queues.graph, &queues.tests);
+    let behind = |id: CandidateId| {
+        let of = standing(graph, id)?;
+        let group = of
+            .root
+            .and_then(|root| Some((root, tests.groups.get(&root)?)));
+        if let Some((root, group)) = group
+            && of.upheld
+        {
+            let members = graph.rooted.of(root).iter();
+            let noting = members.filter_map(|&lead| {
+                let member = standing(graph, lead).filter(|by| by.upheld && by.demonstrated)?;
+                (member.rank? >= of.rank?).then_some((member.rank, Reverse(lead)))
+            });
+            if of.state == Status::Noted
+                && let Some((_, Reverse(lead))) = noting.max()
+            {
+                return Some(Behind::Noted { lead });
+            }
+            let contends = group.uncovered(&of)
+                && queues.owes(Phase::Test, id)
+                && queues.unexhausted(Phase::Test, id);
+            if contends
+                && let Some((_, Reverse(lead))) = group.first.filter(|first| first.1.0 != id)
+            {
+                return Some(Behind::Test { lead });
+            }
+        }
+        let ((_, Reverse(lead)), premise) = tested(queues, id, &of)?;
+        (!graph.settled.holds(id)).then_some(Behind::PremiseTest { lead, premise })
+    };
+    Ok(candidates
+        .iter()
+        .filter_map(|&node| Some((node, behind(CandidateId::of(node))?)))
         .collect())
 }
 
@@ -650,6 +731,14 @@ mod tests {
         assert_eq!(next.summary.exhausted(Phase::Settle), 1);
         assert_eq!(next.summary.owed(Phase::Test), 1);
         assert_eq!(tested(), [NodeId::from(severe)]);
+        let behind = Behind::PremiseTest {
+            lead: severe,
+            premise: code,
+        };
+        assert_eq!(
+            store.behind(&[lesser.into()]).unwrap()[&lesser.into()],
+            behind
+        );
         exhaust(&store, &Begin::Test(Listed::of([severe])));
         assert_eq!(tested(), [NodeId::from(lesser)]);
 

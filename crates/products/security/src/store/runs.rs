@@ -1,10 +1,10 @@
-use std::{collections::BTreeSet, num::NonZeroU16, path::Path};
+use std::{collections::BTreeSet, num::NonZeroU16, path::Path, sync::LazyLock};
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use skyhook::config::mode::Instructions;
 use skyhook::{
-    db::{Db, DbResult, Dictionaries, Seeding, bytes, enum_column, params},
+    db::{Cells, Db, DbResult, Dictionaries, Seeding, params},
     session::{ExtensionDb, ProductImage, Schema, SessionError},
 };
 use skyhook_display::config::mode::{Mode, ModeName};
@@ -14,56 +14,20 @@ use skyhook_display::tool::policy::Capability;
 use super::*;
 use crate::cvss::Severity;
 
-/// The research tables every security session keeps beside its journal. Changes to
-/// derived views also need a step here: existing sessions store their definitions.
-pub(crate) const SCHEMA: Schema = Schema::extended(
-    ProductImage::layered(
-        "research",
-        concat!(
-            include_str!("schema.sql"),
-            include_str!("derived.sql"),
-            include_str!("search.sql"),
-            crate::store::ledger::views::derived_views!()
-        ),
-        &[(4, merge_probes)],
-    ),
-    seed,
-);
+/// The statements creating the research tables and the views over them.
+static DDL: LazyLock<String> = LazyLock::new(|| {
+    [
+        include_str!("schema.sql"),
+        include_str!("derived.sql"),
+        include_str!("search.sql"),
+        &crate::store::ledger::views::derived(),
+    ]
+    .concat()
+});
 
-/// A sweep takes the paths a probe did, every component in scope is looked at, a failing
-/// deployment premise excludes a candidate by itself, and a write-up has parts. An earlier
-/// report stands whole as its summary.
-pub(in crate::store) fn merge_probes(db: &Db) -> DbResult<()> {
-    db.batch(concat!(
-        "DROP VIEW finding_scenario;
-         DROP VIEW candidate_state;
-         DROP VIEW candidate_result;
-         DROP VIEW flaw_standing;
-         DROP VIEW premise_standing;
-         ALTER TABLE run_probe RENAME TO run_location;
-         INSERT INTO run_location(kind) VALUES ('code');
-         CREATE INDEX event_examined ON event(id) WHERE kind='examined';
-         ALTER TABLE component DROP COLUMN input;
-         ALTER TABLE finding ADD COLUMN affected TEXT NOT NULL DEFAULT '';
-         ALTER TABLE finding ADD COLUMN cause TEXT NOT NULL DEFAULT '';
-         ALTER TABLE finding ADD COLUMN reproduction TEXT NOT NULL DEFAULT '';
-         ALTER TABLE finding ADD COLUMN fix TEXT NOT NULL DEFAULT '';
-         ALTER TABLE finding ADD COLUMN not_shown TEXT NOT NULL DEFAULT '';
-         UPDATE task SET phase='sweep' WHERE phase='probe';
-         UPDATE task_node SET phase='sweep' WHERE phase='probe';
-         UPDATE candidate_verdict SET verdict='unproven' WHERE verdict='excluded';
-         DELETE FROM run_phase WHERE phase='probe';
-         DELETE FROM task_phase WHERE name='probe';
-         DELETE FROM verdict_kind WHERE name='excluded';
-         INSERT INTO event_kind(name) VALUES ('examined'),('answered');
-         DELETE FROM bearing_rule;",
-        crate::store::ledger::views::derived_views!()
-    ))?;
-    bearing_rules(db, Seeding::Fill)?;
-    crate::store::ledger::fold::rebuild(db).map_err(|error| match error {
-        Error::Db(error) => error,
-        error => corrupt(error.to_string()),
-    })
+/// The research tables every security session keeps beside its journal.
+pub(crate) fn schema() -> Schema {
+    Schema::extended(ProductImage::layered("research", &DDL), seed)
 }
 
 fn seed(db: &Db, seeding: Seeding) -> DbResult<()> {
@@ -131,24 +95,22 @@ pub(crate) struct Run {
 
 /// The run, once its session recorded it.
 fn started(db: &Db) -> Result<Option<Run>> {
-    optional(
-        db,
+    Ok(db.query_row(
         "SELECT s.public_id,r.created,r.threshold,r.workers FROM run r JOIN session s",
         Vec::new(),
         |row| {
+            let mut cells = Cells::of(row);
             Ok(Run {
-                id: SessionId::from_bytes(bytes(row.get(0)?)?),
-                created: time(row.get(1)?)?,
+                id: SessionId::from_bytes(cells.read()?),
+                created: moment(&mut cells)?,
                 options: RunOptions {
-                    threshold: enum_column(row, 2)?,
-                    workers: u16::try_from(row.get::<i64>(3)?)
-                        .ok()
-                        .and_then(std::num::NonZeroU16::new)
+                    threshold: cells.read()?,
+                    workers: NonZeroU16::new(cells.read()?)
                         .ok_or_else(|| corrupt("invalid stored worker count"))?,
                 },
             })
         },
-    )
+    )?)
 }
 
 pub(super) fn run(db: &Db) -> Result<Run> {
@@ -160,12 +122,12 @@ pub(super) fn run(db: &Db) -> Result<Run> {
 
 impl Store {
     /// The research tables of an open session, which its harness opened with
-    /// [`SCHEMA`].
+    /// [`schema`].
     pub(crate) fn of(db: &ExtensionDb) -> Self {
         Self(db.clone())
     }
 
-    /// The research of a session, when its harness opened it with [`SCHEMA`].
+    /// The research of a session, when its harness opened it with [`schema`].
     pub(crate) fn of_session(db: Option<&ExtensionDb>) -> Result<Self> {
         db.map(Self::of).ok_or(Error::NoResearch)
     }
@@ -176,7 +138,7 @@ impl Store {
         id: SessionId,
     ) -> std::result::Result<Self, SessionError> {
         let host = crate::product::Security::host();
-        Ok(Self(ExtensionDb::inspect(root, id, &host, SCHEMA).await?))
+        Ok(Self(ExtensionDb::inspect(root, id, &host, schema()).await?))
     }
 
     /// The session, which is the run.
@@ -228,12 +190,7 @@ impl Store {
                 )?;
             }
             let examined = |db: &Db| {
-                rows(
-                    db,
-                    "SELECT kind FROM run_location ORDER BY kind",
-                    Vec::new(),
-                    |row| Ok(row.get::<String>(0)?),
-                )
+                db.select::<String>("SELECT kind FROM run_location ORDER BY kind", Vec::new())
             };
             let before = examined(db)?;
             db.execute("DELETE FROM run_phase", Vec::new())?;

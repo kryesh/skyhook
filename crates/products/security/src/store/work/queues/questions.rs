@@ -1,238 +1,316 @@
 //! Question work: premises owing a settling look and flaws owing a chain.
 
+use std::cmp::Reverse;
+
 use super::*;
+use crate::store::graph::loaded::Read;
 
-/// Candidate `$c` is live: unmerged, not disproved at its current review, and resting on no
-/// failing deployment premise. A flaw only such candidates hold is chained again, for a route resting on other premises.
-macro_rules! live_candidate {
-    ($c:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM candidate_held lc WHERE lc.candidate=",
-            $c,
-            " AND lc.live)"
-        )
-    };
+/// Candidate `c` is live: unmerged, not disproved at its current review, and resting on no
+/// failing deployment premise. A flaw only such candidates hold is chained again, for a route
+/// resting on other premises.
+fn live_candidate(c: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM candidate_held lc WHERE lc.candidate={c} AND lc.live)")
 }
 
-/// Flaw `$f` is live: unmerged and suspected, on no unmerged candidate or on a live one.
-macro_rules! live_flaw {
-    ($f:expr) => {
-        concat!(
-            "(EXISTS (SELECT 1 FROM flaw_standing lf JOIN node lfn ON lfn.id=lf.node WHERE \
-             lf.node=",
-            $f,
-            " AND lfn.merged_into IS NULL AND lf.status='suspected') AND (NOT EXISTS (SELECT 1 \
-             FROM candidate_flaw lfa JOIN node lfm ON lfm.id=lfa.candidate WHERE lfa.flaw=",
-            $f,
-            " AND lfm.merged_into IS NULL) OR EXISTS (SELECT 1 FROM candidate_flaw lfb WHERE \
-             lfb.flaw=",
-            $f,
-            " AND ",
-            live_candidate!("lfb.candidate"),
-            ")))"
-        )
-    };
+/// Flaw `f` is live: unmerged and suspected, on no unmerged candidate or on a live one.
+pub(in crate::store) fn live_flaw(f: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM flaw_standing lf JOIN node lfn ON lfn.id=lf.node WHERE \
+         lf.node={f} AND lfn.merged_into IS NULL AND lf.status='suspected') AND (NOT EXISTS \
+         (SELECT 1 FROM candidate_flaw lfa JOIN node lfm ON lfm.id=lfa.candidate WHERE \
+         lfa.flaw={f} AND lfm.merged_into IS NULL) OR EXISTS (SELECT 1 FROM candidate_flaw lfb \
+         WHERE lfb.flaw={f} AND {})))",
+        live_candidate("lfb.candidate")
+    )
 }
 
-/// The recursive `above(node)` a `WITH RECURSIVE` opens with: the premises statement `$premises`
-/// selects and every premise resting on one of them at any remove.
-macro_rules! above {
-    ($premises:expr) => {
-        concat!(
-            "above(node) AS (",
-            $premises,
-            " UNION SELECT sb.premise FROM premise_basis sb JOIN above ON sb.rests_on=above.node)"
-        )
-    };
-}
-
-/// A live flaw depends on premise `$p`, or an unretracted path relies on it, or a recorded
-/// state's check relies on it while it is disputed, or on a premise resting on it at any remove,
-/// and that flaw, path or state is not outside the scope. A path entering outside the scope
-/// counts while a live candidate starting within it performs the path. What only a check rests
-/// on stands as the check recorded it until other work disputes it.
-macro_rules! relied {
-    ($p:expr) => {
-        concat!(
-            "EXISTS (WITH RECURSIVE ",
-            above!(concat!("SELECT ", $p)),
-            " SELECT 1 FROM above WHERE EXISTS (SELECT 1 FROM flaw_premise sf WHERE \
-             sf.premise=above.node AND ",
-            live_flaw!("sf.flaw"),
-            " AND NOT ",
-            $crate::store::work::scope::flaw_outside!("sf.flaw"),
-            ") OR EXISTS (SELECT 1 FROM path_premise sp JOIN path sq ON sq.node=sp.path AND \
-             sq.status!='retracted' WHERE sp.premise=above.node AND (NOT ",
-            $crate::store::work::scope::unscoped!("sp.path"),
-            " OR EXISTS (SELECT 1 FROM candidate_action sa WHERE sa.path=sp.path AND ",
-            live_candidate!("sa.candidate"),
-            " AND NOT ",
-            $crate::store::work::scope::candidate_outside!("sa.candidate"),
-            "))) OR EXISTS (SELECT 1 FROM state_premise ss JOIN state st ON st.node=ss.state AND \
-             st.status='recorded' JOIN premise_standing sd ON sd.node=ss.premise WHERE \
-             ss.premise=above.node AND NOT ",
-            $crate::store::work::scope::state_outside!("ss.state"),
-            " AND ",
-            $crate::store::ledger::standing::disputed!("sd", "decided"),
-            "))"
-        )
-    };
-}
-
-/// Premise `$p` owes a settling look: it is about the code, undecided, disputed since its
+/// Premise `p` owes a settling look: it is about the code, undecided, disputed since its
 /// decision, or decided while a premise it rests on was decided or disputed since its settle
-/// began, or since the decision itself when a review recorded it, and work [`relied`] on it is
+/// began, or since the decision itself when a review recorded it, and work relying on it is
 /// live. A deployment premise is the user's to answer.
-macro_rules! settle_owed {
-    ($p:expr) => {
-        concat!(
-            "(EXISTS (SELECT 1 FROM premise_standing so WHERE so.node=",
-            $p,
-            " AND so.scope='code' AND (so.status='undecided' OR ",
-            $crate::store::ledger::standing::disputed!("so", "decided"),
-            " OR ifnull((",
-            $crate::store::ledger::standing::undermined!("so.node"),
-            ")>coalesce(",
-            $crate::store::ledger::standing::stamp!("settle", "so.decided", "so.node"),
-            ",so.decided),0))) AND ",
-            relied!($p),
-            ")"
-        )
-    };
+pub(super) fn settle_owed(p: &str) -> String {
+    // A live flaw depends on the premise, or an unretracted path relies on it, or a recorded
+    // state's check relies on it while it is disputed, or on a premise resting on it at any
+    // remove, and that flaw, path or state is not outside the scope. A path entering outside
+    // the scope counts while a live candidate starting within it performs the path. What only
+    // a check rests on stands as the check recorded it until other work disputes it.
+    let relied = format!(
+        "EXISTS (WITH RECURSIVE above(node) AS (SELECT {p} UNION SELECT sb.premise FROM \
+         premise_basis sb JOIN above ON sb.rests_on=above.node) SELECT 1 FROM above WHERE EXISTS \
+         (SELECT 1 FROM flaw_premise sf WHERE sf.premise=above.node AND {live_flaw} AND NOT \
+         {flaw_outside}) OR EXISTS (SELECT 1 FROM path_premise sp JOIN path sq ON \
+         sq.node=sp.path AND sq.status!='retracted' WHERE sp.premise=above.node AND (NOT \
+         {unscoped} OR EXISTS (SELECT 1 FROM candidate_action sa WHERE sa.path=sp.path AND \
+         {live} AND NOT {outside}))) OR EXISTS (SELECT 1 FROM state_premise ss JOIN state st ON \
+         st.node=ss.state AND st.status='recorded' JOIN premise_standing sd ON \
+         sd.node=ss.premise WHERE ss.premise=above.node AND NOT {state_outside} AND \
+         sd.disputed))",
+        live_flaw = live_flaw("sf.flaw"),
+        flaw_outside = scope::flaw_outside("sf.flaw"),
+        unscoped = scope::unscoped("sp.path"),
+        live = live_candidate("sa.candidate"),
+        outside = scope::candidate_outside("sa.candidate"),
+        state_outside = scope::state_outside("ss.state"),
+    );
+    format!(
+        "(EXISTS (SELECT 1 FROM premise_standing so WHERE so.node={p} AND so.scope='code' AND \
+         (so.status='undecided' OR so.disputed OR \
+         ifnull(({undermined})>coalesce({stamp},so.decided),0))) AND {relied})",
+        undermined = bearing::undermined("so.node"),
+        stamp = standing::stamp(Phase::Settle, "so.decided", "so.node"),
+    )
 }
 
-/// Flaw `$f` owes a chain, unless only paths outside the scope reach it: it is suspected,
+/// Flaw `f` owes a chain, unless only paths outside the scope reach it: it is suspected,
 /// refuted but disputed since, or confirmed with something it rests on changed since, while it
 /// is on no live candidate or carries a proposal its chain decides; or it is not refuted, leaves
 /// a recorded state wrong, and no chain of it began, or an unretracted path's read of that state
 /// was recorded outside its chains since the last one began: a new reader owes it once more.
-macro_rules! chain_owed {
-    ($f:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM flaw_standing co WHERE co.node=",
-            $f,
-            " AND NOT ",
-            $crate::store::work::scope::flaw_outside!("co.node"),
-            " AND ((CASE co.status WHEN 'suspected' THEN 1 WHEN 'refuted' THEN ",
-            $crate::store::ledger::standing::disputed!("co", "judged"),
-            " ELSE ifnull(",
-            basis!("chain", "co.node"),
-            ">",
-            $crate::store::ledger::standing::stamp!("chain", "co.judged", "co.node"),
-            ",0) END AND (co.proposed IS NOT NULL OR NOT EXISTS (SELECT 1 FROM candidate_flaw cc WHERE \
-             cc.flaw=co.node AND ",
-            live_candidate!("cc.candidate"),
-            "))) OR (co.status!='refuted' AND EXISTS (SELECT 1 FROM flaw_state cs JOIN state ct ON \
-             ct.node=cs.state AND ct.status='recorded' WHERE cs.flaw=co.node) AND (NOT EXISTS \
-             (SELECT 1 FROM task_node cl WHERE cl.phase='chain' AND cl.node=co.node) OR EXISTS \
-             (SELECT 1 FROM flaw_state cs JOIN state ct ON ct.node=cs.state AND \
-             ct.status='recorded' JOIN path_state cr ON cr.state=cs.state AND cr.access='read' \
-             AND cr.event>(SELECT max(cl.basis) FROM task_node cl WHERE cl.phase='chain' AND \
-             cl.node=co.node) JOIN path cp ON cp.node=cr.path AND cp.status!='retracted' WHERE \
-             cs.flaw=co.node AND NOT ",
-            $crate::store::ledger::standing::owns!("chain", "cr.event", "co.node"),
-            ")))))"
-        )
-    };
-}
-
-/// The flaws whose locations lie in a named unit with that of one of the flaws `$flaws` selects.
-macro_rules! unit_flaws {
-    ($flaws:expr) => {
-        concat!(
-            "SELECT uf.node FROM flaw uf WHERE uf.location IN (",
-            $crate::store::graph::unit_locations!(concat!(
-                "SELECT hf.location FROM flaw hf WHERE hf.node IN (",
-                $flaws,
-                ")"
-            )),
-            ")"
-        )
-    };
-}
-
-/// How much work waits on premise `$p`'s settle, through it or a premise resting on it at any
-/// remove: 2 while the review a live candidate whose chain rests there owes waits on it, 1 while
-/// a live flaw within the scope depends there, else 0.
-macro_rules! settle_rank {
-    ($p:expr) => {
-        concat!(
-            "(WITH RECURSIVE ",
-            above!(concat!("SELECT ", $p)),
-            " SELECT CASE WHEN EXISTS (SELECT 1 FROM above WHERE EXISTS (SELECT 1 FROM (",
-            $crate::store::ledger::facts::premise_candidates!("above.node"),
-            ") rc WHERE ",
-            owing!("review", "rc.candidate"),
-            ")) THEN 2 WHEN EXISTS (SELECT 1 FROM above JOIN flaw_premise rf ON \
-             rf.premise=above.node WHERE ",
-            live_flaw!("rf.flaw"),
-            " AND NOT ",
-            $crate::store::work::scope::flaw_outside!("rf.flaw"),
-            ") THEN 1 ELSE 0 END)"
-        )
-    };
-}
-
-/// The most waited-on premises first, then in key order. Bundled by what links premises: a
-/// premise goes with every ready one resting on it at any remove, sharing a dependent flaw with
-/// it, of the chain of a live candidate resting on it, or of a flaw in a named unit with one of
-/// its flaws, and with what each of them rests on at any remove, so a premise and its sub-claims
-/// go together whichever heads.
-pub(super) const SETTLE: Sql = phase_sql!(
-    ranked settle_rank!("n.id");
-    "settle",
-    "premise",
-    settle_owed!("n.id"),
-    "1",
-    "SELECT value FROM json_each(?1) UNION SELECT premise FROM flaw_premise WHERE flaw IN \
-     (SELECT value FROM json_each(?1))",
-    concat!(
-        "WITH RECURSIVE ",
-        above!("SELECT ?1"),
-        ",below(node) AS (SELECT node FROM above UNION SELECT sp.premise FROM flaw_premise hp \
-         JOIN flaw_premise sp ON sp.flaw=hp.flaw WHERE hp.premise=?1 UNION ",
-        chain_premises!(in concat!(
-            "SELECT hc.candidate FROM (",
-            crate::store::ledger::facts::premise_candidates!("?1"),
-            ") hc WHERE ",
-            live_candidate!("hc.candidate")
-        )),
-        " UNION SELECT up.premise FROM flaw_premise up WHERE up.flaw IN (",
-        unit_flaws!("SELECT flaw FROM flaw_premise WHERE premise=?1"),
-        ") UNION SELECT bb.rests_on FROM premise_basis bb JOIN below ON bb.premise=below.node) \
-         SELECT node FROM below"
+pub(super) fn chain_owed(f: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM flaw_standing co WHERE co.node={f} AND NOT {outside} AND ((CASE \
+         co.status WHEN 'suspected' THEN 1 WHEN 'refuted' THEN {disputed} ELSE \
+         ifnull({basis}>{stamp},0) END AND (co.proposed IS NOT NULL OR NOT EXISTS (SELECT 1 FROM \
+         candidate_flaw cc WHERE cc.flaw=co.node AND {live}))) OR (co.status!='refuted' AND \
+         EXISTS (SELECT 1 FROM flaw_state cs JOIN state ct ON ct.node=cs.state AND \
+         ct.status='recorded' WHERE cs.flaw=co.node) AND (NOT EXISTS (SELECT 1 FROM task_node cl \
+         WHERE cl.phase='chain' AND cl.node=co.node) OR EXISTS (SELECT 1 FROM flaw_state cs JOIN \
+         state ct ON ct.node=cs.state AND ct.status='recorded' JOIN path_state cr ON \
+         cr.state=cs.state AND cr.access='read' AND cr.event>(SELECT max(cl.basis) FROM \
+         task_node cl WHERE cl.phase='chain' AND cl.node=co.node) JOIN path cp ON \
+         cp.node=cr.path AND cp.status!='retracted' WHERE cs.flaw=co.node AND NOT {own})))))",
+        outside = scope::flaw_outside("co.node"),
+        disputed = standing::disputed("co", "judged"),
+        basis = bearing::basis(Phase::Chain, "co.node"),
+        stamp = standing::stamp(Phase::Chain, "co.judged", "co.node"),
+        live = live_candidate("cc.candidate"),
+        own = standing::owns(Phase::Chain, "cr.event", "co.node"),
     )
-);
+}
 
-/// Ready once its neighbourhood is settled: no path stepping through its component or reading a
-/// state it leaves wrong owes a sweep, and no such state a check. A reader recorded
-/// later owes it once more. Bundled by what links flaws: a flaw goes with every ready one a live
-/// candidate holds with it, sharing a code premise with it, or in a named unit with it.
-pub(super) const CHAIN: Sql = phase_sql!(
-    "chain",
-    "flaw",
-    chain_owed!("n.id"),
-    concat!(
-        "NOT EXISTS (SELECT 1 FROM flaw rf JOIN path_step rp ON rp.component=rf.component WHERE \
-         rf.node=n.id AND ",
-        pending!("sweep", "rp.path"),
-        ") AND NOT EXISTS (SELECT 1 FROM flaw_state rw WHERE rw.flaw=n.id AND (",
-        pending!("check", "rw.state"),
-        " OR EXISTS (SELECT 1 FROM path_state rr WHERE rr.state=rw.state AND rr.access='read' \
-         AND ",
-        pending!("sweep", "rr.path"),
-        ")))"
-    ),
-    "SELECT value FROM json_each(?1)",
-    concat!(
-        "SELECT hb.flaw FROM candidate_flaw ha JOIN candidate_flaw hb ON \
-         hb.candidate=ha.candidate WHERE ha.flaw=?1 AND ",
-        live_candidate!("ha.candidate"),
-        " UNION SELECT hq.flaw FROM flaw_premise hp JOIN premise hs ON hs.node=hp.premise AND \
-         hs.scope='code' JOIN flaw_premise hq ON hq.premise=hp.premise WHERE hp.flaw=?1 UNION ",
-        unit_flaws!("SELECT ?1")
-    )
-);
+/// Hold what links each of `premises` to the others at any remove by `link`.
+fn load_closure(
+    link: &mut Read<'_, PremiseId, PremiseId>,
+    premises: impl IntoIterator<Item = PremiseId>,
+) -> Result<()> {
+    let mut seen: HashSet<PremiseId> = premises.into_iter().collect();
+    let mut last: Vec<PremiseId> = seen.iter().copied().collect();
+    while !last.is_empty() {
+        link.load(last.iter().copied())?;
+        let next = last.iter().flat_map(|&premise| link.of(premise));
+        last = next
+            .copied()
+            .filter(|&premise| seen.insert(premise))
+            .collect();
+    }
+    Ok(())
+}
+
+/// `premises` and every premise `link` leads to from one of them at any remove, held.
+fn closure(
+    link: &Read<'_, PremiseId, PremiseId>,
+    premises: impl IntoIterator<Item = PremiseId>,
+) -> Vec<PremiseId> {
+    let mut open: Vec<PremiseId> = premises.into_iter().collect();
+    let mut seen: HashSet<PremiseId> = open.iter().copied().collect();
+    while let Some(premise) = open.pop() {
+        let linked = link.of(premise).iter().copied();
+        open.extend(linked.filter(|&premise| seen.insert(premise)));
+    }
+    each(seen)
+}
+
+/// How much work waits on a premise's settle, the most last.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Awaited {
+    Nothing,
+    /// A live flaw within the scope depends on it.
+    Flaw,
+    /// A candidate whose chain rests on it owes a review.
+    Review,
+}
+
+impl Queues<'_> {
+    /// Order settling looks by how much work waits on each, through its premise or one resting
+    /// on it at any remove, the most first, then in key order.
+    pub(super) fn rank_settles(&mut self, premises: &mut [NodeId]) -> Result<()> {
+        self.open(Phase::Review)?;
+        let graph = &mut self.graph;
+        load_closure(&mut graph.resting, typed(premises))?;
+        let above = |graph: &Graph, premise| closure(&graph.resting, [PremiseId::of(premise)]);
+        let above: Vec<Vec<PremiseId>> = premises.iter().map(|&id| above(graph, id)).collect();
+        let every = each(above.iter().flatten().copied());
+        graph.grounded.load(every.iter().copied())?;
+        graph.depending.load(every.iter().copied())?;
+        let depending = every
+            .iter()
+            .flat_map(|&premise| graph.depending.of(premise));
+        graph.depended.load(depending.copied())?;
+        let graph = &self.graph;
+        let awaited = |premise: &PremiseId| {
+            let reviewed = |id: CandidateId| self.owes(Phase::Review, id);
+            let depended = |flaw: &FlawId| graph.depended.holds(*flaw);
+            if graph.grounded.of(*premise).iter().any(|&id| reviewed(id)) {
+                Awaited::Review
+            } else if graph.depending.of(*premise).iter().any(depended) {
+                Awaited::Flaw
+            } else {
+                Awaited::Nothing
+            }
+        };
+        let awaited: HashMap<PremiseId, Awaited> = every
+            .iter()
+            .map(|premise| (*premise, awaited(premise)))
+            .collect();
+        let rank = |above: &[PremiseId]| above.iter().map(|premise| awaited[premise]).max();
+        let mut ranked: Vec<_> = (premises.iter().zip(&above))
+            .map(|(&premise, above)| (Reverse(rank(above)), premise))
+            .collect();
+        ranked.sort_unstable();
+        for (premise, (_, ranked)) in premises.iter_mut().zip(ranked) {
+            *premise = ranked;
+        }
+        Ok(())
+    }
+
+    /// The premises bundled with each of `heads`, by what links premises: those resting on it
+    /// at any remove, sharing a dependent flaw with it, of the chain of a live candidate resting
+    /// on it, or of a flaw in a named unit with one of its flaws, and what each of them rests on
+    /// at any remove, so a premise and its sub-claims go together whichever heads.
+    pub(super) fn settles_with(
+        &mut self,
+        heads: &[NodeId],
+    ) -> Result<HashMap<NodeId, Vec<NodeId>>> {
+        let heads: Vec<PremiseId> = typed(heads).collect();
+        let graph = &mut self.graph;
+        load_closure(&mut graph.resting, heads.iter().copied())?;
+        graph.grounded.load(heads.iter().copied())?;
+        graph.depending.load(heads.iter().copied())?;
+        let depending = heads.iter().flat_map(|&head| graph.depending.of(head));
+        let depending = each(depending.copied());
+        graph.beside.load(depending.iter().copied())?;
+        let beside = depending.iter().flat_map(|&flaw| graph.beside.of(flaw));
+        graph
+            .depends
+            .load(Vec::from_iter(beside.chain(&depending).copied()))?;
+        let resting = heads.iter().flat_map(|&head| graph.grounded.of(head));
+        let resting = each(resting.copied());
+        graph.candidate.load(resting.iter().copied())?;
+        let live =
+            |graph: &Graph, id: &CandidateId| graph.candidate.one(*id).is_some_and(|c| c.live);
+        let chained = resting.into_iter().filter(|id| live(graph, id));
+        graph.grounds.load(Vec::from_iter(chained))?;
+        let linked = |graph: &Graph, head: PremiseId| {
+            let mut linked = closure(&graph.resting, [head]);
+            let depending = graph.depending.of(head).iter();
+            let flaws = depending.flat_map(|flaw| [flaw].into_iter().chain(graph.beside.of(*flaw)));
+            linked.extend(flaws.flat_map(|flaw| graph.depends.of(*flaw)));
+            let chained = graph.grounded.of(head).iter().filter(|id| live(graph, id));
+            linked.extend(chained.flat_map(|&id| graph.grounds.of(id)));
+            linked
+        };
+        let linked: Vec<Vec<PremiseId>> = heads.iter().map(|&head| linked(graph, head)).collect();
+        load_closure(&mut graph.rests, linked.iter().flatten().copied())?;
+        let below = |linked: Vec<PremiseId>| {
+            let below = closure(&graph.rests, linked).into_iter();
+            below.map(NodeId::from).collect()
+        };
+        let linked = linked.into_iter().map(below);
+        Ok(heads.iter().map(|&head| head.into()).zip(linked).collect())
+    }
+
+    /// The components a path owing a pending sweep steps through.
+    fn swept(&mut self) -> Result<&HashSet<ComponentId>> {
+        if self.swept.is_none() {
+            let mut swept = HashSet::new();
+            if self.workable(Phase::Sweep) {
+                self.open(Phase::Sweep)?;
+                let mut pending = self.kept(Phase::Sweep).to_vec();
+                self.ask(Phase::Sweep, pending.iter().copied())?;
+                pending.retain(|&path| self.pending(Phase::Sweep, path));
+                let found: Vec<ComponentId> = self.graph.db.select(
+                    "SELECT DISTINCT s.component FROM json_each(?1) j CROSS JOIN path_step s ON \
+                     s.path=j.value",
+                    params![json_list(&pending)?],
+                )?;
+                swept.extend(found);
+            }
+            self.swept = Some(swept);
+        }
+        Ok(self.swept.as_ref().expect("just read"))
+    }
+
+    /// Those of `flaws` whose chain waits: a path stepping through one's component or reading a
+    /// state it leaves wrong owes a pending sweep, or such a state a check. A reader recorded
+    /// later owes it once more.
+    pub(super) fn waiting_chains(&mut self, flaws: &[NodeId]) -> Result<HashSet<NodeId>> {
+        self.swept()?;
+        let graph = &mut self.graph;
+        graph.flaw.load(typed(flaws))?;
+        graph.wrongs.load(typed(flaws))?;
+        let wrongs = typed(flaws).flat_map(|flaw| graph.wrongs.of(flaw));
+        let wrongs: Vec<StateId> = wrongs.copied().collect();
+        graph.accessing.load(wrongs.iter().copied())?;
+        let reads = |graph: &'_ Graph<'_>, state: StateId| {
+            let reads = graph.accessing.of(state).iter().filter(|(_, write)| !write);
+            reads.map(|&(path, _)| path).collect::<Vec<PathId>>()
+        };
+        let readers: Vec<PathId> = wrongs
+            .iter()
+            .flat_map(|&state| reads(graph, state))
+            .collect();
+        self.ask(Phase::Check, wrongs)?;
+        self.ask(Phase::Sweep, readers)?;
+        let (graph, swept) = (&self.graph, self.swept.as_ref().expect("just read"));
+        let unsettled = |state: &StateId| {
+            let mut reads = reads(graph, *state).into_iter();
+            self.pending(Phase::Check, *state) || reads.any(|path| self.pending(Phase::Sweep, path))
+        };
+        let waits = |flaw: &&NodeId| {
+            let flaw = FlawId::of(**flaw);
+            let stepped = graph.flaw.one(flaw).is_some_and(|at| swept.contains(at));
+            stepped || graph.wrongs.of(flaw).iter().any(unsettled)
+        };
+        Ok(flaws.iter().filter(waits).copied().collect())
+    }
+
+    /// The flaws bundled with each of `heads`, by what links flaws: those a live candidate holds
+    /// with it, sharing a code premise with it, or in a named unit with it.
+    pub(super) fn chains_with(&mut self, heads: &[NodeId]) -> Result<HashMap<NodeId, Vec<NodeId>>> {
+        let graph = &mut self.graph;
+        let heads: Vec<FlawId> = typed(heads).collect();
+        graph.holding.load(heads.iter().copied())?;
+        let holding = heads.iter().flat_map(|&head| graph.holding.of(head));
+        let holding = each(holding.copied());
+        graph.candidate.load(holding.iter().copied())?;
+        let live =
+            |graph: &Graph, id: &CandidateId| graph.candidate.one(*id).is_some_and(|c| c.live);
+        graph.chain.load(Vec::from_iter(
+            holding.into_iter().filter(|id| live(graph, id)),
+        ))?;
+        graph.depends.load(heads.iter().copied())?;
+        let premises = heads.iter().flat_map(|&head| graph.depends.of(head));
+        let premises = each(premises.copied());
+        graph.premise.load(premises.iter().copied())?;
+        let code = |graph: &Graph, id: &PremiseId| graph.premise.one(*id).is_some_and(|p| p.code);
+        graph.depending.load(Vec::from_iter(
+            premises.into_iter().filter(|id| code(graph, id)),
+        ))?;
+        graph.beside.load(heads.iter().copied())?;
+        let linked = |head: FlawId| {
+            let holding = graph.holding.of(head).iter().filter(|id| live(graph, id));
+            let held = holding.flat_map(|&id| graph.chain.of(id));
+            let shared = graph.depends.of(head).iter().filter(|id| code(graph, id));
+            let sharing = shared.flat_map(|&premise| graph.depending.of(premise));
+            let linked = held.chain(sharing).chain(graph.beside.of(head));
+            linked.map(|&flaw| NodeId::from(flaw)).collect()
+        };
+        Ok(heads
+            .iter()
+            .map(|&head| (head.into(), linked(head)))
+            .collect())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -250,13 +328,12 @@ mod tests {
 
     /// The other ready entries in `head`'s bundle.
     fn bundled(store: &Store, phase: Phase, head: impl Into<NodeId>) -> Vec<NodeId> {
-        let spent = &Spent::default();
-        let entries = store.read(|db| partners(db, phase, head.into(), &Ready::new(spent)));
-        entries
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.node)
-            .collect()
+        let (spent, head) = (Spent::default(), head.into());
+        let bundled = store.read(|db| {
+            let bundles = Queues::new(db, &spent)?.bundles(phase, &[head])?;
+            Ok(bundles.of(head).map(|entry| entry.node).collect())
+        });
+        bundled.unwrap()
     }
 
     /// A premise's settle goes with the premises sharing a dependent flaw with it, those of the

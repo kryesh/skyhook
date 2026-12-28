@@ -2,6 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use skyhook::db::Selected;
 
 use super::super::*;
 use crate::cvss::Severity;
@@ -52,13 +53,13 @@ pub(crate) struct Head {
 }
 
 /// A neighbouring node.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct Ref {
     pub(crate) id: NodeId,
     pub(crate) title: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Selected)]
 pub(crate) struct PremiseRef {
     pub(crate) id: PremiseId,
     pub(crate) title: String,
@@ -69,7 +70,7 @@ pub(crate) struct PremiseRef {
 /// A decided premise of a flaw leaving a state wrong, which the state's check may contradict:
 /// the decision its standing rests on, the task that decision was recorded within, and how much
 /// evidence it carries.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct DecidedPremise {
     #[serde(flatten)]
     pub(crate) premise: PremiseRef,
@@ -80,24 +81,25 @@ pub(crate) struct DecidedPremise {
     pub(crate) evidence: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct FlawRef {
     pub(crate) id: FlawId,
     pub(crate) title: String,
     pub(crate) status: FlawStatus,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct CandidateRef {
     pub(crate) id: CandidateId,
     pub(crate) title: String,
     pub(crate) status: Status,
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct EvidenceView {
     pub(crate) id: EvidenceId,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[select(with = any_location)]
     pub(crate) location: Option<Location>,
     /// Where it was observed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,11 +109,12 @@ pub(crate) struct EvidenceView {
     pub(crate) event: EventId,
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct Step {
     pub(crate) position: i64,
     pub(crate) component: Ref,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[select(with = any_location)]
     pub(crate) location: Option<Location>,
     pub(crate) note: String,
 }
@@ -124,7 +127,7 @@ pub(crate) struct Trusted {
 }
 
 /// A state a path reads or writes, at the location it does.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct AccessRef {
     pub(crate) id: StateId,
     pub(crate) title: String,
@@ -137,7 +140,7 @@ pub(crate) struct AccessRef {
 
 /// The event that last marked a component inventoried, and whether that look stands: it marked it
 /// within its task, and nothing its looks rest on came since it began.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct LookView {
     pub(crate) event: EventId,
     pub(crate) current: bool,
@@ -178,7 +181,7 @@ pub(crate) struct PathView {
 }
 
 /// A path's read or write of a state, at the location it does.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct AccessView {
     pub(crate) path: Ref,
     pub(crate) access: Access,
@@ -186,7 +189,7 @@ pub(crate) struct AccessView {
 }
 
 /// An input state's trust and the read defining it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct InputView {
     /// The location of its defining read
     pub(crate) location: Location,
@@ -203,12 +206,13 @@ pub(crate) struct LiveInput {
 
 /// The event that last recorded a state's check across calls, and whether it stands: no access,
 /// edit or merge came since, and no premise its checks rest on failed or was contradicted.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct CheckView {
     pub(crate) event: EventId,
     pub(crate) note: Option<String>,
     pub(crate) current: bool,
     /// The premises its checks cleared it on.
+    #[select(default)]
     pub(crate) rests_on: Vec<PremiseRef>,
 }
 
@@ -253,7 +257,7 @@ pub(crate) struct PremiseView {
     pub(crate) rested_on_by: Vec<PremiseRef>,
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct Chained {
     pub(crate) id: CandidateId,
     pub(crate) title: String,
@@ -307,19 +311,20 @@ pub(crate) struct VerdictView {
     pub(crate) current: bool,
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct ArtifactView {
     pub(crate) path: String,
     pub(crate) role: ArtifactRole,
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct TestView {
     pub(crate) id: TestId,
     pub(crate) result: TestResult,
     pub(crate) note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) environment: Option<EnvironmentId>,
+    #[select(default)]
     pub(crate) artifacts: Vec<ArtifactView>,
 }
 
@@ -367,7 +372,7 @@ pub(crate) struct CandidateView {
 }
 
 /// A scenario a finding reports.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct Scenario {
     pub(crate) candidate: CandidateRef,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -418,12 +423,13 @@ impl NodeView {
     }
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 pub(crate) struct EnvironmentView {
     pub(crate) id: EnvironmentId,
     pub(crate) instructions: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) candidate: Option<CandidateId>,
+    #[select(default)]
     pub(crate) serves: Vec<Served>,
     pub(crate) event: EventId,
 }

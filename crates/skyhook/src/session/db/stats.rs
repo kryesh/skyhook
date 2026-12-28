@@ -8,16 +8,14 @@ use std::ops::ControlFlow::Continue;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    agent_state::{PROFILED, outcome_at},
-    decode::{job_at, model_ref, parsed},
-    requests::usage_at,
+    agent_state::{PROFILED, outcome},
     *,
 };
 use skyhook_display::identity::{AgentId, HostName, SessionId};
 use skyhook_display::job::JobRole;
 use skyhook_display::provider::{
     model::{Effort, ModelRef},
-    protocol::{UsageTotals, WireModel},
+    protocol::{Usage, UsageTotals, WireModel},
 };
 use skyhook_display::session::{EntryKind, ModelPurpose, requests::PhaseKind, stats::*};
 
@@ -32,11 +30,10 @@ const REQUESTS: &str = "FROM request_state s JOIN model_request r ON r.entry = s
 
 fn times(db: &Db) -> DbResult<(i64, i64)> {
     // Activation and closing date what they settle at the last activity.
-    let times = db.query_row(
+    let times = db.select_one(
         "SELECT coalesce((SELECT created_millis FROM entry ORDER BY seq LIMIT 1), 0), \
              coalesce(max(created_millis), 0) FROM entry",
         Vec::new(),
-        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(times.unwrap_or_default())
 }
@@ -48,7 +45,7 @@ pub(in crate::session) fn listing(
 ) -> DbResult<StatsRow> {
     let (started, finished) = times(db)?;
     let (requested, completed, tool_calls) = db
-        .query_row(
+        .select_one(
             format!(
                 "SELECT count(*), count(*) FILTER (WHERE s.phase = ?2), \
                      (SELECT count(*) {CALLS}) \
@@ -59,7 +56,6 @@ pub(in crate::session) fn listing(
                 PhaseKind::Completed,
                 ModelPurpose::Agent
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?
         .unwrap_or_default();
     let mut usage = UsageTotals::default();
@@ -70,7 +66,8 @@ pub(in crate::session) fn listing(
         Vec::new(),
         |row| {
             agents += 1;
-            let counts = usage_at(row, 0)?;
+            let mut cells = Cells::of(row);
+            let counts = cells.read::<Usage>()?;
             // Agent usage includes compactions and retries. A stored count at the
             // signed limit may have lost tokens: sum that agent's requests as the
             // full report does, saturating at u64::MAX instead.
@@ -84,9 +81,9 @@ pub(in crate::session) fn listing(
                 db.scan(
                     "SELECT input_tokens, cached_input_tokens, cache_write_input_tokens, \
                          output_tokens FROM request_state WHERE agent = ?1",
-                    params![row.get::<i64>(4)?],
+                    params![cells.integer()?],
                     |request| {
-                        usage.add(usage_at(request, 0)?);
+                        usage.add(Cells::of(request).read()?);
                         DbResult::Ok(Continue(()))
                     },
                 )?;
@@ -182,27 +179,33 @@ fn agents(db: &Db, ids: &HashMap<i64, AgentId>) -> DbResult<HashMap<i64, AgentSt
             EntryKind::CompactionFailed
         ],
         |row| {
-            let key = row.get::<i64>(0)?;
+            let mut cells = Cells::of(row);
+            let key = cells.integer()?;
             let id = &ids[&key];
-            let outcome = match outcome_at(row, 6)? {
-                Some(outcome) => AgentOutcome::of(outcome, row.get(10)?),
-                None => AgentOutcome::Running,
+            let (started, model, owner_job) = cells.read()?;
+            let name = cells
+                .read::<Option<String>>()?
+                .unwrap_or_else(|| id.default_name());
+            let outcome = match outcome(&mut cells)? {
+                Some(outcome) => AgentOutcome::of(outcome, cells.read()?),
+                None => {
+                    cells.skip(1);
+                    AgentOutcome::Running
+                }
             };
             agents.insert(
                 key,
                 AgentStats {
-                    started: time(row.get(1)?),
-                    model: Some(model_ref(&row.get::<String>(2)?, &row.get::<String>(3)?)?),
-                    owner_job: job_at(row, 4)?,
-                    name: row
-                        .get::<Option<String>>(5)?
-                        .unwrap_or_else(|| id.default_name()),
+                    started: time(started),
+                    model: Some(model),
+                    owner_job,
+                    name,
                     depth: id.depth(),
                     outcome,
                     compactions: CompactionStats {
                         requested: 0,
-                        completed: row.get(11)?,
-                        failed: row.get(12)?,
+                        completed: cells.read()?,
+                        failed: cells.read()?,
                     },
                     ..AgentStats::default()
                 },
@@ -217,13 +220,15 @@ fn agents(db: &Db, ids: &HashMap<i64, AgentId>) -> DbResult<HashMap<i64, AgentSt
         ),
         params![EntryKind::MessageCommitted],
         |row| {
-            if let Some(agent) = agents.get_mut(&row.get::<i64>(0)?) {
+            let mut cells = Cells::of(row);
+            if let Some(agent) = agents.get_mut(&cells.integer()?) {
+                let name = cells.read()?;
                 let tool = ToolStats {
-                    calls: row.get(2)?,
-                    errors: row.get(3)?,
-                    unanswered: row.get(4)?,
+                    calls: cells.read()?,
+                    errors: cells.read()?,
+                    unanswered: cells.read()?,
                 };
-                agent.tools.insert(row.get(1)?, tool);
+                agent.tools.insert(name, tool);
             }
             DbResult::Ok(Continue(()))
         },
@@ -232,13 +237,15 @@ fn agents(db: &Db, ids: &HashMap<i64, AgentId>) -> DbResult<HashMap<i64, AgentSt
         "SELECT agent, role, count(*) FROM job GROUP BY agent, role",
         Vec::new(),
         |row| {
-            if let Some(agent) = agents.get_mut(&row.get::<i64>(0)?) {
-                *match enum_column(row, 1)? {
+            let mut cells = Cells::of(row);
+            if let Some(agent) = agents.get_mut(&cells.integer()?) {
+                let (role, count): (JobRole, u64) = cells.read()?;
+                *match role {
                     JobRole::Tool | JobRole::Wait => &mut agent.jobs.tools,
                     JobRole::Agent => &mut agent.jobs.agents,
                     JobRole::Script => &mut agent.jobs.scripts,
                     JobRole::Question => &mut agent.jobs.questions,
-                } += row.get::<u64>(2)?;
+                } += count;
             }
             DbResult::Ok(Continue(()))
         },
@@ -261,17 +268,17 @@ fn requests(
         ),
         Vec::new(),
         |row| {
-            let Some(agent) = agents.get_mut(&row.get::<i64>(0)?) else {
+            let mut cells = Cells::of(row);
+            let Some(agent) = agents.get_mut(&cells.integer()?) else {
                 return Ok(Continue(()));
             };
             // Resolve the name once per model, not on every request using it.
-            let (_, model) = match models.entry(row.get::<i64>(8)?) {
+            let (_, model) = match models.entry(Cells::from(row, 8).integer()?) {
                 Entry::Occupied(m) => m.into_mut(),
                 Entry::Vacant(m) => {
-                    let Some(name) = db.query_row(
+                    let Some(name) = db.select_one(
                         "SELECT provider, name FROM model WHERE id = ?1",
                         params![*m.key()],
-                        |row| model_ref(row.get_str(0)?, row.get_str(1)?),
                     )?
                     else {
                         return Ok(Continue(()));
@@ -279,13 +286,13 @@ fn requests(
                     m.insert((name, ModelStats::default()))
                 }
             };
-            let usage = usage_at(row, 4)?;
+            let usage = Cells::from(row, 4).read()?;
             agent.usage.add(usage);
             model.usage.add(usage);
-            match enum_column(row, 1)? {
+            match cells.read()? {
                 ModelPurpose::Compaction => agent.compactions.requested += 1,
                 ModelPurpose::Agent => {
-                    let counts = RequestStats::of(enum_column(row, 2)?, row.get(3)?);
+                    let counts = RequestStats::of(cells.read()?, cells.read()?);
                     agent.requests.add(counts);
                     model.requests.add(counts);
                 }
@@ -297,7 +304,7 @@ fn requests(
 }
 
 /// A model at one reasoning effort, with the agents that ran on it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Selected)]
 pub struct ModelUse {
     /// The name its provider was asked for.
     pub model: WireModel,
@@ -307,22 +314,18 @@ pub struct ModelUse {
     pub agents: u64,
 }
 
-/// Each model the session's agents made requests of, the one of the most agents first.
+/// Each model the session's agents made requests of, the one of the most agents first. A
+/// context is one agent's, so its first request names the agent for all of them: the requests
+/// are read once down their table, and one of each context is looked up.
 pub fn models(db: &Db) -> DbResult<Vec<ModelUse>> {
-    db.query(
+    db.select(
         "SELECT p.served, p.reasoning, count(DISTINCT s.agent) AS agents \
-         FROM request_state s JOIN model_request r ON r.entry = s.request \
-         JOIN model_context c ON c.entry = r.context AND c.purpose = ?1 \
+         FROM (SELECT context, min(entry) AS entry FROM model_request GROUP BY context) x \
+         JOIN model_context c ON c.entry = x.context AND c.purpose = ?1 \
+         JOIN request_state s ON s.request = x.entry \
          JOIN model_profile p ON p.id = c.profile \
          GROUP BY p.served, p.reasoning ORDER BY agents DESC, p.served, p.reasoning",
         params![ModelPurpose::Agent],
-        |row| {
-            Ok(ModelUse {
-                model: parsed(row.get(0)?)?,
-                reasoning: optional_enum_column(row, 1)?,
-                agents: row.get(2)?,
-            })
-        },
     )
 }
 

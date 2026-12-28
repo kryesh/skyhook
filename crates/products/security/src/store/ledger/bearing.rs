@@ -4,16 +4,19 @@
 //! listing, a view would scan its tables whole for each.
 //!
 //! A basis is kept, not derived by its readers: `subject_basis` holds, for each subject of each
-//! phase, the latest event of its bearing but the environments', which a reader takes beside
-//! it. An event that is in a bearing is its latest, since events are recorded in order, so the
+//! phase, the latest event of its bearing, but the environments a sweep, a settle or a test
+//! rests on, which a reader takes beside it: one of those moves every subject there is. An
+//! event that is in a bearing is its latest, since events are recorded in order, so the
 //! row takes it ([`take`]); where an event may change which nodes a bearing reads, the latest
 //! can be an older event, and the row is derived again from the bearing itself ([`derive`]).
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-use skyhook::db::{Db, enum_column, optional_enum_column, params};
+use skyhook::db::{Cells, Db, enum_column, optional_enum_column, params};
 
-use crate::store::ledger::standing::owns;
+use crate::store::ledger::facts::sites;
+use crate::store::ledger::standing::{edited, owns, work};
 
 use crate::store::*;
 
@@ -69,302 +72,353 @@ pub(in crate::store) fn rules() -> impl Iterator<Item = [&'static str; 4]> {
     })
 }
 
-/// The events of `$phase`'s bearing on node `$n`, but those recorded within a task of
-/// `$phase` on it, by its agent or one beneath it: a phase's own work never moves what it rests
-/// on. The arms reading only an event's own effects read the nodes it names by
-/// their rule (`bearing_rule`, [`role`]); the arms reading relations a later event may change
-/// are read here. An `each` relation maps a `subject` to a `node` it reads. Bind the
-/// subject for history and rebuilds, or the node for a new event ([`HITS`]). Keep each
-/// relation a simple SELECT so SQLite can use the index at either end. `tests` reads the
-/// test records of each member, `environment` the environments recorded, and `owned`
-/// the events that gave a component each file and interface it owns. Test
-/// records bear on their candidate through `tests` alone, never `each`, which reads a node's
-/// effects down an index holding none of them. Notices read the arms whole as this stream; the
-/// [`basis`] reads each newest first down its index and stops at its first event that counts,
-/// past none older.
-macro_rules! bearing {
-    // An inventory look also rests on the files and interfaces given to its component, and on
-    // the environments for any candidate serving one of its interfaces: a served interface owes
-    // its enumeration.
-    (@arms "inventory", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "inventory", $n,
-            environment concat!(
-                "ev.candidate IS NULL AND EXISTS (SELECT 1 FROM environment_interface ei JOIN \
-                 component_interface vi ON vi.interface=ei.interface WHERE ei.environment=ev.id \
-                 AND vi.component=",
-                $n,
-                ")"
-            ); owned)
-    };
-    // A sweep also rests on the environments that may show what one of its path's sites does: a
-    // new one gives an unfinished sweep fresh tries, and one of code alone none.
-    (@arms "sweep", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "sweep", $n,
-            environment $crate::store::ledger::bearing::bearing!(@shows
-                $crate::store::ledger::facts::sites!($n)))
-    };
-    // Environment `ev` is for any candidate, and may show what one of the locations `$locations`
-    // selects does: an interface it serves, or a binary, which may run in it. One recorded within
-    // scheduled work, such as an agent's own copy of another, is for that work alone.
-    (@shows $locations:expr) => {
-        concat!(
-            "ev.candidate IS NULL AND NOT EXISTS (SELECT 1 FROM event_task et WHERE \
-             et.event=ev.event) AND EXISTS (SELECT 1 FROM (",
-            $locations,
-            ") es CROSS JOIN location el ON el.id=es.location WHERE el.kind='binary' OR EXISTS \
-             (SELECT 1 FROM interface_location ei CROSS JOIN environment_interface ee ON \
-             ee.environment=ev.id AND ee.interface=ei.interface WHERE ei.location=el.id))"
-        )
-    };
-    // A check also rests on the premises its clearing relies on, each with the premises merged
-    // into it, whose evidence it carries: one decided failing, or contradicting evidence on one,
-    // owes it again; one decided holding, or a merge itself, does not. Only a status sets a
-    // decision, so no other event is looked up for one.
-    (@arms "check", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "check", $n;
-            each $crate::store::ledger::bearing::bearing!(@failing),
-                "SELECT state AS subject,premise AS node FROM state_premise";
-            each $crate::store::ledger::bearing::bearing!(@failing),
-                "SELECT sp.state AS subject,pm.id AS node FROM state_premise sp JOIN node pm ON \
-                 pm.merged_into=sp.premise")
-    };
-    (@failing) => {
-        "en.effect='changed' AND (en.kind='evidence' OR (en.kind='status' AND EXISTS (SELECT 1 \
-         FROM premise_decision ef WHERE ef.event=en.event AND ef.premise=en.node AND \
-         ef.status='fails')))"
-    };
-    // A settle also rests on the decisions and disputes of the premises it rests on, and on the
-    // environments that may show what its own location does: a new one gives a premise left
-    // undecided there fresh tries.
-    (@arms "settle", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "settle", $n,
-            environment $crate::store::ledger::bearing::bearing!(@shows
-                concat!("SELECT location FROM premise WHERE node=", $n));
-            each "en.effect='changed' AND en.kind IN ('status','evidence')",
-                "SELECT premise AS subject,rests_on AS node FROM premise_basis")
-    };
-    // A chain also rests on the verdicts of the candidates holding its flaw, a disproval or a
-    // leave releasing it with fresh tries, on a premise of their chains failing, which may exclude
-    // them, and on the accesses recorded or removed of the states it leaves wrong.
-    (@arms "chain", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "chain", $n;
-            each "en.effect='standing' AND (en.kind='verdict' OR (en.kind='status' AND EXISTS \
-                  (SELECT 1 FROM premise_decision ef WHERE ef.event=en.event AND \
-                  ef.status='fails')))",
-                "SELECT flaw AS subject,candidate AS node FROM candidate_flaw";
-            each $crate::store::ledger::bearing::bearing!(@accesses),
-                "SELECT flaw AS subject,state AS node FROM flaw_state")
-    };
-    // A review rests on what its candidate's chain and actions claim, whose links name the
-    // candidate. An access of a state they touch changes neither: a flaw owes its chain a new
-    // reader of the state it leaves wrong.
-    (@arms "review", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "review", $n)
-    };
-    (@accesses) => {
-        "en.effect='standing' AND en.kind IN ('linked','unlinked')"
-    };
-    // A test also rests on the environments for its candidate, which a merge into it moves to
-    // it, or for any.
-    (@arms "test", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "test", $n,
-            environment concat!("ev.candidate=", $n),
-            environment "ev.candidate IS NULL")
-    };
-    // A report also rests on every current member's standing changes, a settled test's
-    // included. The begins of its tasks offered other reportable members than its group has now
-    // give it fresh tries, as disputes do, however the members changed, a restated result
-    // included; they are no notices.
-    (@arms "report", $n:expr, $then:ident) => {
-        $crate::store::ledger::bearing::bearing!(@$then "report", $n;
-            each "en.effect='standing'", $crate::store::ledger::bearing::bearing!(@group);
-            each "en.effect='changed'", $crate::store::ledger::bearing::bearing!(@group);
-            tests $crate::store::ledger::bearing::bearing!(@group))
-    };
-    (@group) => {
-        "SELECT r.root AS subject,r.candidate AS node FROM candidate_root r JOIN node rn ON \
-         rn.id=r.candidate WHERE rn.merged_into IS NULL"
-    };
-    (@members $n:expr, $first:expr $(, $more:expr)*) => {
-        concat!(
-            "SELECT node FROM (", $first, ") WHERE subject=", $n,
-            $(" UNION SELECT node FROM (", $more, ") WHERE subject=", $n,)*
-        )
-    };
-    // Walk each relation in the other direction, starting at the nodes named by the event.
-    (@hits $phase:tt, $n:expr $(, environment $env:expr)* $(; each $cond:expr, $($relation:expr),+)+) => {
-        concat!($($(
-            " UNION ALL SELECT '", $phase, "',s.id,'rests' FROM named en CROSS JOIN node s ON s.id IN \
-             (SELECT m.subject FROM (", $relation, ") m WHERE m.node=en.node) WHERE ", $cond,
-        )+)+)
-    };
-    // The events naming the node that bear on the phase's work by their own effects, with
-    // their rule `br`, newest first down the node's own events.
-    (@stored $phase:tt, $n:expr) => {
-        concat!(
-            "event_node eb CROSS JOIN bearing_rule br ON br.phase='",
-            $phase,
-            "' AND br.kind=eb.kind AND br.effect=eb.effect WHERE eb.node=",
-            $n,
-            " AND NOT ",
-            $crate::store::ledger::standing::owns!($phase, "eb.event", $n)
-        )
-    };
-    (@stream $phase:tt, $n:expr $(, environment $env:expr)* $(; $kind:ident $($as:expr),*)*) => {
-        concat!(
-            "SELECT ob.event FROM (SELECT eb.event FROM ",
-            $crate::store::ledger::bearing::bearing!(@stored $phase, $n),
-            $(" UNION ALL ", $crate::store::ledger::bearing::bearing!(@arm $phase, $n; $kind $($as),*),)*
-            $(" UNION ALL ", $crate::store::ledger::bearing::bearing!(@arm $phase, $n; environment $env),)*
-            ") ob"
-        )
-    };
-    (@arm $phase:tt, $n:expr; each $cond:expr, $($members:expr),+) => {
-        concat!(
-            "SELECT en.event FROM (",
-            $crate::store::ledger::bearing::bearing!(@members $n, $($members),+),
-            ") m JOIN event_node en ON en.node=m.node WHERE en.kind!='tested' AND ",
-            $cond,
-            " AND NOT ",
-            $crate::store::ledger::standing::owns!($phase, "en.event", $n)
-        )
-    };
-    (@arm $phase:tt, $n:expr; tests $member:expr) => {
-        concat!(
-            "SELECT t.event FROM (",
-            $crate::store::ledger::bearing::bearing!(@members $n, $member),
-            ") m JOIN test t ON t.candidate=m.node WHERE NOT ",
-            $crate::store::ledger::standing::owns!($phase, "t.event", $n)
-        )
-    };
-    (@arm $phase:tt, $n:expr; environment $cond:expr) => {
-        concat!(
-            "SELECT ev.event FROM environment ev WHERE ",
-            $cond,
-            " AND NOT ",
-            $crate::store::ledger::standing::owns!($phase, "ev.event", $n)
-        )
-    };
-    (@arm $phase:tt, $n:expr; owned) => {
-        concat!(
-            "SELECT bo.event FROM (SELECT bf.event FROM component_file bf WHERE bf.component=",
-            $n,
-            " UNION ALL SELECT bi.event FROM component_interface bi WHERE bi.component=",
-            $n,
-            ") bo WHERE NOT ",
-            $crate::store::ledger::standing::owns!($phase, "bo.event", $n)
-        )
-    };
-    // A standing result is current against the latest non-dispute and every related
-    // node's latest event that counts. Environments are read separately, never kept.
-    (@rested $phase:tt, $n:expr $(, environment $env:expr)* $(; $kind:ident $($as:expr),*)*) => {
-        $crate::store::ledger::bearing::bearing!(@max
-            concat!(
-                "SELECT eb.event FROM ",
-                $crate::store::ledger::bearing::bearing!(@stored $phase, $n),
-                " AND br.role!='disputes' ORDER BY eb.event DESC LIMIT 1"
-            ),
-            $phase, $n $(; $kind $($as),*)*)
-    };
-    (@read_latest $phase:tt, $n:expr $(, environment $env:expr)* $(; $kind:ident $($as:expr),*)*) => {
-        $crate::store::ledger::bearing::bearing!(@max
-            $crate::store::ledger::bearing::bearing!(@kept "latest", $phase, $n),
-            $phase, $n $(; environment $env)*)
-    };
-    (@kept $column:literal, $phase:tt, $n:expr) => {
-        concat!(
-            "SELECT sb.",
-            $column,
-            " FROM subject_basis sb WHERE sb.node=",
-            $n,
-            " AND sb.phase='",
-            $phase,
-            "'"
-        )
-    };
-    (@max $stored:expr, $phase:tt, $n:expr) => {
-        concat!("(", $stored, ")")
-    };
-    (@max $stored:expr, $phase:tt, $n:expr $(; $kinds:ident $($as:expr),*)+) => {
-        concat!(
-            "(SELECT max(event) FROM (SELECT (",
-            $stored,
-            ") AS event",
-            $(" UNION ALL SELECT (",
-                $crate::store::ledger::bearing::bearing!(@last $phase, $n; $kinds $($as),*), ")",)+
-            "))"
-        )
-    };
-    (@last $phase:tt, $n:expr $(, environment $env:expr)*; each $cond:expr, $($members:expr),+) => {
-        concat!(
-            "SELECT max((SELECT en.event FROM event_node en WHERE en.node=m.node AND \
-             en.kind!='tested' AND ",
-            $cond,
-            " AND NOT ",
-            $crate::store::ledger::standing::owns!($phase, "en.event", $n),
-            " ORDER BY en.event DESC LIMIT 1)) FROM (",
-            $crate::store::ledger::bearing::bearing!(@members $n, $($members),+),
-            ") m"
-        )
-    };
-    // A test's id orders it as its event does.
-    (@last $phase:tt, $n:expr; tests $member:expr) => {
-        concat!(
-            "SELECT max((SELECT t.event FROM test t WHERE t.candidate=m.node AND NOT ",
-            $crate::store::ledger::standing::owns!($phase, "t.event", $n),
-            " ORDER BY t.id DESC LIMIT 1)) FROM (",
-            $crate::store::ledger::bearing::bearing!(@members $n, $member),
-            ") m"
-        )
-    };
-    (@last $phase:tt, $n:expr; environment $cond:expr) => {
-        concat!(
-            $crate::store::ledger::bearing::bearing!(@arm $phase, $n; environment $cond),
-            " ORDER BY ev.event DESC LIMIT 1"
-        )
-    };
-    (@last $phase:tt, $n:expr; owned) => {
-        concat!(
-            "SELECT max(bo.event) FROM (SELECT (SELECT bf.event FROM component_file bf WHERE \
-             bf.component=",
-            $n,
-            " AND NOT ",
-            $crate::store::ledger::standing::owns!($phase, "bf.event", $n),
-            " ORDER BY bf.event DESC LIMIT 1) AS event UNION ALL SELECT (SELECT bi.event FROM \
-             component_interface bi WHERE bi.component=",
-            $n,
-            " AND NOT ",
-            $crate::store::ledger::standing::owns!($phase, "bi.event", $n),
-            " ORDER BY bi.event DESC LIMIT 1)) bo"
-        )
-    };
-    ($phase:tt, $n:expr) => {
-        $crate::store::ledger::bearing::bearing!(@arms $phase, $n, stream)
-    };
+/// One relation a phase's bearing reads beside the events naming its subject by their own
+/// effects ([`role`]): one a later event may change.
+pub(in crate::store) enum Arm {
+    /// The events naming, with one of `effects` and of `kinds` where given, a node `relation`
+    /// maps the subject to. The relation selects `subject` and `node` and stays a simple SELECT,
+    /// so that SQLite uses its index from either end: from the subject for history, each effect
+    /// read down its own index range, and from the node a new event names ([`HITS`]). Test
+    /// records never bear through one: it reads a node's effects down an index holding none.
+    Each {
+        effects: &'static [&'static str],
+        kinds: &'static str,
+        relation: &'static str,
+    },
+    /// The test records of each member `relation` gives.
+    Tests(&'static str),
+    /// The environments for no candidate serving an interface the component owns ([`SERVED`]).
+    Served,
+    /// The events that gave the component each file and interface it owns.
+    Owned,
+    /// Environments beside the kept row: the text joins them as `ev` and ends in its `WHERE`.
+    Environments(String),
+    /// The environments for no candidate, beside the kept row, that may show what one of the
+    /// locations the statement selects does: a binary, which may run in any, or an interface
+    /// one serves. One recorded within scheduled work, such as an agent's own copy of another,
+    /// is for that work alone, so the work a phase owns records none.
+    Shows(String),
 }
-pub(in crate::store) use bearing;
 
-/// Root `$r`'s reportable members are those event `$event` of its report work recorded
-/// ([`record_scenarios`]).
-macro_rules! reported_as {
-    ($event:expr, $r:expr) => {
-        concat!(
-            "(SELECT count(*)=total(x.candidate IN (SELECT candidate FROM report_scenario WHERE \
-             event=",
-            $event,
-            " AND root=",
-            $r,
-            ")) AND count(*)=(SELECT count(*) FROM report_scenario WHERE event=",
-            $event,
-            " AND root=",
-            $r,
-            ") FROM finding_scenario x WHERE x.root=",
-            $r,
-            ")"
-        )
-    };
+/// Each component with each environment for no candidate serving one of its interfaces.
+const SERVED: &str = "SELECT vi.component AS subject,ev.event FROM component_interface vi JOIN \
+     environment_interface ei ON ei.interface=vi.interface JOIN environment ev ON \
+     ev.id=ei.environment AND ev.candidate IS NULL";
+
+/// What `phase`'s work on node `n` rests on beside the events naming `n`. The row of
+/// `subject_basis` keeps the latest of all but [`Arm::Environments`] and [`Arm::Shows`]: one
+/// environment would move the row of every subject there is, so readers take those beside it.
+pub(in crate::store) fn arms(phase: Phase, n: &str) -> Vec<Arm> {
+    use Arm::*;
+    const GROUP: &str = "SELECT r.root AS subject,r.candidate AS node FROM candidate_root r \
+         JOIN node rn ON rn.id=r.candidate WHERE rn.merged_into IS NULL";
+    // One decided failing, or contradicting evidence on one. Only a status sets a decision.
+    const FAILING: &str = "(en.kind='evidence' OR (en.kind='status' AND EXISTS (SELECT 1 FROM \
+         premise_decision ef WHERE ef.event=en.event AND ef.premise=en.node AND \
+         ef.status='fails')))";
+    match phase {
+        // A served interface owes its enumeration. Few components own what one environment
+        // serves, so the kept row takes these as it takes the rest.
+        Phase::Inventory => vec![Served, Owned],
+        // A new environment gives an unfinished sweep fresh tries, and one of code alone none.
+        Phase::Sweep => vec![Shows(sites(n))],
+        // The premises its clearing relies on, each with the premises merged into it, whose
+        // evidence it carries: one failing owes the check again; one decided holding, or a
+        // merge itself, does not.
+        Phase::Check => vec![
+            Each {
+                effects: &["changed"],
+                kinds: FAILING,
+                relation: "SELECT state AS subject,premise AS node FROM state_premise",
+            },
+            Each {
+                effects: &["changed"],
+                kinds: FAILING,
+                relation: "SELECT sp.state AS subject,pm.id AS node FROM state_premise sp JOIN \
+                           node pm ON pm.merged_into=sp.premise",
+            },
+        ],
+        // The decisions and disputes of the premises it rests on, and what may show its own
+        // location: a new environment gives a premise left undecided there fresh tries.
+        Phase::Settle => vec![
+            Each {
+                effects: &["changed"],
+                kinds: "en.kind IN ('status','evidence')",
+                relation: "SELECT premise AS subject,rests_on AS node FROM premise_basis",
+            },
+            Shows(format!("SELECT location FROM premise WHERE node={n}")),
+        ],
+        // The verdicts of the candidates holding its flaw, a disproval or a leave releasing it
+        // with fresh tries, a premise of their chains failing, which may exclude them, and the
+        // accesses recorded or removed of the states it leaves wrong.
+        Phase::Chain => vec![
+            Each {
+                effects: &["standing"],
+                kinds: "(en.kind='verdict' OR (en.kind='status' AND EXISTS (SELECT 1 FROM \
+                        premise_decision ef WHERE ef.event=en.event AND ef.status='fails')))",
+                relation: "SELECT flaw AS subject,candidate AS node FROM candidate_flaw",
+            },
+            Each {
+                effects: &["standing"],
+                kinds: "en.kind IN ('linked','unlinked')",
+                relation: "SELECT flaw AS subject,state AS node FROM flaw_state",
+            },
+        ],
+        // What its candidate's chain and actions claim, whose links name the candidate. An
+        // access of a state they touch changes neither: a flaw owes its chain a new reader of
+        // the state it leaves wrong.
+        Phase::Review => vec![],
+        // The environments for its candidate, which a merge into it moves to it, or for none.
+        Phase::Test => vec![
+            Environments(format!("environment ev WHERE ev.candidate={n}")),
+            Environments("environment ev WHERE ev.candidate IS NULL".into()),
+        ],
+        // Every current member's standing changes, a settled test's included.
+        Phase::Report => vec![
+            Each {
+                effects: &["standing", "changed"],
+                kinds: "",
+                relation: GROUP,
+            },
+            Tests(GROUP),
+        ],
+    }
 }
-pub(in crate::store) use reported_as;
+
+impl Arm {
+    fn kept(&self) -> bool {
+        !matches!(self, Arm::Environments(_) | Arm::Shows(_))
+    }
+}
+
+/// An event naming a node counts for an [`Arm::Each`].
+fn counts(effects: &[&str], kinds: &str) -> String {
+    let effect = match effects {
+        [effect] => format!("en.effect='{effect}'"),
+        _ => format!("en.effect IN ('{}')", effects.join("','")),
+    };
+    match kinds {
+        "" => effect,
+        _ => format!("{effect} AND {kinds}"),
+    }
+}
+
+/// Every environment for no candidate, as `ev`, recorded outside scheduled work.
+const GENERAL: &str = "environment ev WHERE ev.candidate IS NULL AND NOT EXISTS (SELECT 1 FROM \
+     event_task et WHERE et.event=ev.event)";
+
+/// A binary is among the locations `locations` selects.
+fn binary(locations: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM ({locations}) es CROSS JOIN location el ON el.id=es.location AND \
+         el.kind='binary')"
+    )
+}
+
+/// The environments of [`GENERAL`] serving an interface among the locations `locations` selects.
+fn serving(locations: &str) -> String {
+    format!(
+        "({locations}) es CROSS JOIN interface_location ei ON ei.location=es.location CROSS JOIN \
+         environment_interface ee ON ee.interface=ei.interface CROSS JOIN environment ev ON \
+         ev.id=ee.environment AND ev.candidate IS NULL WHERE NOT EXISTS (SELECT 1 FROM \
+         event_task et WHERE et.event=ev.event)"
+    )
+}
+
+/// The events naming node `n` that bear on `phase`'s work by their own effects, with their
+/// rule `br`, from the table on: but those recorded within a task of `phase` on it, by its
+/// agent or one beneath it. A phase's own work never moves what it rests on.
+pub(in crate::store) fn stored(phase: Phase, n: &str) -> String {
+    format!(
+        "event_node eb CROSS JOIN bearing_rule br ON br.phase='{phase}' AND br.kind=eb.kind AND \
+         br.effect=eb.effect WHERE eb.node={n} AND NOT {}",
+        owns(phase, "eb.event", n)
+    )
+}
+
+/// Every event `arm` of `phase`'s bearing on node `n` reads, as statements selecting it: what
+/// notices read.
+fn every(phase: Phase, n: &str, arm: &Arm) -> Vec<String> {
+    let unowned = |event: &str| format!("NOT {}", owns(phase, event, n));
+    match arm {
+        Arm::Each {
+            effects,
+            kinds,
+            relation,
+        } => Vec::from_iter(effects.iter().map(|effect| {
+            format!(
+                "SELECT en.event FROM (SELECT node FROM ({relation}) WHERE subject={n}) m JOIN \
+                 event_node en ON en.node=m.node WHERE en.kind!='tested' AND {} AND {}",
+                counts(&[effect], kinds),
+                unowned("en.event")
+            )
+        })),
+        Arm::Tests(relation) => vec![format!(
+            "SELECT t.event FROM (SELECT node FROM ({relation}) WHERE subject={n}) m JOIN test t \
+             ON t.candidate=m.node WHERE {}",
+            unowned("t.event")
+        )],
+        Arm::Served => vec![format!(
+            "SELECT sv.event FROM ({SERVED}) sv WHERE sv.subject={n} AND {}",
+            unowned("sv.event")
+        )],
+        Arm::Owned => vec![format!(
+            "SELECT bo.event FROM (SELECT bf.event FROM component_file bf WHERE bf.component={n} \
+             UNION ALL SELECT bi.event FROM component_interface bi WHERE bi.component={n}) bo \
+             WHERE {}",
+            unowned("bo.event")
+        )],
+        Arm::Environments(from) => {
+            vec![format!(
+                "SELECT ev.event FROM {from} AND {}",
+                unowned("ev.event")
+            )]
+        }
+        // Every environment only once a binary is among the locations: the test is made before
+        // the environments are read, not of each.
+        Arm::Shows(locations) => vec![
+            format!(
+                "SELECT ev.event FROM (SELECT 1 WHERE {}) rb CROSS JOIN {GENERAL}",
+                binary(locations)
+            ),
+            format!("SELECT ev.event FROM {}", serving(locations)),
+        ],
+    }
+}
+
+/// The latest event `arm` of `phase`'s bearing on node `n` reads, as statements selecting it:
+/// each read newest first down its index, stopping at its first event that counts.
+fn last(phase: Phase, n: &str, arm: &Arm) -> Vec<String> {
+    let unowned = |event: &str| format!("NOT {}", owns(phase, event, n));
+    match arm {
+        Arm::Each {
+            effects,
+            kinds,
+            relation,
+        } => Vec::from_iter(effects.iter().map(|effect| {
+            format!(
+                "SELECT max((SELECT en.event FROM event_node en WHERE en.node=m.node AND \
+                 en.kind!='tested' AND {} AND {} ORDER BY en.event DESC LIMIT 1)) FROM (SELECT \
+                 node FROM ({relation}) WHERE subject={n}) m",
+                counts(&[effect], kinds),
+                unowned("en.event")
+            )
+        })),
+        // A test's id orders it as its event does.
+        Arm::Tests(relation) => vec![format!(
+            "SELECT max((SELECT t.event FROM test t WHERE t.candidate=m.node AND {} ORDER BY \
+             t.id DESC LIMIT 1)) FROM (SELECT node FROM ({relation}) WHERE subject={n}) m",
+            unowned("t.event")
+        )],
+        Arm::Served => vec![format!(
+            "SELECT sv.event FROM ({SERVED}) sv WHERE sv.subject={n} AND {} ORDER BY sv.event \
+             DESC LIMIT 1",
+            unowned("sv.event")
+        )],
+        Arm::Owned => vec![format!(
+            "SELECT max(bo.event) FROM (SELECT (SELECT bf.event FROM component_file bf WHERE \
+             bf.component={n} AND {} ORDER BY bf.event DESC LIMIT 1) AS event UNION ALL SELECT \
+             (SELECT bi.event FROM component_interface bi WHERE bi.component={n} AND {} ORDER BY \
+             bi.event DESC LIMIT 1)) bo",
+            unowned("bf.event"),
+            unowned("bi.event")
+        )],
+        Arm::Environments(from) => vec![format!(
+            "SELECT ev.event FROM {from} AND {} ORDER BY ev.event DESC LIMIT 1",
+            unowned("ev.event")
+        )],
+        // The newest environment of all is the same whatever the locations: one read a statement.
+        Arm::Shows(locations) => vec![
+            format!(
+                "SELECT CASE WHEN {} THEN (SELECT ev.event FROM {GENERAL} ORDER BY ev.event DESC \
+                 LIMIT 1) END",
+                binary(locations)
+            ),
+            format!("SELECT max(ev.event) FROM {}", serving(locations)),
+        ],
+    }
+}
+
+/// The greatest event of those `first` and each of `more` select, an expression.
+fn greatest(first: &str, more: impl Iterator<Item = String>) -> String {
+    let more = String::from_iter(more.map(|sql| format!(" UNION ALL SELECT ({sql})")));
+    match more.as_str() {
+        "" => format!("({first})"),
+        _ => format!("(SELECT max(event) FROM (SELECT ({first}) AS event{more}))"),
+    }
+}
+
+/// The events of `phase`'s bearing on node `n`, as a statement selecting each: its notices.
+pub(in crate::store) fn stream(phase: Phase, n: &str) -> String {
+    let arms = arms(phase, n);
+    let arms = arms.iter().flat_map(|arm| every(phase, n, arm));
+    format!(
+        "SELECT ob.event FROM (SELECT eb.event FROM {}{}) ob",
+        stored(phase, n),
+        String::from_iter(arms.map(|sql| format!(" UNION ALL {sql}")))
+    )
+}
+
+/// The latest of the environments `arms` read for `phase`'s work on node `n`, none while they
+/// read none: what a reader takes beside the kept row.
+pub(in crate::store) fn beside(phase: Phase, n: &str, arms: &[Arm]) -> String {
+    let beside = arms.iter().filter(|arm| !arm.kept());
+    greatest("SELECT NULL", beside.flat_map(|arm| last(phase, n, arm)))
+}
+
+/// The latest decision or dispute of a premise that premise `p` rests on, but those recorded
+/// within its own settle, a statement: what the one arm its settle's row keeps reads.
+pub(in crate::store) fn undermined(p: &str) -> String {
+    let arms = arms(Phase::Settle, p);
+    let kept = arms.iter().filter(|arm| arm.kept());
+    String::from_iter(kept.flat_map(|arm| last(Phase::Settle, p, arm)))
+}
+
+/// Column `column` of the row `subject_basis` keeps of `phase`'s work on node `n`, a statement:
+/// its `latest` event, the latest it `rested` on, or its latest counted edit, `edited`.
+pub(in crate::store) fn kept(column: &str, phase: Phase, n: &str) -> String {
+    format!("SELECT sb.{column} FROM subject_basis sb WHERE sb.node={n} AND sb.phase='{phase}'")
+}
+
+/// The basis of `phase`'s work on node `n`: the latest event of its bearing, or the node's
+/// latest event while its bearing holds none, so that work owed always rests on one. The latest
+/// is the kept row's, so this is the basis only of a phase whose bearing is kept whole: of a
+/// sweep, a settle and a test `Graph::basis_of` reads it with what their environments show.
+pub(in crate::store) fn basis(phase: Phase, n: &str) -> String {
+    assert!(
+        arms(phase, n).iter().all(Arm::kept),
+        "{phase} rests on more than its kept row"
+    );
+    format!(
+        "coalesce(({}),(SELECT max(event) FROM event_node WHERE node={n}))",
+        kept("latest", phase, n)
+    )
+}
+
+/// What a standing result of `phase` on node `n` is current against: its [`basis`] but for the
+/// disputes, which give its work fresh tries and move nothing it stands on.
+pub(in crate::store) fn rested(phase: Phase, n: &str) -> String {
+    format!(
+        "coalesce(({}),(SELECT max(event) FROM event_node WHERE node={n}))",
+        kept("rested", phase, n)
+    )
+}
+
+/// The merge retiring node `n` into another, none while it is live: the first merge retargeting
+/// it, as later ones only repoint it.
+pub(in crate::store) fn retirement(n: &str) -> String {
+    format!("(SELECT min(rm.event) FROM node_merge rm WHERE rm.node={n})")
+}
+
+/// Root `r`'s reportable members are those event `event` of its report work recorded
+/// ([`record_scenarios`]).
+pub(in crate::store) fn reported_as(event: &str, r: &str) -> String {
+    format!(
+        "(SELECT count(*)=total(x.candidate IN (SELECT candidate FROM report_scenario WHERE \
+         event={event} AND root={r})) AND count(*)=(SELECT count(*) FROM report_scenario WHERE \
+         event={event} AND root={r}) FROM finding_scenario x WHERE x.root={r})"
+    )
+}
 
 /// Record root `root`'s reportable members as event `event` of its report work leaves them.
 pub(in crate::store) fn record_scenarios(
@@ -381,81 +435,66 @@ pub(in crate::store) fn record_scenarios(
     Ok(())
 }
 
-/// The basis of `$phase`'s work on node `$n`: the latest event of its bearing, or the node's
-/// latest event while its bearing holds none, as an untested candidate's test, so that work
-/// owed always rests on one. `rested` leaves out its `disputes`: what a standing result is
-/// current against, which no inventory, sweep or test has. The kept row holds the latest but
-/// for the environments the phase reads, which only those and a settle do.
-macro_rules! basis {
-    ($phase:tt, $n:expr) => {
-        $crate::store::ledger::bearing::basis!(latest $phase, $n)
-    };
-    ($mode:ident $phase:tt, $n:expr) => {
-        concat!(
-            "coalesce(",
-            $crate::store::ledger::bearing::basis!(@read $mode $phase, $n),
-            ",(SELECT max(event) FROM event_node WHERE node=",
-            $n,
-            "))"
-        )
-    };
-    (@read latest $phase:tt, $n:expr) => {
-        $crate::store::ledger::bearing::bearing!(@arms $phase, $n, read_latest)
-    };
-    (@read rested $phase:tt, $n:expr) => {
-        concat!("(", $crate::store::ledger::bearing::bearing!(@kept "rested", $phase, $n), ")")
-    };
-}
-pub(in crate::store) use basis;
+/// Per phase whose bearing is kept whole, the statement reading the basis of its work on each
+/// node bound as `?1`. A sweep, a settle and a test also rest on environments, which one event
+/// would otherwise move for every subject there is: their basis is the latest of the kept row
+/// and of what those show (`Graph::basis_of`).
+pub(in crate::store) static BASES: LazyLock<ByPhase<Option<String>>> = LazyLock::new(|| {
+    ByPhase::of(|phase| {
+        let whole = arms(phase, "j.value").iter().all(Arm::kept);
+        whole.then(|| {
+            format!(
+                "SELECT j.value,{} FROM json_each(?1) j",
+                basis(phase, "j.value")
+            )
+        })
+    })
+});
 
-/// The merge retiring node `$n` into another, none while it is live: the first merge retargeting
-/// it, as later ones only repoint it.
-macro_rules! retirement {
-    ($n:expr) => {
-        concat!(
-            "(SELECT min(rm.event) FROM node_merge rm WHERE rm.node=",
-            $n,
-            ")"
-        )
-    };
-}
-pub(in crate::store) use retirement;
-
-/// Per phase, the live node `?1` names with its kind and what the phase's work on it rests on
-/// now.
-macro_rules! lookup {
-    ($phase:tt) => {
-        concat!(
-            "SELECT s.id,s.kind,",
-            basis!($phase, "s.id"),
-            " FROM node n JOIN node s ON s.id=coalesce(n.merged_into,n.id) WHERE n.id=?1"
-        )
-    };
-}
-
-/// The statement looking up a subject of `phase` with its basis.
-pub(in crate::store) const fn lookup(phase: Phase) -> &'static str {
-    crate::store::work::tasks::per_phase!(phase, lookup)
-}
-
-/// Read the named nodes once, both for the fold and for the subjects that take the event.
-/// Direct roles come from the same rules as the history walk. The other subjects read
-/// nodes the event names. For a report we can visit each member just once: a test names
-/// its candidate with a standing effect, even though history reads tests separately.
-const HITS: &str = concat!(
-    "WITH named AS MATERIALIZED (SELECT en.event,en.node,en.kind,en.effect,n.kind AS node_kind \
-     FROM event_node en CROSS JOIN node n ON n.id=en.node WHERE en.event=?1) \
-     SELECT node,node_kind,effect,NULL AS phase,NULL AS role FROM named UNION ALL \
-     SELECT DISTINCT h.node,NULL,NULL,h.phase,h.role FROM (SELECT p.name AS phase,en.node,br.role \
-     FROM named en CROSS JOIN task_phase p ON p.subject=en.node_kind CROSS JOIN bearing_rule br \
-     ON br.phase=p.name AND br.kind=en.kind AND br.effect=en.effect",
-    bearing!(@arms "check", _, hits),
-    bearing!(@arms "settle", _, hits),
-    bearing!(@arms "chain", _, hits),
-    bearing!(@hits "report", _; each "en.effect IN ('standing','changed')", bearing!(@group)),
-    ") h WHERE NOT ",
-    owns!(@ "h.phase", "?1", "h.node")
-);
+/// Read the nodes an event names once, both for the fold and for the subjects that take the
+/// event: those it names whose rule gives it a role, and those an arm leads to from a node it
+/// names, the relation walked from the node's end.
+static HITS: LazyLock<String> = LazyLock::new(|| {
+    let (mut each, mut served) = (String::new(), String::new());
+    for phase in Phase::ALL {
+        for arm in arms(phase, "s.id") {
+            match arm {
+                Arm::Each {
+                    effects,
+                    kinds,
+                    relation,
+                } => {
+                    each += &format!(
+                        " UNION ALL SELECT '{phase}',s.id,'rests' FROM named en CROSS JOIN node s \
+                         ON s.id IN (SELECT m.subject FROM ({relation}) m WHERE m.node=en.node) \
+                         WHERE {}",
+                        counts(effects, kinds)
+                    );
+                }
+                Arm::Served => {
+                    served += &format!(
+                        " UNION ALL SELECT '{phase}',sv.subject,'rests' FROM ({SERVED}) sv WHERE \
+                         sv.event=?1"
+                    );
+                }
+                // A test names its candidate with a standing effect, which the members' own arm
+                // takes; the fold derives a component's row again where an event gives it
+                // something; and no row keeps the environments beside it.
+                Arm::Tests(_) | Arm::Owned | Arm::Environments(_) | Arm::Shows(_) => {}
+            }
+        }
+    }
+    format!(
+        "WITH named AS MATERIALIZED (SELECT en.event,en.node,en.kind,en.effect,n.kind AS \
+         node_kind FROM event_node en CROSS JOIN node n ON n.id=en.node WHERE en.event=?1) SELECT \
+         node,node_kind,effect,NULL AS phase,NULL AS role FROM named UNION ALL SELECT DISTINCT \
+         h.node,NULL,NULL,h.phase,h.role FROM (SELECT p.name AS phase,en.node,br.role FROM named \
+         en CROSS JOIN task_phase p ON p.subject=en.node_kind CROSS JOIN bearing_rule br ON \
+         br.phase=p.name AND br.kind=en.kind AND br.effect=en.effect{each}{served}) h WHERE NOT \
+         EXISTS (SELECT 1 {})",
+        work("h.phase", "?1", "h.node")
+    )
+});
 
 /// Visit the nodes the event names and take it as the latest for each subject whose bearing
 /// includes it. A dispute alone gives fresh tries but leaves the rested event unchanged.
@@ -467,7 +506,7 @@ pub(super) fn take(
     mut named: impl FnMut(NodeId, NodeKind, EventEffect),
 ) -> Result<BTreeMap<Phase, BTreeMap<NodeId, BearingRole>>> {
     let mut roles = BTreeMap::<_, BTreeMap<_, _>>::new();
-    db.scan(HITS, params![event], |row| -> Result<_> {
+    db.scan(HITS.as_str(), params![event], |row| -> Result<_> {
         let node = NodeId(row.get(0)?);
         if let Some(phase) = optional_enum_column(row, 3)? {
             let role = enum_column(row, 4)?;
@@ -495,38 +534,38 @@ pub(super) fn take(
     Ok(roles)
 }
 
-/// Only a proposal on the subject itself, or a report offered other members, can give
-/// work fresh tries beyond `rested`. Read the newest direct event (disputes included)
-/// rather than searching history for a dispute. Never walk the related nodes twice.
-macro_rules! kept {
-    (@extra "report") => {
-        concat!(
-            "(SELECT max(ot.began) FROM task_node otn JOIN task ot ON ot.id=otn.task WHERE \
-             otn.phase='report' AND otn.node=n.id AND NOT ",
-            reported_as!("ot.began", "n.id"),
-            ")"
+/// Per phase, of each node bound as `?1` that is a subject of it: the latest event its work
+/// rested on, the latest non-dispute naming it and the latest of each kept arm, and the latest
+/// event that can give it fresh tries beyond that. Only a proposal on the subject itself can,
+/// or a begin of a report's task that offered other reportable members than its group has now,
+/// however the members changed, a restated result included: the newest direct event, disputes
+/// included, is read rather than history searched for a dispute.
+static DERIVED: LazyLock<ByPhase<String>> = LazyLock::new(|| {
+    ByPhase::of(|phase| {
+        let stored = stored(phase, "n.id");
+        let arms = arms(phase, "n.id");
+        let kept = arms.iter().filter(|arm| arm.kept());
+        let rested = greatest(
+            &format!(
+                "SELECT eb.event FROM {stored} AND br.role!='disputes' ORDER BY eb.event DESC \
+                 LIMIT 1"
+            ),
+            kept.flat_map(|arm| last(phase, "n.id", arm)),
+        );
+        let tries = match phase {
+            Phase::Report => format!(
+                "(SELECT max(ot.began) FROM task_node otn JOIN task ot ON ot.id=otn.task WHERE \
+                 otn.phase='report' AND otn.node=n.id AND NOT {})",
+                reported_as("ot.began", "n.id")
+            ),
+            _ => format!("(SELECT eb.event FROM {stored} ORDER BY eb.event DESC LIMIT 1)"),
+        };
+        format!(
+            "SELECT n.id,{rested},{tries} FROM json_each(?1) j CROSS JOIN node n ON n.id=j.value \
+             JOIN task_phase p ON p.name='{phase}' AND p.subject=n.kind"
         )
-    };
-    (@extra $phase:tt) => {
-        concat!(
-            "(SELECT eb.event FROM ",
-            bearing!(@stored $phase, "n.id"),
-            " ORDER BY eb.event DESC LIMIT 1)"
-        )
-    };
-    ($phase:tt) => {
-        concat!(
-            "SELECT n.id,",
-            bearing!(@arms $phase, "n.id", rested),
-            ",",
-            kept!(@extra $phase),
-            " FROM json_each(?1) j CROSS JOIN node n ON n.id=j.value JOIN task_phase p ON \
-             p.name='",
-            $phase,
-            "' AND p.subject=n.kind"
-        )
-    };
-}
+    })
+});
 
 /// Derive the basis of `phase`'s work on each of `nodes` again and keep it: those whose kept
 /// basis changed.
@@ -534,16 +573,12 @@ pub(in crate::store) fn derive(db: &Db, phase: Phase, nodes: &[NodeId]) -> Resul
     if nodes.is_empty() {
         return Ok(Vec::new());
     }
-    let sql = crate::store::work::tasks::per_phase!(phase, kept);
-    let derived = rows(db, sql, params![json_list(nodes)?], |row| {
-        let rested = row.get::<Option<i64>>(1)?;
-        let latest = rested.max(row.get::<Option<i64>>(2)?);
-        Ok((NodeId(row.get(0)?), latest, rested))
+    let derived = db.query(DERIVED[phase].as_str(), params![json_list(nodes)?], |row| {
+        let (node, rested, tries): (NodeId, Option<EventId>, _) = Cells::of(row).read()?;
+        Ok((node, rested.max(tries), rested))
     })?;
     let derived = json_list(&derived)?;
-    let node = |row: &libsql::Row| Ok(NodeId(row.get(0)?));
-    let mut changed = rows(
-        db,
+    let mut changed: Vec<NodeId> = db.select(
         "INSERT INTO subject_basis(node,phase,kind,latest,rested) SELECT \
          j.value->>0,p.name,p.subject,j.value->>1,j.value->>2 FROM json_each(?2) j JOIN \
          task_phase p ON p.name=?1 WHERE j.value->>1 IS NOT NULL ON CONFLICT(node,phase) DO \
@@ -551,47 +586,40 @@ pub(in crate::store) fn derive(db: &Db, phase: Phase, nodes: &[NodeId]) -> Resul
          subject_basis.latest!=excluded.latest OR subject_basis.rested IS NOT excluded.rested \
          RETURNING node",
         params![phase, derived.clone()],
-        node,
     )?;
     // A bearing holding no event has no row: its reader falls back on the node's latest event.
-    changed.extend(rows(
-        db,
+    changed.extend(db.select::<NodeId>(
         "DELETE FROM subject_basis WHERE phase=?1 AND node IN (SELECT j.value->>0 FROM \
          json_each(?2) j WHERE j.value->>1 IS NULL) RETURNING node",
         params![phase, derived],
-        node,
     )?);
     Ok(changed)
 }
 
-/// The latest counted edit of each node bound as `?1` that `$phase` keeps a basis on, kept
-/// beside it where its events give another.
-macro_rules! edits {
-    ($phase:tt) => {
-        concat!(
-            "UPDATE subject_basis SET edited=d.edited FROM (SELECT j.value AS node,",
-            $crate::store::ledger::standing::edited!(derived $phase, "j.value"),
-            " AS edited FROM json_each(?1) j) d WHERE subject_basis.node=d.node AND \
-             subject_basis.phase='",
-            $phase,
-            "' AND subject_basis.edited IS NOT d.edited"
-        )
-    };
-}
+/// Per phase whose standing reads one, the statement keeping the latest counted edit of each
+/// node bound as `?1` beside its basis, where its events give another.
+static EDITS: LazyLock<ByPhase<Option<String>>> = LazyLock::new(|| {
+    ByPhase::of(|phase| {
+        let read = matches!(
+            phase,
+            Phase::Settle | Phase::Chain | Phase::Review | Phase::Test
+        );
+        read.then(|| {
+            format!(
+                "UPDATE subject_basis SET edited=d.edited FROM (SELECT j.value AS node,{} AS \
+                 edited FROM json_each(?1) j) d WHERE subject_basis.node=d.node AND \
+                 subject_basis.phase='{phase}' AND subject_basis.edited IS NOT d.edited",
+                edited(phase, "j.value")
+            )
+        })
+    })
+});
 
 /// Keep the latest counted edit where a standing reads one. Each subject already has a
 /// basis on its node, which an edit moves.
-pub(super) fn edited(db: &Db, phase: Phase, nodes: &[NodeId]) -> Result<()> {
-    if nodes.is_empty() {
-        return Ok(());
+pub(super) fn keep_edits(db: &Db, phase: Phase, nodes: &[NodeId]) -> Result<()> {
+    if let (Some(sql), false) = (EDITS[phase].as_deref(), nodes.is_empty()) {
+        db.execute(sql, params![json_list(nodes)?])?;
     }
-    let sql = match phase {
-        Phase::Settle => edits!("settle"),
-        Phase::Chain => edits!("chain"),
-        Phase::Review => edits!("review"),
-        Phase::Test => edits!("test"),
-        _ => return Ok(()),
-    };
-    db.execute(sql, params![json_list(nodes)?])?;
     Ok(())
 }

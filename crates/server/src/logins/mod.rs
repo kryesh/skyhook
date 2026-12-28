@@ -722,9 +722,7 @@ fn defining(
             .iter()
             .map(|account| libsql::Value::from(account.0)),
     );
-    let found = db.query(skyhook::db::SqlText::Built(sql), values, |row| {
-        Ok(AccountId(row.get(0)?))
-    })?;
+    let found = db.select(skyhook::db::SqlText::Built(sql), values)?;
     Ok(found.into_iter().collect())
 }
 

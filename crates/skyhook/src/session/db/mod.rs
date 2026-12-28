@@ -2,10 +2,14 @@
 
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
-use libsql::{Row, Value};
+use crate::db::Row;
+use libsql::Value;
 
 use crate::{
-    db::{Db, DbError, DbResult, Dictionaries, Seeding, Sql, SqlText, params, utf8},
+    db::{
+        Cell, Cells, Db, DbError, DbResult, Dictionaries, Seeding, Selected, Sql, SqlText, params,
+        utf8,
+    },
     session::BlobError,
 };
 use skyhook_display::session::{MessageSeq, RecordSeq, RequestSeq};
@@ -30,7 +34,7 @@ pub(super) mod stats;
 mod summary;
 mod wal;
 
-pub(crate) use crate::db::{bytes, corrupt, enum_column, optional_enum_column, rejected};
+pub(crate) use crate::db::{bytes, corrupt, rejected};
 pub(super) use changes::{edits, root_changes, saved};
 pub(super) use decode::{Entries, agent_paths, decode_records, u64_of};
 pub(super) use encode::Encoder;
@@ -55,17 +59,13 @@ pub(super) use resident::{Opening, agent, opening};
 pub use stats::{ModelUse, models};
 pub use summary::prompts;
 
-pub(super) use summary::{
-    blocked, candidate, counters, host, origin, root_mode, root_prompt, summary, title,
-};
+pub(super) use summary::{blocked, counters, host, origin, root_mode, root_prompt, summary, title};
 pub(super) use wal::{COPY_PAUSE, Copies, Log};
 
 /// Store `bytes` under `digest`, their digest, once.
 pub(super) fn insert_blob(db: &Db, digest: BlobDigest, bytes: Vec<u8>) -> DbResult<()> {
     db.execute(
-        SqlText::Once(
-            "INSERT INTO blob (sha256, bytes) VALUES (?1, ?2) ON CONFLICT (sha256) DO NOTHING",
-        ),
+        "INSERT INTO blob (sha256, bytes) VALUES (?1, ?2) ON CONFLICT (sha256) DO NOTHING",
         params![digest, bytes],
     )
     .map(drop)
@@ -73,11 +73,8 @@ pub(super) fn insert_blob(db: &Db, digest: BlobDigest, bytes: Vec<u8>) -> DbResu
 
 /// The bytes stored under `digest`, checked against it.
 pub(super) fn verified_blob(db: &Db, digest: BlobDigest) -> DbResult<Result<Vec<u8>, BlobError>> {
-    let bytes = db.query_row(
-        "SELECT bytes FROM blob WHERE sha256 = ?1",
-        params![digest],
-        |row| Ok(row.get::<Vec<u8>>(0)?),
-    )?;
+    let bytes =
+        db.select_one::<Vec<u8>>("SELECT bytes FROM blob WHERE sha256 = ?1", params![digest])?;
     Ok(match bytes {
         None => Err(BlobError::Missing),
         Some(bytes) if BlobDigest::of(&bytes) != digest => Err(BlobError::HashMismatch),
@@ -119,39 +116,17 @@ sql_text!(
     skyhook_display::provider::protocol::Scope
 );
 
-/// Each connection's page cache, 32 MiB (a negative size counts KiB). A research statement
-/// revisits a few thousand pages many times over; SQLite's default 2 MiB thrashes once those
-/// tables pass a few MiB, and each miss is a read from the file.
-const PAGE_CACHE: &str = "PRAGMA cache_size = -32768;";
-
 /// The writer never checkpoints inside a commit: its session copies the log into the
-/// database when the writer is idle (see [`Copies`]). It is mapped for opening a session,
-/// which reads the resident state through it.
+/// database when the writer is idle (see [`Copies`]).
 pub(super) fn configure_writer(db: &Db) -> DbResult<()> {
     db.configure_writer()?;
-    db.batch("PRAGMA wal_autocheckpoint = 0;")?;
-    db.batch(MAPPED)?;
-    db.batch(PAGE_CACHE)
+    db.batch("PRAGMA wal_autocheckpoint = 0;")
 }
-
-/// Read through a memory map. SQLite empties a connection's own cache, and maps
-/// the file again, whenever the database changed since its last read; what survives is the
-/// kernel's page cache, which a mapped read gets back for a page fault where an unmapped one
-/// pays a read call and a copy. The size asked is clamped to the largest map this build of
-/// SQLite allows, about 2 GiB: only that much of a larger database is mapped, and the rest is
-/// read from the file. Hazard: an I/O error reading a mapped page, or the file truncated or
-/// rewritten in place by anything but SQLite, raises SIGBUS, which ends the process, where an
-/// unmapped read fails only the read.
-const MAPPED: &str = "PRAGMA mmap_size = 9223372036854775807;";
 
 fn configure_reader(db: &Db) -> DbResult<()> {
-    db.batch("PRAGMA foreign_keys = ON; PRAGMA query_only = 1;")?;
-    db.batch(MAPPED)?;
-    db.batch(PAGE_CACHE)
+    db.batch("PRAGMA foreign_keys = ON; PRAGMA query_only = 1;")
 }
 
-/// Reader checks belong inside the snapshot: a concurrent upgrade may commit
-/// between opening the connection and its first read.
 pub(super) fn opener() -> crate::db::Opener {
     std::sync::Arc::new(|path| {
         let db = Db::connect(path, crate::db::OpenMode::ReadOnly)?;

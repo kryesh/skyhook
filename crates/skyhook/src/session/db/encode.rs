@@ -258,11 +258,7 @@ impl Encoder {
             params![target],
         )?;
         let id = db
-            .query_row(
-                "SELECT id FROM target WHERE name = ?1",
-                params![target],
-                |row| Ok(row.get::<i64>(0)?),
-            )?
+            .select_one::<i64>("SELECT id FROM target WHERE name = ?1", params![target])?
             .ok_or_else(|| corrupt("target row is missing"))?;
         self.targets.insert(target.clone(), id);
         Ok(id)
@@ -271,17 +267,12 @@ impl Encoder {
 
 /// `agent`'s journal row, once it has started; an extension's tables reference it.
 pub fn agent_row(db: &Db, agent: &AgentId) -> DbResult<Option<i64>> {
-    let mut id = db.query_row(
-        "SELECT id FROM agent WHERE parent IS NULL",
-        Vec::new(),
-        |row| Ok(row.get::<i64>(0)?),
-    )?;
+    let mut id = db.select_one::<i64>("SELECT id FROM agent WHERE parent IS NULL", Vec::new())?;
     for segment in agent.path() {
         let Some(parent) = id else { break };
-        id = db.query_row(
+        id = db.select_one::<i64>(
             "SELECT id FROM agent WHERE parent = ?1 AND child_index = ?2",
             params![parent, *segment],
-            |row| Ok(row.get::<i64>(0)?),
         )?;
     }
     Ok(id)

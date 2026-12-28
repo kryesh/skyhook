@@ -6,89 +6,66 @@
 //! on, and a candidate starting on one. What is recorded outside the scope stays recorded,
 //! counted apart. What no path reaches yet is not outside it.
 
+use std::sync::LazyLock;
+
 use schemars::JsonSchema;
 use serde::Serialize;
-use skyhook::db::{Db, enum_column};
+use skyhook::db::{Db, Selected};
 
 use crate::store::*;
 
-/// Path `$p` enters outside the scope: its entry step lies in no component in scope, by its own
+/// Path `p` enters outside the scope: its entry step lies in no component in scope, by its own
 /// component or by the one owning the file it is located in.
-macro_rules! unscoped {
-    ($p:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM path_step ue JOIN component uc ON uc.node=ue.component WHERE \
-             ue.path=",
-            $p,
-            " AND ue.position=0 AND NOT uc.in_scope AND NOT EXISTS (SELECT 1 FROM code_location \
-             ul JOIN component_file uf ON uf.file=ul.file JOIN component uo ON \
-             uo.node=uf.component WHERE ul.location=ue.location AND uo.in_scope))"
-        )
-    };
+pub(in crate::store) fn unscoped(p: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM path_step ue JOIN component uc ON uc.node=ue.component WHERE \
+         ue.path={p} AND ue.position=0 AND NOT uc.in_scope AND NOT EXISTS (SELECT 1 FROM \
+         code_location ul JOIN component_file uf ON uf.file=ul.file JOIN component uo ON \
+         uo.node=uf.component WHERE ul.location=ue.location AND uo.in_scope))"
+    )
 }
-pub(in crate::store) use unscoped;
 
-/// `$reach` selects some path as `path`, and each enters outside the scope. Stop at the first
-/// in-scope path rather than checking every step through a shared component for each flaw.
-macro_rules! only_outside {
-    ($reach:expr) => {
-        concat!(
-            "EXISTS (WITH ro AS NOT MATERIALIZED (",
-            $reach,
-            ") SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM ro WHERE NOT ",
-            $crate::store::work::scope::unscoped!("ro.path"),
-            ") AND EXISTS (SELECT 1 FROM ro))"
-        )
-    };
+/// `reach` selects some path as `path`, and each enters outside the scope. It stops at the first
+/// path within the scope rather than checking every step through a shared component.
+fn only_outside(reach: &str) -> String {
+    format!(
+        "EXISTS (WITH ro AS NOT MATERIALIZED ({reach}) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM \
+         ro WHERE NOT {}) AND EXISTS (SELECT 1 FROM ro))",
+        unscoped("ro.path")
+    )
 }
-pub(in crate::store) use only_outside;
 
-/// State `$s` is reached only from outside the scope: by the unretracted paths accessing it.
-macro_rules! state_outside {
-    ($s:expr) => {
-        $crate::store::work::scope::only_outside!(concat!(
-            "SELECT sa.path FROM path_state sa JOIN path sp ON sp.node=sa.path AND \
-             sp.status!='retracted' WHERE sa.state=",
-            $s
-        ))
-    };
-}
-pub(in crate::store) use state_outside;
-
-/// Flaw `$f` is reached only from outside the scope: by the live unretracted paths stepping
+/// Flaw `f` is reached only from outside the scope: by the live unretracted paths stepping
 /// through its component, and by the entries of the live candidates holding it.
-macro_rules! flaw_outside {
-    ($f:expr) => {
-        $crate::store::work::scope::only_outside!(concat!(
-            "SELECT fs.path FROM flaw ff JOIN path_step fs ON fs.component=ff.component JOIN path \
-             fp ON fp.node=fs.path AND fp.status!='retracted' JOIN node fo ON fo.id=fs.path AND \
-             fo.merged_into IS NULL WHERE ff.node=",
-            $f,
-            " UNION ALL SELECT fa.path FROM candidate_flaw fc JOIN candidate_action fa ON \
-             fa.candidate=fc.candidate AND fa.position=0 JOIN node fm ON fm.id=fc.candidate AND \
-             fm.merged_into IS NULL WHERE fc.flaw=",
-            $f
-        ))
-    };
+pub(in crate::store) fn flaw_outside(f: &str) -> String {
+    only_outside(&format!(
+        "SELECT fs.path FROM flaw ff JOIN path_step fs ON fs.component=ff.component JOIN path fp \
+         ON fp.node=fs.path AND fp.status!='retracted' JOIN node fo ON fo.id=fs.path AND \
+         fo.merged_into IS NULL WHERE ff.node={f} UNION ALL SELECT fa.path FROM candidate_flaw \
+         fc JOIN candidate_action fa ON fa.candidate=fc.candidate AND fa.position=0 JOIN node fm \
+         ON fm.id=fc.candidate AND fm.merged_into IS NULL WHERE fc.flaw={f}"
+    ))
 }
-pub(in crate::store) use flaw_outside;
 
-/// Candidate `$c` starts outside the scope: its first action, the attacker's entry, does.
-macro_rules! candidate_outside {
-    ($c:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM candidate_action ce WHERE ce.candidate=",
-            $c,
-            " AND ce.position=0 AND ",
-            $crate::store::work::scope::unscoped!("ce.path"),
-            ")"
-        )
-    };
+/// State `s` is reached only from outside the scope: by the unretracted paths accessing it.
+pub(in crate::store) fn state_outside(s: &str) -> String {
+    only_outside(&format!(
+        "SELECT sa.path FROM path_state sa JOIN path sp ON sp.node=sa.path AND \
+         sp.status!='retracted' WHERE sa.state={s}"
+    ))
 }
-pub(in crate::store) use candidate_outside;
+
+/// Candidate `c` starts outside the scope: its first action, the attacker's entry, does.
+pub(in crate::store) fn candidate_outside(c: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM candidate_action ce WHERE ce.candidate={c} AND ce.position=0 AND \
+         {})",
+        unscoped("ce.path")
+    )
+}
 
 /// What the run holds outside its scope, owing no work.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct Outside {
     /// Live paths entering outside it.
     pub(crate) paths: u64,
@@ -110,7 +87,7 @@ pub(crate) struct Scope {
     pub(crate) assumed: Vec<Assumed>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct ScopedInterface {
     pub(crate) interface: InterfaceName,
     pub(crate) component: ComponentId,
@@ -131,69 +108,35 @@ pub(crate) struct Assumed {
     pub(crate) status: PremiseStatus,
 }
 
-/// The live recorded components in scope, as `c` and their node `n`.
-macro_rules! scoped_components {
-    () => {
-        " FROM component c JOIN node n ON n.id=c.node WHERE n.merged_into IS NULL AND \
-         c.status='recorded' AND c.in_scope"
-    };
-}
-pub(in crate::store) use scoped_components;
+/// The live recorded components in scope, as `c` and their node `n`: a statement from its
+/// `FROM` on.
+pub(in crate::store) const SCOPED: &str = " FROM component c JOIN node n ON n.id=c.node WHERE \
+     n.merged_into IS NULL AND c.status='recorded' AND c.in_scope";
+
+static COMPONENTS: LazyLock<String> =
+    LazyLock::new(|| format!("SELECT n.id,n.title{SCOPED} ORDER BY n.id"));
+static INTERFACES: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT interface,component FROM component_interface WHERE component IN (SELECT \
+         c.node{SCOPED}) ORDER BY component,interface"
+    )
+});
 
 pub(in crate::store) fn scope(db: &Db) -> Result<Scope> {
     let mut scope = Scope {
-        revision: optional(
-            db,
+        revision: db.select_one(
             "SELECT note FROM event WHERE kind='examined' ORDER BY id DESC LIMIT 1",
             Vec::new(),
-            |row| Ok(row.get(0)?),
         )?,
-        components: rows(
-            db,
-            concat!(
-                "SELECT n.id,n.title",
-                scoped_components!(),
-                " ORDER BY n.id"
-            ),
-            Vec::new(),
-            |row| {
-                Ok(Ref {
-                    id: NodeId(row.get(0)?),
-                    title: row.get(1)?,
-                })
-            },
-        )?,
-        interfaces: rows(
-            db,
-            concat!(
-                "SELECT interface,component FROM component_interface WHERE component IN (SELECT \
-                 c.node",
-                scoped_components!(),
-                ") ORDER BY component,interface"
-            ),
-            Vec::new(),
-            |row| {
-                Ok(ScopedInterface {
-                    interface: row.get::<String>(0)?.parse()?,
-                    component: ComponentId(row.get(1)?),
-                })
-            },
-        )?,
+        components: db.select(COMPONENTS.as_str(), Vec::new())?,
+        interfaces: db.select(INTERFACES.as_str(), Vec::new())?,
         excluded: Vec::new(),
         assumed: Vec::new(),
     };
-    for (premise, title, status) in rows(
-        db,
+    for (premise, title, status) in db.select(
         "SELECT p.node,n.title,p.status FROM premise_standing p JOIN node n ON n.id=p.node WHERE \
          p.scope='deployment' AND n.merged_into IS NULL ORDER BY p.node",
         Vec::new(),
-        |row| {
-            Ok((
-                PremiseId(row.get(0)?),
-                row.get::<String>(1)?,
-                enum_column::<PremiseStatus>(row, 2)?,
-            ))
-        },
     )? {
         match status {
             PremiseStatus::Fails => scope.excluded.push(Excluded { premise, title }),
@@ -213,12 +156,6 @@ pub(in crate::store) fn outside(db: &Db) -> Result<Outside> {
         "SELECT (SELECT count(*) FROM node_fact WHERE fact='outside' AND kind='path'),\
          (SELECT count(*) FROM node_fact WHERE fact='outside' AND kind='candidate')",
         Vec::new(),
-        |row| {
-            Ok(Outside {
-                paths: row.get(0)?,
-                candidates: row.get(1)?,
-            })
-        },
     )
 }
 
@@ -294,9 +231,7 @@ mod tests {
         end_job(&store, job);
 
         let owed = |phase| {
-            (store.read(|db| queues::summary(db, phase)))
-                .unwrap()
-                .into_iter()
+            (queues::tests::summary(&store, phase).into_iter())
                 .map(|(node, _)| node)
                 .collect::<Vec<_>>()
         };

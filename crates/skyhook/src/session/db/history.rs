@@ -5,7 +5,7 @@ use super::{
     decode::*,
     encode::json,
     message::{Messages, Scope, committed},
-    requests::reported_at,
+    requests::reported,
     *,
 };
 use crate::session::{CompletedRequest, Projected, Projection};
@@ -21,10 +21,9 @@ pub(in crate::session) fn latest(
     kind: EntryKind,
     through: RecordSeq,
 ) -> DbResult<Option<RecordSeq>> {
-    let found = db.query_row(
+    let found = db.select_one::<Option<RecordSeq>>(
         "SELECT max(seq) FROM entry WHERE agent = ?1 AND kind = ?2 AND seq <= ?3",
         params![agent, kind, through],
-        |row| Ok(row.get::<Option<i64>>(0)?.map(sequence)),
     )?;
     Ok(found.flatten())
 }
@@ -61,11 +60,10 @@ pub(in crate::session) fn project(
     let kinds: Vec<_> = (EntryKind::ALL.into_iter())
         .filter(|kind| kind.history_folded())
         .collect();
-    let mut entries = db.query(
+    let mut entries = db.select::<RecordSeq>(
         "SELECT seq FROM entry WHERE agent = ?1 AND seq > ?2 AND seq <= ?3 \
          AND kind IN (SELECT value FROM json_each(?4))",
         params![agent, frontier, through, json(&kinds)?],
-        entry,
     )?;
     entries.extend(latest(db, agent, EntryKind::ModelRequested, frontier)?);
     entries.sort_unstable();
@@ -85,18 +83,16 @@ pub(in crate::session) fn compaction(
     db: &Db,
     entry: RecordSeq,
 ) -> DbResult<Option<(RecordSeq, i64, Vec<MessageSeq>)>> {
-    let Some((frontier, summary)) = db.query_row(
+    let Some((frontier, summary)) = db.select_one::<(RecordSeq, i64)>(
         "SELECT frontier, message FROM compaction WHERE entry = ?1",
         params![entry],
-        |row| Ok((sequence(row.get(0)?), row.get::<i64>(1)?)),
     )?
     else {
         return Ok(None);
     };
-    let retained = db.query(
+    let retained = db.select::<MessageSeq>(
         "SELECT source FROM compaction_retained WHERE compaction = ?1 ORDER BY source",
         params![entry],
-        |row| Ok(sequence(row.get(0)?).message()),
     )?;
     Ok(Some((frontier, summary, retained)))
 }
@@ -124,10 +120,11 @@ pub(in crate::session) fn completed_requests(
             through
         ],
         |row| {
+            let mut cells = Cells::of(row);
             Ok(CompletedRequest {
-                context: sequence(row.get(0)?),
-                through: message_at(row, 1)?,
-                usage: reported_at(row, 2)?,
+                context: cells.read()?,
+                through: cells.read()?,
+                usage: reported(&mut cells)?,
             })
         },
     )
@@ -161,20 +158,22 @@ pub(in crate::session) fn exchanges(
                 MessageRole::Tool
             ],
             |row| -> DbResult<_> {
-                let member = entry(row)?.message();
+                let mut cells = Cells::of(row);
+                let member = cells.read::<MessageSeq>()?;
+                let id = cells.read::<Option<i64>>()?;
                 if members.len() == first {
                     if member != origin
-                        || optional_enum_column::<MessageRole>(row, 2)?
+                        || cells
+                            .read::<Option<MessageRole>>()?
                             .is_none_or(|role| role == MessageRole::State)
                     {
                         return Ok(ControlFlow::Break(()));
                     }
-                } else if row.get::<Option<bool>>(3)? == Some(true) {
+                } else if Cells::from(row, 3).read::<Option<bool>>()? == Some(true) {
                     return Ok(ControlFlow::Break(()));
                 }
-                let id = row
-                    .get::<Option<i64>>(1)?
-                    .ok_or_else(|| corrupt("an exchange member is not a committed message"))?;
+                let id =
+                    id.ok_or_else(|| corrupt("an exchange member is not a committed message"))?;
                 members.push(member);
                 ids.push(id);
                 Ok(ControlFlow::Continue(()))

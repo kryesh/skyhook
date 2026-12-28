@@ -475,7 +475,7 @@ impl Sessions {
                 Some(session) => Ok(session
                     .store()
                     .read(|state| (state.summary(), if prompts { state.prompt() } else { None }))),
-                None => SessionStore::discover(root, id, product, schema, prompts).await,
+                None => SessionStore::found(root, id, product, schema, prompts).await,
             }
         };
         let (read, held) = tokio::join!(summary, held);
@@ -1612,6 +1612,7 @@ pub(super) mod tests {
                             id,
                             &viewer.facts().catalog.profile.host,
                             viewer.open().schema,
+                            true,
                         );
                         let (_, prompt) = bounded(found).await.unwrap();
                         assert_eq!(prompt.as_ref().map(|text| text.as_str()), message);

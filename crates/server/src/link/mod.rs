@@ -293,7 +293,7 @@ impl Links {
             // It stated the server's versions to be admitted: only one that was out of date
             // until now changes what may route through it.
             let outdated = "SELECT 1 FROM outdated WHERE peer = ?1";
-            let hosts = match db.query_row(outdated, params![peer.id.0], |_| Ok(()))? {
+            let hosts = match db.select_one(outdated, params![peer.id.0])? {
                 Some(()) => Watched::before(db, &watched, &online, &[(peer.class, peer.id)])?,
                 None => Watched::online(db, &watched, &online, [(peer.class.kind(), peer.id)])?,
             };

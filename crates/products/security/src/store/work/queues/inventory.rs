@@ -1,153 +1,122 @@
 //! Inventory work: components in scope owing a look at their entries, which the sweeps of the
 //! paths stepping through them wait on.
 
+use std::cmp::Reverse;
+
 use super::*;
 
-/// An input state at a location component `$c` owns is unread: in the code of one of its files,
-/// in one of its files as a binary image, or on one of its interfaces. One a sweep recorded stays
-/// that work's, even once it ends: it records an input with its read on the path it sweeps,
-/// having read the flow from there. `states` lists them.
-macro_rules! unread_at {
-    (states $c:expr) => {
-        concat!(
-            unread_at!(@code $c),
-            " UNION ",
-            unread_at!(@binary $c),
-            " UNION ",
-            unread_at!(@interface $c)
+/// The unread input states at a location component `c` owns, a statement for each way it owns
+/// one: in the code of one of its files, in one of its files as a binary image, or on one of
+/// its interfaces. One a sweep recorded stays that work's, even once it ends: it records an
+/// input with its read on the path it sweeps, having read the flow from there.
+fn unread_at(c: &str) -> [String; 3] {
+    [
+        "component_file uf JOIN code_location ul ON ul.file=uf.file",
+        "component_file uf JOIN binary_location ul ON ul.image=uf.file",
+        "component_interface uf JOIN interface_location ul ON ul.interface=uf.interface",
+    ]
+    .map(|locations| {
+        format!(
+            "SELECT us.node FROM {locations} JOIN input_state uz ON uz.location=ul.location JOIN \
+             state us ON us.node=uz.state WHERE uf.component={c} AND {} AND NOT EXISTS (SELECT 1 \
+             FROM event_node uc WHERE uc.node=us.node AND uc.kind='created' AND {})",
+            facts::unread_input("us"),
+            standing::within(Phase::Sweep, "uc.event")
         )
-    };
-    ($c:expr) => {
-        concat!(
-            "(EXISTS (",
-            unread_at!(@code $c),
-            ") OR EXISTS (",
-            unread_at!(@binary $c),
-            ") OR EXISTS (",
-            unread_at!(@interface $c),
-            "))"
-        )
-    };
-    (@code $c:expr) => {
-        unread_at!(@ $c, "component_file uf JOIN code_location ul ON ul.file=uf.file")
-    };
-    (@binary $c:expr) => {
-        unread_at!(@ $c, "component_file uf JOIN binary_location ul ON ul.image=uf.file")
-    };
-    (@interface $c:expr) => {
-        unread_at!(@ $c, "component_interface uf JOIN interface_location ul ON \
-            ul.interface=uf.interface")
-    };
-    (@ $c:expr, $locations:literal) => {
-        concat!(
-            "SELECT us.node FROM ",
-            $locations,
-            " JOIN input_state uz ON uz.location=ul.location JOIN state us ON us.node=uz.state \
-             WHERE uf.component=",
-            $c,
-            " AND ",
-            $crate::store::ledger::facts::unread_input!("us"),
-            " AND NOT EXISTS (SELECT 1 FROM event_node uc WHERE uc.node=us.node AND \
-             uc.kind='created' AND ",
-            $crate::store::ledger::standing::work!(any "'sweep'", "uc.event"),
-            ")"
-        )
-    };
+    })
 }
 
-/// No look of component `$c` stands on what its looks rest on now: none marked it, or its basis
+/// No look of component `c` stands on what its looks rest on now: none marked it, or its basis
 /// moved past the one the look marking it began on. A mark recorded outside one of its looks
 /// stands on nothing.
-macro_rules! unlooked {
-    ($c:expr) => {
-        concat!(
-            "ifnull(",
-            $crate::store::ledger::bearing::basis!("inventory", $c),
-            ">(SELECT ",
-            $crate::store::ledger::standing::stamp!("inventory", "ci.event", $c),
-            " FROM component_inventory ci WHERE ci.component=",
-            $c,
-            "),1)"
-        )
-    };
+pub(in crate::store) fn unlooked(c: &str) -> String {
+    format!(
+        "ifnull({}>(SELECT {} FROM component_inventory ci WHERE ci.component={c}),1)",
+        bearing::basis(Phase::Inventory, c),
+        standing::stamp(Phase::Inventory, "ci.event", c)
+    )
 }
-pub(in crate::store) use unlooked;
 
-/// Component `$c` owes an inventory look: a recorded component in scope that is [`unlooked`], or
+/// Component `c` owes an inventory look: a recorded component in scope that is [`unlooked`], or
 /// that holds a leftover: an unread input state at its locations. A leftover is a condition of
 /// the records, not an event, so it moves no basis: the two tries at the basis its last look
 /// rested on bound the looks it owes.
-macro_rules! inventory_owed {
-    ($c:expr) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM component co WHERE co.node=",
-            $c,
-            " AND co.status='recorded' AND co.in_scope AND (",
-            unlooked!("co.node"),
-            " OR ",
-            unread_at!("co.node"),
-            "))"
-        )
-    };
-}
-
-/// No component path `$p` steps through owes a pending look, one of those [`Ready`] read as
-/// `held`: its sweep waits for them.
-macro_rules! inventoried {
-    ($p:expr) => {
-        concat!(
-            "NOT EXISTS (SELECT 1 FROM path_step ip WHERE ip.path=",
-            $p,
-            " AND ip.component IN (SELECT node FROM held))"
-        )
-    };
-}
-pub(super) use inventoried;
-
-/// The components owing a pending look, each live: those [`Ready`] binds as `held`.
-pub(super) const HELD: &str = concat!(
-    relations!(),
-    "SELECT json_group_array(w.node) FROM work_owed w WHERE w.phase='inventory' AND ",
-    workable!("inventory"),
-    " AND ",
-    unexhausted!("inventory", "w.node")
-);
-
-/// How many live unswept paths step through component `$c`: the sweeps its look holds back.
-macro_rules! waiting {
-    ($c:expr) => {
-        concat!(
-            "(SELECT count(DISTINCT ws.path) FROM path_step ws JOIN path wp ON wp.node=ws.path AND \
-             wp.status='unswept' JOIN node wn ON wn.id=ws.path AND wn.merged_into IS NULL WHERE \
-             ws.component=",
-            $c,
-            ")"
-        )
-    };
-}
-
-/// One look per component, the most waited-on first, then in map order. A look owed only for a
-/// leftover waits while another component's [`unlooked`] look is pending, one of those [`Ready`]
-/// binds as `held`: that look records the paths an input left over here may be read on. Looks
-/// owed only for leftovers hold no look back, so none waits on another.
-pub(super) const INVENTORY: Sql = Sql {
-    held: true,
-    ..phase_sql!(
-        ranked waiting!("n.id");
-        "inventory",
-        "component",
-        inventory_owed!("n.id"),
-        concat!(
-            "(",
-            unlooked!("n.id"),
-            " OR NOT EXISTS (SELECT 1 FROM held h WHERE ",
-            unlooked!("h.node"),
-            "))"
-        ),
-        "NULL",
-        "NULL"
+pub(super) fn owed(c: &str) -> String {
+    let [code, binary, interface] = unread_at("co.node");
+    format!(
+        "EXISTS (SELECT 1 FROM component co WHERE co.node={c} AND co.status='recorded' AND \
+         co.in_scope AND ({} OR (EXISTS ({code}) OR EXISTS ({binary}) OR EXISTS ({interface}))))",
+        unlooked("co.node")
     )
-};
+}
+
+/// The unread input states at the locations of component `?1`, lowest first.
+static LEFTOVER: LazyLock<String> =
+    LazyLock::new(|| format!("{} ORDER BY 1", unread_at("?1").join(" UNION ")));
+/// What the standing look of component `?1` stands on.
+static LOOKED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {} FROM component_inventory ci WHERE ci.component=?1",
+        standing::stamp(Phase::Inventory, "ci.event", "?1")
+    )
+});
+/// The files, and the interfaces, given to component `?1` after event `?2` outside its looks.
+static GIVEN: LazyLock<[String; 2]> = LazyLock::new(|| {
+    [
+        format!(
+            "SELECT bf.file FROM component_file bf WHERE bf.component=?1 AND bf.event>?2 AND NOT \
+             {} ORDER BY bf.file",
+            standing::owns(Phase::Inventory, "bf.event", "?1")
+        ),
+        format!(
+            "SELECT bi.interface FROM component_interface bi WHERE bi.component=?1 AND \
+             bi.event>?2 AND NOT {} ORDER BY bi.interface",
+            standing::owns(Phase::Inventory, "bi.event", "?1")
+        ),
+    ]
+});
+
+impl Queues<'_> {
+    /// The components owing a pending look, in key order: the sweeps of the paths stepping
+    /// through them wait for it.
+    pub(super) fn held(&mut self) -> Result<&[NodeId]> {
+        if self.held.is_none() {
+            let mut held = Vec::new();
+            if self.workable(Phase::Inventory) {
+                self.open(Phase::Inventory)?;
+                held = self.kept(Phase::Inventory).to_vec();
+                self.ask(Phase::Inventory, held.iter().copied())?;
+                held.retain(|&node| self.pending(Phase::Inventory, node));
+            }
+            self.held = Some(held);
+        }
+        Ok(self.held.as_deref().unwrap_or_default())
+    }
+
+    /// Order looks the most waited-on component first, by how many live unswept paths step
+    /// through it, then in map order.
+    pub(super) fn rank_looks(&mut self, components: &mut [NodeId]) -> Result<()> {
+        let waited = &mut self.graph.waited;
+        waited.load(typed(components))?;
+        components.sort_by_key(|&node| (Reverse(waited.one(ComponentId::of(node)).copied()), node));
+        Ok(())
+    }
+
+    /// Those of `components`, which owe a pending look, whose look waits: one owed only for a
+    /// leftover, its last look standing, does while a look owed for anything else is pending,
+    /// which records the paths an input left over here may be read on. Looks owed only for
+    /// leftovers hold no look back, so none waits on another.
+    pub(super) fn waiting_looks(&mut self, components: &[NodeId]) -> Result<HashSet<NodeId>> {
+        let held: Vec<ComponentId> = typed(self.held()?).collect();
+        let unlooked = &mut self.graph.unlooked;
+        unlooked.load(held.iter().copied().chain(typed(components)))?;
+        if !held.iter().any(|&id| unlooked.holds(id)) {
+            return Ok(HashSet::new());
+        }
+        let waiting = typed(components).filter(|&id: &ComponentId| !unlooked.holds(id));
+        Ok(waiting.map(NodeId::from).collect())
+    }
+}
 
 /// The files and interfaces given to a component since its standing look: none listed when it
 /// was given nothing.
@@ -171,56 +140,21 @@ pub(crate) struct SubjectLeftover {
 
 /// What is left over at component `node`; none when nothing is.
 pub(in crate::store) fn leftover(db: &Db, node: NodeId) -> Result<Option<SubjectLeftover>> {
-    let inputs = rows(
-        db,
-        concat!(unread_at!(states "?1"), " ORDER BY 1"),
-        params![node],
-        |row| Ok(StateId(row.get(0)?)),
-    )?;
+    let inputs: Vec<StateId> = db.select(LEFTOVER.as_str(), params![node])?;
     Ok((!inputs.is_empty()).then_some(SubjectLeftover { node, inputs }))
 }
 
 /// What component `node` was given outside its looks since the basis its standing look rested
 /// on, nothing included; none while no look of it stands.
 pub(in crate::store) fn owned(db: &Db, node: NodeId) -> Result<Option<SubjectOwned>> {
-    let Some(after) = optional(
-        db,
-        concat!(
-            "SELECT ",
-            crate::store::ledger::standing::stamp!("inventory", "ci.event", "?1"),
-            " FROM component_inventory ci WHERE ci.component=?1"
-        ),
-        params![node],
-        |row| Ok(row.get::<Option<i64>>(0)?),
-    )?
-    .flatten() else {
+    let after = db.select_one::<Option<EventId>>(LOOKED.as_str(), params![node])?;
+    let Some(after) = after.flatten() else {
         return Ok(None);
     };
-    let files = rows(
-        db,
-        concat!(
-            "SELECT bf.file FROM component_file bf WHERE bf.component=?1 AND bf.event>?2 AND NOT ",
-            crate::store::ledger::standing::owns!("inventory", "bf.event", "?1"),
-            " ORDER BY bf.file"
-        ),
-        params![node, after],
-        |row| Ok(row.get::<String>(0)?),
-    )?;
-    let interfaces = rows(
-        db,
-        concat!(
-            "SELECT bi.interface FROM component_interface bi WHERE bi.component=?1 AND \
-             bi.event>?2 AND NOT ",
-            crate::store::ledger::standing::owns!("inventory", "bi.event", "?1"),
-            " ORDER BY bi.interface"
-        ),
-        params![node, after],
-        |row| Ok(row.get::<String>(0)?.parse()?),
-    )?;
     Ok(Some(SubjectOwned {
         node,
-        files,
-        interfaces,
+        files: db.select(GIVEN[0].as_str(), params![node, after])?,
+        interfaces: db.select(GIVEN[1].as_str(), params![node, after])?,
     }))
 }
 

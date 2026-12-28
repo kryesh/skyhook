@@ -10,11 +10,11 @@
 //! flaw joining or leaving a chain at another place is only concerned.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
 
-use libsql::Row;
 use schemars::JsonSchema;
 use serde::Serialize;
-use skyhook::db::{Db, Sql, enum_column, params};
+use skyhook::db::{Db, Selected, Sql, params, spelled};
 use skyhook_display::identity::SessionId;
 
 use crate::store::ledger::fold;
@@ -70,9 +70,7 @@ impl Marks {
     /// Input state `state` is about to leave the location it holds.
     pub(in crate::store) fn vacates(&mut self, db: &Db, state: impl Into<NodeId>) -> Result<()> {
         let held = "SELECT location FROM input_state WHERE state=?1";
-        let held = optional(db, held, params![state.into()], |row| {
-            Ok(LocationId(row.get(0)?))
-        })?;
+        let held = db.select_one::<LocationId>(held, params![state.into()])?;
         self.altered.vacated.extend(held);
         Ok(())
     }
@@ -80,9 +78,7 @@ impl Marks {
     /// The check of `state` is about to rest on other premises, or on none.
     pub(in crate::store) fn releases(&mut self, db: &Db, state: impl Into<NodeId>) -> Result<()> {
         let held = "SELECT premise FROM state_premise WHERE state=?1";
-        let held = rows(db, held, params![state.into()], |row| {
-            Ok(NodeId(row.get(0)?))
-        })?;
+        let held = db.select::<NodeId>(held, params![state.into()])?;
         self.altered.released.extend(held);
         Ok(())
     }
@@ -101,7 +97,7 @@ impl Marks {
     /// accesses would: a path retracted, restored or merged away changes them.
     pub(in crate::store) fn accesses(&mut self, db: &Db, path: PathId) -> Result<()> {
         let sql = "SELECT DISTINCT state FROM path_state WHERE path=?1";
-        for state in rows(db, sql, params![path], |row| Ok(NodeId(row.get(0)?)))? {
+        for state in db.select::<NodeId>(sql, params![path])? {
             self.alone(state);
         }
         Ok(())
@@ -127,10 +123,8 @@ impl Marks {
 
     /// Mark each `(node, effect)` row `sql` selects from the moving marks bound as `?1`.
     fn carry(&mut self, db: &Db, sql: &'static str) -> Result<()> {
-        let carried = rows(db, sql, params![self.moving()?], |row| {
-            Ok((NodeId(row.get(0)?), enum_column::<EventEffect>(row, 1)?))
-        })?;
-        for (node, effect) in carried {
+        let carried: Vec<Mark> = db.select(sql, params![self.moving()?])?;
+        for Mark { node, effect } in carried {
             self.mark(node, effect);
         }
         Ok(())
@@ -164,47 +158,35 @@ impl Marks {
 /// or verdict, each recorded with whether the work owning it recorded it.
 pub(in crate::store) struct Standing {
     /// Whether event `?2` was recorded by the work owning node `?1`'s results.
-    pub(in crate::store) owns: &'static str,
+    owns: String,
     /// Whether node `?1`'s standing result is `?2`.
-    pub(in crate::store) held: &'static str,
+    held: String,
     /// Whether node `?1`'s proposal is event `?2`.
-    pub(in crate::store) proposal: &'static str,
+    proposal: String,
     /// The effect of a result its owning work records that replaces the standing one.
-    pub(in crate::store) replaced: EventEffect,
+    replaced: EventEffect,
 }
-
-/// The [`Standing`] of the results in `$view`, keyed by `$node`, whose value is `$value` and
-/// whose proposal is `$proposed`, owned by the work `$owns` holds for.
-macro_rules! standing_of {
-    ($view:literal, $node:literal, $value:literal, $proposed:literal, $owns:expr,
-        $replaced:ident) => {
-        Standing {
-            owns: concat!("SELECT ", $owns),
-            held: concat!(
-                "SELECT ",
-                $value,
-                " IS ?2 FROM ",
-                $view,
-                " WHERE ",
-                $node,
-                "=?1"
-            ),
-            proposal: concat!(
-                "SELECT ",
-                $proposed,
-                " IS ?2 FROM ",
-                $view,
-                " WHERE ",
-                $node,
-                "=?1"
-            ),
-            replaced: EventEffect::$replaced,
-        }
-    };
-}
-pub(in crate::store) use standing_of;
 
 impl Standing {
+    /// The standing of the results `view` shows, keyed by its column `node`, whose value is
+    /// its column `value` and whose proposal its column `proposed`, owned by the work `owns`
+    /// holds for.
+    pub(in crate::store) fn of(
+        view: &str,
+        node: &str,
+        value: &str,
+        proposed: &str,
+        owns: &str,
+        replaced: EventEffect,
+    ) -> Self {
+        Self {
+            owns: format!("SELECT {owns}"),
+            held: format!("SELECT {value} IS ?2 FROM {view} WHERE {node}=?1"),
+            proposal: format!("SELECT {proposed} IS ?2 FROM {view} WHERE {node}=?1"),
+            replaced,
+        }
+    }
+
     /// The effect on `node` of its result `value`, which `insert` records at `event` from `row`
     /// and whether its owning work recorded it, bound last. Recorded by the work owning it, it
     /// replaces the standing one, or only concerns it when it restates it, current or not: its
@@ -212,7 +194,7 @@ impl Standing {
     /// elsewhere, it disputes the standing one when it reads as its proposal, moving that work
     /// alone, and only concerns it when it agrees or repeats a proposal that work answered.
     pub(in crate::store) fn record<How>(
-        &self,
+        &'static self,
         db: &Db,
         node: impl Into<NodeId>,
         event: EventId,
@@ -221,15 +203,14 @@ impl Standing {
         mut row: Vec<libsql::Value>,
     ) -> Result<EventEffect> {
         let node = node.into();
-        let flag =
-            |sql, value| stored(db, sql, params![node, value], |row| Ok(row.get::<bool>(0)?));
-        let owned = flag(self.owns, event.sql())?;
-        let replaces = owned && !flag(self.held, value.sql())?;
+        let flag = |sql, value| stored::<bool>(db, sql, params![node, value]);
+        let owned = flag(self.owns.as_str(), event.sql())?;
+        let replaces = owned && !flag(self.held.as_str(), value.sql())?;
         row.push(owned.sql());
         db.execute(insert, row)?;
         Ok(if replaces {
             self.replaced
-        } else if !owned && flag(self.proposal, event.sql())? {
+        } else if !owned && flag(self.proposal.as_str(), event.sql())? {
             EventEffect::Disputes
         } else {
             EventEffect::Concerns
@@ -237,19 +218,25 @@ impl Standing {
     }
 }
 
-/// The agent of journal row `$agent` and each above it, as `line(agent,depth)` rows, its own
+/// The agent of journal row `agent` and each above it, as `line(agent,depth)` rows, its own
 /// at depth 0: a `WITH` clause, which more clauses or a statement follow.
-macro_rules! line {
-    ($agent:literal) => {
-        concat!(
-            "WITH RECURSIVE line(agent,depth) AS (SELECT ",
-            $agent,
-            ",0 UNION ALL SELECT g.parent,l.depth+1 FROM line l JOIN agent g ON g.id=l.agent \
-             WHERE g.parent IS NOT NULL)"
-        )
-    };
+pub(in crate::store) fn line(agent: &str) -> String {
+    format!(
+        "WITH RECURSIVE line(agent,depth) AS (SELECT {agent},0 UNION ALL SELECT \
+         g.parent,l.depth+1 FROM line l JOIN agent g ON g.id=l.agent WHERE g.parent IS NOT NULL)"
+    )
 }
-pub(in crate::store) use line;
+
+/// Record event `?1` within the tasks of agent `?2`'s job, or of the nearest agent above it
+/// that holds any.
+static WITHIN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{},held AS (SELECT t.id,l.depth FROM line l JOIN agent a ON a.id=l.agent JOIN task t ON \
+         t.job=a.owner_job) INSERT INTO event_task(event,task) SELECT ?1,id FROM held WHERE \
+         depth=(SELECT max(depth) FROM held)",
+        line("?2")
+    )
+});
 
 /// Record one event of `kind` by `actor`, part of the tasks of the outermost agent holding any,
 /// `actor` or one above it: `write` makes its changes knowing the event, and names the nodes it
@@ -266,15 +253,7 @@ pub(in crate::store) fn audit<T>(
         "INSERT INTO event(agent,at,kind,note) VALUES (?1,?2,?3,?4)",
         params![agent, now(), kind, note],
     )?);
-    db.execute(
-        concat!(
-            line!("?2"),
-            ",held AS (SELECT t.id,l.depth FROM line l JOIN agent a ON a.id=l.agent JOIN task t \
-             ON t.job=a.owner_job) INSERT INTO event_task(event,task) SELECT ?1,id FROM held \
-             WHERE depth=(SELECT max(depth) FROM held)"
-        ),
-        params![event, agent],
-    )?;
+    db.execute(WITHIN.as_str(), params![event, agent])?;
     let (written, marks) = write(event)?;
     let text: Vec<_> = marks
         .text
@@ -302,7 +281,7 @@ pub(in crate::store) fn audit<T>(
 }
 
 /// A node an event names and how it bears on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Selected)]
 pub(crate) struct Mark {
     pub(crate) node: NodeId,
     pub(crate) effect: EventEffect,
@@ -315,7 +294,9 @@ enum TransferKind {
     Interface,
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+spelled!(TransferKind);
+
+#[derive(Clone, Debug, Serialize, JsonSchema, Selected)]
 struct Transfer {
     kind: TransferKind,
     name: String,
@@ -343,68 +324,35 @@ impl Keyed for Event {
     }
 }
 
-/// Events read as `e`, decoded by [`event_row`] without their nodes; a condition follows.
-macro_rules! event_select {
-    () => {
-        "SELECT e.id,e.kind,e.agent,e.at,e.note FROM event e WHERE "
-    };
-}
-
 /// An event as its row holds it: its agent is a journal row, and its nodes are apart.
+#[derive(Selected)]
 struct Logged {
     id: EventId,
     kind: EventKind,
     agent: i64,
+    #[select(with = moment)]
     at: DateTime<Utc>,
     note: Option<String>,
-}
-
-fn event_row(row: &Row) -> Result<Logged> {
-    Ok(Logged {
-        id: EventId(row.get(0)?),
-        kind: enum_column(row, 1)?,
-        agent: row.get(2)?,
-        at: time(row.get(3)?)?,
-        note: row.get(4)?,
-    })
 }
 
 /// `events` with their agents and the nodes each names.
 fn completed(db: &Db, session: SessionId, events: Vec<Logged>) -> Result<Vec<Event>> {
     let ids = json_list(&events.iter().map(|event| event.id).collect::<Vec<_>>())?;
     let mut nodes = BTreeMap::<i64, Vec<Mark>>::new();
-    for (event, mark) in rows(
-        db,
+    for (event, mark) in db.select::<(i64, Mark)>(
         "SELECT en.event,en.node,en.effect FROM json_each(?1) j JOIN event_node en ON \
          en.event=j.value ORDER BY en.event,en.node",
         params![&ids],
-        |row| {
-            let mark = Mark {
-                node: NodeId(row.get(1)?),
-                effect: enum_column(row, 2)?,
-            };
-            Ok((row.get::<i64>(0)?, mark))
-        },
     )? {
         nodes.entry(event).or_default().push(mark);
     }
     let mut transfers = BTreeMap::<i64, Vec<Transfer>>::new();
-    for (event, transfer) in rows(
-        db,
+    for (event, transfer) in db.select::<(i64, Transfer)>(
         "SELECT t.event,'file',t.file,t.previous,t.recipient FROM json_each(?1) j \
          JOIN file_transfer t ON t.event=j.value UNION ALL \
          SELECT t.event,'interface',t.interface,t.previous,t.recipient FROM json_each(?1) j \
          JOIN interface_transfer t ON t.event=j.value ORDER BY 1,2,3",
         params![ids],
-        |row| {
-            let transfer = Transfer {
-                kind: enum_column(row, 1)?,
-                name: row.get(2)?,
-                from: ComponentId(row.get(3)?),
-                to: ComponentId(row.get(4)?),
-            };
-            Ok((row.get::<i64>(0)?, transfer))
-        },
     )? {
         transfers.entry(event).or_default().push(transfer);
     }
@@ -434,14 +382,12 @@ fn completed(db: &Db, session: SessionId, events: Vec<Logged>) -> Result<Vec<Eve
 
 /// The agent of journal row `row`, by its path of child indexes from the root.
 pub(in crate::store) fn agent_id(db: &Db, session: SessionId, row: i64) -> Result<AgentId> {
-    let path = rows(
-        db,
+    let path: Vec<u32> = db.select(
         "WITH RECURSIVE up(id,child,depth) AS (SELECT id,child_index,0 FROM agent WHERE id=?1 \
          UNION ALL SELECT a.id,a.child_index,up.depth+1 FROM up JOIN agent g ON g.id=up.id JOIN \
          agent a ON a.id=g.parent) SELECT child FROM up WHERE child IS NOT NULL ORDER BY depth \
          DESC",
         params![row],
-        |row| Ok(row.get::<u32>(0)?),
     )?;
     Ok((path.into_iter()).fold(AgentId::root(session), |agent, index| agent.child(index)))
 }
@@ -453,15 +399,11 @@ pub(in crate::store) fn of_job(
     job: i64,
     limit: usize,
 ) -> Result<Vec<Event>> {
-    let events = first_rows(
-        db,
-        concat!(
-            event_select!(),
-            "e.agent=(SELECT id FROM agent WHERE owner_job=?1) ORDER BY e.id"
-        ),
+    let events = db.select_up_to(
+        "SELECT e.id,e.kind,e.agent,e.at,e.note FROM event e WHERE e.agent=(SELECT id FROM agent \
+         WHERE owner_job=?1) ORDER BY e.id",
         params![job],
         limit,
-        event_row,
     )?;
     completed(db, session, events)
 }
@@ -472,20 +414,17 @@ impl Store {
         let session = self.id();
         self.read(|db| {
             let events = match node {
-                None => first_rows(
-                    db,
-                    concat!(event_select!(), "e.id>?1 ORDER BY e.id"),
+                None => db.select_up_to(
+                    "SELECT e.id,e.kind,e.agent,e.at,e.note FROM event e WHERE e.id>?1 ORDER BY \
+                     e.id",
                     params![page.after],
                     page.limit(),
-                    event_row,
                 )?,
-                Some(node) => first_rows(
-                    db,
+                Some(node) => db.select_up_to(
                     "SELECT e.id,e.kind,e.agent,e.at,e.note FROM event_node en JOIN event e ON \
                      e.id=en.event WHERE en.node=?2 AND en.event>?1 ORDER BY en.event",
                     params![page.after, node],
                     page.limit(),
-                    event_row,
                 )?,
             };
             Ok(Listing::keyset(completed(db, session, events)?, page))

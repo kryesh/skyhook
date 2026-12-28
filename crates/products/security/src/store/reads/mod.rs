@@ -1,12 +1,18 @@
 //! Reads: one node with its neighbourhood, keyset listings of live nodes, and environments.
 //! A read names the node asked for, merged or not; its view says what it was merged into.
 
-use skyhook::db::{enum_column, params};
+use skyhook::db::params;
 use skyhook_display::identity::SessionId;
 
 use self::neighbours::*;
 
 use super::*;
+
+/// Node `n` is not merged away: it is none of the merged nodes, which their index lists
+/// without their rows. For a statement over many nodes, which reads that list once.
+fn unmerged(n: &str) -> String {
+    format!("{n} NOT IN (SELECT id FROM node WHERE merged_into IS NOT NULL)")
+}
 
 mod list;
 mod narrow;
@@ -19,7 +25,7 @@ mod shelf;
 mod views;
 
 pub(crate) use list::*;
-use neighbours::{chain_premises, premise_ref};
+use neighbours::chain_premises;
 pub(super) use neighbours::{decided_premises, proposed, undecided_premises};
 pub(crate) use page::*;
 pub(crate) use reporting::*;
@@ -53,28 +59,23 @@ impl Store {
 }
 
 fn node(db: &Db, session: SessionId, id: NodeId) -> Result<NodeView> {
-    let (kind, head) = optional(
-        db,
-        "SELECT kind,title,body,merged_into FROM node WHERE id=?1",
+    let (kind, title, body, merged_into) = (db.select_one(
+        "SELECT n.kind,n.title,b.body,n.merged_into FROM node n CROSS JOIN node_body b ON \
+         b.node=n.id WHERE n.id=?1",
         params![id],
-        |row| {
-            Ok((
-                enum_column::<NodeKind>(row, 0)?,
-                Head {
-                    id,
-                    title: row.get(1)?,
-                    body: row.get(2)?,
-                    merged_into: row.get::<Option<i64>>(3)?.map(NodeId),
-                    evidence: evidence(db, id)?,
-                    tasks: tasks::of_node(db, id)?,
-                },
-            ))
-        },
-    )?
+    )?)
     .ok_or(Error::NotFound {
         record: Record::Node(None),
         id: Some(id.0),
     })?;
+    let head = Head {
+        id,
+        title,
+        body,
+        merged_into,
+        evidence: evidence(db, id)?,
+        tasks: tasks::of_node(db, id)?,
+    };
     Ok(match kind {
         NodeKind::Component => NodeView::Component(component(db, head)?),
         NodeKind::Path => NodeView::Path(path(db, head)?),
@@ -84,12 +85,6 @@ fn node(db: &Db, session: SessionId, id: NodeId) -> Result<NodeView> {
         NodeKind::Candidate => NodeView::Candidate(candidate(db, session, head)?),
         NodeKind::Finding => NodeView::Finding(finding(db, head)?),
     })
-}
-
-fn vector_column(row: &libsql::Row, at: i32) -> Result<crate::cvss::Cvss40> {
-    (row.get::<String>(at)?)
-        .parse()
-        .map_err(|_| corrupt("invalid stored vector").into())
 }
 
 #[cfg(test)]

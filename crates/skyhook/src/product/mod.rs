@@ -99,8 +99,7 @@ pub trait Product: Send + Sync + 'static {
     fn profile(&self) -> Profile;
 
     /// The journal and any tables this product adds to each session. [`Hosted::schema`]
-    /// takes the session's presentation from the product's profile. A session of this
-    /// product in a supported older format is upgraded on resume, not on listing.
+    /// takes the session's presentation from the product's profile.
     fn tables(&self) -> Schema {
         Schema::JOURNAL
     }

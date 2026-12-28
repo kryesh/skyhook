@@ -1,7 +1,7 @@
 //! Enrolment: the tokens that enrol peers, and whom a link's handshake admits.
 
 use chrono::Utc;
-use skyhook::db::{Db, DbResult, corrupt, params};
+use skyhook::db::{Cells, Db, DbResult, corrupt, params};
 use skyhook_link::{Presented, PublicKey, Purpose, Refusal, Role, Version};
 
 use super::{
@@ -9,7 +9,7 @@ use super::{
     peer::{self, Admitted, Class, Kept, MachineName, Owner, PeerId, PeerStatus},
 };
 use crate::{
-    account::{Account, AccountId, AccountName, Denied, Leave},
+    account::{Account, AccountName, Denied, Leave},
     token::Token,
 };
 
@@ -61,16 +61,15 @@ impl Links {
     /// account, whose sign-ins went with it.
     pub(crate) async fn token(&self, owner: Owner) -> Result<Token, Error> {
         let read = move |db: &Db| -> Result<_, Error> {
-            let read = |row: &libsql::Row| Token::stored(row.get(0)?);
             match owner {
                 Owner::System => {
                     let sql = "SELECT token FROM system_enrolment";
-                    let token = db.query_row(sql, Vec::new(), read)?;
+                    let token = db.select_one(sql, Vec::new())?;
                     Ok(token.ok_or_else(|| corrupt("the system's enrolment token is gone"))?)
                 }
                 Owner::Account(account) => {
                     let sql = "SELECT enrolment_token FROM account WHERE id = ?1";
-                    let token = db.query_row(sql, params![account.0], read)?;
+                    let token = db.select_one(sql, params![account.0])?;
                     Ok(token.ok_or(Denied::SignedOut)?)
                 }
             }
@@ -127,8 +126,12 @@ fn enrols(db: &Db, role: Role, hash: Vec<u8>) -> DbResult<Option<(Class, Option<
     let sql = "SELECT id, name FROM account WHERE enrolment_token_hash = ?1 \
                UNION ALL SELECT NULL, NULL FROM system_enrolment WHERE token_hash = ?1";
     let found = db.query_row(sql, params![hash], |row| {
-        Ok(match row.get::<Option<i64>>(0)? {
-            Some(id) => (Owner::Account(AccountId(id)), Some(row.get(1)?)),
+        let mut cells = Cells::of(row);
+        Ok(match cells.read()? {
+            Some(id) => (
+                Owner::Account(id),
+                Some(crate::account::stored_name(cells.text()?)?),
+            ),
             None => (Owner::System, None),
         })
     })?;
@@ -140,10 +143,7 @@ fn enrols(db: &Db, role: Role, hash: Vec<u8>) -> DbResult<Option<(Class, Option<
         (Role::Client, Owner::Account(account)) => Class::Client(account),
         (Role::Client, Owner::System) => return Ok(None),
     };
-    Ok(Some((
-        class,
-        name.map(crate::account::stored_name).transpose()?,
-    )))
+    Ok(Some((class, name)))
 }
 
 impl Links {

@@ -3,7 +3,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skyhook::db::{Db, params};
+use skyhook::db::{Db, Selected, params};
 use skyhook_base::string_newtype;
 
 use crate::store::*;
@@ -93,7 +93,7 @@ impl TryFrom<Listed<Served>> for Serves {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Selected)]
 #[serde(deny_unknown_fields)]
 #[schemars(inline)]
 pub(crate) struct Served {
@@ -160,14 +160,12 @@ impl Store {
             audit(db, actor, EventKind::Environment, None, |event| {
                 let candidate = match named {
                     Some(named) => Some(named),
-                    None => optional(
-                        db,
+                    None => db.select_one::<CandidateId>(
                         "SELECT coalesce(n.merged_into,n.id) FROM event_task et JOIN task t ON \
                          t.id=et.task JOIN task_node tn ON tn.task=t.id JOIN node n ON \
                          n.id=tn.node WHERE et.event=?1 AND t.phase='test' ORDER BY t.id DESC,\
                          tn.node LIMIT 1",
                         params![event],
-                        |row| Ok(CandidateId(row.get(0)?)),
                     )?,
                 };
                 let id = EnvironmentId(db.insert(
@@ -229,22 +227,14 @@ mod tests {
             };
             store.environment(actor, &input).unwrap()
         };
-        let prepared = |id: EnvironmentId| {
-            store
-                .read(|db| {
-                    stored(
-                        db,
-                        "SELECT candidate FROM environment WHERE id=?1",
-                        params![id],
-                        |row| Ok(row.get::<Option<i64>>(0)?),
-                    )
-                })
-                .unwrap()
+        let prepared = |id: EnvironmentId| -> Option<CandidateId> {
+            let sql = "SELECT candidate FROM environment WHERE id=?1";
+            store.read(|db| stored(db, sql, params![id])).unwrap()
         };
         let own = environment(&preparer, None);
-        assert_eq!(prepared(own), Some(kept.0));
+        assert_eq!(prepared(own), Some(kept));
         let other = validated(&store, &actor, "c").candidate;
-        assert_eq!(prepared(environment(&preparer, Some(other))), Some(other.0));
+        assert_eq!(prepared(environment(&preparer, Some(other))), Some(other));
         assert_eq!(prepared(environment(&actor, None)), None);
         let NodeView::Candidate(view) = store.node(kept.into()).unwrap() else {
             panic!()

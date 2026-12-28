@@ -1,127 +1,99 @@
 //! Each kind's neighbourhood, read in one snapshot.
 
-use std::{collections::BTreeMap, ops::ControlFlow};
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::identity,
+    ops::ControlFlow,
+    sync::LazyLock,
+};
 
-use libsql::Row;
-use skyhook::db::{Db, enum_column, optional_enum_column, params};
+use skyhook::db::{Cells, Db, DbResult, Selected, params};
 use skyhook_display::identity::SessionId;
 
-use super::{super::*, vector_column, views::*};
+use super::{super::*, views::*};
+use crate::cvss::{Cvss40, Severity};
+use crate::store::graph::loaded::Graph;
 
-fn ref_row(row: &Row) -> Result<Ref> {
-    Ok(Ref {
-        id: NodeId(row.get(0)?),
-        title: row.get(1)?,
-    })
-}
-
-/// Premises read as `p` joined to their node `n`, decoded by [`premise_ref`].
-macro_rules! premise_refs {
-    ($from:expr, $filter:literal) => {
-        concat!(
-            "SELECT p.node,n.title,p.scope,p.status FROM ",
-            $from,
-            " JOIN premise_standing p ON p.node=x.premise JOIN node n ON n.id=p.node WHERE ",
-            $filter,
-            " ORDER BY p.node"
-        )
-    };
-}
-
-pub(super) fn premise_ref(row: &Row) -> Result<PremiseRef> {
-    Ok(PremiseRef {
-        id: PremiseId(row.get(0)?),
-        title: row.get(1)?,
-        scope: enum_column(row, 2)?,
-        status: enum_column(row, 3)?,
-    })
-}
-
-fn candidate_ref(row: &Row) -> Result<CandidateRef> {
-    Ok(CandidateRef {
-        id: CandidateId(row.get(0)?),
-        title: row.get(1)?,
-        status: enum_column(row, 2)?,
-    })
-}
-
-pub(super) fn evidence(db: &Db, node: NodeId) -> Result<Vec<EvidenceView>> {
-    rows(
-        db,
-        concat!(
-            "SELECT v.id,v.stance,v.note,v.event,v.environment,",
-            location_columns!(),
-            " FROM evidence v",
-            location_joins!("v.location"),
-            " WHERE v.node=?1 ORDER BY v.id"
-        ),
-        params![node],
-        |row| {
-            Ok(EvidenceView {
-                id: EvidenceId(row.get(0)?),
-                stance: enum_column(row, 1)?,
-                note: row.get(2)?,
-                event: EventId(row.get(3)?),
-                environment: row.get::<Option<i64>>(4)?.map(EnvironmentId),
-                location: location_column(row, 5)?,
-            })
-        },
+/// The premises `x.premise` of `from` where `filter`, each a [`PremiseRef`] read as `p`
+/// joined to its node `n`.
+fn premise_refs(from: &str, filter: &str) -> String {
+    format!(
+        "SELECT p.node,n.title,p.scope,p.status FROM {from} JOIN premise_standing p ON \
+         p.node=x.premise JOIN node n ON n.id=p.node WHERE {filter} ORDER BY p.node"
     )
 }
 
-/// A field shared by a node's view and listings. `json_each` reads a single id as
-/// one value, or a page of ids as an array. Order by node first so paths can stream
-/// steps and accesses from their primary keys without sorting the whole page.
-pub(super) struct Members<T> {
+static PATH_PREMISES: LazyLock<String> =
+    LazyLock::new(|| premise_refs("path_premise x", "x.path=?1"));
+static STATE_PREMISES: LazyLock<String> =
+    LazyLock::new(|| premise_refs("state_premise x", "x.state=?1"));
+static FLAW_PREMISES: LazyLock<String> =
+    LazyLock::new(|| premise_refs("flaw_premise x", "x.flaw=?1"));
+static RESTS_ON: LazyLock<String> = LazyLock::new(|| {
+    premise_refs(
+        "(SELECT rests_on AS premise FROM premise_basis WHERE premise=?1) x",
+        "1",
+    )
+});
+static RESTED_ON_BY: LazyLock<String> =
+    LazyLock::new(|| premise_refs("premise_basis x", "x.rests_on=?1"));
+
+static EVIDENCE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT v.id,{LOCATION_COLUMNS},v.environment,v.stance,v.note,v.event FROM evidence v{} \
+         WHERE v.node=?1 ORDER BY v.id",
+        location_joins("v.location")
+    )
+});
+
+pub(super) fn evidence(db: &Db, node: NodeId) -> Result<Vec<EvidenceView>> {
+    Ok(db.select(EVIDENCE.as_str(), params![node])?)
+}
+
+/// The members statement `sql` selects of node `id`, each after its node: a field shared by a
+/// node's view and listings. `json_each` reads a single id as one value, or a page of ids as
+/// an array.
+fn members<T: Selected>(db: &Db, sql: &'static str, id: NodeId) -> Result<Vec<T>> {
+    let member = |row: &_| Cells::from(row, 1).read();
+    Ok(db.query(sql, params![id], member)?)
+}
+
+/// The members statement `sql` selects of each of a page's `nodes`, whose ids are bound as
+/// `ids`, put in its `field`. The statement orders by node first: the page is in id order,
+/// and its members are handed out in one pass.
+pub(super) fn fill<T: Selected>(
+    db: &Db,
     sql: &'static str,
-    read: fn(&Row) -> Result<T>,
+    ids: &str,
+    nodes: &mut [ListedNode],
     field: fn(&mut ListedNode) -> &mut Option<Vec<T>>,
+) -> Result<()> {
+    let mut lists: Vec<_> = nodes
+        .iter_mut()
+        .map(|node| (node.node.id, field(node).insert(Vec::new())))
+        .collect();
+    // Skip nodes with no members.
+    let mut at = 0;
+    db.scan(sql, params![ids], |row| {
+        let mut cells = Cells::of(row);
+        let id = cells.read()?;
+        while lists[at].0 != id {
+            at += 1;
+        }
+        lists[at].1.push(cells.read()?);
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
-impl<T> Members<T> {
-    fn one(&self, db: &Db, id: NodeId) -> Result<Vec<T>> {
-        rows(db, self.sql, params![id], self.read)
-    }
-
-    pub(super) fn fill(&self, db: &Db, ids: &str, nodes: &mut [ListedNode]) -> Result<()> {
-        let mut lists: Vec<_> = nodes
-            .iter_mut()
-            .map(|node| (node.node.id, (self.field)(node).insert(Vec::new())))
-            .collect();
-        // Both the page and its members are in id order. Skip nodes with no members.
-        let mut at = 0;
-        db.scan(self.sql, params![ids], |row| {
-            let id = NodeId(row.get(0)?);
-            while lists[at].0 != id {
-                at += 1;
-            }
-            lists[at].1.push((self.read)(row)?);
-            Ok(ControlFlow::Continue(()))
-        })
-    }
-}
-
-pub(super) const STEPS: Members<Step> = Members {
-    sql: concat!(
-        "SELECT s.path,s.position,s.component,n.title,s.note,",
-        location_columns!(),
-        " FROM path_step s JOIN node n ON n.id=s.component",
-        location_joins!("s.location"),
-        " WHERE s.path IN (SELECT value FROM json_each(?1)) ORDER BY s.path,s.position"
-    ),
-    field: |node| &mut node.steps,
-    read: |row| {
-        Ok(Step {
-            position: row.get(1)?,
-            component: Ref {
-                id: NodeId(row.get(2)?),
-                title: row.get(3)?,
-            },
-            note: row.get(4)?,
-            location: location_column(row, 5)?,
-        })
-    },
-};
+/// A path's steps, each a [`Step`] after its path.
+static STEPS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT s.path,s.position,s.component,n.title,{LOCATION_COLUMNS},s.note FROM path_step \
+         s JOIN node n ON n.id=s.component{} WHERE s.path IN (SELECT value FROM json_each(?1)) \
+         ORDER BY s.path,s.position",
+        location_joins("s.location")
+    )
+});
 
 impl Step {
     /// Split the steps read in position order at the entry, leaving it and its successors.
@@ -131,40 +103,121 @@ impl Step {
     }
 }
 
-pub(super) const STATES: Members<AccessRef> = Members {
-    sql: concat!(
-        "SELECT x.path,s.node,n.title,s.scope,i.trust,s.status,x.access,",
-        location_columns!(),
-        " FROM path_state x JOIN state s ON s.node=x.state JOIN node n ON n.id=s.node LEFT \
-         JOIN input_state i ON i.state=s.node",
-        location_joins!("x.location"),
-        " WHERE x.path IN (SELECT value FROM json_each(?1)) ORDER BY x.path,x.state,\
-         x.access,x.location"
-    ),
-    field: |node| &mut node.states,
-    read: |row| {
-        Ok(AccessRef {
-            id: StateId(row.get(1)?),
-            title: row.get(2)?,
-            scope: StateScoped::of(enum_column(row, 3)?, || {
-                Ok(Trusted {
-                    trust: enum_column(row, 4)?,
-                })
-            })?,
-            status: enum_column(row, 5)?,
-            access: enum_column(row, 6)?,
-            location: located(row, 7)?,
+/// The states a path accesses, each an [`AccessRef`] after its path.
+static STATES: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT x.path,s.node,n.title,s.scope,i.trust,s.status,x.access,{LOCATION_COLUMNS} FROM \
+         path_state x JOIN state s ON s.node=x.state JOIN node n ON n.id=s.node LEFT JOIN \
+         input_state i ON i.state=s.node{} WHERE x.path IN (SELECT value FROM json_each(?1)) \
+         ORDER BY x.path,x.state,x.access,x.location",
+        location_joins("x.location")
+    )
+});
+
+/// A state's scope, then its trust, which an input state alone has.
+impl Selected for StateScoped<Trusted> {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let scope = cells.read()?;
+        if scope != StateScope::Input {
+            cells.skip(1);
+        }
+        Self::of(scope, || {
+            Ok(Trusted {
+                trust: cells.read()?,
+            })
         })
-    },
-};
+    }
+}
+
+/// The steps of the paths bound as `?1`, a path's together in position order, without what
+/// steps share: a component's title and a location.
+const STEP_ROWS: &str = "SELECT s.path,s.position,s.component,s.location,s.note FROM path_step s \
+    WHERE s.path IN (SELECT value FROM json_each(?1)) ORDER BY s.path,s.position";
+/// The accesses of the paths bound as `?1`, a path's together in the order its view lists them.
+const ACCESS_ROWS: &str = "SELECT x.path,x.state,x.access,x.location FROM path_state x WHERE \
+    x.path IN (SELECT value FROM json_each(?1)) ORDER BY x.path,x.state,x.access,x.location";
+/// The states bound as `?1`, as an access shows the one it names.
+const ACCESSED: &str = "SELECT j.value,n.title,s.scope,i.trust,s.status FROM json_each(?1) j CROSS \
+    JOIN state s ON s.node=j.value CROSS JOIN node n ON n.id=s.node LEFT JOIN input_state i ON \
+    i.state=s.node";
+
+/// What a listing shows of its paths' routes, as each path's own view does: its steps in
+/// position order and the states it accesses. Across a page many steps and accesses share a
+/// component, a state or a location, so the rows are read narrow and each of those once. A
+/// single path shares little: its view reads [`STEPS`] and [`STATES`], which join them.
+#[derive(Default)]
+pub(super) struct Routes {
+    pub(super) steps: HashMap<NodeId, Vec<Step>>,
+    pub(super) states: HashMap<NodeId, Vec<AccessRef>>,
+}
+
+impl Routes {
+    /// The routes of `paths`: their steps where `steps`, their accesses where `states`.
+    pub(super) fn read(db: &Db, paths: &[NodeId], steps: bool, states: bool) -> Result<Self> {
+        fn distinct<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        }
+        let ids = json_list(paths)?;
+        let stepped: Vec<(NodeId, i64, NodeId, Option<i64>, String)> = match steps {
+            true => db.select(STEP_ROWS, params![ids.as_str()])?,
+            false => Vec::new(),
+        };
+        let accessed: Vec<(NodeId, StateId, Access, i64)> = match states {
+            true => db.select(ACCESS_ROWS, params![ids.as_str()])?,
+            false => Vec::new(),
+        };
+
+        let stepped_at = stepped.iter().filter_map(|&(_, _, _, at, _)| at);
+        let accessed_at = accessed.iter().map(|&(_, _, _, at)| at);
+        let sites = locations(db, &distinct(stepped_at.chain(accessed_at).collect()))?;
+        let mut graph = Graph::new(db);
+        let components = stepped.iter().map(|&(_, _, component, _, _)| component);
+        graph.title.load(components)?;
+        let named = distinct(accessed.iter().map(|&(_, state, _, _)| state).collect());
+        type Shown = (String, StateScoped<Trusted>, RecordStatus);
+        let shown: HashMap<StateId, Shown> = match named.is_empty() {
+            true => HashMap::new(),
+            false => {
+                let shown = db.select(ACCESSED, params![json_list(&named)?])?;
+                shown.into_iter().collect()
+            }
+        };
+
+        let mut routes = Self::default();
+        for (path, position, id, at, note) in stepped {
+            let title = graph.title.one(id).cloned();
+            let title = title.ok_or_else(|| corrupt("a step's component is no node"))?;
+            let steps = routes.steps.entry(path).or_default();
+            steps.push(Step {
+                position,
+                component: Ref { id, title },
+                location: at.and_then(|at| sites.get(&at).cloned()),
+                note,
+            });
+        }
+        for (path, id, access, at) in accessed {
+            let (title, scope, status) = (shown.get(&id).cloned())
+                .ok_or_else(|| corrupt("an accessed state is no state"))?;
+            let location = (sites.get(&at).cloned())
+                .ok_or_else(|| corrupt("a required location is missing"))?;
+            let states = routes.states.entry(path).or_default();
+            states.push(AccessRef {
+                id,
+                title,
+                scope,
+                status,
+                access,
+                location,
+            });
+        }
+        Ok(routes)
+    }
+}
 
 pub(super) fn path_premises(db: &Db, path: NodeId) -> Result<Vec<PremiseRef>> {
-    rows(
-        db,
-        premise_refs!("path_premise x", "x.path=?1"),
-        params![path],
-        premise_ref,
-    )
+    Ok(db.select(PATH_PREMISES.as_str(), params![path])?)
 }
 
 pub(super) fn environments(
@@ -173,31 +226,15 @@ pub(super) fn environments(
     params: Vec<libsql::Value>,
     limit: usize,
 ) -> Result<Vec<EnvironmentView>> {
-    let mut environments = first_rows(db, sql, params, limit, |row| {
-        Ok(EnvironmentView {
-            id: EnvironmentId(row.get(0)?),
-            instructions: row.get(1)?,
-            candidate: row.get::<Option<i64>>(2)?.map(CandidateId),
-            serves: Vec::new(),
-            event: EventId(row.get(3)?),
-        })
-    })?;
+    let mut environments: Vec<EnvironmentView> = db.select_up_to(sql, params, limit)?;
     let ids: Vec<i64> = environments
         .iter()
         .map(|environment| environment.id.0)
         .collect();
-    let served = rows(
-        db,
+    let served: Vec<(usize, Served)> = db.select(
         "SELECT j.key,ei.interface,ei.address FROM json_each(?1) j JOIN environment_interface ei \
          ON ei.environment=j.value ORDER BY j.key,ei.interface",
         params![json_list(&ids)?],
-        |row| {
-            let served = Served {
-                interface: row.get::<String>(1)?.parse()?,
-                address: row.get::<String>(2)?.parse()?,
-            };
-            Ok((row.get::<i64>(0)? as usize, served))
-        },
     )?;
     for (index, served) in served {
         environments[index].serves.push(served);
@@ -205,19 +242,20 @@ pub(super) fn environments(
     Ok(environments)
 }
 
-pub(super) const FILES: Members<String> = Members {
-    sql: "SELECT component,file FROM component_file WHERE component IN \
-          (SELECT value FROM json_each(?1)) ORDER BY component,file",
-    field: |node| &mut node.files,
-    read: |row| Ok(row.get(1)?),
-};
+/// A component's files, each after its component.
+pub(super) const FILES: &str = "SELECT component,file FROM component_file WHERE component IN \
+    (SELECT value FROM json_each(?1)) ORDER BY component,file";
+/// A component's interfaces, each after its component.
+pub(super) const INTERFACES: &str = "SELECT component,interface FROM component_interface WHERE \
+    component IN (SELECT value FROM json_each(?1)) ORDER BY component,interface";
 
-pub(super) const INTERFACES: Members<InterfaceName> = Members {
-    sql: "SELECT component,interface FROM component_interface WHERE component IN \
-          (SELECT value FROM json_each(?1)) ORDER BY component,interface",
-    field: |node| &mut node.interfaces,
-    read: |row| Ok(row.get::<String>(1)?.parse()?),
-};
+/// A component's inventory look, and whether it is current.
+static LOOK: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT li.event,NOT {} FROM component_inventory li WHERE li.component=?1",
+        queues::unlooked("?1")
+    )
+});
 
 pub(super) fn component(db: &Db, head: Head) -> Result<ComponentView> {
     let id = head.id;
@@ -225,41 +263,22 @@ pub(super) fn component(db: &Db, head: Head) -> Result<ComponentView> {
         db,
         "SELECT status,in_scope FROM component WHERE node=?1",
         params![id],
-        |row| Ok((enum_column(row, 0)?, row.get(1)?)),
     )?;
     Ok(ComponentView {
         status,
-        inventoried: optional(
-            db,
-            concat!(
-                "SELECT li.event,NOT ",
-                queues::unlooked!("?1"),
-                " FROM component_inventory li WHERE li.component=?1"
-            ),
-            params![id],
-            |row| {
-                Ok(LookView {
-                    event: EventId(row.get(0)?),
-                    current: row.get(1)?,
-                })
-            },
-        )?,
+        inventoried: db.select_one(LOOK.as_str(), params![id])?,
         in_scope,
-        files: FILES.one(db, id)?,
-        interfaces: INTERFACES.one(db, id)?,
-        paths: rows(
-            db,
+        files: members(db, FILES, id)?,
+        interfaces: members(db, INTERFACES, id)?,
+        paths: db.select(
             "SELECT DISTINCT n.id,n.title FROM path_step s JOIN node n ON n.id=s.path WHERE \
              s.component=?1 AND n.merged_into IS NULL ORDER BY n.id",
             params![id],
-            ref_row,
         )?,
-        flaws: rows(
-            db,
+        flaws: db.select(
             "SELECT f.node,n.title,f.status FROM flaw_standing f JOIN node n ON n.id=f.node WHERE \
              f.component=?1 AND n.merged_into IS NULL ORDER BY f.node",
             params![id],
-            flaw_ref,
         )?,
         head,
     })
@@ -267,37 +286,44 @@ pub(super) fn component(db: &Db, head: Head) -> Result<ComponentView> {
 
 pub(super) fn path(db: &Db, head: Head) -> Result<PathView> {
     let id = head.id;
-    let mut steps = STEPS.one(db, id)?;
+    let mut steps = members(db, &STEPS, id)?;
     Ok(PathView {
         ahead: Step::take_ahead(&mut steps),
         steps,
-        states: STATES.one(db, id)?,
+        states: members(db, &STATES, id)?,
         premises: path_premises(db, id)?,
-        candidates: rows(
-            db,
+        candidates: db.select(
             "SELECT n.id,n.title,s.state FROM node n CROSS JOIN candidate_held s ON \
              s.candidate=n.id WHERE n.id IN (SELECT candidate FROM candidate_action WHERE \
              path=?1) AND n.merged_into IS NULL ORDER BY n.id",
             params![id],
-            candidate_ref,
         )?,
-        status: stored(
-            db,
-            "SELECT status FROM path WHERE node=?1",
-            params![id],
-            |row| Ok(enum_column(row, 0)?),
-        )?,
+        status: stored(db, "SELECT status FROM path WHERE node=?1", params![id])?,
         head,
     })
 }
 
-fn flaw_ref(row: &Row) -> Result<FlawRef> {
-    Ok(FlawRef {
-        id: FlawId(row.get(0)?),
-        title: row.get(1)?,
-        status: enum_column(row, 2)?,
-    })
-}
+static INPUT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {LOCATION_COLUMNS},i.trust FROM input_state i{} WHERE i.state=?1",
+        location_joins("i.location")
+    )
+});
+static ACCESSES: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT n.id,n.title,x.access,{LOCATION_COLUMNS} FROM path_state x JOIN node n ON \
+         n.id=x.path{} WHERE x.state=?1 ORDER BY x.path,x.access,x.location",
+        location_joins("x.location")
+    )
+});
+/// A state's check, and whether it is current.
+static CHECK: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT c.event,e.note,NOT ifnull({},1) FROM state_check c JOIN event e ON e.id=c.event \
+         WHERE c.state=?1",
+        queues::check_stale("c.state", "c.event")
+    )
+});
 
 pub(super) fn state(db: &Db, head: Head) -> Result<StateView> {
     let id = head.id;
@@ -305,105 +331,39 @@ pub(super) fn state(db: &Db, head: Head) -> Result<StateView> {
         db,
         "SELECT scope,status FROM state WHERE node=?1",
         params![id],
-        |row| Ok((enum_column(row, 0)?, enum_column(row, 1)?)),
     )?;
     let scope = StateScoped::of(scope, || {
-        let read = optional(
-            db,
-            concat!(
-                "SELECT i.trust,",
-                location_columns!(),
-                " FROM input_state i",
-                location_joins!("i.location"),
-                " WHERE i.state=?1"
-            ),
-            params![id],
-            |row| {
-                Ok(InputView {
-                    trust: enum_column(row, 0)?,
-                    location: located(row, 1)?,
-                })
-            },
-        )?;
-        Ok(LiveInput { read })
+        let read = db.select_one(INPUT.as_str(), params![id])?;
+        Ok::<_, Error>(LiveInput { read })
     })?;
-    let accesses = rows(
-        db,
-        concat!(
-            "SELECT n.id,n.title,x.access,",
-            location_columns!(),
-            " FROM path_state x JOIN node n ON n.id=x.path",
-            location_joins!("x.location"),
-            " WHERE x.state=?1 ORDER BY x.path,x.access,x.location"
-        ),
-        params![id],
-        |row| {
-            Ok(AccessView {
-                path: ref_row(row)?,
-                access: enum_column(row, 2)?,
-                location: located(row, 3)?,
-            })
-        },
-    )?;
-    let rests_on = rows(
-        db,
-        premise_refs!("state_premise x", "x.state=?1"),
-        params![id],
-        premise_ref,
-    )?;
-    let check = optional(
-        db,
-        concat!(
-            "SELECT c.event,e.note,NOT ifnull(",
-            queues::check_stale!("c.state", "c.event"),
-            ",1) FROM state_check c JOIN event e ON e.id=c.event WHERE c.state=?1"
-        ),
-        params![id],
-        |row| {
-            Ok(CheckView {
-                event: EventId(row.get(0)?),
-                note: row.get(1)?,
-                current: row.get(2)?,
-                rests_on,
-            })
-        },
-    )?;
+    let accesses = db.select(ACCESSES.as_str(), params![id])?;
+    let rests_on = db.select(STATE_PREMISES.as_str(), params![id])?;
+    let check: Option<CheckView> = db.select_one(CHECK.as_str(), params![id])?;
     Ok(StateView {
         scope,
         status,
         accesses,
-        flaws: rows(
-            db,
+        flaws: db.select(
             "SELECT f.node,n.title,f.status FROM flaw_state x JOIN flaw_standing f ON \
              f.node=x.flaw JOIN node n ON n.id=f.node WHERE x.state=?1 ORDER BY f.node",
             params![id],
-            flaw_ref,
         )?,
         premises: decided_premises(db, id)?,
-        check,
+        check: check.map(|check| CheckView { rests_on, ..check }),
         head,
     })
 }
 
 /// The decided premises of the flaws leaving state `state` wrong.
 pub(in crate::store) fn decided_premises(db: &Db, state: NodeId) -> Result<Vec<DecidedPremise>> {
-    rows(
-        db,
+    Ok(db.select(
         "SELECT p.node,n.title,p.scope,p.status,p.decided,(SELECT max(task) FROM event_task WHERE \
          event=p.decided),(SELECT count(*) FROM evidence WHERE node=p.node) FROM (SELECT DISTINCT \
          fp.premise FROM flaw_state fs JOIN flaw_premise fp ON fp.flaw=fs.flaw WHERE fs.state=?1) \
          x JOIN premise_standing p ON p.node=x.premise JOIN node n ON n.id=p.node WHERE \
          p.status!='undecided' ORDER BY p.node",
         params![state],
-        |row| {
-            Ok(DecidedPremise {
-                premise: premise_ref(row)?,
-                decided: EventId(row.get(4)?),
-                task: row.get::<Option<i64>>(5)?.map(TaskId),
-                evidence: row.get(6)?,
-            })
-        },
-    )
+    )?)
 }
 
 /// The proposal of each result on node `?1`: its event, agent and outermost task, then its value.
@@ -420,26 +380,19 @@ const VERDICT_PROPOSAL: &str = "SELECT e.id,e.agent,(SELECT max(task) FROM event
      candidate_result s JOIN candidate_verdict r ON r.event=s.verdict_proposed JOIN event e ON \
      e.id=r.event WHERE s.candidate=?1";
 
-/// Node `node`'s proposal `sql` reads, its value from column 3 on.
-fn proposal<T>(
+/// Node `node`'s proposal `sql` reads, its result as `value` gives it.
+fn proposal<S: Selected, T>(
     db: &Db,
     session: SessionId,
     sql: &'static str,
     node: NodeId,
-    value: impl FnOnce(&Row) -> Result<T>,
+    value: impl FnOnce(S) -> T,
 ) -> Result<Option<Proposal<T>>> {
-    let found = optional(db, sql, params![node], |row| {
-        Ok((
-            EventId(row.get(0)?),
-            row.get::<i64>(1)?,
-            row.get::<Option<i64>>(2)?.map(TaskId),
-            value(row)?,
-        ))
-    })?;
+    let found: Option<(EventId, i64, Option<TaskId>, S)> = db.select_one(sql, params![node])?;
     found
-        .map(|(event, agent, task, value)| {
+        .map(|(event, agent, task, result)| {
             Ok(Proposal {
-                value,
+                value: value(result),
                 event,
                 task,
                 agent: crate::store::ledger::events::agent_id(db, session, agent)?,
@@ -448,12 +401,15 @@ fn proposal<T>(
         .transpose()
 }
 
-fn scored(row: &Row) -> Result<Scored> {
-    Ok(Scored {
-        score: vector_column(row, 3)?.score(),
-        vector: row.get(3)?,
-        severity: enum_column(row, 4)?,
-    })
+impl Selected for Scored {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let (vector, severity): (Cvss40, _) = cells.read()?;
+        Ok(Self {
+            score: vector.score(),
+            vector: vector.to_string(),
+            severity,
+        })
+    }
 }
 
 /// Node `node`'s proposals of the results `phase` records on it.
@@ -463,126 +419,87 @@ pub(in crate::store) fn proposed(
     phase: Phase,
     node: NodeId,
 ) -> Result<Vec<Proposal<Proposed>>> {
+    use Proposed::{Assessment, Flaw, Premise, Verdict};
     let found = match phase {
-        Phase::Settle => vec![proposal(db, session, PREMISE_PROPOSAL, node, |row| {
-            Ok(Proposed::Premise(enum_column(row, 3)?))
-        })?],
-        Phase::Chain => vec![proposal(db, session, FLAW_PROPOSAL, node, |row| {
-            Ok(Proposed::Flaw(enum_column(row, 3)?))
-        })?],
+        Phase::Settle => vec![proposal(db, session, PREMISE_PROPOSAL, node, Premise)?],
+        Phase::Chain => vec![proposal(db, session, FLAW_PROPOSAL, node, Flaw)?],
         Phase::Review => vec![
-            proposal(db, session, ASSESSMENT_PROPOSAL, node, |row| {
-                Ok(Proposed::Assessment(scored(row)?))
-            })?,
-            proposal(db, session, VERDICT_PROPOSAL, node, |row| {
-                Ok(Proposed::Verdict(enum_column(row, 3)?))
-            })?,
+            proposal(db, session, ASSESSMENT_PROPOSAL, node, Assessment)?,
+            proposal(db, session, VERDICT_PROPOSAL, node, Verdict)?,
         ],
         Phase::Inventory | Phase::Sweep | Phase::Check | Phase::Test | Phase::Report => Vec::new(),
     };
     Ok(found.into_iter().flatten().collect())
 }
 
+static PREMISE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT p.scope,p.status,p.disputed,{LOCATION_COLUMNS} FROM premise_standing p{} WHERE \
+         p.node=?1",
+        location_joins("p.location")
+    )
+});
+
 pub(super) fn premise(db: &Db, session: SessionId, head: Head) -> Result<PremiseView> {
+    #[derive(Selected)]
+    struct Held {
+        scope: PremiseScope,
+        status: PremiseStatus,
+        disputed: bool,
+        #[select(with = any_location)]
+        location: Option<Location>,
+    }
     let id = head.id;
-    let (scope, status, disputed, location) = stored(
-        db,
-        concat!(
-            "SELECT p.scope,p.status,",
-            crate::store::ledger::standing::disputed!("p", "decided"),
-            ",",
-            location_columns!(),
-            " FROM premise_standing p",
-            location_joins!("p.location"),
-            " WHERE p.node=?1"
-        ),
-        params![id],
-        |row| {
-            Ok((
-                enum_column(row, 0)?,
-                enum_column(row, 1)?,
-                row.get::<bool>(2)?,
-                location_column(row, 3)?,
-            ))
-        },
-    )?;
+    let held: Held = stored(db, PREMISE.as_str(), params![id])?;
     Ok(PremiseView {
-        scope,
-        status,
-        proposed: proposal(db, session, PREMISE_PROPOSAL, id, |row| {
-            Ok(enum_column(row, 3)?)
-        })?,
-        disputed,
-        location,
-        flaws: rows(
-            db,
+        scope: held.scope,
+        status: held.status,
+        proposed: proposal(db, session, PREMISE_PROPOSAL, id, identity)?,
+        disputed: held.disputed,
+        location: held.location,
+        flaws: db.select(
             "SELECT n.id,n.title FROM flaw_premise x JOIN node n ON n.id=x.flaw WHERE x.premise=?1 \
              ORDER BY n.id",
             params![id],
-            ref_row,
         )?,
-        paths: rows(
-            db,
+        paths: db.select(
             "SELECT n.id,n.title FROM path_premise x JOIN node n ON n.id=x.path WHERE \
              x.premise=?1 ORDER BY n.id",
             params![id],
-            ref_row,
         )?,
-        states: rows(
-            db,
+        states: db.select(
             "SELECT n.id,n.title FROM state_premise x JOIN node n ON n.id=x.state WHERE \
              x.premise=?1 ORDER BY n.id",
             params![id],
-            ref_row,
         )?,
-        rests_on: rows(
-            db,
-            premise_refs!(
-                "(SELECT rests_on AS premise FROM premise_basis WHERE premise=?1) x",
-                "1"
-            ),
-            params![id],
-            premise_ref,
-        )?,
-        rested_on_by: rows(
-            db,
-            premise_refs!("premise_basis x", "x.rests_on=?1"),
-            params![id],
-            premise_ref,
-        )?,
+        rests_on: db.select(RESTS_ON.as_str(), params![id])?,
+        rested_on_by: db.select(RESTED_ON_BY.as_str(), params![id])?,
         head,
     })
 }
 
 pub(super) fn flaw_premises(db: &Db, flaw: NodeId) -> Result<Vec<PremiseRef>> {
-    rows(
-        db,
-        premise_refs!("flaw_premise x", "x.flaw=?1"),
-        params![flaw],
-        premise_ref,
-    )
+    Ok(db.select(FLAW_PREMISES.as_str(), params![flaw])?)
 }
 
-/// The premises of the chains of the candidates bound as `?1`, where `$filter` holds of `p`.
-macro_rules! chained {
-    ($filter:literal) => {
-        concat!(
-            "SELECT p.node,n.title,p.scope,p.status,x.candidate FROM (",
-            crate::store::ledger::facts::chain_premises!(each),
-            ") x CROSS JOIN premise_standing p ON p.node=x.premise CROSS JOIN node n ON \
-             n.id=p.node WHERE ",
-            $filter,
-            " ORDER BY x.candidate,p.node"
+/// The premises of the chains of the candidates bound as `?1`: all, and the undecided.
+static CHAINED: LazyLock<[String; 2]> = LazyLock::new(|| {
+    ["true", "p.status='undecided'"].map(|filter| {
+        format!(
+            "SELECT p.node,n.title,p.scope,p.status,x.candidate FROM ({}) x CROSS JOIN \
+             premise_standing p ON p.node=x.premise CROSS JOIN node n ON n.id=p.node WHERE \
+             {filter} ORDER BY x.candidate,p.node",
+            crate::store::ledger::facts::chain_premises()
         )
-    };
-}
+    })
+});
 
 /// Each candidate's chain premises, oldest first.
 pub(super) fn chain_premises(
     db: &Db,
     candidates: impl Iterator<Item = CandidateId>,
 ) -> Result<BTreeMap<CandidateId, Vec<PremiseRef>>> {
-    chained(db, chained!("true"), candidates)
+    chained(db, &CHAINED[0], candidates)
 }
 
 /// Each candidate's undecided chain premises, oldest first.
@@ -590,7 +507,7 @@ pub(in crate::store) fn undecided_premises(
     db: &Db,
     candidates: impl Iterator<Item = CandidateId>,
 ) -> Result<BTreeMap<CandidateId, Vec<PremiseRef>>> {
-    chained(db, chained!("p.status='undecided'"), candidates)
+    chained(db, &CHAINED[1], candidates)
 }
 
 fn chained(
@@ -604,139 +521,96 @@ fn chained(
         return Ok(premises);
     }
     db.scan(sql, params![json_list(&ids)?], |row| -> Result<_> {
-        premises
-            .entry(CandidateId(row.get(4)?))
-            .or_default()
-            .push(premise_ref(row)?);
+        let (premise, candidate) = Cells::of(row).read()?;
+        premises.entry(candidate).or_default().push(premise);
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(premises)
 }
 
+static FLAW: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT f.component,c.title,f.cwe,f.status,{LOCATION_COLUMNS} FROM flaw_standing f JOIN \
+         node c ON c.id=f.component{} WHERE f.node=?1",
+        location_joins("f.location")
+    )
+});
+
 pub(super) fn flaw(db: &Db, session: SessionId, head: Head) -> Result<FlawView> {
     let id = head.id;
-    let (component, cwe, status, location) = stored(
-        db,
-        concat!(
-            "SELECT f.component,c.title,f.cwe,f.status,",
-            location_columns!(),
-            " FROM flaw_standing f JOIN node c ON c.id=f.component",
-            location_joins!("f.location"),
-            " WHERE f.node=?1"
-        ),
-        params![id],
-        |row| {
-            Ok((
-                Ref {
-                    id: NodeId(row.get(0)?),
-                    title: row.get(1)?,
-                },
-                row.get::<Option<u32>>(2)?,
-                enum_column(row, 3)?,
-                located(row, 4)?,
-            ))
-        },
-    )?;
+    let (component, cwe, status, location) = stored(db, FLAW.as_str(), params![id])?;
     Ok(FlawView {
         component,
         cwe,
         status,
-        proposed: proposal(db, session, FLAW_PROPOSAL, id, |row| {
-            Ok(enum_column(row, 3)?)
-        })?,
+        proposed: proposal(db, session, FLAW_PROPOSAL, id, identity)?,
         location,
         premises: flaw_premises(db, id)?,
-        states: rows(
-            db,
+        states: db.select(
             "SELECT n.id,n.title FROM flaw_state x JOIN node n ON n.id=x.state WHERE x.flaw=?1 \
              ORDER BY n.id",
             params![id],
-            ref_row,
         )?,
-        candidates: rows(
-            db,
+        candidates: db.select(
             "SELECT n.id,n.title,cf.position FROM candidate_flaw cf JOIN node n ON \
              n.id=cf.candidate WHERE cf.flaw=?1 AND n.merged_into IS NULL ORDER BY n.id",
             params![id],
-            |row| {
-                Ok(Chained {
-                    id: CandidateId(row.get(0)?),
-                    title: row.get(1)?,
-                    position: row.get(2)?,
-                })
-            },
         )?,
-        finding: optional(
-            db,
-            "SELECT node FROM finding WHERE root=?1",
-            params![id],
-            |row| Ok(FindingId(row.get(0)?)),
-        )?,
+        finding: db.select_one("SELECT node FROM finding WHERE root=?1", params![id])?,
         head,
     })
 }
 
+static SETTLING_TEST: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {}",
+        crate::store::ledger::facts::settling_test("?1")
+    )
+});
+
 pub(super) fn candidate(db: &Db, session: SessionId, head: Head) -> Result<CandidateView> {
+    /// Its standing, then its assessment and its verdict, each with its event's note.
+    #[derive(Selected)]
+    struct Judged {
+        status: Status,
+        confidence: Option<ConfidenceTier>,
+        scored: Option<Cvss40>,
+        severity: Option<Severity>,
+        rationale: Option<String>,
+        assessed_current: bool,
+        verdict: Option<Verdict>,
+        reasons: Option<String>,
+        reviewed_current: bool,
+    }
     let id = head.id;
-    let (status, confidence, assessment, verdict) = stored(
+    let judged: Judged = stored(
         db,
-        "SELECT s.state,s.confidence,s.vector,s.severity,a.note,s.verdict,r.note,\
-         s.assessed_current,s.reviewed_current FROM candidate_state s LEFT JOIN event a ON \
+        "SELECT s.state,s.confidence,s.vector,s.severity,a.note,s.assessed_current,s.verdict,\
+         r.note,s.reviewed_current FROM candidate_state s LEFT JOIN event a ON \
          a.id=s.assessed LEFT JOIN event r ON r.id=s.reviewed WHERE s.candidate=?1",
         params![id],
-        |row| {
-            let assessment = match row.get::<Option<String>>(2)? {
-                Some(vector) => Some(AssessmentView {
-                    score: vector_column(row, 2)?.score(),
-                    vector,
-                    severity: enum_column(row, 3)?,
-                    note: row.get(4)?,
-                    current: row.get(7)?,
-                }),
-                None => None,
-            };
-            let verdict = (optional_enum_column::<Verdict>(row, 5)?)
-                .map(|verdict| -> Result<_> {
-                    Ok(VerdictView {
-                        verdict,
-                        note: row.get(6)?,
-                        current: row.get(8)?,
-                    })
-                })
-                .transpose()?;
-            Ok((
-                enum_column(row, 0)?,
-                optional_enum_column(row, 1)?,
-                assessment,
-                verdict,
-            ))
-        },
     )?;
-    let actions = rows(
-        db,
+    let actions: Vec<Ref> = db.select(
         "SELECT a.path,n.title FROM candidate_action a JOIN node n ON n.id=a.path WHERE \
          a.candidate=?1 ORDER BY a.position",
         params![id],
-        ref_row,
     )?;
     let actions = (actions.into_iter())
         .map(|path| {
-            let mut steps = STEPS.one(db, path.id)?;
+            let mut steps = members(db, &STEPS, path.id)?;
             Ok(ActionView {
                 ahead: Step::take_ahead(&mut steps),
                 steps,
-                states: STATES.one(db, path.id)?,
+                states: members(db, &STATES, path.id)?,
                 premises: path_premises(db, path.id)?,
                 path,
             })
         })
         .collect::<Result<_>>()?;
-    let chain = rows(
-        db,
+    let chain: Vec<FlawRef> = db.select(
         "SELECT f.node,n.title,f.status FROM candidate_flaw cf JOIN flaw_standing f ON \
          f.node=cf.flaw JOIN node n ON n.id=f.node WHERE cf.candidate=?1 ORDER BY cf.position",
         params![id],
-        flaw_ref,
     )?;
     let chain = (chain.into_iter())
         .map(|flaw| {
@@ -746,52 +620,38 @@ pub(super) fn candidate(db: &Db, session: SessionId, head: Head) -> Result<Candi
             })
         })
         .collect::<Result<_>>()?;
-    let mut tests = rows(
-        db,
+    let mut tests: Vec<TestView> = db.select(
         "SELECT t.id,t.result,e.note,t.environment FROM test t JOIN event e ON e.id=t.event WHERE \
          t.candidate=?1 ORDER BY t.id",
         params![id],
-        |row| {
-            Ok(TestView {
-                id: TestId(row.get(0)?),
-                result: enum_column(row, 1)?,
-                note: row.get(2)?,
-                environment: row.get::<Option<i64>>(3)?.map(EnvironmentId),
-                artifacts: Vec::new(),
-            })
-        },
     )?;
     for test in &mut tests {
-        test.artifacts = rows(
-            db,
+        test.artifacts = db.select(
             "SELECT path,role FROM test_artifact WHERE test=?1 ORDER BY path",
             params![test.id],
-            |row| {
-                Ok(ArtifactView {
-                    path: row.get(0)?,
-                    role: enum_column(row, 1)?,
-                })
-            },
         )?;
     }
     Ok(CandidateView {
         actions,
         chain,
-        status,
-        confidence,
-        assessment,
-        verdict,
-        proposed_assessment: proposal(db, session, ASSESSMENT_PROPOSAL, id, scored)?,
-        proposed_verdict: proposal(db, session, VERDICT_PROPOSAL, id, |row| {
-            Ok(enum_column(row, 3)?)
-        })?,
+        status: judged.status,
+        confidence: judged.confidence,
+        assessment: (judged.scored.zip(judged.severity)).map(|(vector, severity)| AssessmentView {
+            vector: vector.to_string(),
+            severity,
+            score: vector.score(),
+            note: judged.rationale,
+            current: judged.assessed_current,
+        }),
+        verdict: judged.verdict.map(|verdict| VerdictView {
+            verdict,
+            note: judged.reasons,
+            current: judged.reviewed_current,
+        }),
+        proposed_assessment: proposal(db, session, ASSESSMENT_PROPOSAL, id, identity)?,
+        proposed_verdict: proposal(db, session, VERDICT_PROPOSAL, id, identity)?,
         tests,
-        settling_test: stored(
-            db,
-            concat!("SELECT ", crate::store::ledger::facts::settling_test!("?1")),
-            params![id],
-            |row| Ok(row.get::<Option<i64>>(0)?.map(TestId)),
-        )?,
+        settling_test: stored(db, SETTLING_TEST.as_str(), params![id])?,
         environments: environments(
             db,
             "SELECT id,instructions,candidate,event FROM environment WHERE candidate=?1 ORDER BY \
@@ -803,44 +663,24 @@ pub(super) fn candidate(db: &Db, session: SessionId, head: Head) -> Result<Candi
     })
 }
 
+static CURRENT: LazyLock<String> =
+    LazyLock::new(|| format!("SELECT {}", queues::current_finding("?1")));
+
 pub(super) fn finding(db: &Db, head: Head) -> Result<FindingView> {
     let id = head.id;
-    let (root, [affected, cause, reproduction, fix, not_shown]) = stored(
+    let (root, affected, cause, reproduction, fix, not_shown): (Ref, _, _, _, _, _) = stored(
         db,
         "SELECT n.id,n.title,f.affected,f.cause,f.reproduction,f.fix,f.not_shown FROM finding f \
          JOIN node n ON n.id=f.root WHERE f.node=?1",
         params![id],
-        |row| {
-            let written = [
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ];
-            Ok((ref_row(row)?, written))
-        },
     )?;
-    let scenarios = rows(
-        db,
+    let scenarios = db.select(
         "SELECT s.candidate,n.title,s.state,s.confidence,s.severity FROM finding_scenario s JOIN \
          node n ON n.id=s.candidate WHERE s.root=?1 ORDER BY s.state='unproven',s.rank DESC,\
          s.candidate",
         params![root.id],
-        |row| {
-            Ok(Scenario {
-                candidate: candidate_ref(row)?,
-                confidence: optional_enum_column(row, 3)?,
-                severity: enum_column(row, 4)?,
-            })
-        },
     )?;
-    let current = stored(
-        db,
-        concat!("SELECT ", queues::current_finding!("?1")),
-        params![id],
-        |row| Ok(row.get(0)?),
-    )?;
+    let current = stored(db, CURRENT.as_str(), params![id])?;
     Ok(FindingView {
         root,
         affected,

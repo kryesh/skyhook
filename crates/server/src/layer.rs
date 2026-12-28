@@ -181,11 +181,7 @@ impl Layers {
         self: &Arc<Self>,
         recorded: HashMap<AccountId, HashSet<SessionId>>,
     ) -> DbResult<()> {
-        let marked = |db: &Db| {
-            db.query("SELECT account FROM account_deleting", params![], |row| {
-                Ok(AccountId(row.get(0)?))
-            })
-        };
+        let marked = |db: &Db| db.select("SELECT account FROM account_deleting", params![]);
         let deleting = HashSet::from_iter(self.system.read(marked).await?);
         for &account in &deleting {
             self.forget(account).await?;

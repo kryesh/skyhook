@@ -4,12 +4,12 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use libsql::Row;
-use skyhook::db::{Db, DbResult, SqlText, corrupt, enum_column, params, utf8};
+use skyhook::db::{Cell, Cells, Db, DbResult, Selected, SqlText, corrupt, params, spelling};
 use skyhook::display::local::{RowChanges, RowStream};
 use skyhook_base::path::TargetPath;
 use skyhook_display::{
-    Chats, ClientId, HostId, MachineId, Place, PlaceKind, SessionRow, Site, StateGroup, Uprooted,
+    Chats, ClientId, HostId, MachineId, Place, PlaceKind, PlaceOrder, SessionRow, Site, StateGroup,
+    Uprooted,
     identity::{HostName, SessionId},
     product::Presentation,
 };
@@ -70,71 +70,47 @@ pub(super) fn insert(
 ) -> DbResult<()> {
     let id = session.to_string();
     let created = Utc::now().timestamp_millis();
+    let (peer, workspace) = rooted.key();
     let mut values = params![
-        id.clone(),
+        id,
         account.0,
         product.as_str(),
         rooted.place().kind(),
+        peer,
+        peer.map(|_| workspace),
         created
     ];
     // The journal already exists, but nothing has published its first summary yet.
     values.extend(row::cells(&row::fresh(created), None));
     db.execute(row::INSERT, values)?;
-    match rooted {
-        Rooted::Machine { machine, workspace } => {
-            let sql = "INSERT INTO session_machine (session, account, machine, workspace) \
-                       VALUES (?1, ?2, ?3, ?4)";
-            db.execute(sql, params![id, account.0, machine.0, workspace.as_str()])?;
-        }
-        Rooted::Own { client, workspace } => {
-            let sql = "INSERT INTO session_client (session, client, workspace) VALUES (?1, ?2, ?3)";
-            db.execute(sql, params![id, client.0, workspace.as_str()])?;
-        }
-        Rooted::Scratch => {}
-    }
     placed(db, &Which::Session(account, session))
 }
 
-fn product(bytes: Vec<u8>) -> DbResult<HostName> {
-    let text = utf8(bytes, "a product name")?;
+fn product(cells: &mut Cells<'_>) -> DbResult<HostName> {
+    let text =
+        std::str::from_utf8(cells.bytes()?).map_err(|_| corrupt("a product name is not text"))?;
     text.parse()
         .map_err(|_| corrupt(format!("`{text}` names no product")))
 }
 
-fn session(text: String) -> DbResult<SessionId> {
-    text.parse()
-        .map_err(|_| corrupt(format!("`{text}` names no session")))
+struct SessionKey(SessionId);
+
+impl Cell for SessionKey {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let text = cells.text()?;
+        text.parse()
+            .map(Self)
+            .map_err(|_| corrupt(format!("`{text}` names no session")))
+    }
 }
 
-/// The columns a session's product and root are read from by `kept`, and the tables
-/// they are joined from, `session s` read from `from`: a lookup and a listing read them
-/// alike.
-macro_rules! rooted {
-    ($from:literal) => {
-        concat!(
-            "CAST(s.product AS BLOB), s.place, m.machine, m.workspace, c.client, c.workspace, \
-             d.session IS NOT NULL FROM ",
-            $from,
-            " LEFT JOIN session_machine m ON m.session = s.id \
-             LEFT JOIN session_client c ON c.session = s.id \
-             LEFT JOIN session_root_deleted d ON d.session = s.id"
-        )
-    };
-}
+/// Each session's id, its peer's name where the session's account may see it (its own, or a
+/// system machine granted it), its product and what [`Sited::kept`] reads its root from.
+const SITED: &str = "s.id, p.name, CAST(s.product AS BLOB), s.place, s.peer, s.workspace";
 
-/// Each session's id, its machine's or client's name, then what `rooted!` selects
-/// where the session's account may see it: its own peer, or a system machine granted it.
-macro_rules! sited {
-    ($from:literal) => {
-        concat!(
-            "s.id, p.name, ",
-            rooted!($from),
-            " LEFT JOIN peer p ON p.id = coalesce(m.machine, c.client) AND (p.account = s.account \
-             OR EXISTS (SELECT 1 FROM machine_grant g WHERE g.machine = p.id \
-             AND g.account = s.account))"
-        )
-    };
-}
+/// What [`SITED`] joins to `session s`.
+const PEER: &str = "LEFT JOIN peer p ON p.id = s.peer AND (p.account = s.account \
+     OR EXISTS (SELECT 1 FROM machine_grant g WHERE g.machine = p.id AND g.account = s.account))";
 
 mod row;
 pub(crate) use row::placed;
@@ -144,31 +120,34 @@ mod told;
 pub(super) use told::watched;
 pub(crate) use told::{Watching, Which};
 
-fn kept(row: &Row, at: i32, session: SessionId) -> DbResult<(HostName, Kept)> {
-    let root = |first: i32| {
-        let peer = row.get::<Option<i64>>(at + first)?;
-        let root = peer.zip(row.get::<Option<String>>(at + first + 1)?);
-        root.ok_or_else(|| corrupt(format!("session {session} has no root")))
-    };
-    let deleted = row.get::<i64>(at + 6)? != 0;
-    let kept = match enum_column(row, at + 1)? {
-        PlaceKind::Scratch => Kept::Rooted(Rooted::Scratch),
-        PlaceKind::Machine if deleted => Kept::Deleted(Role::Machine),
-        PlaceKind::Own if deleted => Kept::Deleted(Role::Client),
-        PlaceKind::Machine => {
-            let (machine, workspace) = root(2)?;
-            Kept::Rooted(Rooted::Machine {
-                machine: MachineId(machine),
+/// The product and root following the id and name in [`SITED`].
+#[derive(Selected)]
+struct Sited {
+    #[select(with = product)]
+    product: HostName,
+    #[select(with = spelling)]
+    place: PlaceKind,
+    peer: Option<PeerId>,
+    workspace: Option<String>,
+}
+
+impl Sited {
+    fn kept(self) -> (HostName, Kept) {
+        let root = self.peer.zip(self.workspace);
+        let kept = match (self.place, root) {
+            (PlaceKind::Scratch, _) => Kept::Rooted(Rooted::Scratch),
+            (PlaceKind::Machine, None) => Kept::Deleted(Role::Machine),
+            (PlaceKind::Own, None) => Kept::Deleted(Role::Client),
+            (PlaceKind::Machine, Some((machine, workspace))) => Kept::Rooted(Rooted::Machine {
+                machine: machine.into(),
                 workspace: TargetPath::new(workspace),
-            })
-        }
-        PlaceKind::Own => {
-            let (client, workspace) = root(4)?;
-            let client = PeerId(client);
-            Kept::Rooted(Rooted::Own { client, workspace })
-        }
-    };
-    Ok((product(row.get(at)?)?, kept))
+            }),
+            (PlaceKind::Own, Some((client, workspace))) => {
+                Kept::Rooted(Rooted::Own { client, workspace })
+            }
+        };
+        (self.product, kept)
+    }
 }
 
 /// The product of `session` and what it is rooted on now, if a lookup of `scope` finds it,
@@ -184,43 +163,45 @@ pub(super) fn find(
     // Of any product, so a session of one the server does not host is told so.
     let found = bound.reached(&scope);
     let id = bound.bind(session.to_string());
-    let (sited, _) = scope.sited();
-    let sql = format!("SELECT {sited} WHERE {found} AND s.id = {id}");
+    let sql = format!("SELECT {SITED} FROM session s {PEER} WHERE {found} AND s.id = {id}");
     // After the session's id and its peer's name.
-    db.query_row(SqlText::Built(sql), bound.0, |row| kept(row, 2, session))
+    db.query_row(SqlText::Built(sql), bound.0, |row| {
+        Ok(Cells::from(row, 2).read::<Sited>()?.kept())
+    })
 }
 
 /// Mark `session`, if it is `account`'s, as being deleted, unless it is already:
 /// whether it is `account`'s.
 pub(super) fn mark(db: &Db, account: AccountId, session: SessionId) -> DbResult<bool> {
-    let id = session.to_string();
-    let sql = "SELECT 1 FROM session WHERE id = ?1 AND account = ?2";
-    if (db.query_row(sql, params![id.clone(), account.0], |_| Ok(()))?).is_none() {
+    let sql = "SELECT recorded FROM session WHERE id = ?1 AND account = ?2";
+    let values = params![session.to_string(), account.0];
+    let Some(recorded) = db.select_one::<i64>(sql, values)? else {
         return Ok(false);
-    }
+    };
     let sql = "INSERT INTO session_deleting (session) VALUES (?1) ON CONFLICT DO NOTHING";
-    db.execute(sql, params![id])?;
+    db.execute(sql, params![recorded])?;
     Ok(true)
 }
 
 pub(super) fn deleting(db: &Db) -> DbResult<Vec<(AccountId, SessionId)>> {
     // `CROSS JOIN` keeps the order: the few marked, each looked up, not every session.
     let sql = "SELECT s.account, s.id FROM session_deleting x CROSS JOIN session s \
-               ON s.id = x.session";
+               ON s.recorded = x.session";
     db.query(sql, params![], |row| {
-        Ok((AccountId(row.get(0)?), session(row.get(1)?)?))
+        let (account, SessionKey(id)) = Cells::of(row).read()?;
+        Ok((account, id))
     })
 }
 
 pub(super) fn recorded(db: &Db) -> DbResult<HashMap<AccountId, HashSet<SessionId>>> {
     let sql = "SELECT a.id, s.id FROM account a LEFT JOIN session s ON s.account = a.id";
-    let rows = db.query(sql, params![], |row| {
-        let id = row.get::<Option<String>>(1)?.map(session).transpose()?;
-        Ok((AccountId(row.get(0)?), id))
-    })?;
+    let rows = db.select::<(AccountId, Option<SessionKey>)>(sql, params![])?;
     let mut recorded = HashMap::<_, HashSet<_>>::new();
     for (account, session) in rows {
-        recorded.entry(account).or_default().extend(session);
+        recorded
+            .entry(account)
+            .or_default()
+            .extend(session.map(|id| id.0));
     }
     Ok(recorded)
 }
@@ -228,42 +209,19 @@ pub(super) fn recorded(db: &Db) -> DbResult<HashMap<AccountId, HashSet<SessionId
 /// Take the machine, if any, with the record it belongs to. Only the deletion
 /// that actually removes the record can then ask that machine to drop snapshots.
 pub(super) fn delete(db: &Db, session: SessionId) -> DbResult<Option<PeerId>> {
-    let id = session.to_string();
-    let machine = db.query_row(
-        "SELECT machine FROM session_machine WHERE session = ?1",
-        params![id.clone()],
-        |row| Ok(PeerId(row.get(0)?)),
-    )?;
-    db.execute("DELETE FROM session WHERE id = ?1", params![id])?;
-    Ok(machine)
+    let sql = "DELETE FROM session WHERE id = ?1 RETURNING iif(place = 'machine', peer, NULL)";
+    let machine = db.select_one(sql, params![session.to_string()])?;
+    Ok(machine.flatten())
 }
 
 /// Keep the sessions rooted on `peer`, a machine or a client of `kind`, as sessions
 /// whose root was deleted, for the turn that deletes the peer: it is deleted only once
 /// no session is rooted on it.
 pub(crate) fn uproot(db: &Db, kind: Role, peer: PeerId) -> DbResult<()> {
-    let (keep, unroot) = match kind {
-        Role::Machine => (
-            "INSERT INTO session_root_deleted (session, place) \
-             SELECT session, place FROM session_machine WHERE machine = ?1",
-            "DELETE FROM session_machine WHERE machine = ?1",
-        ),
-        Role::Client => (
-            "INSERT INTO session_root_deleted (session, place) \
-             SELECT session, place FROM session_client WHERE client = ?1",
-            "DELETE FROM session_client WHERE client = ?1",
-        ),
-    };
-    db.execute(keep, params![peer.0])?;
-    // Read as deleted while the peer still names them.
-    let which = Which::Rooted {
-        kind,
-        peer,
-        account: None,
-    };
-    placed(db, &which)?;
-    db.execute(unroot, params![peer.0])?;
-    Ok(())
+    let PlaceOrder { name, path } = PlaceOrder::of(&deleted(kind));
+    let sql = "UPDATE session SET peer = NULL, workspace = NULL, root_name = ?2, root_path = ?3 \
+               WHERE peer = ?1";
+    db.execute(sql, params![peer.0, name, path]).map(drop)
 }
 
 /// Which sessions a connection lists, by the one rule every listing and lookup of them
@@ -349,35 +307,10 @@ impl Scope {
             ..self.clone()
         }
     }
-
-    /// The tables the sessions are read from, and the columns `site_at` reads with them.
-    /// `CROSS JOIN` keeps the order: a terminal's few, each looked up, not every one of
-    /// the account's; and the sessions of one machine, or of one host, read by its own
-    /// index, not every one of the account's.
-    fn sited(&self) -> (&'static str, &'static str) {
-        self.sited_on(None)
-    }
-
-    /// [`sited`](Self::sited), the sessions on `host` alone where it names one: the host
-    /// is kept by what [`Bound::on`] adds.
-    fn sited_on(&self, host: Option<HostId>) -> (&'static str, &'static str) {
-        match (&self.narrowed, host) {
-            (Some(Narrowed::Terminal { .. }), _) => (
-                sited!("session_client t CROSS JOIN session s ON s.id = t.session"),
-                "session_client t CROSS JOIN session s ON s.id = t.session",
-            ),
-            (None, None) => (sited!("session s"), "session s"),
-            (Some(Narrowed::Machine { .. }), _) | (None, Some(HostId::Machine(_))) => (
-                sited!("session_machine h CROSS JOIN session s ON s.id = h.session"),
-                "session_machine h CROSS JOIN session s ON s.id = h.session",
-            ),
-            (None, Some(HostId::Client(_))) => (
-                sited!("session_client h CROSS JOIN session s ON s.id = h.session"),
-                "session_client h CROSS JOIN session s ON s.id = h.session",
-            ),
-        }
-    }
 }
+
+/// What keeps a session that is not being deleted: by its number, which every index holds.
+const NOT_DELETING: &str = " AND s.recorded NOT IN (SELECT session FROM session_deleting)";
 
 /// The values a statement binds, each in the place its text names.
 #[derive(Clone, Default)]
@@ -390,32 +323,16 @@ impl Bound {
         format!("?{}", self.0.len())
     }
 
-    /// Keep just the sessions of `host` in the tables [`Scope::sited_on`] names,
-    /// and of `path` there if given.
-    fn on(&mut self, scope: &Scope, host: HostId, path: Option<&str>) -> String {
-        let (mut found, root) = match (&scope.narrowed, host) {
-            (Some(Narrowed::Terminal { .. }), HostId::Machine(_))
-            | (Some(Narrowed::Machine { .. }), HostId::Client(_)) => return " AND 0".into(),
-            (Some(Narrowed::Terminal { .. }), HostId::Client(client)) => {
-                (format!(" AND t.client = {}", self.bind(client.0)), "t")
-            }
-            (Some(Narrowed::Machine { .. }), HostId::Machine(machine)) => {
-                (format!(" AND h.machine = {}", self.bind(machine.0)), "h")
-            }
-            (None, HostId::Machine(machine)) => {
-                let account = self.bind(scope.account.0);
-                let machine = self.bind(machine.0);
-                (
-                    format!(" AND h.account = {account} AND h.machine = {machine}"),
-                    "h",
-                )
-            }
-            (None, HostId::Client(client)) => {
-                (format!(" AND h.client = {}", self.bind(client.0)), "h")
-            }
+    /// Keep just the sessions of `host`, and of `path` there if given.
+    fn on(&mut self, host: HostId, path: Option<&str>) -> String {
+        let (place, peer) = match host {
+            HostId::Machine(machine) => (PlaceKind::Machine, machine.0),
+            HostId::Client(client) => (PlaceKind::Own, client.0),
         };
+        let (place, peer) = (self.bind(place), self.bind(peer));
+        let mut found = format!(" AND s.place = {place} AND s.peer = {peer}");
         if let Some(path) = path {
-            found += &format!(" AND {root}.workspace = {}", self.bind(path));
+            found += &format!(" AND s.workspace = {}", self.bind(path));
         }
         found
     }
@@ -454,24 +371,15 @@ impl Bound {
                 root,
                 product,
             }) => {
-                let (client, root) = (self.bind(client.0), self.bind(root.as_str()));
-                let product = self.bind(product.as_str());
-                found += &format!(
-                    " AND t.client = {client} AND t.workspace = {root} AND s.product = {product}"
-                );
+                found += &self.on(HostId::Client(ClientId(client.0)), Some(root));
+                found += &format!(" AND s.product = {}", self.bind(product.as_str()));
             }
-            // By the account's own index of its sessions on machines.
             Some(Narrowed::Machine { machine, product }) => {
-                let (account, machine) = (self.bind(scope.account.0), self.bind(machine.0));
-                let product = self.bind(product.as_str());
-                found += &format!(
-                    " AND h.account = {account} AND h.machine = {machine} \
-                     AND s.product = {product}"
-                );
+                found += &self.on(HostId::Machine((*machine).into()), None);
+                found += &format!(" AND s.product = {}", self.bind(product.as_str()));
             }
         }
-        found += " AND NOT EXISTS (SELECT 1 FROM session_deleting x WHERE x.session = s.id)";
-        found
+        found + NOT_DELETING
     }
 }
 
@@ -491,9 +399,10 @@ pub(super) fn list(
         }
         None => " ORDER BY s.created",
     };
-    let (sited, _) = scope.sited();
-    let sql = format!("SELECT {sited} WHERE {found}{order}");
-    db.query(SqlText::Built(sql), bound.0, |row| site_at(row, 0))
+    let sql = format!("SELECT {SITED} FROM session s {PEER} WHERE {found}{order}");
+    db.query(SqlText::Built(sql), bound.0, |row| {
+        site(&mut Cells::of(row))
+    })
 }
 
 /// Where a session is rooted whose root, a peer of `kind`, was deleted.
@@ -504,12 +413,10 @@ fn deleted(kind: Role) -> Site {
     })
 }
 
-/// The session whose `sited!` columns start at `at`, its product, and where it is rooted
-/// as its account may see it.
-fn site_at(row: &Row, at: i32) -> DbResult<(SessionId, HostName, Site)> {
-    let id = session(row.get(at)?)?;
-    let name = row.get::<Option<String>>(at + 1)?;
-    let (product, kept) = kept(row, at + 2, id)?;
+/// The session [`SITED`] names, its product and where it is rooted as its account may see it.
+fn site(cells: &mut Cells<'_>) -> DbResult<(SessionId, HostName, Site)> {
+    let (SessionKey(id), name) = cells.read::<(_, Option<String>)>()?;
+    let (product, kept) = cells.read::<Sited>()?.kept();
     let site = match kept {
         Kept::Rooted(Rooted::Scratch) => Site::Scratch,
         Kept::Deleted(kind) => deleted(kind),

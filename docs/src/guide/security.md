@@ -451,16 +451,13 @@ skyhook-security runs SESSION -o report    # the report as a directory to browse
 skyhook-security --resume SESSION --prompt "Extend the analysis to the admin interface"
 ```
 
-`runs` lists security runs oldest first, with three columns: **Session ID**, **Created** (when
-the run started) and **Findings** (the number of findings in its report). It skips sessions in
-unsupported formats and sessions awaiting upgrade. For other read errors, the row appears at
-the end with **Run unavailable** and the reason.
+`runs` lists security runs oldest first, with three columns: **Session ID**, **Created** (when the
+run started) and **Findings** (the number of findings in its report). It skips sessions in other
+formats. For other read errors, the row appears at the end with **Run unavailable** and the reason.
 
 Pass a session ID to print that run's [report](#the-report). Listing runs and reading reports
-both require the current session format. Neither upgrades a session. The local `/sessions`
-list shows sessions awaiting upgrade so you can
-[reopen them](sessions-and-context.md#session-lifecycle) first. Neither command needs a
-configured model. Both work even if another process has the session open.
+both require the build's [session format](sessions-and-context.md#session-lifecycle). Neither
+command needs a configured model. Both work even if another process has the session open.
 On a [tethered command line](tethering.md#reports-and-inspection), the server supplies the runs
 rooted by that command line in the selected workspace.
 

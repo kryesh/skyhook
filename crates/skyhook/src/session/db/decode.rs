@@ -43,12 +43,14 @@ impl Events<'_> {
         &mut self,
         sql: &'static str,
         column: &'static str,
-        mut event: impl FnMut(&Row) -> DbResult<SessionEvent>,
+        mut event: impl FnMut(i64, &mut Cells<'_>) -> DbResult<SessionEvent>,
     ) -> DbResult<()> {
         let Query { sql, params } = self.scoped(sql, column);
         let db = self.db;
         db.scan(sql, params, |row| {
-            self.insert(row.get(0)?, event(row)?)?;
+            let mut cells = Cells::of(row);
+            let entry = cells.integer()?;
+            self.insert(entry, event(entry, &mut cells)?)?;
             Ok(Continue(()))
         })
     }
@@ -81,30 +83,73 @@ where
     T::try_from(text).map_err(|error| corrupt(error.to_string()))
 }
 
-/// [`parsed`] from nullable column `at`.
-pub(super) fn parsed_at<T>(row: &Row, at: i32) -> DbResult<Option<T>>
-where
-    T: TryFrom<String>,
-    T::Error: std::fmt::Display,
-{
-    row.get::<Option<String>>(at)?.map(parsed).transpose()
+macro_rules! validated {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl Cell for $ty {
+            fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+                parsed(cells.read()?)
+            }
+        }
+    )+};
 }
 
-/// The committed message whose entry nullable column `at` holds.
-pub(super) fn message_at(row: &Row, at: i32) -> DbResult<Option<MessageSeq>> {
-    Ok(row
-        .get::<Option<i64>>(at)?
-        .map(|entry| sequence(entry).message()))
+validated!(
+    skyhook_base::newtype::Prose,
+    skyhook_config::target::TargetName,
+    skyhook_config::target::TargetRef,
+    skyhook_display::config::mode::ModeName,
+    skyhook_display::config::delegation::DelegationName,
+    skyhook_display::job::JobName,
+    skyhook_display::provider::protocol::WireModel,
+    skyhook_display::provider::protocol::ItemId,
+    skyhook_display::provider::protocol::BlockId,
+    skyhook_display::provider::protocol::Scope,
+    skyhook_display::tool::policy::Capability,
+    skyhook_tools::output::FieldPointer,
+);
+
+impl Cell for skyhook_base::path::TargetPath {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        cells.read::<String>().map(Self::from)
+    }
+}
+
+impl Cell for JobId {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        job(cells.integer()?)
+    }
+}
+
+impl Cell for RecordSeq {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(sequence(cells.integer()?))
+    }
+}
+
+impl Cell for MessageSeq {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(cells.read::<RecordSeq>()?.message())
+    }
+}
+
+impl Cell for RequestSeq {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(cells.read::<RecordSeq>()?.request())
+    }
+}
+
+impl Selected for skyhook_display::session::ModelCallOrigin {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            message: cells.read()?,
+            call_id: cells.read()?,
+        })
+    }
 }
 
 /// A journal sequence read back from its row.
 pub(super) fn sequence(value: i64) -> RecordSeq {
     RecordSeq::new(u64_of(value))
-}
-
-/// The entry a row selects first.
-pub(super) fn entry(row: &Row) -> DbResult<RecordSeq> {
-    Ok(sequence(row.get(0)?))
 }
 
 pub(in crate::session) fn u64_of(value: i64) -> u64 {
@@ -113,11 +158,6 @@ pub(in crate::session) fn u64_of(value: i64) -> u64 {
 
 pub(super) fn job(value: i64) -> DbResult<JobId> {
     JobId::new(u64_of(value)).map_err(|error| corrupt(error.to_string()))
-}
-
-/// [`job`] from nullable column `at`.
-pub(super) fn job_at(row: &Row, at: i32) -> DbResult<Option<JobId>> {
-    row.get::<Option<i64>>(at)?.map(job).transpose()
 }
 
 /// A statement and its parameters; plain text takes none.
@@ -139,12 +179,14 @@ impl From<&'static str> for Query {
 pub(super) fn keyed<T>(
     db: &Db,
     query: impl Into<Query>,
-    mut map: impl FnMut(&Row) -> DbResult<T>,
+    mut map: impl FnMut(i64, &mut Cells<'_>) -> DbResult<T>,
 ) -> DbResult<HashMap<i64, T>> {
     let Query { sql, params } = query.into();
     let mut rows = HashMap::new();
     db.scan(sql, params, |row| {
-        rows.insert(row.get(0)?, map(row)?);
+        let mut cells = Cells::of(row);
+        let key = cells.integer()?;
+        rows.insert(key, map(key, &mut cells)?);
         DbResult::Ok(Continue(()))
     })?;
     Ok(rows)
@@ -154,32 +196,38 @@ pub(super) fn keyed<T>(
 pub(super) fn grouped<T>(
     db: &Db,
     query: impl Into<Query>,
-    mut map: impl FnMut(&Row) -> DbResult<T>,
+    mut map: impl FnMut(i64, &mut Cells<'_>) -> DbResult<T>,
 ) -> DbResult<HashMap<i64, Vec<T>>> {
     let Query { sql, params } = query.into();
     let mut groups: HashMap<i64, Vec<T>> = HashMap::new();
     db.scan(sql, params, |row| {
-        groups.entry(row.get(0)?).or_default().push(map(row)?);
+        let mut cells = Cells::of(row);
+        let key = cells.integer()?;
+        groups.entry(key).or_default().push(map(key, &mut cells)?);
         DbResult::Ok(Continue(()))
     })?;
     Ok(groups)
 }
 
 /// A profile's qualified name, validated when it was written.
-pub(super) fn model_ref(provider: &str, name: &str) -> DbResult<ModelRef> {
-    let invalid =
-        |error: skyhook_display::provider::model::NameError| corrupt(format!("model: {error}"));
-    Ok(ModelRef::new(
-        provider.parse().map_err(invalid)?,
-        name.parse().map_err(invalid)?,
-    ))
+impl Selected for ModelRef {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        let invalid =
+            |error: skyhook_display::provider::model::NameError| corrupt(format!("model: {error}"));
+        Ok(Self::new(
+            cells.text()?.parse().map_err(invalid)?,
+            cells.text()?.parse().map_err(invalid)?,
+        ))
+    }
 }
 
-pub(super) fn location(target: String, workspace: String) -> DbResult<ExecutionLocation> {
-    Ok(ExecutionLocation {
-        target: parsed(target)?,
-        workspace: workspace.into(),
-    })
+impl Selected for ExecutionLocation {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        Ok(Self {
+            target: cells.read()?,
+            workspace: cells.read()?,
+        })
+    }
 }
 
 /// Decode the committed records `scope` selects, in sequence order.
@@ -233,16 +281,15 @@ pub(super) fn decode_with_agents(
     };
     let text = "SELECT entry, text, NULL FROM entry_text {scope} \
                 UNION ALL SELECT entry, CAST(text AS BLOB), source FROM title {scope}";
-    events.load(text, "entry", |row| {
-        Ok(match optional_enum_column(row, 2)? {
-            Some(source) => SessionEvent::TitleSet {
+    events.load(text, "entry", |_, cells| {
+        match (cells.value()?, cells.read()?) {
+            (Value::Blob(bytes), Some(source)) => Ok(SessionEvent::TitleSet {
                 source,
-                title: utf8(row.get(1)?, "a title")?,
-            },
-            None => SessionEvent::Status {
-                message: row.get(1)?,
-            },
-        })
+                title: utf8(bytes, "a title")?,
+            }),
+            (Value::Text(message), None) => Ok(SessionEvent::Status { message }),
+            _ => Err(corrupt("entry text does not match its source")),
+        }
     })?;
     contract::events(&mut events, [starts, modes, models, contexts])?;
     let mut todos = message::editions(db, &events.scope, Owner::Column("entry"))?;
@@ -271,8 +318,8 @@ pub(super) fn decode_with_agents(
         None => Cow::Owned(agent_paths(db, session, events.scope)?),
     };
     let records = db.query(sql, params, |row| {
-        let seq = row.get(0)?;
-        let kind = enum_column(row, 3)?;
+        let (seq, agent, timestamp_millis, kind): (i64, i64, i64, EntryKind) =
+            Cells::of(row).read()?;
         // Rows filed under an entry of another kind, or missing, are corrupt.
         let event = match (kind, events.by_entry.remove(&seq)) {
             (SessionStarted, None) => SessionEvent::SessionStarted {
@@ -298,9 +345,9 @@ pub(super) fn decode_with_agents(
         };
         Ok(Arc::new(EventRecord {
             sequence: sequence(seq),
-            timestamp_millis: row.get(2)?,
+            timestamp_millis,
             agent: agents
-                .get(&row.get::<i64>(1)?)
+                .get(&agent)
                 .cloned()
                 .ok_or_else(|| corrupt("entry agent is missing"))?,
             event,
@@ -334,8 +381,7 @@ pub(in crate::session) fn agent_paths(
         ),
     };
     db.scan(sql, params, |row| {
-        let parent = row.get::<Option<i64>>(1)?;
-        let index = row.get::<Option<u32>>(2)?;
+        let (id, parent, index): (i64, Option<i64>, Option<u32>) = Cells::of(row).read()?;
         let agent = match (parent, index) {
             (None, None) => AgentId::root(session),
             (Some(parent), Some(index)) => agents
@@ -344,7 +390,7 @@ pub(in crate::session) fn agent_paths(
                 .ok_or_else(|| corrupt("agent parent is missing"))?,
             _ => return Err(corrupt("agent path is inconsistent")),
         };
-        agents.insert(row.get(0)?, agent);
+        agents.insert(id, agent);
         DbResult::Ok(Continue(()))
     })?;
     Ok(agents)

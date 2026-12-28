@@ -2,13 +2,12 @@
 //! operation of a named interface. Each is stored once per kind and key, in its kind's detail
 //! table sharing the `location` row's id, as a node's kinds share its id.
 
-use std::{fmt, str::FromStr};
+use std::{collections::HashMap, fmt, str::FromStr, sync::LazyLock};
 
-use libsql::Row;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use skyhook::db::{Db, Sql as _, corrupt, params};
+use skyhook::db::{Cell, Cells, Db, DbResult, Selected, Sql as _, corrupt, params};
 use skyhook_base::enums::Kinds;
 
 use crate::store::*;
@@ -25,7 +24,9 @@ pub(crate) enum Location {
 }
 
 /// Inclusive one-based lines; name the `function` they lie in
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, Selected,
+)]
 #[serde(try_from = "CodeInput")]
 #[schemars(inline)]
 pub(crate) struct CodeSite {
@@ -61,7 +62,9 @@ impl TryFrom<CodeInput> for CodeSite {
 }
 
 /// Inclusive addresses at the link base; name the `symbol` when known
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, Selected,
+)]
 #[serde(try_from = "BinaryInput")]
 #[schemars(inline)]
 pub(crate) struct BinarySite {
@@ -105,6 +108,11 @@ pub(crate) struct InvalidAddress;
 )]
 pub(crate) struct Address(pub(crate) u64);
 
+impl Cell for Address {
+    fn take(cells: &mut Cells<'_>) -> DbResult<Self> {
+        cells.read().map(Self)
+    }
+}
 impl FromStr for Address {
     type Err = InvalidAddress;
     fn from_str(value: &str) -> std::result::Result<Self, InvalidAddress> {
@@ -137,7 +145,9 @@ impl JsonSchema for Address {
 
 /// `operation` in the interface's terms (a route template, a method, a message type); `field`
 /// when narrower
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, Selected,
+)]
 #[serde(deny_unknown_fields)]
 #[schemars(inline)]
 pub(crate) struct InterfaceSite {
@@ -236,7 +246,7 @@ pub(in crate::store) fn optional_location(
 /// The id of `location`, recorded on first use. An interface site names a recorded interface.
 pub(in crate::store) fn location_id(db: &Db, location: &Location) -> Result<LocationId> {
     let (find, insert, key) = location.keyed();
-    if let Some(id) = optional(db, find, key.clone(), |row| Ok(LocationId(row.get(0)?)))? {
+    if let Some(id) = db.select_one(find, key.clone())? {
         return Ok(id);
     }
     if let Location::Interface(site) = location {
@@ -253,88 +263,76 @@ pub(in crate::store) fn location_id(db: &Db, location: &Location) -> Result<Loca
 }
 
 /// The detail columns of the location a statement joins with [`location_joins`], decoded by
-/// [`location_column`].
-macro_rules! location_columns {
-    () => {
-        "lc.file,lc.start_line,lc.end_line,lc.function,lb.image,lb.start_address,lb.end_address,\
-         lb.symbol,li.interface,li.operation,li.field"
-    };
-}
-pub(in crate::store) use location_columns;
+/// [`any_location`].
+pub(in crate::store) const LOCATION_COLUMNS: &str = "lc.file,lc.start_line,lc.end_line,lc.function,lb.image,lb.start_address,lb.end_address,\
+     lb.symbol,li.interface,li.operation,li.field";
 
-/// The detail rows of the location whose id is `$at`, joined for [`location_columns`].
-macro_rules! location_joins {
-    ($at:literal) => {
-        concat!(
-            " LEFT JOIN code_location lc ON lc.location=",
-            $at,
-            " LEFT JOIN binary_location lb ON lb.location=",
-            $at,
-            " LEFT JOIN interface_location li ON li.location=",
-            $at
-        )
-    };
+/// The detail rows of the location whose id is `at`, joined for [`LOCATION_COLUMNS`].
+pub(in crate::store) fn location_joins(at: &str) -> String {
+    format!(
+        " LEFT JOIN code_location lc ON lc.location={at} LEFT JOIN binary_location lb ON \
+         lb.location={at} LEFT JOIN interface_location li ON li.location={at}"
+    )
 }
-pub(in crate::store) use location_joins;
 
-/// The locations lying in the named unit of one of those `$at` selects: a code region's file and
+/// The locations lying in the named unit of one of those `at` selects: a code region's file and
 /// function, a binary range's image and symbol, an interface site's interface and operation. A
 /// region in no function or a range in no symbol lies in no unit.
-macro_rules! unit_locations {
-    ($at:expr) => {
-        concat!(
-            "SELECT um.location FROM code_location ua JOIN code_location um ON um.file=ua.file AND \
-             um.function=ua.function WHERE ua.location IN (",
-            $at,
-            ") UNION ALL SELECT um.location FROM binary_location ua JOIN binary_location um ON \
-             um.image=ua.image AND um.symbol=ua.symbol WHERE ua.location IN (",
-            $at,
-            ") UNION ALL SELECT um.location FROM interface_location ua JOIN interface_location um \
-             ON um.interface=ua.interface AND um.operation=ua.operation WHERE ua.location IN (",
-            $at,
-            ")"
-        )
-    };
-}
-pub(in crate::store) use unit_locations;
-
-/// The location in the [`location_columns`] from `at`, if the joins found one.
-pub(in crate::store) fn location_column(row: &Row, at: i32) -> Result<Option<Location>> {
-    let text = |offset: i32| -> Result<Option<Text>> {
-        Ok((row.get::<Option<String>>(at + offset)?)
-            .map(|value| value.parse())
-            .transpose()?)
-    };
-    let address =
-        |offset: i32| -> Result<Address> { Ok(Address(row.get::<i64>(at + offset)? as u64)) };
-    Ok(if let Some(file) = text(0)? {
-        Some(Location::Code(CodeSite {
-            file,
-            start_line: row.get(at + 1)?,
-            end_line: row.get(at + 2)?,
-            function: text(3)?,
-        }))
-    } else if let Some(image) = text(4)? {
-        Some(Location::Binary(BinarySite {
-            image,
-            start: address(5)?,
-            end: address(6)?,
-            symbol: text(7)?,
-        }))
-    } else if let Some(interface) = row.get::<Option<String>>(at + 8)? {
-        Some(Location::Interface(InterfaceSite {
-            interface: interface.parse()?,
-            operation: row.get::<String>(at + 9)?.parse()?,
-            field: text(10)?,
-        }))
-    } else {
-        None
-    })
+pub(in crate::store) fn unit_locations(at: &str) -> String {
+    format!(
+        "SELECT um.location FROM code_location ua JOIN code_location um ON um.file=ua.file AND \
+         um.function=ua.function WHERE ua.location IN ({at}) UNION ALL SELECT um.location FROM \
+         binary_location ua JOIN binary_location um ON um.image=ua.image AND um.symbol=ua.symbol \
+         WHERE ua.location IN ({at}) UNION ALL SELECT um.location FROM interface_location ua JOIN \
+         interface_location um ON um.interface=ua.interface AND um.operation=ua.operation WHERE \
+         ua.location IN ({at})"
+    )
 }
 
-/// The location a holder requires, in the [`location_columns`] from `at`.
-pub(in crate::store) fn located(row: &Row, at: i32) -> Result<Location> {
-    location_column(row, at)?.ok_or_else(|| corrupt("a required location is missing").into())
+/// The location in the next [`LOCATION_COLUMNS`], if the joins found one: each kind's columns
+/// are its site's fields, all NULL but for the location's own kind.
+pub(in crate::store) fn any_location(cells: &mut Cells<'_>) -> DbResult<Option<Location>> {
+    let mut location = None;
+    match cells.null() {
+        true => cells.skip(4),
+        false => location = Some(Location::Code(cells.read()?)),
+    }
+    match cells.null() {
+        true => cells.skip(4),
+        false => location = Some(Location::Binary(cells.read()?)),
+    }
+    match cells.null() {
+        true => cells.skip(3),
+        false => location = Some(Location::Interface(cells.read()?)),
+    }
+    Ok(location)
+}
+
+/// The location a holder requires, in the next [`LOCATION_COLUMNS`].
+impl Selected for Location {
+    fn select(cells: &mut Cells<'_>) -> DbResult<Self> {
+        any_location(cells)?.ok_or_else(|| corrupt("a required location is missing"))
+    }
+}
+
+static LOCATIONS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT j.value,{LOCATION_COLUMNS} FROM json_each(?1) j{}",
+        location_joins("j.value")
+    )
+});
+
+/// The locations of `ids`, each read once however many rows of a read lie at it.
+pub(in crate::store) fn locations(db: &Db, ids: &[i64]) -> Result<HashMap<i64, Location>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let found = db.query(LOCATIONS.as_str(), params![json_list(ids)?], |row| {
+        let mut cells = Cells::of(row);
+        Ok((cells.integer()?, any_location(&mut cells)?))
+    })?;
+    let located = found.into_iter().filter_map(|(id, at)| Some((id, at?)));
+    Ok(located.collect())
 }
 
 #[cfg(test)]
@@ -387,16 +385,12 @@ mod tests {
         let ids: Vec<LocationId> =
             (store.write(|db| sites.iter().map(|site| location_id(db, site)).collect())).unwrap();
         let unit = |site: usize| -> Vec<usize> {
-            let sql = concat!(
-                "SELECT location FROM (",
-                unit_locations!("SELECT value FROM json_each(?1)"),
-                ") ORDER BY location"
+            let sql = format!(
+                "SELECT location FROM ({}) ORDER BY location",
+                unit_locations("SELECT value FROM json_each(?1)")
             );
-            let held = store.read(|db| {
-                rows(db, sql, params![json_list(&ids[site..=site])?], |row| {
-                    Ok(LocationId(row.get(0)?))
-                })
-            });
+            let held: Result<Vec<LocationId>> =
+                store.read(|db| Ok(db.select(sql, params![json_list(&ids[site..=site])?])?));
             (held.unwrap().iter())
                 .map(|id| ids.iter().position(|known| known == id).unwrap())
                 .collect()
@@ -466,10 +460,10 @@ mod tests {
                 .to_lowercase();
             assert_eq!(lowered, site.to_string().to_lowercase());
         }
-        let stored = store
-            .read(|db| count(db, "SELECT count(*) FROM location", Vec::new()))
+        let recorded: u64 = store
+            .read(|db| stored(db, "SELECT count(*) FROM location", Vec::new()))
             .unwrap();
-        assert_eq!(stored, 3, "a location is recorded once per key");
+        assert_eq!(recorded, 3, "a location is recorded once per key");
 
         for refused in [
             json!({"code": {"file": "a.c", "start_line": 9, "end_line": 3}}),

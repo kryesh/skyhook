@@ -19,10 +19,8 @@ use super::{Db, DbError, DbResult};
 /// checks and settings its owner gives every reader.
 pub type Opener = Arc<dyn Fn(&Path) -> DbResult<Db> + Send + Sync>;
 
-/// Reader threads a pool starts at most, each with a connection of its own. A read
-/// beyond them waits for one rather than opening another: an open parses the whole
-/// schema, and more connections reading at once cost more of SQLite's process-wide
-/// page-cache and shared-memory locks than they gain.
+/// Maximum reader threads per pool. Further reads wait for a reader rather than
+/// opening another connection. Each connection parses the schema and keeps its own page cache.
 pub(crate) const CONNECTIONS: usize = 4;
 
 /// A turn on a resource that serves one caller at a time, so that a caller waiting

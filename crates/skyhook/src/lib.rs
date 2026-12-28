@@ -5,6 +5,9 @@
 // viewer of an open session holds, which nest deeper than the default limit.
 #![recursion_limit = "256"]
 
+// The Selected derive names this crate by its path, within it too.
+extern crate self as skyhook;
+
 pub mod agent;
 pub mod attachment;
 pub mod config;

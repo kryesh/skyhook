@@ -70,19 +70,10 @@ pub(in crate::session) fn opening(
     let states = agent_states(db, &agents)?;
     let profiles = super::contract::profiles(db)?;
     let mut contexts: HashMap<AgentId, HashMap<_, _>> = HashMap::new();
-    for (row, purpose, context, profile) in db.query(
+    for (row, purpose, context, profile) in db.select::<(i64, ModelPurpose, RecordSeq, i64)>(
         "SELECT x.agent, x.purpose, x.context, c.profile FROM agent_context x \
          JOIN model_context c ON c.entry = x.context",
         Vec::new(),
-        |row| {
-            let purpose: ModelPurpose = enum_column(row, 1)?;
-            Ok((
-                row.get(0)?,
-                purpose,
-                sequence(row.get(2)?),
-                row.get::<i64>(3)?,
-            ))
-        },
     )? {
         let profile = (profiles.get(&profile).cloned())
             .ok_or_else(|| corrupt("a context names no profile"))?;
@@ -99,7 +90,7 @@ pub(in crate::session) fn opening(
         unanswered.insert(key, (call.origin.message, call.name));
     }
     let awaiting = "SELECT agent FROM agent_state WHERE awaiting";
-    let awaiting = db.query(awaiting, Vec::new(), |row| agent(row.get(0)?))?;
+    let awaiting = db.query(awaiting, Vec::new(), |row| agent(Cells::of(row).integer()?))?;
     let awaiting = awaiting.into_iter().collect();
     let requests = named_requests(db, &agents, &profiles, Named::Latest)?
         .into_iter()
@@ -108,9 +99,11 @@ pub(in crate::session) fn opening(
         "SELECT s.agent, m.mode_name FROM agent_state s JOIN agent_mode m ON m.entry = s.granted",
         Vec::new(),
         |row| {
-            let mode = row.get::<String>(1)?.parse();
+            let mut cells = Cells::of(row);
+            let id = cells.integer()?;
+            let mode = cells.text()?.parse();
             let mode = mode.map_err(|_| corrupt("an agent's mode is not a mode name"))?;
-            Ok((agent(row.get(0)?)?, mode))
+            Ok((agent(id)?, mode))
         },
     )?;
     let modes = modes.into_iter().collect();
@@ -122,13 +115,12 @@ pub(in crate::session) fn opening(
             .filter_map(|state| ledger.get(state.gauged?));
         ContextGauge::opened(older.iter().map(|(_, request)| request).chain(latest))
     };
-    let mut wanted = db.query(
+    let mut wanted = db.select::<RecordSeq>(
         "SELECT m.entry FROM mode m \
          WHERE m.version = (SELECT max(version) FROM mode WHERE name = m.name) \
          UNION ALL SELECT d.entry FROM delegation d \
          WHERE d.version = (SELECT max(version) FROM delegation WHERE name = d.name)",
         Vec::new(),
-        entry,
     )?;
     wanted.extend(states.values().filter_map(|state| state.todos));
     let mut children = 0;
@@ -153,22 +145,20 @@ pub(in crate::session) fn opening(
     for record in &records {
         todo::apply(&mut todos, record);
     }
-    let resident = db.query(
+    let resident = db.select::<JobId>(
         "WITH RECURSIVE chain(id) AS (SELECT job FROM job_status WHERE resident \
            UNION SELECT j.parent FROM job j JOIN chain ON j.id = chain.id \
            WHERE j.parent IS NOT NULL) \
          SELECT id FROM chain ORDER BY id",
         Vec::new(),
-        |row| job(row.get(0)?),
     )?;
-    let entries = db.query(
+    let entries = db.select::<(i64, i64)>(
         "SELECT a.id, (SELECT coalesce(max(e.agent_ordinal) + 1, 0) FROM entry e \
            WHERE e.agent = a.id) FROM agent a",
         Vec::new(),
-        |row| Ok((row.get::<i64>(0)?, u64_of(row.get(1)?))),
     )?;
     let entries = (entries.into_iter())
-        .map(|(row, entries)| Ok((agent(row)?, entries)))
+        .map(|(row, entries)| Ok((agent(row)?, u64_of(entries))))
         .collect::<DbResult<_>>()?;
     let (title, prompt) = super::summary::title_and_prompt(db, true)?;
     Ok(Opening {
@@ -190,6 +180,7 @@ pub(in crate::session) fn opening(
     })
 }
 
+#[derive(Selected)]
 struct Unanswered {
     row: i64,
     origin: ModelCallOrigin,
@@ -201,7 +192,7 @@ struct Unanswered {
 /// yet, in commit order. Each agent's commits are read from its bound by index, never
 /// by scanning the journal.
 fn unanswered_calls(db: &Db) -> DbResult<Vec<Unanswered>> {
-    db.query(
+    db.select(
         format!(
             "SELECT s.agent, e.seq, c.call_id, c.name, j.id FROM agent_state s \
              CROSS JOIN entry e ON e.agent = s.agent AND e.kind = ?1 AND e.seq > {} \
@@ -217,17 +208,6 @@ fn unanswered_calls(db: &Db) -> DbResult<Vec<Unanswered>> {
             EntryKind::ModelRequested,
             ModelPurpose::Agent
         ],
-        |row| {
-            Ok(Unanswered {
-                row: row.get(0)?,
-                origin: ModelCallOrigin {
-                    message: sequence(row.get(1)?).message(),
-                    call_id: row.get(2)?,
-                },
-                name: row.get(3)?,
-                job: job_at(row, 4)?,
-            })
-        },
     )
 }
 
@@ -241,7 +221,7 @@ fn contract_entries(
     context: Option<RecordSeq>,
 ) -> DbResult<Vec<RecordSeq>> {
     let context = context.filter(|context| *context > granted);
-    let mut entries = db.query(
+    let mut entries = db.select::<RecordSeq>(
         "SELECT seq FROM entry WHERE agent = ?1 AND kind = ?2 \
          UNION ALL SELECT d.entry FROM agent_delegation a \
            JOIN delegation d ON d.name = a.delegation_name AND d.version = a.delegation_version \
@@ -250,7 +230,6 @@ fn contract_entries(
            JOIN mode m ON m.name = am.mode_name AND m.version = am.mode_version \
            WHERE am.entry = ?4",
         params![row, EntryKind::AgentStarted, profiled, granted],
-        entry,
     )?;
     entries.extend([profiled, granted]);
     entries.extend(context);
@@ -259,10 +238,9 @@ fn contract_entries(
 
 /// The highest index among the children of the agent at `row`.
 fn highest_child(db: &Db, row: i64) -> DbResult<u32> {
-    let children = db.query_row(
+    let children = db.select_one::<u32>(
         "SELECT coalesce(max(child_index), 0) FROM agent WHERE parent = ?1",
         params![row],
-        |row| Ok(row.get::<u32>(0)?),
     )?;
     Ok(children.unwrap_or_default())
 }
@@ -304,23 +282,16 @@ fn job_seeds(
 ) -> DbResult<JobSeeds> {
     let agent =
         |row: i64| (agents.get(&row).cloned()).ok_or_else(|| corrupt("job agent is missing"));
-    let last = db.query_row("SELECT coalesce(max(id), 0) FROM job", Vec::new(), |row| {
-        Ok(u64_of(row.get(0)?))
-    })?;
-    let last = last.unwrap_or_default();
+    let last = db.select_one("SELECT coalesce(max(id), 0) FROM job", Vec::new())?;
+    let last = u64_of(last.unwrap_or_default());
     let launches = db.query(
         // From the agents: one job per child, whatever the jobs' history.
         "SELECT a.id, j.id, e.agent, j.name FROM agent a CROSS JOIN job j ON j.id = a.owner_job \
          JOIN entry e ON e.seq = j.created ORDER BY a.owner_job",
         Vec::new(),
         |row| {
-            let name = parsed_at(row, 3)?;
-            Ok((
-                agent(row.get(0)?)?,
-                job(row.get(1)?)?,
-                agent(row.get(2)?)?,
-                name,
-            ))
+            let (child, job, owner, name) = Cells::of(row).read()?;
+            Ok((agent(child)?, job, agent(owner)?, name))
         },
     )?;
     Ok(JobSeeds {
