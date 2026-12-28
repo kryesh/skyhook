@@ -39,6 +39,8 @@ struct Line {
     name: String,
     target: Option<String>,
     standing: AgentDisplayState,
+    /// Why it failed, where it stands failed.
+    failure: Option<String>,
     usage: UsageTotals,
     context: Option<ContextUsage>,
     /// Time on this turn, the job running a child, or the root’s last finished turn.
@@ -82,6 +84,7 @@ impl Agents {
                         name: agent.display_name(owner),
                         target: outline.location.target.name().map(ToString::to_string),
                         standing,
+                        failure: outline.failed(standing).map(ToString::to_string),
                         usage: snapshot.usage.get(agent).copied().unwrap_or_default(),
                         context: snapshot.views.context.get(agent).cloned(),
                         time,
@@ -415,6 +418,7 @@ fn agent_cells(line: Line, branch: Branch, toggle: Option<Callback<()>>) -> impl
                 None => "—".into_any(),
             }}</span>
             <span role=cell><ContextRing context=line.context name=line.name/></span>
+            {line.failure.map(|failure| view! { <span role=cell class="agent-failure" title=failure.clone()>{failure.clone()}</span> })}
         </span>
     }
 }

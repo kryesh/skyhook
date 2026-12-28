@@ -2,6 +2,7 @@
 
 mod cache;
 mod changes;
+mod checkpoint;
 mod entries;
 mod jobs;
 mod live;
@@ -15,6 +16,7 @@ mod window;
 
 pub use cache::ContentCache;
 pub use changes::{Changes, Splice};
+pub use checkpoint::todo_mark;
 pub use entries::entries;
 pub use jobs::{state_glyph, state_role, target_suffix};
 pub use outputs::{LoadedOutput, MAX_LOADS, OutputAttempt, OutputStore};

@@ -96,18 +96,15 @@ pub(super) fn draw_content(frame: &mut Frame, app: &mut App, navigation_active: 
             .map(|(selection, view)| selection.highlights(index, row, view.text()))
             .unwrap_or_default();
         let entry = app.content_cache.entries().get(index);
-        let expandable = entry.is_some_and(model::Entry::expandable);
+        let disclosure = entry.and_then(model::Entry::disclosure);
         let focused = navigation_active
             && app.focus == Pane::Content
             && row.selectable
             && Some(index) == selected_entry;
         let hovered =
             navigation_active && app.hover.is_some_and(|point| rect.contains(point.into()));
-        let bg = row.background(
-            entry.is_some_and(model::Entry::open),
-            expandable && (focused || hovered),
-            !selected.is_empty(),
-        );
+        let highlight = (focused || hovered) && selected.is_empty();
+        let bg = row.background(&theme().ui, disclosure, highlight);
         fill(frame, rect, bg);
         let text_rect = r(row.paragraph_x(), y, row.text_width, 1);
         render_row_line(
@@ -182,7 +179,7 @@ pub(super) fn draw_content(frame: &mut Frame, app: &mut App, navigation_active: 
                 app.render.hits.push((rect, Hit::ScopeField(field)));
             }
         } else if row.selectable {
-            let toggles = row.layout.header() || expandable;
+            let toggles = row.layout.header() || disclosure.is_some();
             app.render.hits.push((rect, Hit::Entry { index, toggles }));
         }
     }

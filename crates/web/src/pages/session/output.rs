@@ -264,6 +264,12 @@ fn RowOutput(row: Memo<Option<ToolRow>>) -> impl IntoView {
             })
         })
     });
+    // What the job's own error leaves out of its child's failure.
+    let untold = Memo::new(move |_| {
+        let state = row.with(|row| Some(row.as_ref()?.line.status.state))?;
+        let outlines = shown.live.outlines.read();
+        outlines.untold(job, state).map(ToString::to_string)
+    });
     let read_whole = move |()| {
         let Some(cut) = lines.with_untracked(|lines| lines.as_ref()?.1.clone()) else {
             return;
@@ -291,8 +297,9 @@ fn RowOutput(row: Memo<Option<ToolRow>>) -> impl IntoView {
                     {move || {
                         let (parts, cut) = lines.get()?;
                         let more = cut.is_some() && paged.with(Option::is_none);
+                        let parts = untold.get().map(OutputPart::Error).into_iter().chain(parts);
                         Some(view! {
-                            {parts.into_iter().map(output_part).collect_view()}
+                            {parts.map(output_part).collect_view()}
                             {more.then(|| view! {
                                 <span class="session-output-more"><Button label="Show all of it" variant=Variant::Text size=Size::Row on_press=read_whole/></span>
                             })}

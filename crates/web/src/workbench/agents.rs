@@ -413,6 +413,7 @@ mod tests {
             owner_job: None,
             brief: None,
             todos: Vec::new(),
+            failure: None,
         };
         let mut snapshot = ObservationSnapshot::default();
         assert_eq!(so_far(&root, &snapshot, &Outlines::default()), "");

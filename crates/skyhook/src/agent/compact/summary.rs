@@ -12,7 +12,9 @@ use skyhook_display::provider::protocol::{
     AssistantItem, Completion, CutReason, Outcome, ResponseEvent, ResponseSchema, visible_text,
 };
 use skyhook_display::session::TodoItem;
-use skyhook_display::session::{AttemptRef, Message, SessionEvent, UserPart};
+use skyhook_display::session::{
+    AttemptRef, CompactionSummary, Message, SessionEvent, SummarySection, UserPart,
+};
 
 impl SessionRuntime {
     /// The summary for the frozen request and the attempt that produced it.
@@ -129,7 +131,7 @@ pub(crate) fn response_schema() -> ResponseSchema {
 }
 
 pub(crate) struct Continuation {
-    pub message: Message,
+    pub summary: CompactionSummary,
     pub todos: Vec<TodoItem>,
     pub jobs: Vec<skyhook_base::job::JobId>,
 }
@@ -176,38 +178,29 @@ Return a complete current todo list for this agent in todos. Start from the supp
     Message::User(vec![UserPart::Compaction { text }])
 }
 
-/// Validate the final answer and render section contents without rewriting them.
+/// Validate the final answer and keep each section's entries as written.
 pub(crate) fn parse_continuation(text: &str) -> Result<Continuation, CompactionError> {
-    let summary: Summary = serde_json::from_str(text).map_err(CompactionError::Continuation)?;
-    let sections = [
-        ("Objective", summary.objective),
-        ("User instructions", summary.user_instructions.join("\n\n")),
-        ("Session rules", summary.session_rules.join("\n\n")),
-        ("Plan", summary.plan.join("\n\n")),
-        ("Resumption point", summary.resumption_point),
-        ("Completed work", summary.completed_work.join("\n\n")),
-        ("Findings", summary.findings.join("\n\n")),
-        ("Decisions", summary.decisions.join("\n\n")),
-        ("Open issues", summary.open_issues.join("\n\n")),
-        ("Next actions", summary.next_actions.join("\n\n")),
-        ("Running work", summary.running_work.join("\n\n")),
-        ("Recovery details", summary.recovery_details.join("\n\n")),
-        (
-            "Additional context",
-            summary.additional_context.join("\n\n"),
-        ),
-        (
-            "Todo reconciliation",
-            summary.todo_reconciliation.join("\n\n"),
-        ),
-    ];
-    let text = sections
-        .into_iter()
-        .map(|(heading, content)| format!("## {heading}\n\n{content}"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    use SummarySection::*;
+    use std::mem::take;
+    let mut summary: Summary = serde_json::from_str(text).map_err(CompactionError::Continuation)?;
+    let sections = CompactionSummary::from_fn(|section| match section {
+        Objective => vec![take(&mut summary.objective)],
+        UserInstructions => take(&mut summary.user_instructions),
+        SessionRules => take(&mut summary.session_rules),
+        Plan => take(&mut summary.plan),
+        ResumptionPoint => vec![take(&mut summary.resumption_point)],
+        CompletedWork => take(&mut summary.completed_work),
+        Findings => take(&mut summary.findings),
+        Decisions => take(&mut summary.decisions),
+        OpenIssues => take(&mut summary.open_issues),
+        NextActions => take(&mut summary.next_actions),
+        RunningWork => take(&mut summary.running_work),
+        RecoveryDetails => take(&mut summary.recovery_details),
+        AdditionalContext => take(&mut summary.additional_context),
+        TodoReconciliation => take(&mut summary.todo_reconciliation),
+    });
     Ok(Continuation {
-        message: Message::User(vec![UserPart::Compaction { text }]),
+        summary: sections,
         todos: summary.todos,
         jobs: summary.jobs,
     })
@@ -446,6 +439,24 @@ mod tests {
         text
     }
 
+    /// What a checkpoint holding `summary` alone opens its history with.
+    fn opening(summary: CompactionSummary) -> Message {
+        let checkpoint = skyhook_display::session::CompactionCheckpoint {
+            frontier: Default::default(),
+            summary,
+            handover: Vec::new(),
+            launched: Vec::new(),
+            todos: Vec::new(),
+            retained: Vec::new(),
+            attempt: AttemptRef {
+                request: Default::default(),
+                attempt: 1,
+            },
+            trigger: skyhook_display::session::CompactionTrigger::Overflow,
+        };
+        checkpoint.message(&[])
+    }
+
     fn valid_summary() -> serde_json::Value {
         json!({
             "objective": "Continue the task",
@@ -549,7 +560,7 @@ mod tests {
         let reordered = serde_json::Value::Object(reordered.collect());
         assert!(validator.is_valid(&reordered));
         let parse =
-            |value: &serde_json::Value| parse_continuation(&value.to_string()).unwrap().message;
+            |value: &serde_json::Value| parse_continuation(&value.to_string()).unwrap().summary;
         assert_eq!(parse(&reordered), parse(&valid));
         // The derive supplies the rest; one case per kind proves it is wired up.
         let (mut missing, mut unknown) = (valid.clone(), valid.clone());
@@ -561,29 +572,30 @@ mod tests {
         }
     }
 
+    /// The model reads every section under its heading in the continuation's order, an
+    /// empty one included, with each entry exactly as the summary wrote it.
     #[test]
     fn continuation_preserves_section_text_and_reconciled_todos() {
         let value = valid_summary();
         let continuation = parse_continuation(&value.to_string()).unwrap();
-        let rendered = text(&continuation.message);
-        let plan = |index: usize| value["plan"][index].as_str().unwrap();
-        let expected = format!(
-            "## Plan\n\n{}\n\n{}\n\n## Resumption point",
-            plan(0),
-            plan(1)
-        );
-        assert!(rendered.contains(&expected));
-        for (key, value) in value.as_object().unwrap() {
-            if key == "todos" {
-                continue;
-            }
-            if let Some(entries) = value.as_array() {
-                let entries = entries.iter().map(|entry| entry.as_str().unwrap());
-                assert!(rendered.contains(&entries.collect::<Vec<_>>().join("\n\n")));
-            } else {
-                assert!(rendered.contains(value.as_str().unwrap()));
-            }
-        }
+        let rendered = opening(continuation.summary);
+        let expected = "## Objective\n\nContinue the task\n\n\
+            ## User instructions\n\nRead only\n\n\
+            ## Session rules\n\n\n\n\
+            ## Plan\n\n  # Current plan\n\n- Preserve `literal` text.\n- Resume step two.\n\n\n\
+            Approved; step two is underway.\n\n\
+            ## Resumption point\n\nWait for job 12\n\n\
+            ## Completed work\n\n\n\n\
+            ## Findings\n\nRead config.yaml; retries = 3.\n\n\
+            Host output was truncated; health remains uncertain.\n\n\
+            ## Decisions\n\nRejected Y because it loses state.\n\n\
+            ## Open issues\n\n\n\n\
+            ## Next actions\n\n\n\n\
+            ## Running work\n\n\n\n\
+            ## Recovery details\n\n\n\n\
+            ## Additional context\n\n\n\n\
+            ## Todo reconciliation\n\nFirst step completed before the list was updated.";
+        assert_eq!(text(&rendered), expected);
         let found = serde_json::to_value(continuation.todos).unwrap();
         assert_eq!(found, value["todos"]);
     }

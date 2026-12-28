@@ -1,6 +1,7 @@
 //! This machine as a target: every operation run here, on its files, processes
 //! and network, under one authorization root.
 
+pub(crate) mod copy;
 pub(crate) mod exec;
 pub(crate) mod fetch;
 pub(crate) mod files;

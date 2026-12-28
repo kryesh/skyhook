@@ -405,8 +405,10 @@ connects:
   existing entry, a file to write, an entry to remove), and gives for each the path as asked,
   made absolute, and the entry found or why none was. The others take the paths it found.
 - `create_dirs(path)` creates a directory and its missing parents, unless it is there.
-- `write(path, bytes)` and `copy(source, path)` create or replace a file, its missing parents
-  created; a copy's bytes never leave the root.
+- `write(path, bytes)` creates or replaces a file, its missing parents created.
+- `copy(source, path)` copies a file or a directory tree as the
+  [`copy` tool](../reference/tools.md#copying-files-and-directories-with-copy) does; nothing
+  of it leaves the root.
 - `remove(path, recursive)` removes a file, a link itself or a directory.
 - `digest(files)` takes the SHA-256 of regular files where the root holds them, so only
   digests cross to the host, and names the first it cannot read.
@@ -809,7 +811,11 @@ Each `Queued` includes text, attachments and any model and mode the sender names
 model or mode refuses the whole call (`UnknownModel` or `UnknownMode`). On success,
 `Enqueued { rows, revision }` identifies the rows and the first revision that shows them.
 The boundary commits all available prompts together or none at all. An idle root starts a
-turn with them.
+turn with them. A prompt that was queued when the root committed a response with visible
+text, a direct `Prompt` waiting for its turn included, commits behind a
+`UserPart::SentBeforeReply`: the model reads, as harness text ahead of the prompt, that it
+was sent before its last reply, and `UserPart::block` gives front ends that note to show
+above it. A replacement saved with `FinishEdit` is sent when it is saved.
 
 Sending a prompt leaves pending questions and approvals open. Use `Answer` to respond to them.
 
@@ -827,10 +833,11 @@ the history.
 `EditRow { row }` answers the `Queued` prompt and holds the row for that viewer. A boundary
 can still take earlier submissions, but not this row's batch or anything behind it. If a
 boundary took it first or it is gone the call returns `RowTaken`; if already being edited,
-`RowEditing`. `FinishEdit { row, replacement }` saves a replacement in place, or cancels the
-edit with `None`, leaving the original unchanged. A replacement naming a model supersedes a
-choice made with `Activate` before the row was queued, not a later choice for messages
-naming no model. A different viewer gets `NoEdit`. A refused replacement leaves the edit
+`RowEditing`. `FinishEdit { row, end }` ends the edit: `EditEnd::Save` puts a replacement in
+place, `Cancel` leaves the original unchanged and `Remove` takes the row out of the queue
+with no boundary able to take it first. A replacement naming a model supersedes a choice
+made with `Activate` before the row was queued, not a later choice for messages naming no
+model. A different viewer gets `NoEdit`. A refused replacement leaves the edit
 open. Leaving cancels that viewer's edits. Ending an edit alone does not resume a stopped
 queue.
 
@@ -1668,17 +1675,22 @@ codec-specific request bodies or authentication headers.
   request using `model_attempt_started`, with separate failure/interruption or completion outcomes.
   Ordinary requests reuse a context record while their settings remain applicable; summarization
   has a separate context with its structured response schema.
-- `compaction` stores the exact replacement message, retained original message references, covered
-  frontier, the summary attempt that produced it, the reported occupancy that triggered it (none
-  after an overflow), and reconciled owner todos.
+- `compaction` stores the summary's sections with each entry as the summarizer wrote it, the
+  selected jobs as handed over, the agent's jobs under way during the summary that no model
+  call started, retained original message references, covered frontier, the summary attempt
+  that produced it, the reported occupancy that triggered it (none after an overflow), and
+  reconciled owner todos.
+  `CompactionCheckpoint::message` renders the message that opens the replacement history from
+  them, and `CompactionCheckpoint::parts` gives what a person is shown of them.
   History and todos become active together after persistence.
 - The journal stores runtime state and job events as structured data. A reconstructed context
   places the state recorded with each request before its response, back to the latest checkpoint
   or mode switch. Codecs decide whether to send it.
 - Reconstruction resolves those references and inline values. It does not consult current
-  configuration, live jobs, or the current compaction renderer. Runtime state and job events are
-  rendered by the current state renderer and job-view serialization, which are therefore part of
-  the session format: a change to either is a database version bump. Failed and interrupted
+  configuration or live jobs. Runtime state, job events and a checkpoint's opening message are
+  rendered by the current state renderer, job-view and job-creation serialization and checkpoint
+  renderer, which are therefore part of the session format: a change to any of them is a
+  database version bump. Failed and interrupted
   requests keep their recorded inputs; usage identifies the originating request, including summary
   requests and failed attempts.
 

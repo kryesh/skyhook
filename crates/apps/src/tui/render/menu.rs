@@ -3,7 +3,7 @@
 use super::columns::{
     AGENT_STATS_HEADERS, AgentColumns, AgentStatsColumns, MENU_GAP, MenuColumns, TreePlane,
 };
-use super::painting::{fill, focus_cursor, r, text};
+use super::painting::{fill, focus_cursor, r, sides, text};
 use super::tree::{AgentRow, agent_stats, agent_status_color, agent_symbol, draw_agent_row};
 use crate::tui::app::{App, Emphasis, Hit, MenuKind, MenuLayout, SavedStatus, SessionRef};
 use crate::tui::editor::TextField;
@@ -128,6 +128,7 @@ pub(super) fn draw_menu(frame: &mut Frame, app: &mut App) {
     };
     let rect = r(area.x + margin, area.y + gap, width, height);
     fill(frame, rect, theme().ui.input);
+    sides(frame, rect);
     let [title_area, filter_area, header_area, rows_area, help_area] = Layout::vertical([
         Constraint::Length(title_height),
         Constraint::Length(filter_height),
@@ -180,10 +181,12 @@ pub(super) fn draw_menu(frame: &mut Frame, app: &mut App) {
         if let MenuKind::Agents(choices) = &menu.kind {
             let id = &choices[item.index].value;
             if let Some(agent) = agents.get(item.index).filter(|a| &a.id == id) {
+                let state = app.agent_status(agent);
                 let agent_row = AgentRow {
                     agent,
                     target: app.projection.target_suffix(&agent.id),
-                    state: app.agent_status(agent),
+                    state,
+                    failure: app.projection.failure(&agent.id, state),
                     timing: app.projection.timing(agent, &app.snapshot),
                     stats: &agent_stats[item.index],
                     marker: "",
@@ -359,6 +362,34 @@ mod tests {
         }
     }
 
+    /// A failed child's row and its parent's card say what its provider did, as it fails
+    /// and to a view opened after.
+    #[tokio::test]
+    async fn a_failed_childs_row_and_card_show_its_providers_message() {
+        use crate::tui::app::tests::{
+            count, job_ended, played_fixture, spawn_children, viewing, whole_entries,
+        };
+        use crate::tui::model::Tab;
+        use skyhook_display::provider::ProviderErrorKind;
+        let (_root, mut app, mut model, _session) = played_fixture().await;
+        let (_, mut turns) = spawn_children(&mut app, &mut model, 1).await;
+        let error = ProviderErrorKind::Authentication.error("key\nrevoked");
+        turns.remove(0).fail(error);
+        observe_seen_until(&mut app, |_, seen| count(seen, job_ended) == 1).await;
+        let opened = viewing(&app, Tab::Conversation).await;
+        for mut app in [app, opened] {
+            app.command(crate::tui::commands::Command::Agents);
+            let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
+            app.render.content_rect = r(0, 0, 120, 10);
+            terminal.draw(|frame| draw_menu(frame, &mut app)).unwrap();
+            let drawn = terminal.backend().to_string();
+            assert!(drawn.contains("Authentication: key revoked"), "{drawn}");
+            let entries = whole_entries(&mut app, true).await;
+            let cards: String = entries.iter().map(model::Entry::text).collect();
+            assert!(cards.contains("Authentication: key\n  revoked"), "{cards}");
+        }
+    }
+
     /// The state fills its column whole and the time sits right-aligned with the
     /// other statistics.
     #[tokio::test]
@@ -382,6 +413,7 @@ mod tests {
                     agent,
                     target: String::new(),
                     state,
+                    failure: None,
                     timing: format::Timing::Untimed,
                     stats: &stats,
                     marker: "",

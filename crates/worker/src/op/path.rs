@@ -10,6 +10,10 @@ pub enum PathKind {
     Existing,
     /// A file to write, whose missing parent directories the write creates.
     Writable,
+    /// A file or a directory a copy writes, made with the directories missing above it
+    /// as whichever its source is. One that is missing and spelled as a directory, with
+    /// a trailing separator, resolves with one, so only a directory is put there.
+    Destination,
     /// A new entry in an existing directory. Like a removal, never follow a final link.
     NewEntry,
     Removable,

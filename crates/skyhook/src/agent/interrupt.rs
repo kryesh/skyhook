@@ -467,7 +467,7 @@ mod tests {
             };
             let script = json!({"source": source, "bg": held_first});
             let call = tool_call(0, "script", "script", script);
-            let grandchild = json!({"prompt": "grandchild", "model": "p/child", "depth": 0});
+            let grandchild = json!({"prompt": "grandchild", "model": "p/child"});
             let delegate = response(vec![tool_call(0, "grandchild", "agent", grandchild)]);
             let mut steps = vec![Step::new(response(vec![call])).model("root")];
             // The root waits on its foreground script, so the gate takes the next
@@ -735,7 +735,7 @@ mod tests {
         bounded(session.edit_row(later, editor.clone()))
             .await
             .unwrap();
-        bounded(session.finish_edit(id, editor, Some(row("test:edited"))))
+        bounded(session.finish_edit(id, editor, EditEnd::Save(row("test:edited"))))
             .await
             .unwrap();
         assert_eq!(bounded(parent).await.unwrap().unwrap(), "redirected");
@@ -756,7 +756,7 @@ mod tests {
         let direct = spawn_prompt(&session, "test:direct");
         until_held(&session, &["test:original", "test:direct"]).await;
         edited.attachments.push(unsupported().await);
-        bounded(session.finish_edit(id, editor.clone(), Some(edited)))
+        bounded(session.finish_edit(id, editor.clone(), EditEnd::Save(edited)))
             .await
             .unwrap();
         assert_matches!(
@@ -771,7 +771,7 @@ mod tests {
         let direct = spawn_prompt(&session, "test:direct");
         until_held(&session, &["test:original", "test:direct"]).await;
         enqueue_batch(&session, vec![row("test:later")]).await;
-        bounded(session.finish_edit(id, editor, Some(row("test:fixed"))))
+        bounded(session.finish_edit(id, editor, EditEnd::Save(row("test:fixed"))))
             .await
             .unwrap();
         assert_eq!(bounded(direct).await.unwrap().unwrap(), "redirected");
@@ -809,20 +809,20 @@ mod tests {
         .await;
 
         edited.attachments.push(unsupported().await);
-        bounded(session.finish_edit(first, editor.clone(), Some(edited)))
+        bounded(session.finish_edit(first, editor.clone(), EditEnd::Save(edited)))
             .await
             .unwrap();
         until_image_refused(&session).await;
         bounded(session.edit_row(first, editor.clone()))
             .await
             .unwrap();
-        bounded(session.finish_edit(first, editor.clone(), Some(row("test:fixed"))))
+        bounded(session.finish_edit(first, editor.clone(), EditEnd::Save(row("test:fixed"))))
             .await
             .unwrap();
         assert_eq!(turn(&session, &session.root), Turn::Held);
         assert!(released(&session).is_empty());
 
-        bounded(session.finish_edit(later, editor, None))
+        bounded(session.finish_edit(later, editor, EditEnd::Cancel))
             .await
             .unwrap();
         assert_eq!(bounded(direct).await.unwrap().unwrap(), "redirected");
@@ -846,7 +846,7 @@ mod tests {
         let (id, mut edited) = edit_held(&session, &editor, "test:original").await;
         enqueue_batch(&session, vec![row("test:second")]).await;
         edited.attachments.push(unsupported().await);
-        bounded(session.finish_edit(id, editor.clone(), Some(edited)))
+        bounded(session.finish_edit(id, editor.clone(), EditEnd::Save(edited)))
             .await
             .unwrap();
         until_image_refused(&session).await;
@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(saved.attachments.len(), 1);
         enqueue_batch(&session, vec![row("test:third")]).await;
         assert_eq!(session.interrupt().await, 1);
-        bounded(session.finish_edit(id, editor, Some(row("test:fixed"))))
+        bounded(session.finish_edit(id, editor, EditEnd::Save(row("test:fixed"))))
             .await
             .unwrap();
         until_held(&session, &["test:fixed", "test:second", "test:third"]).await;
@@ -966,16 +966,27 @@ mod tests {
     /// its results committed: it asks its model only once continued.
     #[tokio::test]
     async fn a_held_turn_whose_wait_ends_parks_interrupted() {
-        // A launch its tool refuses, after the interrupt held the root on it.
-        let refused = json!({"prompt": "too deep", "depth": 9});
+        use crate::agent::wait::tests::call_view;
+        let refused = json!({"prompt": "unplaced", "workspace": "blocked"});
         let steps = [
             Step::new(response(vec![tool_call(0, "child", "agent", refused)])),
             Step::new(answer("root done")),
         ];
-        let (_root, provider, session) = stepped_session(steps).await;
-        let delegated: fn(&SessionEvent) -> bool =
-            |event| matches!(event, SessionEvent::JobCreated { .. });
-        let interrupted = interrupt_on(&session, &session.root, delegated).await;
+        let (root, provider, session) = stepped_session(steps).await;
+        let delegated = |event: &SessionEvent| matches!(event, SessionEvent::JobCreated { .. });
+        let workspace = root.path().join("blocked");
+        let interrupting = session.clone();
+        let interrupted = on_commit(
+            &session.runtime.store,
+            &session.root,
+            delegated,
+            move || {
+                // Block workspace creation after planning, so the held launch fails.
+                std::fs::write(workspace, "").unwrap();
+                async move { interrupting.interrupt().await }
+            },
+        )
+        .await;
         let parent = spawn_prompt(&session, "delegate");
         assert_eq!(bounded(interrupted).await, 2);
         let ended = bounded(parent).await.unwrap();
@@ -983,7 +994,10 @@ mod tests {
         assert_eq!(turn(&session, &session.root), INTERRUPTED);
         assert!(!provider.requested_from(1), "the held turn ran on");
         assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "root done");
-        assert!(rendered(&provider.request(1).await).contains("available depth"));
+        let (failed, view) = call_view(&provider.request(1).await, "child");
+        assert!(failed, "{view}");
+        let error = view["error"].as_str().unwrap();
+        assert!(error.contains("create directories"), "{error}");
         session.shutdown().await.unwrap();
     }
 

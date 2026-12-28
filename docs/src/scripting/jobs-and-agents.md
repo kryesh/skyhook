@@ -121,12 +121,16 @@ job; parents may answer a subset keyed by header, and unanswered questions remai
 Headers must be unique across that child's outstanding questions. Background questions are still
 owned jobs: children must await or cancel them before finishing.
 
-`agent` accepts an optional `depth` delegation budget. It defaults to zero, making the launched
-child a leaf. The value must be less than the caller's own available depth; once no depth remains,
-`agent` is omitted from both model tools and script bindings. Its optional `workspace` accepts relative or
-absolute directories for both local and remote children. Relative overrides resolve against the
-workspace selected by the target rules. Children receive a fresh conversation, shared session
-instructions and host-owned skills, and their parent's active model and mode. Omitting `mode`
+`agent` accepts an optional `depth`: how many levels of delegation the child may use. It defaults
+to zero, so the child cannot start children of its own. The maximum is one less than the
+caller's available depth. With one level left, the caller can pass `depth: 0` or omit `depth`.
+With no levels left, `agent` is absent from both model tools and script bindings.
+
+The optional `workspace` accepts relative or absolute directories for both local and remote
+children. Relative overrides resolve against the workspace selected by the target rules.
+
+Children receive a fresh conversation, shared session instructions and host-owned skills,
+and their parent's active model and mode. Omitting `mode`
 inherits the caller's mode instructions and permissions, even for a mode with no hint. An explicit
 `model` or `mode` overrides the corresponding choice. `model` takes only the models
 the caller's [delegation](../configuration/delegations.md) offers, each with its hint, and none

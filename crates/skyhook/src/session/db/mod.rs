@@ -42,7 +42,7 @@ pub use encode::agent_row;
 pub(crate) use job::JobRow;
 pub(in crate::session) use job::agent_job;
 pub use job::agent_job_briefs;
-pub(super) use job::{creations, job_rows, replies, write_status};
+pub(super) use job::{job_rows, replies, write_status};
 pub(super) use message::Scope;
 pub(crate) use output::{
     CaptureBytes, CaptureExtent, CaptureRow, OutputRows, Product, SavedRows, StagedBytes,

@@ -463,7 +463,7 @@ impl crate::op::Operation for Write {
     fn input(&mut self) -> Option<&mut Input> {
         match &mut self.content {
             Content::Streamed(input) => Some(input),
-            Content::Inline(_) | Content::Copy(_) => None,
+            Content::Inline(_) => None,
         }
     }
 
@@ -485,13 +485,6 @@ impl crate::op::Operation for Write {
             Content::Streamed(input) => Contents::Reader(Box::new(
                 tokio_util::io::SyncIoBridge::new(input.into_reader()),
             )),
-            // Only the tool names its source's argument. The source opens before anything
-            // is staged, so its failure leaves the destination as it was.
-            Content::Copy(source) => Contents::File(
-                (crate::fs::open_regular(source.native(), u64::MAX).await).map_err(|error| {
-                    (Failure::from(Fault::from(error)).effects(Effects::Unchanged)).left_by(parents)
-                })?,
-            ),
         };
         let bytes = (crate::fs::atomic_write(path, contents, write.mode, write.expected).await)
             .map_err(|error| error.failure(&write.path).left_by(parents))?;
@@ -948,33 +941,5 @@ mod tests {
             beginning: Beginning::default(),
         };
         assert!(subdirectories(asked, &Events::new(sender)).is_err());
-    }
-
-    /// A copy whose source does not open leaves its destination as it was, but for the
-    /// parents it made to hold it.
-    #[tokio::test]
-    async fn a_copy_whose_source_fails_leaves_only_the_parents_it_made() {
-        use crate::target::Target as _;
-        let root = tempfile::tempdir().unwrap();
-        let local = crate::local::Local::new(std::path::PathBuf::from("/"));
-        let path = |path: &Path| TargetPath::new(path.to_str().unwrap());
-        for (destination, effects) in [
-            ("copy", Effects::Unchanged),
-            ("made/copy", Effects::PartialChange),
-        ] {
-            let write = Write {
-                path: path(&root.path().join(destination)),
-                content: Content::Copy(path(root.path())),
-                mode: None,
-                expected: None,
-            };
-            let Ok(written) = crate::tests::bounded(local.call(write)).await;
-            let failed = written.unwrap_err();
-            assert_eq!(
-                (failed.fault, failed.effects),
-                (Fault::NotRegular, Some(effects))
-            );
-        }
-        assert!(!root.path().join("copy").exists());
     }
 }

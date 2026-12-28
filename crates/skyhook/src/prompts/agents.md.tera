@@ -1,3 +1,3 @@
-Children don't inherit your conversation. Give each a distinct task with scope and context.
+Children don't inherit your conversation. Give each a distinct task with scope and context.{% if available_depth > 1 %} A child given depth can split its task among its own children. Give it to children whose tasks are large or have independent parts.{% endif %}
 
 Let children work autonomously. Don't tell them to hurry, wrap up or narrow their scope. Judge progress by job status and messages, not elapsed time, wait timeouts or unchanged turn/tool counts alone. Follow up to answer questions, resolve concrete blockers, correct clear misunderstandings or convey changed requirements. Progress updates need no reply.

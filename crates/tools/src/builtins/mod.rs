@@ -8,7 +8,7 @@ pub mod search;
 
 pub use crate::reads::ImageSummary;
 pub use fetch::Fetch;
-pub use filesystem::{Read, RemoveEntry, ReplaceText, WriteFile};
+pub use filesystem::{CopyTree, Read, RemoveEntry, ReplaceText, WriteFile};
 pub use process::RunCommand;
 pub use search::{Glob, Search};
 

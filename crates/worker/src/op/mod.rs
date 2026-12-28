@@ -1,6 +1,7 @@
 //! The operations a target performs for tools: each reads or changes target data in
 //! one call, with its guards inside, and answers with typed facts, never text.
 
+mod copy;
 mod error;
 mod exec;
 mod fetch;
@@ -9,6 +10,7 @@ mod path;
 mod relay;
 mod search;
 
+pub use copy::{Copied, Copy, CopyFrom, Offer, Uncopied, UncopiedReason};
 pub use error::FsError;
 pub use exec::{
     Exec, ExecEnd, ExecEvent, ExecStatus, Extent, LiveTail, Program, SpilledStream, StreamRest,

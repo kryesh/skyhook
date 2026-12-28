@@ -177,13 +177,13 @@ impl ToolExecutor {
         &self.shared.root_location
     }
 
-    /// Generate model and JavaScript tools for the receiving agent, offered what its
-    /// contract offers it for its children.
+    /// Generate model and JavaScript tools for the receiving agent, with what it may
+    /// give its children.
     #[must_use]
     pub fn surface_for_agent(&self, agent: &AgentId) -> Arc<crate::tool::catalog::ToolSurface> {
         let offer = self.shared.jobs.store().offered(agent);
         let registry = &self.shared.registry;
-        registry.surface_for_agent(&self.capabilities, offer.as_ref(), agent)
+        registry.surface_for_agent(&self.capabilities, offer, agent)
     }
 
     pub fn registry(&self) -> &ToolRegistry {

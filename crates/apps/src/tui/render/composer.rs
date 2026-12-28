@@ -1,5 +1,5 @@
 //! The composer: the draft, its attachments and its cursor.
-use super::painting::{r, scroll_thumb, text};
+use super::painting::{r, rule, scroll_thumb, text};
 use crate::tui::app::{App, Hit, InputTarget, Pane};
 use crate::tui::composer::ComposerLayout;
 use crate::tui::theme::theme;
@@ -51,6 +51,7 @@ pub(super) fn draw_input(
 /// The root agent's message editor and its attachments.
 pub(super) fn draw_composer(frame: &mut Frame, app: &mut App, layout: &ComposerLayout) {
     let rect = app.render.composer_rect;
+    rule(frame, rect);
     let text_width = rect.width.saturating_sub(4);
     let height = rect.height.saturating_sub(2);
     let focused =

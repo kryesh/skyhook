@@ -689,7 +689,7 @@ pub(crate) mod tests {
         Message as Sent, UserContent as SentPart,
     };
     pub(super) use skyhook_display::{
-        Queued,
+        EditEnd, Queued,
         agent::Question,
         provider::protocol::{
             AssistantItem, Binding, BlockRef, ContextId, ItemKind, ReplayFormat, ResponseEvent,
@@ -1904,7 +1904,7 @@ pub(crate) mod tests {
             .into_iter()
             .collect();
         let registry = session.runtime.executor().registry();
-        let surface = registry.surface_for_agent(&capabilities, None, &session.root);
+        let surface = registry.surface_for_agent(&capabilities, Default::default(), &session.root);
         let offered: Vec<_> = surface.every().map(|(tool, _)| tool).collect();
         assert!(!offered.contains(&"skill"), "{offered:?}");
         shutdown_session(session).await;

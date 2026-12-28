@@ -18,7 +18,7 @@ use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::identity::AgentId;
 use skyhook_display::interaction::ApprovalMode;
 use skyhook_display::{
-    Activate, Continue, Continued, EditRow, Enqueue, FinishEdit, Interrupt, Note, Noted, Queued,
+    Activate, Continue, Continued, EditEnd, EditRow, Enqueue, FinishEdit, Interrupt, Note, Noted,
     Refusal, SetApprovals, StartScript, Withdraw,
 };
 use std::path::PathBuf;
@@ -61,7 +61,7 @@ pub(super) enum Ask {
     Edit(RowId),
     FinishEdit {
         row: RowId,
-        replacement: Option<Queued>,
+        end: EditEnd,
     },
     /// Stop the session's work, the app having taken back a start of its own or not:
     /// a press that took one back stopped something whatever the session counts.
@@ -144,16 +144,15 @@ async fn perform(viewer: &Viewer, tx: &mpsc::UnboundedSender<Work>, ask: Ask) {
             row,
             result: viewer.call(EditRow { row }).await,
         },
-        Ask::FinishEdit { row, replacement } => {
-            let result = viewer
-                .call(FinishEdit {
-                    row,
-                    replacement: replacement.clone(),
-                })
-                .await;
+        Ask::FinishEdit { row, end } => {
+            let finish = FinishEdit {
+                row,
+                end: end.clone(),
+            };
+            let result = viewer.call(finish).await;
             Work::EditFinished {
                 row,
-                failed: result.err().map(|error| (error, replacement)),
+                failed: result.err().map(|error| (error, end)),
             }
         }
         // Recorded from the resolved count, so a press that stopped nothing leaves

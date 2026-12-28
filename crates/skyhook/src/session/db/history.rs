@@ -42,15 +42,19 @@ pub(in crate::session) fn project(
     let mut projection = Projection::default();
     let mut frontier = RecordSeq::default();
     if let Some(entry) = checkpoint {
-        let (at, summary, retained) =
-            compaction(db, entry)?.ok_or_else(|| corrupt("checkpoint is not a compaction"))?;
-        frontier = at;
-        let summary = Messages::load(db, &[summary])?.take(summary)?;
-        images = Projection::has_images(&summary);
+        let records = decode_records(db, session, Scope::Only(&[entry]))?;
+        let Some(SessionEvent::Compaction { checkpoint }) =
+            records.first().map(|record| &record.event)
+        else {
+            return Err(corrupt("checkpoint is not a compaction"));
+        };
+        frontier = checkpoint.frontier;
+        let launches = job::creations(db, session, &checkpoint.launched, agent)?;
+        let opening = checkpoint.message(&launches);
         projection.checkpoint = Some(entry);
-        projection.messages.push(Projected::unbound(entry, summary));
-        let mut sources = committed(db, &retained)?;
-        for source in retained {
+        projection.messages.push(Projected::unbound(entry, opening));
+        let mut sources = committed(db, &checkpoint.retained)?;
+        for &source in &checkpoint.retained {
             let message = (sources.remove(&source))
                 .ok_or_else(|| corrupt("retained source is not a committed message"))?;
             images |= Projection::has_images(&message);
@@ -75,26 +79,6 @@ pub(in crate::session) fn project(
         projection.apply(&mut requested, &record);
     }
     Ok((projection, images))
-}
-
-/// The checkpoint journaled at `entry`, if one was: its frontier, its summary's message
-/// row and its retained sources, in order.
-pub(in crate::session) fn compaction(
-    db: &Db,
-    entry: RecordSeq,
-) -> DbResult<Option<(RecordSeq, i64, Vec<MessageSeq>)>> {
-    let Some((frontier, summary)) = db.select_one::<(RecordSeq, i64)>(
-        "SELECT frontier, message FROM compaction WHERE entry = ?1",
-        params![entry],
-    )?
-    else {
-        return Ok(None);
-    };
-    let retained = db.select::<MessageSeq>(
-        "SELECT source FROM compaction_retained WHERE compaction = ?1 ORDER BY source",
-        params![entry],
-    )?;
-    Ok(Some((frontier, summary, retained)))
 }
 
 /// `agent`'s requests after `after` that completed by `through`, in order.

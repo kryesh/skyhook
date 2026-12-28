@@ -1,13 +1,14 @@
 //! An agent's conversation as a column of what it holds: messages, reasoning, runs of tool
-//! calls and job events, failures and its host's statuses, then where its turn stands. In a
-//! chat, finished steps share a summary. Each answer ends with its model, how long it took
-//! and a way to copy it. Its holder owns what is open.
+//! calls and job events, failures, compactions and its host's statuses, then where its turn
+//! stands. In a chat, finished steps share a summary. Each answer ends with its model, how
+//! long it took and a way to copy it. Its holder owns what is open.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use leptos::prelude::*;
 use skyhook_base::job::JobId;
+use skyhook_display::session::{CheckpointBody, CompactionCheckpoint};
 use skyhook_display::words;
 use skyhook_display::words::Precision;
 use skyhook_media::AttachmentRef;
@@ -18,8 +19,9 @@ use crate::conversation::tools::{RowKey, ToolRow};
 use crate::conversation::{Failure, Item, Items, Key, Kind, Lapsed, ReasoningShown, Time, Under};
 
 use super::{
-    CallPages, CopyButton, Disclosure, DisclosureStyle, Elapsed, FailureCard, Glyph, Message,
-    Reasoning, Span, StateGlyph, Tone, ToolCalls, ToolSection, output_part,
+    CallPages, CopyButton, Disclosure, DisclosureStyle, Elapsed, FailureCard, Glyph, Markdown,
+    MarkdownSize, Message, Reasoning, SectionLabel, Span, StateGlyph, TodoList, Tone, ToolCalls,
+    ToolSection, output_part,
 };
 
 /// What the column's holder owns and tells it: what is open, and how a row's output and an
@@ -213,6 +215,11 @@ fn entry(key: Key, item: Memo<Option<Kind>>, chat: bool, opened: Opened) -> AnyV
             <div class="transcript-item transcript-status">{said.clone()}</div>
         }
         .into_any(),
+        Some(Kind::Note(told)) => view! {
+            <div class="transcript-item transcript-note">{*told}</div>
+        }
+        .into_any(),
+        Some(Kind::Compaction(_)) => compaction_row(key, item, opened),
         Some(Kind::Answered { .. }) => {
             let text = Signal::derive(move || item.with(|item| match item {
                 Some(Kind::Answered { text, .. }) => text.joined(),
@@ -365,6 +372,57 @@ fn events_row(key: Key, item: Memo<Option<Kind>>, opened: Opened) -> AnyView {
             </Show>
         </div>
     }.into_any()
+}
+
+/// A compaction says what triggered it, and opens onto the parts its checkpoint holds.
+fn compaction_row(key: Key, item: Memo<Option<Kind>>, opened: Opened) -> AnyView {
+    let id = format!("compaction-{}", super::slug(&format!("{key:?}")));
+    let (open, toggle) = chosen(opened, key, Signal::stored(false));
+    let checkpoint = move || {
+        item.with(|item| match item {
+            Some(Kind::Compaction(checkpoint)) => Some(checkpoint.clone()),
+            _ => None,
+        })
+    };
+    let summary = Signal::derive(move || {
+        let status = checkpoint().map(|checkpoint| checkpoint.get().trigger.status());
+        vec![Span::new(status.unwrap_or_default()).tone(Tone::Muted)]
+    });
+    view! {
+        <div class="transcript-item">
+            <Disclosure open=open summary=summary style=DisclosureStyle::Inline controls=id.clone() on_toggle=toggle/>
+            <Show when=move || open.get()>
+                <div id=id.clone() class="transcript-checkpoint">
+                    {move || checkpoint().map(|checkpoint| checkpoint_parts(checkpoint.get()))}
+                </div>
+            </Show>
+        </div>
+    }.into_any()
+}
+
+fn checkpoint_parts(checkpoint: &CompactionCheckpoint) -> impl IntoView + use<> {
+    let parts = checkpoint.parts().into_iter().map(|part| {
+        let body = match part.body {
+            CheckpointBody::Entries(entries) => (entries.iter())
+                .map(|entry| view! {
+                    <div class="transcript-checkpoint-entry"><Markdown text=entry.clone() size=MarkdownSize::Small/></div>
+                })
+                .collect_view()
+                .into_any(),
+            CheckpointBody::Todos(todos) => view! { <TodoList todos=todos.to_vec() failed=false/> }.into_any(),
+            CheckpointBody::Lines(lines) => (lines.into_iter())
+                .map(|line| view! { <div class="transcript-checkpoint-line">{line}</div> })
+                .collect_view()
+                .into_any(),
+        };
+        view! {
+            <section class="transcript-checkpoint-part">
+                <SectionLabel text=part.title level=Some(3)/>
+                {body}
+            </section>
+        }
+    });
+    parts.collect_view()
 }
 
 fn job_events(batch: Delivery) -> impl IntoView {

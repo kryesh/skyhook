@@ -417,16 +417,16 @@ workspace and, for SSH or WinRM, its host, routing and authentication method. Yo
 inspect `root`. Neither call connects. Registering a target does not change the agent's location.
 
 With the `targets` capability, `read`, `glob`, `search`, `write`, `replace`, `remove`, `exec`,
-`fetch` and `agent` accept an optional `target`:
+`fetch` and `agent` accept an optional `target`, and `copy` one at each end:
 
 - Omitting `target` uses the calling agent's target and current workspace.
 - Setting `target: "root"` uses the session's root and its configured session workspace.
 - Setting another named target uses its configured workspace, except that explicitly selecting the
   calling agent's current named target retains that agent's workspace override.
 
-On a [file copy](../reference/tools.md#creating-files-with-write), `write` applies these rules
-independently to `target` (the destination) and `source.target`. Omitting `source.target`
-reads from the caller's location even when the destination is another machine.
+[`copy`](../reference/tools.md#copying-files-and-directories-with-copy) applies these rules
+independently to `from.target` and `to.target`. Omitting `from.target` reads from the caller's
+location even when the destination is another machine.
 
 Host/session tools such as `jobs`, `todo`, `wait`, and `targets` still run on the session host.
 `agent` selects a child's future execution location; launching the child and running its provider

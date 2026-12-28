@@ -760,14 +760,16 @@ pub(in crate::session) fn agent_summaries(db: &Db, session: SessionId) -> DbResu
     let agents = agent_paths(db, session, Scope::All)?;
     // Its brief is the first user message it was given with text.
     let rows = db.query(
-        "SELECT s.agent, e.seq, s.profiled, s.granted, s.todos, s.ended, \
+        "SELECT s.agent, e.seq, s.profiled, s.granted, s.todos, \
+           CASE WHEN NOT EXISTS (SELECT 1 FROM job_transition r WHERE r.job = a.owner_job \
+             AND r.state = ?5 AND r.entry > s.outcome_entry) THEN s.outcome_entry END, \
            (SELECT u.seq FROM entry u JOIN message_commit c ON c.entry = u.seq \
             JOIN message m ON m.id = c.message \
             WHERE u.agent = s.agent AND u.kind = ?2 AND m.role = ?3 AND EXISTS \
               (SELECT 1 FROM user_part p WHERE p.message = m.id AND p.kind = ?4) \
             ORDER BY u.seq LIMIT 1), \
            t.created_millis, d.created_millis, b.created_millis \
-         FROM agent_state s \
+         FROM agent_state s JOIN agent a ON a.id = s.agent \
          JOIN entry e ON e.agent = s.agent AND e.kind = ?1 \
          LEFT JOIN entry t ON t.seq = s.finished LEFT JOIN entry d ON d.seq = s.finished_entry \
          LEFT JOIN entry b ON b.seq = s.turn ORDER BY s.agent",
@@ -775,7 +777,8 @@ pub(in crate::session) fn agent_summaries(db: &Db, session: SessionId) -> DbResu
             EntryKind::AgentStarted,
             EntryKind::MessageCommitted,
             MessageRole::User,
-            skyhook_display::session::UserPartKind::Text
+            skyhook_display::session::UserPartKind::Text,
+            skyhook_display::job::JobTransition::Running
         ],
         |row| {
             let mut cells = Cells::of(row);
@@ -846,11 +849,20 @@ mod tests {
             },
             failure: AttemptFailure::Final(failure.clone()),
         };
-        let ended = SessionEvent::AgentFailed { failure };
+        let ended = SessionEvent::AgentFailed {
+            failure: failure.clone(),
+        };
         let seqs = fixture
             .commit(vec![(root.clone(), failed), (root.clone(), ended)])
             .unwrap();
+        let outlined = |fixture: &Fixture| {
+            let page = agent_summaries(&fixture.db, root.session()).unwrap();
+            page.agents[0].outline.failure.clone()
+        };
+        // Its agent reads as failed only until it asks again.
+        assert_eq!(outlined(&fixture), Some(failure));
         let next = fixture.one(root.clone(), requested(context));
+        assert_eq!(outlined(&fixture), None);
 
         // Catch-up can start at the failure, or just after it if the old live
         // request was still the only copy of its final phase.
@@ -872,6 +884,60 @@ mod tests {
             }
         ));
         assert_eq!(row, &read(next, 1).requests[&request]);
+    }
+
+    /// A restarted job can fail before its child makes another request. Neither a
+    /// live outline nor a fresh read should blame the previous invocation's provider.
+    #[test]
+    fn a_childs_failure_belongs_to_one_invocation() {
+        use crate::session::tests::child_started;
+        use skyhook_display::job::{JobEnd, JobTransition};
+        use skyhook_display::provider::ProviderErrorKind;
+        use skyhook_display::session::{Failure, Outlines};
+        use skyhook_tools::target::ExecutionLocation;
+
+        let mut fixture = Fixture::new();
+        let root = fixture.start("/w");
+        let child = root.child(1);
+        let job = JobId::new(1).unwrap();
+        let running = SessionEvent::JobStateChanged {
+            job,
+            state: JobTransition::Running,
+        };
+        let failed = SessionEvent::JobFinished {
+            job,
+            state: JobEnd::Failed,
+            diagnostic: None,
+            images: Vec::new(),
+            outcome: None,
+        };
+        fixture.one(root.clone(), job_created(job, JobRole::Agent));
+        fixture.one(root.clone(), running.clone());
+        let location = ExecutionLocation::root("/w".into());
+        fixture.one(child.clone(), child_started(Some(job), location));
+        let failure = Failure::Provider("slow down".into(), ProviderErrorKind::RateLimited);
+        fixture.one(
+            child.clone(),
+            SessionEvent::AgentFailed {
+                failure: failure.clone(),
+            },
+        );
+        fixture.one(root.clone(), failed.clone());
+        let read = |fixture: &Fixture| {
+            Outlines::read(agent_summaries(&fixture.db, root.session()).unwrap())
+        };
+        let mut live = read(&fixture);
+        assert_eq!(live.untold(job, JobState::Failed), Some(&failure));
+
+        fixture.one(root.clone(), running);
+        fixture.one(root.clone(), failed);
+        for record in &fixture.records {
+            live.fold(record);
+        }
+        for outlines in [live, read(&fixture)] {
+            assert_eq!(outlines.get(&child).unwrap().failure, None);
+            assert_eq!(outlines.untold(job, JobState::Failed), None);
+        }
     }
 
     /// A job takes over a call even across page boundaries. A later call can use

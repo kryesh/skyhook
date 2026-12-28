@@ -5,11 +5,10 @@ use std::{collections::BTreeSet, sync::Arc};
 use schemars::JsonSchema;
 use serde_json::Value;
 
-use skyhook_display::config::delegation::Delegates;
 use skyhook_display::job::JobRole;
 
 use super::{
-    RegistryError, ScriptBinding, ToolPlacement,
+    ChildOffer, RegistryError, ScriptBinding, ToolPlacement,
     schema::{check_conditional, validate_output_schema},
 };
 use skyhook_display::tool::policy::{Capability, CapabilitySet, ResourceId};
@@ -17,10 +16,9 @@ use skyhook_tools::schema::{ResultSchema, normalize_result_schema};
 
 /// (object pointer, property name, the property's schema for an agent)
 pub(super) type ConditionalProperty = (String, String, ComputedSchema);
-/// A schema, or `None` when what the agent holds and is offered for its children leaves
-/// nothing to offer.
-type ComputedSchema =
-    Box<dyn Fn(&CapabilitySet, Option<&Delegates>) -> Option<Value> + Send + Sync>;
+/// A schema, or `None` when what the agent holds and may give its children leaves nothing
+/// to offer.
+type ComputedSchema = Box<dyn Fn(&CapabilitySet, &ChildOffer) -> Option<Value> + Send + Sync>;
 
 fn gated(capability: Capability, schema: Value) -> ComputedSchema {
     Box::new(move |capabilities, _| capabilities.contains(&capability).then(|| schema.clone()))
@@ -155,26 +153,13 @@ impl ToolOptions {
 
     #[must_use]
     pub fn conditional_input(
-        self,
-        name: impl Into<String>,
-        capability: Capability,
-        schema: Value,
-    ) -> Self {
-        self.conditional_nested_input("", name, capability, schema)
-    }
-
-    /// Like `conditional_input`, for a property of the object schema at a JSON
-    /// pointer, such as a nested definition (`/$defs/Options`).
-    #[must_use]
-    pub fn conditional_nested_input(
         mut self,
-        pointer: impl Into<String>,
         name: impl Into<String>,
         capability: Capability,
         schema: Value,
     ) -> Self {
         self.conditional_inputs
-            .push((pointer.into(), name.into(), gated(capability, schema)));
+            .push((String::new(), name.into(), gated(capability, schema)));
         self
     }
 
@@ -194,13 +179,13 @@ impl ToolOptions {
         self
     }
 
-    /// An input whose schema, or absence, follows the agent's capabilities and what it is
-    /// offered for its children.
+    /// An input whose schema, or absence, follows the agent's capabilities and what it may
+    /// give its children.
     #[must_use]
     pub fn computed_input(
         mut self,
         name: impl Into<String>,
-        schema: impl Fn(&CapabilitySet, Option<&Delegates>) -> Option<Value> + Send + Sync + 'static,
+        schema: impl Fn(&CapabilitySet, &ChildOffer) -> Option<Value> + Send + Sync + 'static,
     ) -> Self {
         self.conditional_inputs
             .push((String::new(), name.into(), Box::new(schema)));

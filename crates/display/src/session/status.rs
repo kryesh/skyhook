@@ -246,6 +246,7 @@ mod tests {
                     owner_job: Some(owner.id),
                     brief: None,
                     todos: Vec::new(),
+                    failure: None,
                 },
                 finished: Some((1, 3)),
                 turn: None,

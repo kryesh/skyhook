@@ -13,7 +13,8 @@ use skyhook_display::{
     job::{AgentProgress, Invocation, JobSpec, Outcome, RunTiming},
     provider::protocol::visible_text,
     session::{
-        EntryKind, EventRecord, Message, ModelCallOrigin, RecordSeq, RecordedRun, SessionEvent,
+        EntryKind, EventRecord, Handover, Message, ModelCallOrigin, RecordSeq, RecordedRun,
+        SessionEvent,
     },
 };
 use skyhook_media::BlobDigest;
@@ -402,7 +403,7 @@ fn delivery(
 
 /// The entries that created those of `jobs` the agent of row `agent` created, with
 /// their creations, in id order (an id is taken by the commit that creates it).
-pub(in crate::session) fn creations(
+pub(super) fn creations(
     db: &Db,
     session: SessionId,
     jobs: &[JobId],
@@ -434,6 +435,25 @@ macro_rules! created {
             $from
         )
     };
+}
+
+/// The jobs each compaction in scope handed over, in its order: the view journaled
+/// with it and the arguments the job was created with.
+pub(super) fn handover(events: &Events) -> DbResult<HashMap<i64, Vec<Handover>>> {
+    let handed = created!(
+        "h.compaction, h.view",
+        "JOIN compaction_handover h ON h.job = j.id {scope} ORDER BY h.compaction, h.position"
+    );
+    grouped(
+        events.db,
+        events.scoped(handed, "h.compaction"),
+        |_, cells| {
+            Ok(Handover {
+                view: parse_json(cells.text()?)?,
+                arguments: parse_json(cells.text()?)?,
+            })
+        },
+    )
 }
 
 fn prompt(arguments: &str) -> DbResult<String> {

@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use super::TodoItem;
 use super::{
-    EventRecord, Fact, Message, MessageSeq, ObservationSnapshot, RecordSeq, RequestRecord,
-    RequestSeq, SessionEvent,
+    AgentDisplayState, EventRecord, Fact, Failure, Message, MessageSeq, ObservationSnapshot,
+    RecordSeq, RequestRecord, RequestSeq, SessionEvent,
 };
 use crate::config::delegation::{DelegationName, ModelChoice};
 use crate::config::mode::ModeName;
 use crate::identity::AgentId;
-use crate::job::JobEnvelope;
+use crate::job::{JobEnvelope, JobState, JobTransition};
 use crate::provider::{
     model::ModelRef,
     protocol::{AssistantItem, Position, ReasoningSpan, ToolResult},
@@ -431,6 +431,23 @@ impl Outlines {
         self.agents.iter()
     }
 
+    /// The child the job `job` runs, once the session has started it.
+    pub fn child(&self, job: JobId) -> Option<(&AgentId, &AgentOutline)> {
+        self.iter()
+            .find(|(_, outline)| outline.owner_job == Some(job))
+    }
+
+    /// What a person is shown beside the error of the job `job`, now `state`, that ran a
+    /// child: the provider failure that failed it, which that error tells the parent's
+    /// model by class alone. Any other failure is told there in full.
+    pub fn untold(&self, job: JobId, state: JobState) -> Option<&Failure> {
+        if state != JobState::Failed {
+            return None;
+        }
+        let (_, outline) = self.child(job)?;
+        (outline.failure.as_ref()).filter(|failure| matches!(failure, Failure::Provider(..)))
+    }
+
     /// The job `job`, an agent's owner, as the newer of how `read` holds it (the owners read
     /// with these outlines, and what the session let go of since) and how `live` holds it.
     /// The read is the newer until the live slice has applied every record the read covers;
@@ -452,6 +469,18 @@ impl Outlines {
     pub fn fold(&mut self, record: &EventRecord) -> Option<Folded> {
         if record.sequence <= self.through {
             return None;
+        }
+        // The parent journals the restart, which can fail before the child asks again.
+        if let SessionEvent::JobStateChanged {
+            job,
+            state: JobTransition::Running,
+        } = record.event
+            && let Some(child) = self
+                .agents
+                .values_mut()
+                .find(|agent| agent.owner_job == Some(job))
+        {
+            child.failure = None;
         }
         let held = self.agents.get_mut(&record.agent);
         match AgentOutline::fold(held, &record.event) {
@@ -477,8 +506,9 @@ pub struct AgentSummary {
 
 /// What a host shows of an agent beside its conversation: the model and mode it runs
 /// in, the delegation it is offered, what it may do, where, for which job, what it was
-/// asked and its todos, as its start, its first user message and its latest model change,
-/// mode change and todos (a replacement or a checkpoint) leave them.
+/// asked, its todos and how its work failed, as its start, its first user message and its
+/// latest model change, mode change, todos (a replacement or a checkpoint) and outcome
+/// leave them.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentOutline {
     pub model: ModelRef,
@@ -494,6 +524,8 @@ pub struct AgentOutline {
     /// child's brief, the root's first prompt.
     pub brief: Option<String>,
     pub todos: Vec<TodoItem>,
+    /// Why its work failed, until it asks again, completes or its owner job restarts.
+    pub failure: Option<Failure>,
 }
 
 impl AgentOutline {
@@ -520,6 +552,7 @@ impl AgentOutline {
             owner_job: *owner_job,
             brief: None,
             todos: Vec::new(),
+            failure: None,
         })
     }
 
@@ -539,6 +572,10 @@ impl AgentOutline {
             }
             SessionEvent::TodosReplaced { items } => self.todos.clone_from(items),
             SessionEvent::Compaction { checkpoint } => self.todos.clone_from(&checkpoint.todos),
+            SessionEvent::AgentFailed { failure } => self.failure = Some(failure.clone()),
+            SessionEvent::ModelRequested { .. } | SessionEvent::AgentCompleted => {
+                self.failure = None;
+            }
             SessionEvent::MessageCommitted {
                 message: Message::User(parts),
             } if self.brief.is_none() => {
@@ -552,6 +589,12 @@ impl AgentOutline {
             }
             _ => {}
         }
+    }
+
+    /// Why it failed, where its row shows it so as `state`: one interrupted or cancelled
+    /// since says that alone.
+    pub fn failed(&self, state: AgentDisplayState) -> Option<&Failure> {
+        (self.failure.as_ref()).filter(|_| state == AgentDisplayState::Job(JobState::Failed))
     }
 
     /// The recorded selection, independent of whether it is still available.
@@ -660,6 +703,56 @@ mod tests {
         let outline = AgentOutline::folded(records.iter().map(|record| &**record)).unwrap();
         assert_eq!(outline.location, location);
         assert_eq!(outline.brief.as_deref(), Some("find the bug"));
+    }
+
+    /// A row shows a failure only where its job stands failed, and a parent's card only
+    /// where the job's own error leaves it out.
+    #[test]
+    fn a_failure_shows_while_its_agent_and_job_stand_failed() {
+        use crate::provider::ProviderErrorKind;
+        let agent = AgentId::root(SessionId::from_bytes([3; 16])).child(1);
+        let job = JobId::new(1).unwrap();
+        let mut at = 0;
+        let mut outlines = Outlines::default();
+        let mut fold = |outlines: &mut Outlines, event| {
+            at += 1;
+            outlines.fold(&record(&agent, at, event));
+        };
+        let started = SessionEvent::AgentStarted {
+            owner_job: Some(job),
+            profile: profile(),
+            available_depth: 0,
+            mode: None,
+            delegation: None,
+            capabilities: CapabilitySet::empty(),
+            location: ExecutionLocation::root("/work".into()),
+        };
+        fold(&mut outlines, started);
+        let limited = Failure::Provider("slow down".into(), ProviderErrorKind::RateLimited);
+        for (failure, untold) in [(Failure::OutputLimit, false), (limited, true)] {
+            let failed = SessionEvent::AgentFailed {
+                failure: failure.clone(),
+            };
+            fold(&mut outlines, failed);
+            let shown = |state| {
+                let row = outlines.get(&agent).unwrap();
+                let row = row.failed(AgentDisplayState::Job(state));
+                (row, outlines.untold(job, state))
+            };
+            let told = untold.then_some(&failure);
+            assert_eq!(shown(JobState::Failed), (Some(&failure), told));
+            assert_eq!(shown(JobState::Interrupted), (None, None));
+        }
+        let requested = SessionEvent::ModelRequested {
+            context: RecordSeq::new(1),
+            checkpoint: None,
+            through: None,
+            from: None,
+            tail: Vec::new(),
+            history_lifetime: Default::default(),
+        };
+        fold(&mut outlines, requested);
+        assert_eq!(outlines.get(&agent).unwrap().failure, None);
     }
 
     /// Outlines read through a record fold only what comes after it: a record the read

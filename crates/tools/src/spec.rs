@@ -24,8 +24,8 @@ use crate::{
 /// argument names.
 pub const DEFAULT_PATH: &str = ".";
 
-/// The `{path, target?}` argument a source-reading tool declares.
-pub const SOURCE_ARGUMENT: &str = "source";
+/// The `{path, target?}` argument a tool that copies a source declares.
+pub const SOURCE_ARGUMENT: &str = "from";
 
 pub trait TargetTool: Send + Sync + 'static {
     const NAME: &'static str;

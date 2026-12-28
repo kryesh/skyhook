@@ -205,8 +205,8 @@ mod tests {
             ),
             ("remove", json!({"path": secret})),
             (
-                "write",
-                json!({"path": "copy.txt", "source": {"path": secret}}),
+                "copy",
+                json!({"from": {"path": secret}, "to": {"path": "copy.txt"}}),
             ),
             ("search", json!({"pattern": "secret", "path": ".."})),
             ("glob", json!({"pattern": "*", "path": "/"})),

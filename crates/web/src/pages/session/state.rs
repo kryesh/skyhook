@@ -404,12 +404,8 @@ impl Live {
 
     /// The child this job runs, once the session has started it.
     pub fn child(&self, job: JobId) -> Option<AgentId> {
-        self.outlines.with(|outlines| {
-            outlines
-                .iter()
-                .find(|(_, outline)| outline.owner_job == Some(job))
-                .map(|(agent, _)| agent.clone())
-        })
+        self.outlines
+            .with(|outlines| Some(outlines.child(job)?.0.clone()))
     }
 
     pub fn name(&self, agent: &AgentId) -> String {

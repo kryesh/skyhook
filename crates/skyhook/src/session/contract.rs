@@ -5,6 +5,7 @@
 use std::{collections::HashMap, hash::Hash, sync::Arc};
 
 use crate::session::{CoreState, SessionError, SessionStore};
+use crate::tool::catalog::ChildOffer;
 use skyhook_display::config::delegation::{Delegates, DelegationName, ModelChoice};
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::AgentId;
@@ -250,11 +251,17 @@ impl Contracts {
 }
 
 impl SessionStore {
-    /// What `agent` is offered for its children while its contract is held.
-    pub(crate) fn offered(&self, agent: &AgentId) -> Option<Arc<Delegates>> {
+    /// What `agent` may give its children: the models its held contract offers it, and
+    /// the depth its running loop has.
+    pub(crate) fn offered(&self, agent: &AgentId) -> ChildOffer {
         self.read(|state: &CoreState| {
-            let delegation = state.contracts.get(agent)?.delegation.as_ref()?;
-            Some(delegation.definition.clone())
+            let contract = state.contracts.get(agent);
+            let delegation = contract.and_then(|contract| contract.delegation.as_ref());
+            let running = state.agents.get(agent);
+            ChildOffer {
+                delegates: delegation.map(|delegation| delegation.definition.clone()),
+                available_depth: running.map_or(0, |facts| facts.available_depth),
+            }
         })
     }
 

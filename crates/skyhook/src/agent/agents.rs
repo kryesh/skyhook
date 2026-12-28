@@ -78,6 +78,8 @@ pub(crate) struct AgentFacts {
     pub(super) inbox: VecDeque<AgentCommand>,
     pub(super) window: Window,
     pub(super) invocation: Invocation,
+    /// How many levels of delegation it may use, as its loop started.
+    pub(crate) available_depth: usize,
     /// The token of the work it last took, which an interrupt cancels.
     pub(super) turn_token: tokio_util::sync::CancellationToken,
     /// Newest image-bearing commit, or the frontier of a projection opened or
@@ -749,6 +751,7 @@ impl Agents {
                 redirect,
                 input,
                 state: State::Waiting,
+                before_reply: false,
             });
             id
         };
@@ -782,7 +785,7 @@ impl Agents {
         }
         let rows = facts.reserve();
         let count = rows.len();
-        let inputs = rows.iter().map(|row| row.input.clone()).collect();
+        let inputs = rows.iter().map(Row::taken).collect();
         // An unrelated boundary that finds only edited input must leave its
         // continuation for the boundary that actually takes it.
         if agent.depth() == 0
@@ -896,6 +899,18 @@ impl Agents {
             && facts.turn == Turn::Busy
         {
             facts.set_turn(Turn::Idle);
+        }
+    }
+
+    /// The root committed a response with visible text: what its queue holds was sent
+    /// before that reply.
+    pub(crate) fn replied(&mut self, agent: &AgentId) {
+        if agent.parent().is_none()
+            && let Some(facts) = self.get_mut(agent)
+        {
+            for row in &mut facts.queue {
+                row.before_reply = true;
+            }
         }
     }
 

@@ -166,6 +166,7 @@ pub(super) fn change_kind(kind: PathKind) -> ChangeKind {
         PathKind::Existing
         | PathKind::NewEntry
         | PathKind::Writable
+        | PathKind::Destination
         | PathKind::WorkingDirectory
         | PathKind::Workspace => ChangeKind::Written,
     }

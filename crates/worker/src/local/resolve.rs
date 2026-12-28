@@ -160,7 +160,7 @@ fn resolve(
         (PathKind::Existing | PathKind::WorkingDirectory | PathKind::Removable, _) => {
             existing(joined)
         }
-        (PathKind::Writable | PathKind::Workspace, _) => {
+        (PathKind::Writable | PathKind::Destination | PathKind::Workspace, _) => {
             let creatable = match kind {
                 // Whether a workspace outside the root exists is not disclosed.
                 PathKind::Workspace => trace.creatable && !trace.outside,
@@ -173,11 +173,19 @@ fn resolve(
             }
             match existing(&spelled) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound && creatable => {
-                    // A write creates a file, which a trailing separator cannot name.
-                    if trace.requires_directory && kind != PathKind::Workspace {
-                        Err(io::Error::from_raw_os_error(IS_A_DIRECTORY))
-                    } else {
-                        Ok((trace.reached.clone(), Entry::Missing))
+                    let mut reached = trace.reached.clone();
+                    match (trace.requires_directory, kind) {
+                        // A write creates a file, which a trailing separator cannot name.
+                        (true, PathKind::Writable) => {
+                            Err(io::Error::from_raw_os_error(IS_A_DIRECTORY))
+                        }
+                        // A copy makes a directory there, and its path goes on saying
+                        // so: only a directory is put at it.
+                        (true, PathKind::Destination) => {
+                            reached.push("");
+                            Ok((reached, Entry::Missing))
+                        }
+                        _ => Ok((reached, Entry::Missing)),
                     }
                 }
                 found => found,
@@ -259,7 +267,7 @@ fn removable(
 }
 
 /// Whether `path` ends in a separator or `.`, which only a directory satisfies.
-fn names_directory(path: &Path) -> bool {
+pub(super) fn names_directory(path: &Path) -> bool {
     let spelled = path.as_os_str().as_encoded_bytes().trim_suffix(b".");
     (spelled.last()).is_some_and(|&byte| std::path::is_separator(byte.into()))
 }
@@ -584,7 +592,7 @@ mod tests {
 
     /// A trailing separator or `.` requires a directory, as in the kernel,
     /// including one inside a link's target; a write target never is one,
-    /// and a workspace always is.
+    /// a workspace always is, and a copy's destination may be one.
     #[tokio::test]
     async fn trailing_separators_require_a_directory() {
         use std::os::unix::fs::symlink;
@@ -608,6 +616,7 @@ mod tests {
             ("chained", PathKind::Writable, libc::EISDIR),
             ("link/", PathKind::Removable, libc::ENOTDIR),
             ("important", PathKind::Workspace, libc::ENOTDIR),
+            ("important/", PathKind::Destination, libc::ENOTDIR),
         ] {
             let refused = resolution(&workspace, &workspace, input, kind).await;
             assert_eq!(
@@ -620,10 +629,13 @@ mod tests {
             resolved(&workspace, "link/.", PathKind::Existing).await,
             workspace.join("dir")
         );
-        assert_eq!(
-            resolved(&workspace, "new/", PathKind::Workspace).await,
-            workspace.join("new")
-        );
+        for (kind, spelled) in [
+            (PathKind::Workspace, "new"),
+            (PathKind::Destination, "new/"),
+        ] {
+            let made = resolved(&workspace, "new/", kind).await;
+            assert_eq!(made.as_os_str(), workspace.join(spelled).as_os_str());
+        }
         assert_eq!(
             resolved(&workspace, "pending", PathKind::Workspace).await,
             workspace.join("new-dir")

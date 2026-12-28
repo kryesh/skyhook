@@ -46,10 +46,10 @@ impl Role {
             Self::Warning => theme.ui.warning,
             Self::Error | Self::Removed => theme.ui.error,
             Self::Muted => theme.ui.muted,
-            Self::Label => theme.syntax.keyword.into(),
-            Self::String | Self::Added => theme.syntax.string.into(),
-            Self::Number => theme.syntax.number.into(),
-            Self::Constant => theme.syntax.literal.into(),
+            Self::Label => theme.syntax.keyword,
+            Self::String | Self::Added => theme.syntax.string,
+            Self::Number => theme.syntax.number,
+            Self::Constant => theme.syntax.literal,
         }
     }
 

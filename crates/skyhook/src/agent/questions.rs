@@ -522,8 +522,7 @@ mod tests {
             // The idle root is told about its background child's question and would
             // spend a scripted response on it; this test answers through scripts.
             let root_inbox = quiet_root(&session);
-            let launch =
-                "return await tool.agent({prompt:'ask parent', name:'worker', depth:0, bg:true});";
+            let launch = "return await tool.agent({prompt:'ask parent', name:'worker', bg:true});";
             let launched = bounded(session.run_script(launch)).await.unwrap();
             let owner = serde_json::from_value(launched.value["value"]["id"].clone()).unwrap();
             let asked = move |state: &CoreState| crate::job::tests::asked(state, owner);

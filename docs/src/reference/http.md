@@ -110,7 +110,7 @@ If a body over 4 MiB isn't saved to `save_to`, the target writes it to a new
 [spill file](job-output.md#spill-files). Both kinds of file return
 `body: {kind: "file", path, bytes}` and contain the decompressed bytes without any
 `response_format` conversion. Read the file with `read`, process it with `exec` or copy it with
-`write({path, source: {path}})`. A fetch that cannot create its spill file fails. Cancelling a
+`copy({from: {path}, to: {path}})`. A fetch that cannot create its spill file fails. Cancelling a
 download before it finishes leaves no partial file.
 
 HTML is returned as `{kind: "page", title, byline?, site_name?, language?, scope, markdown}`.

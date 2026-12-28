@@ -10,7 +10,6 @@ use crate::target::Reach;
 use crate::tool::admission::{
     PathPreflight, admit_paths, assemble_permissions, preflight, scope_capabilities,
 };
-use crate::tool::target_tools::read_file;
 use skyhook_base::failure::{Effects, PathFact};
 use skyhook_base::path::TargetPath;
 use skyhook_config::target::Revisions;
@@ -18,7 +17,7 @@ use skyhook_tools::{
     diagnostic::RequestEffects,
     error::AdmissionError,
     path::{JobWorkspace, PathAccess, PathArgument},
-    source::Source,
+    source::{Offered, Source},
 };
 use skyhook_worker::op::{self, PathKind};
 
@@ -57,7 +56,7 @@ pub(super) struct Pending {
     pub(super) derived: Vec<PermissionUse>,
 }
 
-/// A source argument's read, where the file lives.
+/// A source argument's read, where the source is.
 pub(super) enum PlannedSource {
     /// On the root, resolved as the call was planned.
     Here(PendingSource, PathPreflight),
@@ -275,10 +274,10 @@ impl ToolExecutor {
             }
         };
         path.permissions.extend(placed.permissions);
-        let scope = (&location.target, &location.workspace);
-        let mut permissions = assemble_permissions(tool, scope, &self.capabilities, derived, &path)
-            .map_err(&invalid)?;
-        let mut unresolved = (path.unresolved.or(placed.unresolved)).map(&invalid);
+        let mut unresolved = (path.unresolved.take().or(placed.unresolved)).map(&invalid);
+        // A source's read is the call's own, where the source is: it takes the place of
+        // the read the tool is scoped to where it runs.
+        let mut derived = derived;
         let source = match source {
             None => None,
             Some(source) => {
@@ -290,11 +289,14 @@ impl ToolExecutor {
                         path,
                     }) => PendingSource::resolve(targets.connection(index), location, path).await?,
                 };
-                permissions.extend(preflight.permissions);
+                derived.extend(preflight.permissions);
                 unresolved = unresolved.or(preflight.unresolved.map(ToolError::from));
                 Some(source)
             }
         };
+        let scope = (&location.target, &location.workspace);
+        let permissions = assemble_permissions(tool, scope, &self.capabilities, derived, &path)
+            .map_err(&invalid)?;
         Ok(Resolution {
             target,
             job,
@@ -408,25 +410,50 @@ impl PendingSource {
         Ok((source, preflight))
     }
 
-    /// The source opened for `context`'s call: a file on the machine the call
-    /// writes to is copied there, and any other streams to it once.
+    /// The source opened for `context`'s call: one on the machine the call writes to is
+    /// read there, and any other is offered by its own machine, whose stream crosses
+    /// the host once.
     pub(super) async fn open(self, context: &ToolContext) -> Result<Source, ToolError> {
-        let path = self.path.clone();
+        use skyhook_tools::error::CallError;
+        use skyhook_worker::target::Target as _;
+        let Self {
+            target,
+            path,
+            location,
+        } = self;
         // A host tool's call writes on no machine, whichever its location names.
         let writes_there =
-            context.target().is_ok() && self.location.target == context.execution_location().target;
+            context.target().is_ok() && location.target == context.execution_location().target;
         if writes_there {
-            return Ok(Source::Copy(path));
+            return Ok(Source::Here(path));
         }
-        let read = op::Read {
-            path,
-            workspace: self.location.workspace.clone(),
-            mode: op::ReadMode::File(Default::default()),
-        };
-        let (_, _, chunks) = read_file(&self.target, read, &self.location).await?;
-        use futures_util::TryStreamExt as _;
-        let bytes = tokio_util::io::StreamReader::new(chunks.map_ok(bytes::Bytes::from));
-        Ok(Source::stream(op::Input::new(bytes)))
+        let (relay, answers) = crate::remote::stream::pipe();
+        let running = target.run(op::Offer { path, answers }).await?;
+        let failed = Arc::new(std::sync::OnceLock::new());
+        let told = failed.clone();
+        let stream = relay.stream(running, move |ended| {
+            let failure = match ended {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(failure)) => CallError::from(failure),
+                Err(unreached) => CallError::from(unreached),
+            };
+            let site = FailureSite::Execution(location);
+            let _ = told.set(failure.or(PartialContext::default().at(site)));
+            // An offer ends with an explicit Done. EOF before it lets the copy report
+            // its effects; a read error would cancel a remote copy instead.
+            Ok::<_, !>(())
+        });
+        let skyhook_worker::origin::transport::Transport {
+            input: answers,
+            output,
+            owner,
+        } = stream;
+        Ok(Source::offered(Offered {
+            sent: op::Input::new(output),
+            answers,
+            failed,
+            owner,
+        }))
     }
 }
 

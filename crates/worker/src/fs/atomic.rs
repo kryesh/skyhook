@@ -321,11 +321,8 @@ impl StagedFile {
         // Decided and done under the registry's lock: the destination is checked again,
         // and the staging descriptor, now the destination's, closes before a database
         // can open there.
-        let mut registry = crate::fs::live::lock();
-        if registry.holds(&crate::fs::live::Probe::path(&self.destination)) {
-            let live = io::Error::other(LiveDatabase);
-            return Err(AtomicWriteError::at(Stage::Unmoved)(live).into());
-        }
+        let mut registry =
+            lock_destination(&self.destination).map_err(AtomicWriteError::at(Stage::Unmoved))?;
         unchanged(&mut registry, &self.destination)?;
         let committed = match mode {
             CommitMode::Replace => self.file.persist(&self.destination),
@@ -449,6 +446,16 @@ fn failed_move(mode: CommitMode, error: &io::Error) -> AtomicWriteStage {
     }
 }
 
+/// Hold the registry through the replacement so no database opens at `path`
+/// between the check and the rename.
+fn lock_destination(path: &Path) -> io::Result<Registry> {
+    let registry = super::live::lock();
+    if registry.holds(&super::live::Probe::path(path)) {
+        return Err(io::Error::other(LiveDatabase));
+    }
+    Ok(registry)
+}
+
 /// Move one entry without replacing another. As for a staged commit, the check
 /// and move share the lock with every database open and file commit.
 pub(crate) fn rename(path: &TargetPath, to: &TargetPath) -> Result<(), Failure> {
@@ -499,12 +506,12 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// What an atomic replacement writes.
-pub(crate) enum Contents {
+pub(crate) enum Contents<'a> {
     Bytes(Vec<u8>),
     /// A whole file, copied from its start in bounded chunks.
     File(OpenFile),
     /// Bytes read to their end in bounded chunks.
-    Reader(Box<dyn io::Read + Send>),
+    Reader(Box<dyn io::Read + Send + 'a>),
 }
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -518,7 +525,7 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 /// Returns the number of bytes written.
 pub(crate) async fn atomic_write(
     path: &Path,
-    contents: Contents,
+    contents: Contents<'static>,
     mode: Option<Mode>,
     expected: Option<Expected>,
 ) -> Result<u64, WriteError> {
@@ -534,9 +541,11 @@ pub(crate) async fn atomic_write(
     .await
 }
 
-fn atomic_write_blocking(
+/// [`atomic_write`] on this thread, an uncommitted write stopping once `cancellation`
+/// is cancelled.
+pub(crate) fn atomic_write_blocking(
     path: &Path,
-    contents: Contents,
+    contents: Contents<'_>,
     mode: Option<Mode>,
     expected: Option<Expected>,
     cancellation: &CancellationToken,
@@ -614,13 +623,39 @@ fn copy(
     }
 }
 
+/// Put a link to `to` at `path`, in place of whatever but a directory is there: made
+/// under a staging name beside it, then moved over it. `directory` says whether Windows
+/// is to hold it as a link to a directory.
+pub(crate) fn replace_with_link(path: &Path, to: &Path, directory: bool) -> io::Result<()> {
+    let name = format!(
+        "{STAGING_PREFIX}{}{STAGING_SUFFIX}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let staged = path.with_file_name(name);
+    #[cfg(unix)]
+    let made = {
+        let _ = directory;
+        std::os::unix::fs::symlink(to, &staged)
+    };
+    #[cfg(windows)]
+    let made = match directory {
+        true => std::os::windows::fs::symlink_dir(to, &staged),
+        false => std::os::windows::fs::symlink_file(to, &staged),
+    };
+    made?;
+    lock_destination(path)
+        .and_then(|_registry| fs::rename(&staged, path))
+        .inspect_err(|_| {
+            let _ = super::remove_file_unless_live(&staged);
+        })
+}
+
 /// Make the entries of `directory` durable. Windows offers no directory sync: NTFS
 /// journals a rename's metadata itself, so there this does nothing.
 pub fn sync_directory(directory: &Path) -> Result<(), AtomicWriteError> {
     if cfg!(windows) {
         return Ok(());
     }
-    // The parent of a destination named in text is text.
     let named = TargetPath::new(directory.to_string_lossy());
     fs::File::open(directory)
         .map_err(AtomicWriteError::at(AtomicWriteStage::OpenDirectory(
@@ -688,6 +723,24 @@ mod tests {
         assert_eq!(error.error.kind, IoKind::Interrupted);
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_link_cannot_replace_a_live_database_or_its_companions() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("live.db");
+        fs::write(&database, b"database").unwrap();
+        fs::write(root.path().join("live.db-wal"), b"wal").unwrap();
+        fs::hard_link(&database, root.path().join("alias")).unwrap();
+        let _held = crate::fs::live::Held::new(&database, std::time::Duration::ZERO).unwrap();
+        let files = ["live.db", "alias", "live.db-wal"];
+        for name in files.into_iter().chain(["live.db-shm", "live.db-journal"]) {
+            assert!(
+                replace_with_link(&root.path().join(name), Path::new("target"), false).is_err()
+            );
+        }
+        assert!(files.iter().all(|name| root.path().join(name).is_file()));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), files.len());
     }
 
     /// A rename that fails leaves its destination as it was, and the staging file goes.

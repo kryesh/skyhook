@@ -43,7 +43,6 @@ impl Selected {
 /// edition of its own, or different grants under the live configuration.
 pub(super) struct ModeChange {
     mode: AppliedMode,
-    depth: usize,
     capabilities: CapabilitySet,
     /// The facts the mode rendered with, which the root's new prompt is built with too.
     facts: Option<skyhook_worker::target::Facts>,
@@ -149,7 +148,6 @@ impl SessionRuntime {
         let unchanged = current == Some(&mode) && started.capabilities == granted;
         Ok((!unchanged).then_some(ModeChange {
             mode,
-            depth,
             capabilities: granted,
             facts,
         }))
@@ -172,7 +170,7 @@ impl SessionRuntime {
     /// Viewing warns about changed definitions and missing selections; it neither
     /// switches the root nor requires a replacement to read the session.
     pub(super) fn drift_warnings(&self, root: &AgentId) -> Vec<String> {
-        let held = self.held(root, |contract, _, _| {
+        let held = self.held(root, |contract, _| {
             let held = (contract.profile.name.clone(), contract.delegation.clone());
             (held, contract.mode.clone())
         });
@@ -249,6 +247,7 @@ pub(super) struct Resolved {
     profile: ProfileSnapshot,
     offer: Option<AppliedDelegation>,
     offers: bool,
+    available_depth: usize,
     mode: Option<ModeChange>,
 }
 
@@ -300,6 +299,7 @@ impl SessionRuntime {
             profile,
             offer,
             offers,
+            available_depth: running.available_depth,
             mode,
         })
     }
@@ -403,11 +403,14 @@ impl SessionRuntime {
         &self,
         agent: &AgentId,
         system: SystemPrompt,
-        capabilities: &CapabilitySet,
+        (available_depth, capabilities): (usize, &CapabilitySet),
         delegation: Option<&AppliedDelegation>,
     ) -> Result<Surface, HarnessError> {
         let registry = self.tools().await?.executor.registry();
-        let offer = delegation.map(|delegation| &delegation.definition);
+        let offer = crate::tool::catalog::ChildOffer {
+            delegates: delegation.map(|delegation| delegation.definition.clone()),
+            available_depth,
+        };
         let surface = registry.surface_for_agent(capabilities, offer, agent);
         let tools = crate::tool::catalog::definitions(&surface);
         Ok(Surface { system, tools })
@@ -454,6 +457,7 @@ impl SessionRuntime {
                 profile: snapshot,
                 offer,
                 offers,
+                available_depth,
                 mode,
             } = self
                 .store
@@ -471,7 +475,7 @@ impl SessionRuntime {
                     let system = self.system_prompt(
                         agent,
                         turn.location,
-                        (change.depth, &change.capabilities),
+                        (available_depth, &change.capabilities),
                         Some(&change.mode),
                         change.facts.clone(),
                     );
@@ -479,19 +483,20 @@ impl SessionRuntime {
                 } else if let Some(surface) = &context.surface {
                     (surface.system.clone(), &*turn.capabilities)
                 } else {
-                    let (mode, depth) = self
-                        .held(agent, |contract, depth, _| (contract.mode.clone(), depth))
+                    let mode = self
+                        .held(agent, |contract, _| contract.mode.clone())
                         .ok_or_else(|| HarnessError::NoRecordedModel(agent.clone()))?;
                     let system = self.system_prompt(
                         agent,
                         turn.location,
-                        (depth, turn.capabilities),
+                        (available_depth, turn.capabilities),
                         mode.as_ref(),
                         facts,
                     );
                     (system.await?, &*turn.capabilities)
                 };
-                Some(self.surface(agent, system, capabilities, offered).await?)
+                let grants = (available_depth, capabilities);
+                Some(self.surface(agent, system, grants, offered).await?)
             } else {
                 None
             };
@@ -860,7 +865,7 @@ mod tests {
                     .await
                     .unwrap();
                 row.choice = Some(model("third"));
-                bounded(session.finish_edit(ids[0], editor, Some(row)))
+                bounded(session.finish_edit(ids[0], editor, EditEnd::Save(row)))
                     .await
                     .unwrap();
             }

@@ -82,12 +82,15 @@ fn notice(app: &App, prompt_shown: bool) -> Option<(String, Option<Hit>)> {
         Some((message, Some(Hit::Sessions)))
     } else if app.editing() {
         Some((
-            "Editing queued message · Enter save · empty Enter cancel".into(),
+            "Editing queued message · Enter save · empty Enter remove · /resume cancel".into(),
             None,
         ))
     } else if app.waiting_here() > 0 {
         let paused = if app.queue_stopped { " · paused" } else { "" };
-        let message = format!("{} prompt(s) not sent{paused} · /queue", app.waiting_here());
+        let message = format!(
+            "{} prompt(s) not sent{paused} · /queue to edit or remove",
+            app.waiting_here()
+        );
         Some((message, Some(Hit::Queue)))
     } else if app.follow_ups() > 0 {
         let held = if app.root_held() {
@@ -95,7 +98,10 @@ fn notice(app: &App, prompt_shown: bool) -> Option<(String, Option<Hit>)> {
         } else {
             ""
         };
-        let message = format!("{} prompt(s) queued{held} · /queue", app.follow_ups());
+        let message = format!(
+            "{} prompt(s) queued{held} · /queue to edit or remove",
+            app.follow_ups()
+        );
         Some((message, Some(Hit::Queue)))
     } else {
         None

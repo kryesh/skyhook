@@ -279,11 +279,12 @@ mod tests {
         ) -> Result<(), TurnError> {
             let runtime = &self.session.runtime;
             let agent = &self.session.root;
-            let (contract, depth, mut capabilities) = runtime
-                .held(agent, |contract, depth, capabilities| {
-                    (contract.clone(), depth, capabilities)
+            let (contract, mut capabilities) = runtime
+                .held(agent, |contract, capabilities| {
+                    (contract.clone(), capabilities)
                 })
                 .unwrap();
+            let depth = runtime.agents(|agents| agents[agent].available_depth);
             let (_, model) = contract
                 .context
                 .as_deref()

@@ -1,6 +1,7 @@
 //! Agent rows, in the tree beside the conversation and in the agents menu.
 use super::columns::{AgentColumns, AgentStatsColumns, TreePlane, right_aligned};
 use super::painting::{fill, focus_cursor, r, scroll_thumb, spinner, text};
+use crate::text::brief;
 use crate::tui::app::{App, Hit, Pane};
 use crate::tui::theme::theme;
 use crate::tui::wrapping::{clipped, truncated};
@@ -10,6 +11,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use skyhook_display::job::JobState;
+use skyhook_display::session::Failure;
 use unicode_width::UnicodeWidthStr;
 
 /// Visible agent hierarchy with shared statistics and navigation hit targets.
@@ -89,10 +91,12 @@ pub(super) fn draw_tree(
         } else {
             theme().ui.panel
         };
+        let state = app.agent_status(agent);
         let row = AgentRow {
             agent,
             target: app.projection.target_suffix(&agent.id),
-            state: app.agent_status(agent),
+            state,
+            failure: app.projection.failure(&agent.id, state),
             timing: app.projection.timing(agent, &app.snapshot),
             stats: &agent_stats[index],
             marker: if selected { "> " } else { "  " },
@@ -188,6 +192,8 @@ pub(super) struct AgentRow<'a> {
     /// The target it runs on, as its name is followed by it.
     pub(super) target: String,
     pub(super) state: model::AgentDisplayState,
+    /// Why it failed, shown after its name in place of its state's label.
+    pub(super) failure: Option<&'a Failure>,
     /// How long the agent has been at it, counting while live.
     pub(super) timing: format::Timing,
     pub(super) stats: &'a [String; 4],
@@ -214,6 +220,7 @@ pub(super) fn draw_agent_row(
         agent,
         target,
         state,
+        failure,
         stats,
         marker,
         ..
@@ -222,7 +229,7 @@ pub(super) fn draw_agent_row(
     let color = agent_status_color(state);
     let symbol = agent_symbol(state, tick);
     let indent = columns.plane.indent(agent, rect.width);
-    let name_width = columns.identity_width.saturating_sub(indent);
+    let mut name_width = columns.identity_width.saturating_sub(indent);
     let available = name_width.saturating_sub((marker.width() + symbol.width() + 1) as u16);
     let target = format::clean(&target);
     let target_width = (target.width() as u16).min(available / 2);
@@ -244,6 +251,18 @@ pub(super) fn draw_agent_row(
         let text = Line::from(Span::styled(text, Style::default().fg(fg)));
         identity.spans.extend(clipped(text, width as usize).spans);
     }
+    if let Some(failure) = failure {
+        if columns.status_width > 0 {
+            name_width += 2 + columns.status_width;
+        }
+        let room = usize::from(name_width).saturating_sub(identity.width());
+        let text = format::clean(&brief(&failure.to_string(), room));
+        let text = Line::from(Span::styled(
+            format!("  {text}"),
+            Style::default().fg(color),
+        ));
+        identity.spans.extend(clipped(text, room).spans);
+    }
     let x = rect.x + indent;
     text(
         frame,
@@ -252,7 +271,7 @@ pub(super) fn draw_agent_row(
         theme().ui.fg,
         bg,
     );
-    if columns.status_width > 0 {
+    if columns.status_width > 0 && failure.is_none() {
         let status = r(
             rect.x + columns.identity_width + 2,
             rect.y,

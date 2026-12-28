@@ -240,7 +240,7 @@ pub(crate) mod tests {
     /// sorted.
     pub(crate) fn offered(registry: &ToolRegistry, capabilities: &CapabilitySet) -> Vec<String> {
         let agent = AgentId::root(skyhook_display::identity::SessionId::from_bytes([0; 16]));
-        let surface = registry.surface_for_agent(capabilities, None, &agent);
+        let surface = registry.surface_for_agent(capabilities, Default::default(), &agent);
         let names = surface.specs().map(|spec| spec.name.as_str());
         let mut names: Vec<_> = (names.filter_map(|name| name.strip_prefix("research_")))
             .map(str::to_owned)
@@ -267,7 +267,10 @@ pub(crate) mod tests {
         let every = SecurityCapability::ALL.map(SecurityCapability::capability);
         let every = capabilities(every.into_iter().chain([Capability::Write]));
         let agent = AgentId::root(skyhook_display::identity::SessionId::from_bytes([0; 16]));
-        for spec in registry.surface_for_agent(&every, None, &agent).specs() {
+        for spec in registry
+            .surface_for_agent(&every, Default::default(), &agent)
+            .specs()
+        {
             let admitted = spec.admit(skyhook::tool::catalog::InvocationKind::Script, json!({}));
             let error = admitted.err().map(|error| error.to_string());
             assert!(

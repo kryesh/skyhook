@@ -70,6 +70,7 @@ crate::db::spelled!(
     crate::session::agent_state::LastKind,
     skyhook_display::session::agent_state::OutcomeKind,
     FaultKind,
+    skyhook_display::session::SummarySection,
     ChangeAuthorKind,
     ChangeKind,
     skyhook_base::process::ExitKind,
@@ -167,6 +168,10 @@ pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
     dictionaries.names(
         "checkpoint_error",
         &skyhook_display::session::CheckpointError::ALL,
+    )?;
+    dictionaries.names(
+        "summary_section",
+        &skyhook_display::session::SummarySection::ALL,
     )?;
     dictionaries.names("change_author", &ChangeAuthorKind::ALL)?;
     dictionaries.names("change_kind", &ChangeKind::ALL)?;

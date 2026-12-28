@@ -12,7 +12,7 @@ use skyhook_base::{
     failure::{Failure, Fault, Operation, Subject, Unkeepable},
     files::{Entry, EntryKind},
     host::Os,
-    path::TargetPath,
+    path::{TargetPath, windows},
 };
 use skyhook_root::Digest;
 use skyhook_worker::fs::{FileKind, PermissionPolicy};
@@ -312,7 +312,8 @@ pub fn held(directory: &Path) -> Result<BTreeMap<String, Node>, Failure> {
                     held.insert(path, Node::Directory);
                 }
                 FileKind::File => {
-                    let file = Node::File(mode(&metadata), metadata.len(), Stamp::of(&metadata));
+                    let file =
+                        Node::File(Mode::of(&metadata), metadata.len(), Stamp::of(&metadata));
                     held.insert(path, file);
                 }
                 FileKind::Symlink | FileKind::Other => {}
@@ -322,22 +323,11 @@ pub fn held(directory: &Path) -> Result<BTreeMap<String, Node>, Failure> {
     Ok(held)
 }
 
-fn mode(metadata: &std::fs::Metadata) -> Option<Mode> {
-    #[cfg(unix)]
-    let bits = Some(std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777);
-    #[cfg(not(unix))]
-    let bits = {
-        let _ = metadata;
-        None
-    };
-    bits.map(|bits| Mode::try_from(bits).expect("masked to the permission bits"))
-}
-
 /// The first of `held`'s entries, or the skill's own directory `name` (an empty path),
 /// that a filesystem of `os` cannot keep as a plain entry of its own beside the copies of
 /// `beside`, and why. A Linux filesystem keeps every name and tells names of different
 /// case apart; on Windows names are refused as Windows refuses them, and as its
-/// filesystems ignore case, as [folded](folded).
+/// filesystems ignore case, as [folded](windows::folded).
 fn unkeepable<'a>(
     os: Os,
     name: &str,
@@ -347,71 +337,24 @@ fn unkeepable<'a>(
     if os == Os::Linux {
         return None;
     }
-    if let Some(why) = windows(name) {
+    if let Some(why) = windows::unkeepable(name) {
         return Some((String::new(), why));
     }
-    let (mut beside, own) = (beside.into_iter(), folded(name));
-    if let Some(other) = beside.find(|other| *other != name && folded(other) == own) {
+    let (mut beside, own) = (beside.into_iter(), windows::folded(name));
+    if let Some(other) = beside.find(|other| *other != name && windows::folded(other) == own) {
         return Some((String::new(), Unkeepable::Case(other.to_owned())));
     }
     let mut seen = HashMap::new();
     for path in held.keys() {
         let (parent, entry) = path.rsplit_once('/').unwrap_or(("", path));
-        if let Some(why) = windows(entry) {
+        if let Some(why) = windows::unkeepable(entry) {
             return Some((path.clone(), why));
         }
-        if let Some(other) = seen.insert((parent, folded(entry)), entry) {
+        if let Some(other) = seen.insert((parent, windows::folded(entry)), entry) {
             return Some((path.clone(), Unkeepable::Case(other.to_owned())));
         }
     }
     None
-}
-
-/// `name` as Windows compares names, or coarser: each character by the uppercase of its
-/// lowercase, where each is one character. Windows upcases each UTF-16 unit one for one, by
-/// its volume's table of Unicode's mappings, so names it takes for one are one here too;
-/// some it tells apart are one here, and are refused rather than written over one another.
-fn folded(name: &str) -> String {
-    fn one(character: char, mut mapped: impl Iterator<Item = char>) -> char {
-        match (mapped.next(), mapped.next()) {
-            (Some(one), None) => one,
-            _ => character,
-        }
-    }
-    let fold = |character: char| {
-        let lower = one(character, character.to_lowercase());
-        one(lower, lower.to_uppercase())
-    };
-    name.chars().map(fold).collect()
-}
-
-/// Why Windows refuses `name` as a file's, if it does.
-fn windows(name: &str) -> Option<Unkeepable> {
-    let refused = |character: &char| "<>:\"|?*\\".contains(*character) || *character < ' ';
-    if let Some(character) = name.chars().find(refused) {
-        return Some(Unkeepable::Character(character));
-    }
-    if name.ends_with(['.', ' ']) {
-        return Some(Unkeepable::Trailing);
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end()
-        .to_uppercase();
-    let numbered = |device| {
-        (stem.strip_prefix(device)).is_some_and(|number| {
-            let mut digits = number.chars();
-            (digits.next()).is_some_and(|digit| "123456789¹²³".contains(digit))
-                && digits.next().is_none()
-        })
-    };
-    let reserved = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    );
-    (reserved || numbered("COM") || numbered("LPT")).then_some(Unkeepable::Reserved)
 }
 
 fn joined(relative: &str, name: &str) -> String {
@@ -489,7 +432,7 @@ mod tests {
             skill
         }
 
-        /// The `skill` and `write` tools of `runtime`'s session on the root `connector`
+        /// The `skill` tool and the file tools of `runtime`'s session on the root `connector`
         /// serves, offered the skills the host keeps.
         async fn session(
             &self,
@@ -526,7 +469,7 @@ mod tests {
     /// A skill the host holds is copied onto a root the host reaches through a
     /// connector, into the session's own directory of copies, byte for byte, with its
     /// empty directories and its host files' permission bits, and its location is the
-    /// copy's, from which a following `write` takes its source on the root.
+    /// copy's, from which a following `copy` takes its source on the root.
     #[tokio::test]
     async fn a_host_skill_is_copied_into_the_sessions_directory_and_sourced_there() {
         let runtime = TestRuntime::new().await;
@@ -560,8 +503,9 @@ mod tests {
             (0o755, 0o640)
         );
         let source = copy.join("data.bin");
-        let write = json!({"path": "copied.bin", "source": {"path": source.to_str().unwrap()}});
-        bounded(executor.run_host(&runtime.agent, "write", write))
+        let copied =
+            json!({"from": {"path": source.to_str().unwrap()}, "to": {"path": "copied.bin"}});
+        bounded(executor.run_host(&runtime.agent, "copy", copied))
             .await
             .unwrap();
         assert_eq!(

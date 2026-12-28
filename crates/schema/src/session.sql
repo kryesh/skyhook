@@ -7,8 +7,9 @@
 -- Skyhook-typed data is normalized. The only JSON text columns hold shapes a model, a
 -- tool's own schema or a provider defines: tool_call.arguments, tool_result.result,
 -- job.arguments, tool_definition.input_schema, model_context.response_schema,
--- reasoning_replay.payload, job_output.result and user_part_job_event.view. Job output
--- schemas are JSON blobs, stored once per distinct schema.
+-- reasoning_replay.payload, job_output.result, user_part_job_event.view and
+-- compaction_handover.view. Job output schemas are JSON blobs, stored once per distinct
+-- schema.
 
 PRAGMA application_id = 0x53484A52; -- SHJR
 PRAGMA user_version = 5;
@@ -352,7 +353,8 @@ CREATE TABLE message (
   role TEXT NOT NULL REFERENCES message_role(name)
 ) STRICT;
 
--- job_events parts hold their content in user_part_job_event.
+-- job_events parts hold their content in user_part_job_event. A sent_before_reply part
+-- holds none: the parts after it were sent before their agent's last reply.
 CREATE TABLE user_part_kind (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 
 CREATE TABLE user_part (
@@ -600,11 +602,11 @@ CREATE TABLE usage (
   CHECK (cache_write_input_tokens <= input_tokens)
 ) STRICT;
 
--- The summary attempt is the entry's attempt_outcome.
+-- The summary attempt is the entry's attempt_outcome. The message that opens the history
+-- after it is rendered from its summary entries, handed-over jobs and launches.
 CREATE TABLE compaction (
   entry INTEGER PRIMARY KEY REFERENCES attempt_outcome(entry),
   frontier INTEGER NOT NULL REFERENCES entry(seq),
-  message INTEGER NOT NULL REFERENCES message(id),
   -- The occupancy that triggered compaction; NULL when an overflow did.
   reported_tokens INTEGER CHECK (reported_tokens >= 0),
   CHECK (frontier < entry)
@@ -614,6 +616,36 @@ CREATE TABLE compaction_retained (
   compaction INTEGER NOT NULL REFERENCES compaction(entry),
   source INTEGER NOT NULL REFERENCES message_commit(entry),
   PRIMARY KEY (compaction, source)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE summary_section (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+
+-- What the summary wrote: each entry of each section, in the section's order. A section
+-- the summary left empty has no row.
+CREATE TABLE compaction_entry (
+  compaction INTEGER NOT NULL REFERENCES compaction(entry),
+  section TEXT NOT NULL REFERENCES summary_section(name),
+  position INTEGER NOT NULL CHECK (position >= 0),
+  text TEXT NOT NULL,
+  PRIMARY KEY (compaction, section, position)
+) STRICT, WITHOUT ROWID;
+
+-- The jobs the summary selected, as handed over. Like a job event's, a view is the JSON
+-- document the model received; the arguments beside it are the job's own.
+CREATE TABLE compaction_handover (
+  compaction INTEGER NOT NULL REFERENCES compaction(entry),
+  position INTEGER NOT NULL CHECK (position >= 0),
+  job INTEGER NOT NULL REFERENCES job(id),
+  view TEXT NOT NULL CHECK (json_valid(view)),
+  PRIMARY KEY (compaction, position)
+) STRICT, WITHOUT ROWID;
+
+-- The agent's jobs under way during the summary that no model call started, whose
+-- creations the opening message recounts.
+CREATE TABLE compaction_launch (
+  compaction INTEGER NOT NULL REFERENCES compaction(entry),
+  job INTEGER NOT NULL REFERENCES job(id),
+  PRIMARY KEY (compaction, job)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE compaction_fault (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
@@ -881,6 +913,9 @@ CREATE TABLE job_transition (
   job INTEGER NOT NULL REFERENCES job(id),
   state TEXT NOT NULL REFERENCES job_state(name)
 ) STRICT;
+
+-- Did a child's owner run again after the child failed?
+CREATE INDEX job_running ON job_transition(job) WHERE state = 'running';
 
 -- Output belongs to one run, saved once with its finish: a reset never presents an
 -- earlier run's output. A generation counts the job's restarts after a finish.

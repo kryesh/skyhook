@@ -1,8 +1,8 @@
 //! Shared foreground-only grammar and theme service for tools and code fences.
-use super::super::theme;
 use super::CodeKey;
+use crate::tui::theme::{syntax_theme, theme};
 use ratatui::{
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
 };
 use std::sync::OnceLock;
@@ -18,7 +18,7 @@ pub(super) fn syntax_resources() -> &'static SyntaxResources {
     static RESOURCES: OnceLock<SyntaxResources> = OnceLock::new();
     RESOURCES.get_or_init(|| SyntaxResources {
         syntaxes: SyntaxSet::load_defaults_newlines(),
-        theme: theme().syntax.theme(),
+        theme: syntax_theme(),
     })
 }
 
@@ -34,8 +34,8 @@ pub(super) fn highlight_code(key: &CodeKey) -> Option<Vec<Line<'static>>> {
     let syntax = syntaxes
         .find_syntax_by_extension(language)
         .or_else(|| syntaxes.find_syntax_by_token(language))?;
-    let theme = &resources.theme;
-    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut highlighter = HighlightLines::new(syntax, &resources.theme);
+    let palette = &theme().syntax;
     let mut lines = Vec::new();
     for source_line in LinesWithEndings::from(source) {
         let Ok(tokens) = highlighter.highlight_line(source_line, syntaxes) else {
@@ -43,11 +43,7 @@ pub(super) fn highlight_code(key: &CodeKey) -> Option<Vec<Line<'static>>> {
         };
         let mut spans = Vec::new();
         for (style, text) in tokens {
-            let rendered = Style::default().fg(Color::Rgb(
-                style.foreground.r,
-                style.foreground.g,
-                style.foreground.b,
-            ));
+            let rendered = Style::default().fg(palette.resolve(style.foreground));
             spans.push(Span::styled(text.trim_suffix('\n').to_owned(), rendered));
         }
         lines.push(Line::from(spans));
@@ -62,6 +58,7 @@ pub(super) fn highlight_code(key: &CodeKey) -> Option<Vec<Line<'static>>> {
 mod tests {
     use super::super::super::tests::text;
     use super::*;
+    use ratatui::style::Color;
 
     fn key(source: &str, language: &str) -> CodeKey {
         CodeKey::admit(&super::super::CodeSource::from(source), language).unwrap()

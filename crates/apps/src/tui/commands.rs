@@ -74,7 +74,7 @@ commands! {
     Details => ("details", "Toggle tool details", chord(KeyCode::Char('t')), &[], true),
     CancelJob => (_, "Cancel the selected job", None, &[], false, Inspector: KeyCode::Char('c')),
     Attachments => ("attachments", "Inspect or remove attachments", None, &[], true),
-    Queue => ("queue", "Edit queued prompts", chord(KeyCode::Char('i')), &[], true),
+    Queue => ("queue", "Edit or remove queued prompts", chord(KeyCode::Char('i')), &[], true),
     Resume => ("resume", "Resume queued input with original choices", None, &[], true),
     Retry => ("retry", "Continue turns; retry all held rows with current model and mode", chord(KeyCode::Char('c')), &["continue"], true),
     Attention => ("attention", "Reopen questions and permissions", chord(KeyCode::Char('r')), &[], true),

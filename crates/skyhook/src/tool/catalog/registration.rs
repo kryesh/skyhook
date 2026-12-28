@@ -133,7 +133,7 @@ impl ToolRegistryBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::catalog::AgentLevel;
+    use crate::tool::catalog::{AgentLevel, ChildOffer};
     use serde::Serialize;
     use serde_json::json;
     use skyhook_display::tool::policy::{Capability, CapabilitySet};
@@ -201,7 +201,11 @@ mod tests {
         }
         let tool = tool::<Input>(ToolOptions::default().result::<Output>()).unwrap();
         let spec = tool
-            .spec(&CapabilitySet::default(), None, AgentLevel::Root)
+            .spec(
+                &CapabilitySet::default(),
+                &ChildOffer::default(),
+                AgentLevel::Root,
+            )
             .unwrap();
 
         let input = jsonschema::validator_for(&spec.input_schema).unwrap();
@@ -260,9 +264,11 @@ mod tests {
             builder
                 .register::<Empty>("read", description, options, |_| unreachable!())
                 .unwrap();
-            let surface = builder
-                .build()
-                .surface_for_agent(&CapabilitySet::default(), None, &root);
+            let surface = builder.build().surface_for_agent(
+                &CapabilitySet::default(),
+                ChildOffer::default(),
+                &root,
+            );
             let spec = surface.get("read").unwrap();
             let schema = spec.result_schema.as_ref().unwrap();
             let first = shared.get_or_insert_with(|| schema.clone());
@@ -288,44 +294,6 @@ mod tests {
                 Err(RegistryError::Schema(_))
             ));
         }
-    }
-
-    #[test]
-    fn conditional_nested_inputs_follow_capabilities_and_must_name_objects() {
-        #[derive(serde::Deserialize, JsonSchema)]
-        struct Inner {
-            #[serde(rename = "value")]
-            _value: String,
-        }
-        #[derive(serde::Deserialize, JsonSchema)]
-        struct Input {
-            #[serde(rename = "inner")]
-            _inner: Inner,
-        }
-        let nested = |pointer: &str| {
-            let extra = json!({"type": "boolean"});
-            tool::<Input>(ToolOptions::default().conditional_nested_input(
-                pointer,
-                "extra",
-                Capability::Targets,
-                extra,
-            ))
-        };
-        assert!(matches!(
-            nested("/$defs/Missing"),
-            Err(RegistryError::Schema(_))
-        ));
-        let tool = nested("/$defs/Inner").unwrap();
-        let extra = |capabilities: &CapabilitySet| {
-            let spec = tool.spec(capabilities, None, AgentLevel::Root).unwrap();
-            spec.input_schema
-                .pointer("/$defs/Inner/properties/extra")
-                .is_some()
-        };
-        let mut capabilities = CapabilitySet::default();
-        assert!(!extra(&capabilities));
-        capabilities.insert(Capability::Targets);
-        assert!(extra(&capabilities));
     }
 
     /// schemars lists an internally tagged variant's fields before its tag; the
@@ -359,7 +327,11 @@ mod tests {
         });
         let tool = tool::<Input>(options).unwrap();
         let spec = tool
-            .spec(&CapabilitySet::default(), None, AgentLevel::Root)
+            .spec(
+                &CapabilitySet::default(),
+                &ChildOffer::default(),
+                AgentLevel::Root,
+            )
             .unwrap();
         fn keys(variant: &Value) -> Vec<&String> {
             variant["properties"].as_object().unwrap().keys().collect()

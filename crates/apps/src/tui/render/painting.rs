@@ -2,8 +2,8 @@
 
 use super::row::Row;
 use crate::tui::markdown;
-use crate::tui::model::Surface;
-use crate::tui::theme::theme;
+use crate::tui::model::{Disclosure, Surface};
+use crate::tui::theme::{Palette, theme};
 use crate::tui::wrapping::cells;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -12,14 +12,6 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use std::ops::ControlFlow;
 
-pub(super) fn background(surface: Surface) -> Color {
-    match surface {
-        Surface::User => theme().ui.user,
-        Surface::Agent => theme().ui.agent,
-        Surface::Panel => theme().ui.panel,
-        _ => theme().ui.base,
-    }
-}
 pub(super) fn foreground(surface: Surface) -> Color {
     match surface {
         Surface::Muted | Surface::Status | Surface::Reasoning => theme().ui.muted,
@@ -42,6 +34,24 @@ pub(super) fn fill(frame: &mut Frame, rect: Rect, color: Color) {
             cell.reset();
             cell.bg = color;
         }
+    }
+}
+fn edge(frame: &mut Frame, rect: Rect, symbol: &str) {
+    if let Some(color) = theme().ui.edge {
+        let buffer = frame.buffer_mut();
+        for pos in rect.intersection(buffer.area).positions() {
+            buffer[pos].set_symbol(symbol).set_fg(color);
+        }
+    }
+}
+/// Rule off the padding row at the top of the input surface.
+pub(super) fn rule(frame: &mut Frame, band: Rect) {
+    edge(frame, r(band.x, band.y, band.width, 1), "─");
+}
+/// Line the padding columns of a panel over the conversation.
+pub(super) fn sides(frame: &mut Frame, panel: Rect) {
+    for x in [panel.left(), panel.right().saturating_sub(1)] {
+        edge(frame, r(x, panel.y, 1, panel.height), "│");
     }
 }
 pub(super) fn focus_cursor(frame: &mut Frame, x: u16, y: u16, bg: Color) {
@@ -232,16 +242,31 @@ fn shown<'a>(line: &'a Line<'_>, fits: usize, mut each: impl FnMut(&'a str, usiz
 impl Row {
     pub(super) fn background(
         &self,
-        expanded: bool,
-        interactive: bool,
-        text_selected: bool,
+        ui: &Palette,
+        disclosure: Option<Disclosure>,
+        highlight: bool,
     ) -> Color {
-        // Fill expanded items and collapsed hover/focus highlights uniformly.
-        // Text selection is painted separately over the persistent expanded fill.
-        if !self.layout.is_spacer() && (expanded || (interactive && !text_selected)) {
-            theme().ui.code_bg
-        } else {
-            background(self.surface)
+        let surface = match self.surface {
+            Surface::User => ui.user,
+            Surface::Agent => ui.agent,
+            Surface::Panel => ui.panel,
+            _ => ui.base,
+        };
+        if self.layout.is_spacer() {
+            return surface;
+        }
+        match disclosure {
+            Some(Disclosure::Open) => ui.code_bg,
+            // Simple colours have no distinct code background. Use reverse video
+            // for hover and focus, not for the whole expanded card.
+            Some(Disclosure::Closed) if highlight => {
+                if ui.code_bg == surface {
+                    ui.selected
+                } else {
+                    ui.code_bg
+                }
+            }
+            _ => surface,
         }
     }
 }
@@ -257,6 +282,17 @@ mod tests {
     use ratatui::style::Modifier;
     use ratatui::text::Span;
     use ratatui::widgets::{Paragraph, Widget};
+
+    #[test]
+    fn collapsed_card_hover_stands_out_in_both_looks() {
+        let row = fixture_row(Line::from("tool"), markdown::RowLayout::default(), 0, 8);
+        for ui in [&Palette::DEFAULT, &crate::tui::theme::Theme::SIMPLE.ui] {
+            let collapsed = Some(Disclosure::Closed);
+            let hover = row.background(ui, collapsed, true);
+            assert_ne!(hover, row.background(ui, collapsed, false));
+            assert_eq!(row.background(ui, Some(Disclosure::Open), true), ui.code_bg);
+        }
+    }
 
     /// Exercise the paint path: source strings alone cannot reveal a gap
     /// inserted by source_prefix_width or decorative continuation prefixes.

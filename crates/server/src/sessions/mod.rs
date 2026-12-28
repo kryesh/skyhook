@@ -1972,9 +1972,9 @@ pub(crate) mod tests {
         let location = location.display().to_string();
         assert!(results[0].contains(&location), "{results:?}");
         let note = json!({"path": "notes/a.txt", "content": "noted"});
-        let source =
-            json!({"path": "tool.bin", "source": {"path": format!("{location}/tool.bin")}});
-        hosted.model.calls(&[("write", note), ("write", source)]);
+        let from = json!({"path": format!("{location}/tool.bin")});
+        let copy = json!({"from": from, "to": {"path": "tool.bin"}});
+        hosted.model.calls(&[("write", note), ("copy", copy)]);
         let results = hosted.model.asked().await.results();
         assert!(
             results[1..].iter().all(|result| result.contains("bytes")),

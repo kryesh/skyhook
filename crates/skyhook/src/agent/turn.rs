@@ -186,7 +186,7 @@ impl SessionRuntime {
                     return Err(recovery::TurnError { error, record });
                 }
             };
-            let ends = calls.is_empty();
+            let (ends, said) = (calls.is_empty(), !text.is_empty());
             let author = agent.clone();
             let commit = move |state: &CoreState| {
                 // Settle even a discarded response here: the owning job can cancel
@@ -215,6 +215,9 @@ impl SessionRuntime {
                     owner_job,
                     outcome,
                     move |state| {
+                        if said {
+                            state.agents.replied(&answered);
+                        }
                         if ends {
                             state.agents.answered(&answered);
                         }

@@ -11,7 +11,7 @@ use skyhook::config::{ConfigError, SelectionError};
 use skyhook_base::decode::Expected;
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
-use skyhook_display::{Catalog, ModeStatus};
+use skyhook_display::{Catalog, EditEnd, ModeStatus};
 
 /// What takes the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,11 +326,11 @@ impl App {
                     // composer while it is corrected.
                     let submission = self.editor.take();
                     // Enter resumes the queue; with an edit open it ends the edit,
-                    // an empty draft discarding it.
+                    // an empty draft removing its row.
                     if !self.editing() {
                         self.queue_stopped = false;
                     } else if submission.is_empty() {
-                        self.discard_edit();
+                        self.end_edit(EditEnd::Remove);
                         return self.deliver_queue();
                     }
                     self.submit(submission);

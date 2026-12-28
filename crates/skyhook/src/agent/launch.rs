@@ -178,9 +178,10 @@ impl PreparedAgentLaunch {
                         facts,
                     )
                     .await?;
+                let grants = (available_depth, &capabilities);
                 Some(
                     runtime
-                        .surface(&id, system, &capabilities, delegation.as_ref())
+                        .surface(&id, system, grants, delegation.as_ref())
                         .await?,
                 )
             }
@@ -310,7 +311,7 @@ impl PreparedAgentLaunch {
             agent_loop,
             images,
             mode: _,
-            available_depth: _,
+            available_depth,
             delegation,
             start,
         } = self;
@@ -344,6 +345,7 @@ impl PreparedAgentLaunch {
             inbox: Default::default(),
             window: Default::default(),
             invocation,
+            available_depth,
             turn_token: runtime.jobs.supervisor().token(),
             last_image: images.then_some(agent_loop.context.through()),
             queue: Vec::new(),
@@ -544,17 +546,17 @@ impl SessionRuntime {
         resumed_grants(&self.capabilities, remaining, journaled)
     }
 
-    /// What `pick` reads of `agent`'s journaled contract, given its grants, while
+    /// What `pick` reads of `agent`'s journaled contract, given what it holds, while
     /// its journal is held.
     pub(super) fn held<T>(
         &self,
         agent: &AgentId,
-        pick: impl FnOnce(&Contract, usize, CapabilitySet) -> T,
+        pick: impl FnOnce(&Contract, CapabilitySet) -> T,
     ) -> Option<T> {
         self.store.read(|state| {
             let contract = state.contracts.get(agent)?;
-            let (depth, capabilities) = self.granted(state, agent)?;
-            Some(pick(contract, depth, capabilities))
+            let (_, capabilities) = self.granted(state, agent)?;
+            Some(pick(contract, capabilities))
         })
     }
 }
@@ -651,10 +653,15 @@ mod tests {
     #[tokio::test]
     async fn leaf_children_cannot_invoke_agent_directly_or_from_scripts() {
         let too_deep = json!({"prompt":"too deep", "depth":4});
+        let too_deep_script =
+            json!({"source":"return await tool.agent({prompt:'too deep', depth:4}).unwrap();"});
         let script = json!({"source":"return tool.agent({prompt: 'escape'});"});
         let hidden = json!({"prompt":"try hidden delegation"});
         let (_root, requests, session) = scripted_session([
-            response(vec![tool_call(0, "agent-too-deep", "agent", too_deep)]),
+            response(vec![
+                tool_call(0, "agent-too-deep", "agent", too_deep),
+                tool_call(1, "script-too-deep", "script", too_deep_script),
+            ]),
             response(vec![tool_call(0, "root-agent", "agent", hidden)]),
             response(vec![
                 tool_call(0, "hidden-agent", "agent", json!({"prompt":"escape"})),
@@ -672,9 +679,14 @@ mod tests {
             "refused delegations must not start agents"
         );
         let results = last_tool_results(&requests[1]);
-        assert!(results[0].is_error);
-        let error = results[0].result["error"].as_str().unwrap();
-        assert!(error.contains("available depth of 4"));
+        assert_eq!(results.len(), 2);
+        for result in results {
+            let error = result.result["error"].as_str().unwrap();
+            assert!(
+                error.contains("depth") && error.contains("maximum 3"),
+                "{error}"
+            );
+        }
         let results = last_tool_results(&requests[3]);
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|result| result.is_error));
@@ -714,8 +726,9 @@ mod tests {
 
     #[tokio::test]
     async fn child_names_are_owner_scoped_and_survive_completion_but_not_failed_launches() {
+        use crate::tool::catalog::InvocationKind;
         use skyhook_display::job::JobState;
-        let (_root, tracking, session) = start(false).await;
+        let (root, tracking, session) = start(false).await;
         let runtime = &session.runtime;
         let root_inbox = quiet_root(&session);
         // Each invocation is a separate script, but the caller owns its children.
@@ -750,20 +763,28 @@ mod tests {
 
         // A background handle is for the job, not proof the child was installed.
         // A later launch failure reaches the owner and leaves the name free.
-        let invalid = call(
-            &session.root,
-            "return await tool.agent({prompt:'bad-depth',name:'worker',depth:999,bg:true});",
-        )
-        .await;
-        assert_eq!(invalid["state"], "running");
-        let invalid = id(&invalid);
+        let executor = runtime.executor();
+        let args = json!({"prompt":"unplaced", "name":"worker", "workspace":"blocked", "bg":true});
+        let planned = executor.create(
+            InvocationKind::Host,
+            session.root.clone(),
+            "agent",
+            args,
+            None,
+        );
+        let planned = bounded(planned).await.unwrap();
+        std::fs::write(root.path().join("blocked"), "").unwrap();
+        let unplaced = bounded(executor.run(planned)).await.unwrap();
+        assert_eq!(unplaced.output.value["state"], "running");
+        let unplaced = unplaced.job;
         until_pending(&session, &session.root).await;
         let pending = runtime.jobs.pending_delivery(&session.root).await;
         let event = pending.views().next().unwrap();
-        assert_eq!(event.id, Some(invalid));
+        assert_eq!(event.id, Some(unplaced));
         assert_eq!(event.state, Some(JobState::Failed));
-        assert!(event.error.as_ref().unwrap().contains("depth"));
-        runtime.jobs.test_claim(invalid).await.unwrap();
+        let error = event.error.as_ref().unwrap();
+        assert!(error.contains("create directories"), "{error}");
+        runtime.jobs.test_claim(unplaced).await.unwrap();
         let first = call(&session.root, &launch("worker")).await;
         assert_ne!(first["state"], "failed", "{first}");
         let first = id(&first);

@@ -246,8 +246,11 @@ for line in sys.stdin:
             .into_iter()
             .collect();
         let tools = session.runtime.executor().registry();
-        let tools =
-            crate::tool::catalog::definitions(&tools.surface_for_agent(&all, None, &session.root));
+        let tools = crate::tool::catalog::definitions(&tools.surface_for_agent(
+            &all,
+            Default::default(),
+            &session.root,
+        ));
         let names = tools.iter().map(|tool| tool.name.clone());
         names.filter(|name| name.starts_with("mcp_")).collect()
     }
@@ -655,7 +658,7 @@ for line in sys.stdin:
             .into_iter()
             .collect();
         let registry = session.runtime.executor().registry();
-        let surface = registry.surface_for_agent(&capabilities, None, &session.root);
+        let surface = registry.surface_for_agent(&capabilities, Default::default(), &session.root);
         let mut found = Vec::new();
         let mut checked = Vec::new();
         for (tool, spec) in surface.every() {

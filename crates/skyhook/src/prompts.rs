@@ -649,6 +649,18 @@ mod tests {
             let fragment = prompts.render(name, &child).unwrap();
             assert!(text.contains(&fragment), "{name}");
         }
+        // Only an agent with depth to give is told what a child does with it.
+        let gives = |available_depth| {
+            let agent = Agent {
+                available_depth,
+                definition: None,
+                facts: None,
+                ..child
+            };
+            let fragment = prompts.render("skyhook/agents.md", &agent).unwrap();
+            fragment.contains("A child given depth")
+        };
+        assert_eq!([1, 2].map(gives), [false, true]);
         let positions = inputs.map(|part| text.find(part).unwrap_or_else(|| panic!("{part}")));
         assert!(positions.is_sorted());
         // It reads that it holds the host's capability and is offered the mode, which it is

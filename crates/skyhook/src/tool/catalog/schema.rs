@@ -1,12 +1,11 @@
 //! Validation and normalization of tool names and their input and output schemas.
 
 use serde_json::Value;
-use skyhook_display::config::delegation::Delegates;
 use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_tools::schema::{for_each_subschema, strip_annotations};
 
 use super::{
-    RegistryError,
+    ChildOffer, RegistryError,
     envelope::BACKGROUND,
     options::{ConditionalProperty, SchemaOrigin},
 };
@@ -50,7 +49,7 @@ pub(super) fn add_conditional(
     schema: &mut Value,
     properties: &[ConditionalProperty],
     capabilities: &CapabilitySet,
-    offer: Option<&Delegates>,
+    offer: &ChildOffer,
 ) -> bool {
     for (pointer, name, property) in properties {
         let object = schema
@@ -254,8 +253,12 @@ mod tests {
             .register_schema("test", "test", schema, options, |_, _| unreachable!())
             .unwrap();
         let tool = builder.build().get("test").unwrap();
-        tool.spec(&CapabilitySet::default(), None, AgentLevel::Root)
-            .unwrap()
+        tool.spec(
+            &CapabilitySet::default(),
+            &ChildOffer::default(),
+            AgentLevel::Root,
+        )
+        .unwrap()
     }
 
     #[test]

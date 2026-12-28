@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::{
     Arguments, InvocationKind, RegisteredTool, ResultDocs, ScriptBinding, ToolPlacement,
-    envelope::{BACKGROUND, NAME, TARGET, background_schema, name_schema},
+    envelope::{BACKGROUND, NAME, background_schema, name_schema},
     schema::{add_conditional, prepare_input, sanitize_schema_inner},
 };
 use crate::tool::ToolError;
@@ -57,6 +57,15 @@ impl ToolSpec {
     }
 }
 
+/// What an agent may give its children.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChildOffer {
+    /// The models it is offered for them.
+    pub delegates: Option<Arc<Delegates>>,
+    /// How many levels of delegation it may use itself: a child gets fewer.
+    pub available_depth: usize,
+}
+
 /// Which agent a spec is generated for: root-only requirements bind only the root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AgentLevel {
@@ -88,12 +97,12 @@ pub enum Withheld {
 }
 
 impl RegisteredTool {
-    /// The spec an agent at `level` holding `capabilities` and offered `offer` for its
-    /// children sees.
+    /// The spec an agent at `level` holding `capabilities` with `offer` for its children
+    /// sees.
     pub fn spec(
         &self,
         capabilities: &CapabilitySet,
-        offer: Option<&Delegates>,
+        offer: &ChildOffer,
         level: AgentLevel,
     ) -> Result<ToolSpec, Withheld> {
         let options = &self.options;
@@ -123,12 +132,10 @@ impl RegisteredTool {
         {
             restrict(&mut input_schema, &mut description);
         }
-        // Narrowing a handler's input (e.g. to inline writes) can replace it
-        // entirely. Add the destination to the resulting schema.
         if let ToolPlacement::Workspace(target) = options.placement
             && capabilities.contains(&Capability::Targets)
         {
-            input_schema["properties"][TARGET] = target.schema();
+            target.offer(&mut input_schema);
         }
         if options.supports_background {
             input_schema["properties"][BACKGROUND] = background_schema();
@@ -148,7 +155,7 @@ impl RegisteredTool {
         if let Some(schema) = &mut result_schema
             && !outputs.is_empty()
         {
-            add_conditional(Arc::make_mut(schema), outputs, capabilities, None);
+            add_conditional(Arc::make_mut(schema), outputs, capabilities, offer);
         }
         Ok(ToolSpec {
             supports_background: options.supports_background,
@@ -195,7 +202,7 @@ impl ToolSurface {
 
 pub(super) type CatalogTools = BTreeMap<String, Arc<RegisteredTool>>;
 
-type Surfaces = HashMap<(CapabilitySet, Option<Arc<Delegates>>, AgentLevel), Arc<ToolSurface>>;
+type Surfaces = HashMap<(CapabilitySet, ChildOffer, AgentLevel), Arc<ToolSurface>>;
 
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
@@ -225,24 +232,24 @@ impl ToolRegistry {
         self.tools.get(name).cloned()
     }
 
-    /// Generate a surface for the receiving agent, holding `capabilities` and offered
+    /// Generate a surface for the receiving agent, holding `capabilities` with
     /// `offer` for its children, preserving root-only requirements. A tool whose schema
     /// does not compile is left out too; a call to it reports why.
     #[must_use]
     pub fn surface_for_agent(
         &self,
         capabilities: &CapabilitySet,
-        offer: Option<&Arc<Delegates>>,
+        offer: ChildOffer,
         agent: &skyhook_display::identity::AgentId,
     ) -> Arc<ToolSurface> {
-        let key = (capabilities.clone(), offer.cloned(), AgentLevel::of(agent));
+        let key = (capabilities.clone(), offer, AgentLevel::of(agent));
         let mut surfaces = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
         let surface = surfaces
             .entry(key)
             .or_insert_with_key(|(capabilities, offer, level)| {
                 let mut surface = ToolSurface::default();
                 for (name, tool) in self.tools.iter() {
-                    match tool.spec(capabilities, offer.as_deref(), *level) {
+                    match tool.spec(capabilities, offer, *level) {
                         Ok(spec) => drop(surface.tools.insert(name.clone(), spec)),
                         Err(withheld) => drop(surface.withheld.insert(name.clone(), withheld)),
                     }
@@ -289,7 +296,7 @@ mod tests {
         assert_matches!(
             (registry.get("property").unwrap()).spec(
                 &CapabilitySet::empty(),
-                None,
+                &ChildOffer::default(),
                 AgentLevel::Root
             ),
             Err(Withheld::Invalid(_))

@@ -290,10 +290,11 @@ Limits
 ## Without a credential
 
 - **A session's model** is trusted with nothing, and what it reads can steer it. Its mode lists
-  what it may do. Without read, the model must supply the contents of a `write` itself and
-  cannot name a file as the request body of a `fetch`. Selecting a target for `write`, `replace`
-  or `remove`, or for a copy's source, requires `targets` in addition to the operation's own
-  capabilities. Path permissions are scoped to the machine holding the path.
+  what it may do. Without read, the model cannot `copy` and cannot name a file as the request
+  body of a `fetch`. Selecting a target for `write`, `replace` or `remove`, or for either end of
+  a `copy`, requires `targets` in addition to the operation's own capabilities. Path
+  permissions are scoped to the machine holding the path. A `copy` of a directory is approved
+  by the directory's path at each end, not file by file, and follows no link below either.
   Saved output includes snapshots of reads, even outside the workspace. Paging a snapshot
   needs no new grant to the source. The route to its target still needs approval.
   A session's root receives the position and any search pattern when asked to page
@@ -350,7 +351,7 @@ Limits
   grants on that route. Viewers share queued messages and attachments. Any viewer can remove or
   edit a waiting message. While one edits it,
   its batch and later messages, including direct prompts to the root, wait for that viewer
-  to save, cancel or disconnect.
+  to save, cancel, remove the message or disconnect.
   Sending a message from either client can select the model or delegation and mode for the
   whole batch at the next request boundary, including earlier messages from other viewers.
   A terminal viewer using `/retry` also selects them for all messages it retries.

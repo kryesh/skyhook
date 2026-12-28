@@ -6,7 +6,7 @@ use leptos::{html, prelude::*};
 use skyhook_display::agent::{RowId, Seen};
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
-use skyhook_display::{Activate, Continue, EditRow, Interrupt, Queued, Withdraw};
+use skyhook_display::{Activate, Continue, EditEnd, EditRow, Interrupt, Queued, Withdraw};
 
 use crate::components::{
     Button, Composer, ComposerAttach, ComposerKind, FieldNote, MessageQueue, ModePicker,
@@ -145,12 +145,12 @@ impl Draft {
             .set(Editing::Active(draft::Edit { row, original }));
     }
 
-    fn finish(self, shown: Shown, save: bool) {
+    fn finish(self, shown: Shown, end: impl FnOnce(Queued) -> EditEnd) {
         if !untrack(|| self.active()) {
             return;
         }
         let message = self.editing.take();
-        let request = self.edit.write().finish(save.then_some(message));
+        let request = self.edit.write().finish(end(message));
         shown
             .live
             .call_in(self.tasks, request, self.queue_refused, move |result| {
@@ -420,7 +420,7 @@ pub fn SessionComposer() -> impl IntoView {
             return;
         }
         if untrack(|| draft.active()) {
-            return draft.finish(shown, true);
+            return draft.finish(shown, EditEnd::Save);
         }
         let Some(selection) = untrack(|| next(shown, draft.writing)?.selection()) else {
             return;
@@ -537,7 +537,8 @@ pub fn SessionComposer() -> impl IntoView {
         <div class="session-composer-context">
             {move || draft.active().then(|| view! {
                 <strong>"Editing queued message"</strong>
-                <Button label="Cancel edit" size=Size::Toolbar variant=Variant::Neutral on_press=move |()| draft.finish(shown, false)/>
+                <Button label="Cancel edit" size=Size::Toolbar variant=Variant::Neutral on_press=move |()| draft.finish(shown, |_| EditEnd::Cancel)/>
+                <Button label="Remove" size=Size::Toolbar variant=Variant::Neutral on_press=move |()| draft.finish(shown, |_| EditEnd::Remove)/>
             })}
             <ContinueButton refused=draft.refused/>
         </div>

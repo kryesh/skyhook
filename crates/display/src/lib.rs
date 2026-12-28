@@ -59,7 +59,7 @@ pub use ops::preferences::{
     Preferences, PreferencesFor, RecentPush, Selection, SetSidebar, Sidebar,
 };
 pub use ops::prompts::{Answer, SetApprovals};
-pub use ops::queue::{EditRow, Enqueue, Enqueued, FinishEdit, Queued, Withdraw};
+pub use ops::queue::{EditEnd, EditRow, Enqueue, Enqueued, FinishEdit, Queued, Withdraw};
 pub use ops::reads::{
     AgentGrants, Blob, ChildPage, Grants, Inspected, JobAt, JobColumn, JobHeading, JobValue,
     JobViews, Load, Loaded, Outcome, Outline, Outlined, Output, OutputPush, Read, Replies,

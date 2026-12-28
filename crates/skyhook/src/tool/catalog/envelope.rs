@@ -4,7 +4,7 @@
 use serde::{Deserialize, de::value::MapDeserializer};
 use serde_json::Value;
 
-use super::{Arguments, RegisteredTool, ToolPlacement, ToolSpec};
+use super::{Arguments, RegisteredTool, TargetInput, ToolPlacement, ToolSpec};
 use skyhook_base::failure::{Operation, Subject};
 use skyhook_config::target::TargetRef;
 use skyhook_display::job::JobName;
@@ -73,10 +73,16 @@ pub fn split_envelope(
     if tool.options.supports_name {
         take(NAME);
     }
-    // Any other tool's `target`, if it declares one, is its own argument.
-    if matches!(tool.placement(), ToolPlacement::Workspace(_)) {
-        take(TARGET);
-    }
+    // Any other tool's `target`, if it declares one, is its own argument. One that a
+    // path argument holds stays there for the handler.
+    let held = match tool.placement() {
+        ToolPlacement::Host => None,
+        ToolPlacement::Workspace(TargetInput::Path(path)) => Some(path),
+        ToolPlacement::Workspace(TargetInput::Execution | TargetInput::Destination) => {
+            take(TARGET);
+            None
+        }
+    };
     let entries = fields.iter().map(|(_, key, value)| (key.as_str(), value));
     let Envelope { bg, name, target } =
         Envelope::deserialize(MapDeserializer::<_, serde_json::Error>::new(entries))
@@ -86,12 +92,19 @@ pub fn split_envelope(
             "background execution is unsupported",
         ));
     }
-    let target = target.map(|target| target.parse::<TargetRef>()).transpose();
+    let (target, named) = match held {
+        None => (target.as_deref(), Subject::argument([TARGET])),
+        Some(path) => (
+            (arguments.get(path).and_then(|held| held.get(TARGET))).and_then(Value::as_str),
+            Subject::argument([path, TARGET]),
+        ),
+    };
+    let target = target.map(str::parse::<TargetRef>).transpose();
     let target = target.map_err(|error| {
         AdmissionError::from(crate::target::TargetError::from(
             skyhook_config::target::InvalidTarget::from(error),
         ))
-        .operation(Operation::Validate, Subject::argument([TARGET]))
+        .operation(Operation::Validate, named)
     })?;
     let launch = JobLaunch {
         background: bg,

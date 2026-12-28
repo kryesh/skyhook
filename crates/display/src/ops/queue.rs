@@ -66,10 +66,21 @@ pub struct EditRow {
     pub row: RowId,
 }
 
-/// Replace the row in place, or give up the edit and leave it unchanged. Neither
-/// resumes a stopped queue. Only the viewer that began the edit can finish it.
+/// End the edit of `row`. No end resumes a stopped queue. Only the viewer that began
+/// the edit can finish it.
 #[derive(Serialize, Deserialize)]
 pub struct FinishEdit {
     pub row: RowId,
-    pub replacement: Option<Queued>,
+    pub end: EditEnd,
+}
+
+/// What an edit leaves in the queue.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum EditEnd<T = Queued> {
+    /// The replacement, in the row's place.
+    Save(T),
+    /// The original, unchanged.
+    Cancel,
+    /// Nothing. The row goes in the step that ends the edit, so no boundary can take it.
+    Remove,
 }

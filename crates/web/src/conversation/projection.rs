@@ -278,7 +278,9 @@ impl Index {
                         && parts.first().is_some_and(|part| {
                             matches!(
                                 part.block(&window.agent),
-                                UserBlock::Input(..) | UserBlock::Attachment(_)
+                                UserBlock::Input(..)
+                                    | UserBlock::Attachment(_)
+                                    | UserBlock::Note(_)
                             )
                         });
                     waiting |= parts

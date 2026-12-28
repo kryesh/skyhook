@@ -10,7 +10,7 @@ use skyhook_display::agent::{RowId, Seen};
 use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::session::{QueueState, QueuedRow};
-use skyhook_display::{Enqueue, Enqueued, Queued, Refusal, Selection};
+use skyhook_display::{EditEnd, Enqueue, Enqueued, Queued, Refusal, Selection};
 
 /// A row of the queue: one waiting here, one on its way to the session, each by the
 /// place it was queued at here, or one the session holds or has queued.
@@ -145,7 +145,7 @@ impl App {
         self.send_scope();
         self.follow_latest();
         if self.editing() {
-            self.end_edit(Some(submission));
+            self.end_edit(EditEnd::Save(submission));
         } else {
             self.advance_draft();
             let queued = self.queued_input(submission);
@@ -227,10 +227,10 @@ impl App {
     }
 
     pub(super) fn discard_edit(&mut self) {
-        self.end_edit(None);
+        self.end_edit(EditEnd::Cancel);
     }
 
-    fn end_edit(&mut self, replacement: Option<Submission>) {
+    pub(super) fn end_edit(&mut self, end: EditEnd<Submission>) {
         let edit = match std::mem::replace(&mut self.edit, Edit::Idle) {
             Edit::Open(edit) => edit,
             state => {
@@ -244,24 +244,30 @@ impl App {
         self.reads = edit.reads;
         self.history_browse = edit.browsing;
         match edit.target {
-            Target::Local(id) => {
-                if let Some(submission) = replacement
-                    && let Some(row) = self.queue.iter_mut().find(|row| row.id == id)
-                {
-                    row.submission = submission;
-                    row.choice = choice.expect("a local row has a model");
-                    row.mode = mode;
+            Target::Local(id) => match end {
+                EditEnd::Save(submission) => {
+                    if let Some(row) = self.queue.iter_mut().find(|row| row.id == id) {
+                        row.submission = submission;
+                        row.choice = choice.expect("a local row has a model");
+                        row.mode = mode;
+                    }
                 }
-            }
+                EditEnd::Cancel => {}
+                EditEnd::Remove => self.remove_queued(QueuedInputId::Unsent(id)),
+            },
             Target::Session(row) => {
-                let replacement = replacement.map(|submission| Queued {
-                    text: submission.text,
-                    attachments: submission.attachments,
-                    choice: choice.filter(|_| edit.explicit_choice),
-                    mode: edit.explicit_mode.then_some(mode),
-                });
+                let end = match end {
+                    EditEnd::Save(submission) => EditEnd::Save(Queued {
+                        text: submission.text,
+                        attachments: submission.attachments,
+                        choice: choice.filter(|_| edit.explicit_choice),
+                        mode: edit.explicit_mode.then_some(mode),
+                    }),
+                    EditEnd::Cancel => EditEnd::Cancel,
+                    EditEnd::Remove => EditEnd::Remove,
+                };
                 self.edit = Edit::Pending;
-                self.ask(Ask::FinishEdit { row, replacement });
+                self.ask(Ask::FinishEdit { row, end });
             }
         }
     }
@@ -274,10 +280,10 @@ impl App {
         }
     }
 
-    pub(super) fn edit_finished(&mut self, row: RowId, failed: Option<(Refusal, Option<Queued>)>) {
+    pub(super) fn edit_finished(&mut self, row: RowId, failed: Option<(Refusal, EditEnd)>) {
         self.edit = Edit::Idle;
-        if let Some((refusal, replacement)) = failed {
-            if let Some(message) = replacement {
+        if let Some((refusal, end)) = failed {
+            if let EditEnd::Save(message) = end {
                 if self.snapshot.phase.failure().is_some()
                     || matches!(
                         refusal,
@@ -936,9 +942,11 @@ mod tests {
     }
 
     /// Editing a row holds the queue: `/retry` leaves it paused and nothing is
-    /// sent. Saving preserves its place and what stopped the queue holds it still.
+    /// sent. Saving preserves its place, an empty Enter removes it, and what stopped
+    /// the queue holds it still.
     #[tokio::test]
     async fn an_edit_holds_its_place_in_the_local_queue() {
+        use crossterm::event::{KeyCode, KeyModifiers as M};
         let (_root, mut app, mut requests) = queue_fixture().await;
         app.queue_stopped = true;
         for text in ["before", "edited", "behind", "last"] {
@@ -958,8 +966,11 @@ mod tests {
         }
         resubmit(&mut app, "edited again");
         assert_eq!(waiting(&app), ["edited again", "last"]);
+        app.edit_queued(row(&app, "last"));
+        app.editor.take();
+        key(&mut app, KeyCode::Enter, M::NONE);
+        assert_eq!(waiting(&app), ["edited again"]);
         app.edit_queued(row(&app, "edited again"));
-        app.remove_queued(row(&app, "last"));
         resubmit(&mut app, "final");
         assert_eq!(waiting(&app), ["final"]);
         assert!(app.queue_stopped);
@@ -1034,7 +1045,7 @@ mod tests {
         app.submit(submitted);
         let Ok(Ask::FinishEdit {
             row: id,
-            replacement: Some(saved),
+            end: EditEnd::Save(saved),
         }) = requests.try_recv()
         else {
             panic!("save")
@@ -1049,7 +1060,7 @@ mod tests {
         let refusal = Refusal::UnknownMode(app.mode.clone());
         app.work(Work::EditFinished {
             row,
-            failed: Some((refusal, Some(saved))),
+            failed: Some((refusal, EditEnd::Save(saved))),
         });
         assert!(editing(&app, "edited"));
         app.discard_edit();
@@ -1272,10 +1283,11 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// Cancel and save on a held queue leave the unsent draft untouched, and
-    /// the root receives only the submitted rows, in their original order.
+    /// Cancel, save and an empty Enter on a held queue leave the unsent draft
+    /// untouched, and the root receives only the rows left, in their original order.
     #[tokio::test]
     async fn held_edits_preserve_order_without_sending_the_draft() {
+        use crossterm::event::{KeyCode, KeyModifiers as M};
         let (_root, mut app, mut model, session) = played_fixture().await;
         let mut rx = capture_work(&mut app);
         // The session refuses the image, and holds it with every row behind it.
@@ -1310,6 +1322,14 @@ mod tests {
                 && app.root_rows()[1].text == "second edited"
         })
         .await;
+        app.edit_queued(row(&app, "third"));
+        driven(&mut app, &mut rx, |app| editing(app, "third")).await;
+        app.editor.take();
+        key(&mut app, KeyCode::Enter, M::NONE);
+        driven(&mut app, &mut rx, |app| {
+            matches!(app.edit, Edit::Idle) && holds(app, 3)
+        })
+        .await;
         assert_eq!(app.editor.text(), "draft");
         assert_eq!(
             app.editor.attachments(),
@@ -1326,7 +1346,7 @@ mod tests {
         driven(&mut app, &mut rx, |app| app.queue.is_empty() && !app.busy()).await;
         assert_eq!(
             committed_texts(app.viewer().unwrap()).await,
-            ["image", "second edited", "third", "fourth"]
+            ["image", "second edited", "fourth"]
         );
         session.shutdown().await.unwrap();
     }

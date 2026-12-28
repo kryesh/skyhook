@@ -637,6 +637,9 @@ fn compact_description(description: &str) -> String {
     summary
 }
 
+const DESCRIPTION: &str = "List skills, load instructions, or inspect assets (directory listings, text, images, binary metadata)";
+const COPY_HINT: &str = ". Use `copy` for files under the skill's `location`";
+
 pub(super) fn register(
     builder: &mut ToolRegistryBuilder,
     skills: HostSkills,
@@ -651,14 +654,19 @@ pub(super) fn register(
     let copies = Arc::new(sync::Copies::new(store.id()));
     builder.register(
         "skill",
-        "List host-owned skills, or with `name` load complete skill instructions and discover assets. Select a relative path to list a directory, read text, attach a supported image, or inspect binary metadata; copy binary contents with write's source from the skill location",
+        format!("{DESCRIPTION}{COPY_HINT}"),
         ToolOptions::new(vec![Capability::Read])
+            .without(Capability::Write, |_, description| {
+                description.truncate(DESCRIPTION.len())
+            })
             .result::<SkillOutput>()
             .conditional_output(
                 skyhook_tools::target::TargetedPath::SCHEMA,
                 TARGET,
                 Capability::Targets,
-                skyhook_tools::target::TargetedPath::target_schema(&schemars::generate::Contract::Serialize),
+                skyhook_tools::target::TargetedPath::target_schema(
+                    &schemars::generate::Contract::Serialize,
+                ),
             ),
         move |args: SkillArgs| {
             let request = SkillRequest::try_from(args)?;
@@ -686,7 +694,7 @@ pub(super) fn register(
                         })
                     }
                     SkillRequest::Inspect { name, asset } => {
-                        inspect_asset(skills.get(&name)?, asset, &store).await
+                        inspect_asset(skills.get(&name)?, asset, &store, &context).await
                     }
                 }
             })))
@@ -699,6 +707,7 @@ async fn inspect_asset(
     entry: &SkillEntry,
     asset: String,
     store: &SessionStore,
+    context: &crate::tool::ToolContext,
 ) -> Result<ToolOutput, ToolError> {
     let source = resolve_asset(entry, &asset).await?;
     if source.directory {
@@ -708,7 +717,17 @@ async fn inspect_asset(
         });
     }
     let subject = || Subject::Path(source.path.clone());
-    // Presentation reads only: larger assets are copied with write's source.
+    let too_large = |kind: &str, limit: u64| {
+        let hint = if context.capabilities().contains(&Capability::Write)
+            && root_target(context).is_some()
+        {
+            COPY_HINT
+        } else {
+            ""
+        };
+        ToolError::failed(format!("{kind} exceeds {limit} bytes{hint}"))
+            .operation(Operation::Read, subject())
+    };
     let read = files::read_regular(
         &entry.machine,
         &source.path,
@@ -717,10 +736,7 @@ async fn inspect_asset(
     )
     .await?;
     let bytes = read.map_err(|failure| match failure.fault {
-        Fault::TooLarge { limit } => ToolError::failed(format!(
-            "skill asset exceeds {limit} bytes; copy it with write's source"
-        ))
-        .operation(Operation::Read, subject()),
+        Fault::TooLarge { limit } => too_large("skill asset", limit),
         _ => failure.into(),
     })?;
     let size = bytes.len();
@@ -739,10 +755,9 @@ async fn inspect_asset(
             })?
             .with_images(vec![image]))
         }
-        Finished::Text(content) if content.len() as u64 > MAX_TEXT_BYTES => Err(ToolError::failed(
-            format!("text skill asset exceeds {MAX_TEXT_BYTES} bytes; copy it with write's source"),
-        )
-        .operation(Operation::Read, subject())),
+        Finished::Text(content) if content.len() as u64 > MAX_TEXT_BYTES => {
+            Err(too_large("text skill asset", MAX_TEXT_BYTES))
+        }
         Finished::Text(content) => serialized(SkillOutput::Text {
             bytes: content.len(),
             content,
@@ -888,7 +903,7 @@ enum SkillOutput {
         skills: Vec<SkillSummary>,
     },
     Skill {
-        /// The skill directory, for `read` and `write` sources
+        /// The skill directory
         location: Option<skyhook_tools::target::TargetedPath>,
         /// The skill's instructions, never shortened
         #[schemars(transform = skyhook_tools::output::complete)]
@@ -1340,9 +1355,9 @@ mod tests {
         };
         assert_eq!(location(executor.clone().with_location(remote)).await, None);
         let source = nearest.join("asset.bin");
-        let copy = json!({"path":"copied.bin", "source":{"path":source.to_str().unwrap()}});
+        let copy = json!({"from":{"path":source.to_str().unwrap()}, "to":{"path":"copied.bin"}});
         let copied = executor
-            .run_host(&runtime.agent, "write", copy)
+            .run_host(&runtime.agent, "copy", copy)
             .await
             .unwrap();
         assert_eq!(copied.output.value["bytes"], 7);
@@ -1359,18 +1374,29 @@ mod tests {
             (&loaded["kind"], &loaded["content"]),
             (&json!("text"), &json!("spaced content"))
         );
-        // An asset too large to present points at the copy instead.
         let large = std::fs::File::create(nearest.join("large.bin")).unwrap();
-        large.set_len(skyhook_media::MAX_IMAGE_BYTES + 1).unwrap();
-        let error = executor
-            .run_host(
-                &runtime.agent,
-                "skill",
-                json!({"name":"common","path":"large.bin"}),
-            )
-            .await
-            .unwrap_err();
-        assert_matches!(error.diagnostic().cause, Cause::Message(text) if text.contains("write's source")
-        );
+        large.set_len(MAX_ASSET_BYTES + 1).unwrap();
+        std::fs::write(
+            nearest.join("large.txt"),
+            "a".repeat(MAX_TEXT_BYTES as usize + 1),
+        )
+        .unwrap();
+        let reader = executor
+            .clone()
+            .with_capabilities([Capability::Read].into_iter().collect());
+        for caller in [executor, reader] {
+            let surface = caller.surface_for_agent(agent);
+            let can_copy = surface.get("copy").is_some();
+            let skill = surface.offered("skill").unwrap();
+            assert_eq!(skill.description.contains("copy"), can_copy);
+            for path in ["large.bin", "large.txt"] {
+                let error = caller
+                    .run_host(agent, "skill", json!({"name":"common","path":path}))
+                    .await
+                    .unwrap_err();
+                assert_matches!(error.diagnostic().cause, Cause::Message(text)
+                    if text.contains("exceeds") && text.contains("copy") == can_copy);
+            }
+        }
     }
 }

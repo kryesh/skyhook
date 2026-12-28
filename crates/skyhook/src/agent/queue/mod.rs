@@ -9,7 +9,7 @@ use crate::session::CoreState;
 use skyhook_display::agent::{RowId, Seen};
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::{QueueState, UserPart};
-use skyhook_display::{Queued, Refusal};
+use skyhook_display::{EditEnd, Queued, Refusal};
 use skyhook_media::Attachment;
 use std::sync::Arc;
 
@@ -92,9 +92,22 @@ pub(super) struct Row {
     pub(super) redirect: bool,
     pub(super) input: Input,
     pub(super) state: State,
+    /// Whether the root replied since it was sent: since it was queued, or since an
+    /// edit last replaced what it says.
+    pub(super) before_reply: bool,
 }
 
 impl Row {
+    /// What a boundary commits for it: what it says, behind the note that it was sent
+    /// before the root's last reply when it was.
+    pub(super) fn taken(&self) -> Input {
+        let mut input = self.input.clone();
+        if self.before_reply {
+            input.content.insert(0, UserPart::SentBeforeReply);
+        }
+        input
+    }
+
     pub(super) fn observed(&self) -> skyhook_display::session::QueuedRow {
         skyhook_display::session::QueuedRow {
             id: self.id,
@@ -154,16 +167,18 @@ impl SessionHandle {
         &self,
         id: RowId,
         editor: QueueEditor,
-        replacement: Option<Queued>,
+        end: EditEnd,
     ) -> Result<(), Refusal> {
-        let replacement = replacement
-            .map(|prompt| self.queued_input(prompt))
-            .transpose()?;
+        let end = match end {
+            EditEnd::Save(prompt) => EditEnd::Save(self.queued_input(prompt)?),
+            EditEnd::Cancel => EditEnd::Cancel,
+            EditEnd::Remove => EditEnd::Remove,
+        };
         let (root, runtime) = (self.root.clone(), self.runtime.clone());
         self.runtime
             .store
             .live(move |state| {
-                if replacement.is_some() {
+                if matches!(end, EditEnd::Save(_)) {
                     state.admits(crate::session::Command::Start)?;
                 }
                 let facts = state.agents.get_mut(&root).ok_or(Refusal::NoEdit)?;
@@ -172,10 +187,18 @@ impl SessionHandle {
                     .iter()
                     .position(|row| row.id == id && row.edited_by(&editor))
                     .ok_or(Refusal::NoEdit)?;
-                facts.queue[at].state = State::Waiting;
-                if let Some(input) = replacement {
-                    facts.submitted(&input.options, Some(id));
-                    facts.queue[at].input = input;
+                match end {
+                    EditEnd::Save(input) => {
+                        facts.submitted(&input.options, Some(id));
+                        facts.queue[at].input = input;
+                        facts.queue[at].before_reply = false;
+                        facts.queue[at].state = State::Waiting;
+                    }
+                    EditEnd::Cancel => facts.queue[at].state = State::Waiting,
+                    EditEnd::Remove => {
+                        facts.queue.remove(at);
+                        super::agents::settle_held(state, &root);
+                    }
                 }
                 runtime.edit_released(state, root);
                 Ok(())
@@ -441,6 +464,23 @@ pub(super) mod tests {
             .collect()
     }
 
+    /// The fixture's prompts the model is told were sent before its last reply.
+    fn noted<'a>(messages: impl IntoIterator<Item = &'a Sent>) -> Vec<String> {
+        const NOTE: &str = "The message below was sent before your last reply.";
+        let noted = messages.into_iter().filter_map(|message| match message {
+            Sent::User(parts) => match parts.as_slice() {
+                [
+                    SentPart::Runtime { text: note },
+                    SentPart::Text { text },
+                    ..,
+                ] if note == NOTE => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        noted.collect()
+    }
+
     /// Committed history as a provider would receive it.
     fn committed(records: &[Arc<EventRecord>]) -> Vec<Sent> {
         events!(records, SessionEvent::MessageCommitted { message } => crate::agent::tests::sent(message))
@@ -494,53 +534,65 @@ pub(super) mod tests {
     }
 
     /// Only earlier batches reach the next request. An edit holds the entire
-    /// batch that contains it, including arrivals behind it, until released.
+    /// batch that contains it, including arrivals behind it, until released. The
+    /// next request then carries what the edit saved, or nothing of a removed row.
+    /// Each message the root replied past is told as sent before that reply, but for
+    /// one an edit replaced since, and the journal replays the request the same.
     #[tokio::test]
     async fn editing_holds_its_batch_and_later_arrivals_in_order() {
-        let (_root, tracking, session) = start(false).await;
-        enqueue_batch(&session, vec![queued("test:first", vec![], None)]).await;
-        tracking.request(0).await;
-        enqueue_batch(&session, vec![queued("test:ahead", vec![], None)]).await;
-        let batch = vec![
-            queued("test:partner", vec![], None),
-            queued("test:original", vec![], Some("queue-test/second")),
-        ];
-        let ids = bounded(enqueue_prompts(&session, batch)).await.unwrap();
-        let editor = super::QueueEditor::default();
-        let mut edited = bounded(session.edit_row(ids[1], editor.clone()))
-            .await
-            .unwrap();
-        enqueue_batch(&session, vec![queued("test:later", vec![], None)]).await;
-        tracking.release(0);
-        let request = tracking.request(1).await;
-        assert_eq!(texts(request.messages()), ["test:first", "test:ahead"]);
-        tracking.release(1);
-        activity_is(&session, &session.root, |state| {
-            matches!(state, skyhook_display::session::AgentActivity::Idle)
-        })
-        .await;
-        assert_eq!(count(&tracking), 2);
-        edited.text = "test:edited".into();
-        bounded(session.finish_edit(ids[1], editor, Some(edited)))
-            .await
-            .unwrap();
-        let request = tracking.request(2).await;
-        assert_eq!(
-            texts(request.messages()),
-            [
-                "test:first",
-                "test:ahead",
-                "test:partner",
-                "test:edited",
-                "test:later"
-            ]
-        );
-        assert_eq!(
-            model_changes(&session.store().records()),
-            ["queue-test/second"]
-        );
-        tracking.release(2);
-        stop(&session).await;
+        for remove in [false, true] {
+            let (_root, tracking, session) = start(false).await;
+            enqueue_batch(&session, vec![queued("test:first", vec![], None)]).await;
+            tracking.request(0).await;
+            enqueue_batch(&session, vec![queued("test:ahead", vec![], None)]).await;
+            let batch = vec![
+                queued("test:partner", vec![], None),
+                queued("test:original", vec![], Some("queue-test/second")),
+            ];
+            let ids = bounded(enqueue_prompts(&session, batch)).await.unwrap();
+            let editor = super::QueueEditor::default();
+            let mut edited = bounded(session.edit_row(ids[1], editor.clone()))
+                .await
+                .unwrap();
+            enqueue_batch(&session, vec![queued("test:later", vec![], None)]).await;
+            tracking.release(0);
+            let request = tracking.request(1).await;
+            assert_eq!(texts(request.messages()), ["test:first", "test:ahead"]);
+            tracking.release(1);
+            activity_is(&session, &session.root, |state| {
+                matches!(state, skyhook_display::session::AgentActivity::Idle)
+            })
+            .await;
+            assert_eq!(count(&tracking), 2);
+            edited.text = "test:edited".into();
+            let mut expected = vec!["test:first", "test:ahead", "test:partner"];
+            let (end, models) = if remove {
+                (EditEnd::Remove, vec![])
+            } else {
+                expected.push("test:edited");
+                (EditEnd::Save(edited), vec!["queue-test/second"])
+            };
+            expected.push("test:later");
+            bounded(session.finish_edit(ids[1], editor, end))
+                .await
+                .unwrap();
+            let request = tracking.request(2).await;
+            assert_eq!(texts(request.messages()), expected);
+            assert_eq!(
+                noted(request.messages()),
+                ["test:ahead", "test:partner", "test:later"]
+            );
+            let records = session.store().records();
+            assert_eq!(model_changes(&records), models);
+            let requested = |record: &&Arc<EventRecord>| {
+                matches!(record.event, SessionEvent::ModelRequested { .. })
+            };
+            let last = records.iter().rfind(requested).unwrap().sequence.request();
+            let replayed = session.store().reconstruct_model_request(last).await;
+            assert_eq!(replayed.unwrap().1, request);
+            tracking.release(2);
+            stop(&session).await;
+        }
     }
 
     #[tokio::test]
@@ -610,7 +662,7 @@ pub(super) mod tests {
         assert_eq!(request.model.as_str(), "blind-model");
         assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-1");
         let edited = queued("test:edited", vec![], None);
-        bounded(session.finish_edit(ids[0], editor, Some(edited)))
+        bounded(session.finish_edit(ids[0], editor, EditEnd::Save(edited)))
             .await
             .unwrap();
         let request = tracking.request(2).await;
@@ -678,6 +730,9 @@ pub(super) mod tests {
                 let next = tracking.pass(1).await;
                 assert_eq!(next.messages().any(todo_finished), tool);
                 assert_eq!(next.model.as_str(), format!("{model}-model"));
+                // Only the answer is a reply the rows were sent before, not the call.
+                let replied_past = if tool { &[][..] } else { &rows[..] };
+                assert_eq!(noted(next.messages()), replied_past);
                 let images = next
                     .images()
                     .map(|image| next.blobs.get(&image.blob).unwrap());
@@ -770,32 +825,46 @@ pub(super) mod tests {
         stop(&session).await;
     }
 
-    /// Once a held batch is withdrawn, the root rests at once, and new input
-    /// runs on its own.
+    /// Once a held batch is withdrawn, or removed from its edit, the root rests at
+    /// once, and new input runs on its own.
     #[tokio::test]
     async fn a_withdrawn_held_batch_rests_its_root_for_new_input_alone() {
-        let (_root, tracking, session) = start(false).await;
-        let many = crate::tests::over_limit_images().await;
-        let many = queued("test:many-images", many, Some("queue-test/third"));
-        enqueue_batch(&session, vec![many]).await;
-        until_held(&session, &["test:many-images"]).await;
-        let before = session.store().applied();
-        let bare = bounded(continue_turn(&session)).await;
-        assert_matches!(bare, Err(HarnessError::ImageLimit));
-        assert!(model_changes(&session.store().records()).is_empty());
-        assert_eq!(session.store().applied(), before);
-        assert!(withdraw(&session, "test:many-images").await);
-        assert_eq!(turn(&session, &session.root), Turn::Idle);
-        enqueue_batch(&session, vec![queued("test:next", vec![], None)]).await;
-        let request = tracking.request(0).await;
-        assert_eq!(texts(request.messages()), ["test:next"]);
-        tracking.release(0);
-        stop(&session).await;
-        assert_eq!(
-            failures(&session.store().records()),
-            [HarnessError::ImageLimit.to_string()]
-        );
-        assert_eq!(count(&tracking), 1);
+        for edited in [false, true] {
+            let (_root, tracking, session) = start(false).await;
+            let many = crate::tests::over_limit_images().await;
+            let many = queued("test:many-images", many, Some("queue-test/third"));
+            let ids = bounded(enqueue_prompts(&session, vec![many]))
+                .await
+                .unwrap();
+            until_held(&session, &["test:many-images"]).await;
+            let before = session.store().applied();
+            let bare = bounded(continue_turn(&session)).await;
+            assert_matches!(bare, Err(HarnessError::ImageLimit));
+            assert!(model_changes(&session.store().records()).is_empty());
+            assert_eq!(session.store().applied(), before);
+            if edited {
+                let editor = super::QueueEditor::default();
+                bounded(session.edit_row(ids[0], editor.clone()))
+                    .await
+                    .unwrap();
+                bounded(session.finish_edit(ids[0], editor, EditEnd::Remove))
+                    .await
+                    .unwrap();
+            } else {
+                assert!(withdraw(&session, "test:many-images").await);
+            }
+            assert_eq!(turn(&session, &session.root), Turn::Idle);
+            enqueue_batch(&session, vec![queued("test:next", vec![], None)]).await;
+            let request = tracking.request(0).await;
+            assert_eq!(texts(request.messages()), ["test:next"]);
+            tracking.release(0);
+            stop(&session).await;
+            assert_eq!(
+                failures(&session.store().records()),
+                [HarnessError::ImageLimit.to_string()]
+            );
+            assert_eq!(count(&tracking), 1);
+        }
     }
 
     /// A `continue` is a turn from the moment the root takes it: a second

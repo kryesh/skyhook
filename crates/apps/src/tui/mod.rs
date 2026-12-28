@@ -2,6 +2,8 @@
 //! display interface.
 mod app;
 pub(crate) use app::StartOn;
+mod backend;
+mod colors;
 mod commands;
 mod composer;
 mod editor;
@@ -31,7 +33,7 @@ use crossterm::{
         disable_raw_mode, enable_raw_mode,
     },
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use skyhook::launch::request::{ExecutionRequest, InitialInput};
 use skyhook::product::Product;
 use skyhook_display::config::delegation::ModelChoice;
@@ -133,7 +135,8 @@ pub struct InteractiveRequest<A> {
 }
 
 /// Refuse a non-terminal, configure `product` for `request` as `mode` says,
-/// then run the terminal with `look` until the user quits.
+/// then run the terminal until the user quits: with `look`, or with the simple one
+/// beside its placeholder on a terminal that says it does not keep 24-bit colour.
 pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
     product: &P,
     request: InteractiveRequest<impl ProductArgs<P::Launch>>,
@@ -160,7 +163,6 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
         mut lost,
         unopened,
     } = opened.await?;
-    theme::install(look);
     let name = profile.host.clone();
     let sessions = launched.inspect_err(|_| unshown(&name, &warnings))?;
     let (tx, rx) = mpsc::unbounded_channel();
@@ -214,10 +216,17 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
         previous(info);
     }));
     let guard = TerminalGuard::enter()?;
+    // The terminal is asked here: raw mode keeps its replies off the screen, nothing
+    // else reads its input yet, and the clear below removes what it drew of a request
+    // it does not know.
+    let (colors, typed) = colors::Colors::choose()?;
+    theme::install(look, colors);
     let (output, mut writer) = frames::Writer::spawn(io::stdout());
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(output))?;
-    terminal.clear()?;
-    let mut input = EventStream::new();
+    let mut terminal = ratatui::Terminal::new(backend::Terminal::new(output, colors))?;
+    // The frame buffers are empty. Clear the screen directly: Terminal::clear asks
+    // for a cursor position to restore, which the terminal may never report.
+    ratatui::backend::Backend::clear(terminal.backend_mut())?;
+    let mut input = futures_util::stream::iter(typed.into_iter().map(Ok)).chain(EventStream::new());
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pacer = frames::Pacer::default();
@@ -348,7 +357,7 @@ fn apply(host: &mut shell::Host, pacer: &mut frames::Pacer, event: Event) -> boo
 /// drag relays out once, for its latest size. A host request is settled first, and
 /// a menu an event opened is drawn first: whether one was.
 async fn drain(
-    input: &mut EventStream,
+    input: &mut (impl Stream<Item = io::Result<Event>> + Unpin),
     host: &mut shell::Host,
     pacer: &mut frames::Pacer,
 ) -> io::Result<bool> {
@@ -371,7 +380,7 @@ async fn drain(
 
 /// Buffer each frame and present it atomically on terminals supporting synchronized output.
 fn draw_terminal<W: Write>(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
+    terminal: &mut ratatui::Terminal<backend::Terminal<W>>,
     app: &mut App,
 ) -> io::Result<()> {
     queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;

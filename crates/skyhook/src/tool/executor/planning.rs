@@ -218,7 +218,7 @@ impl ToolExecutor {
         let (source, source_arguments) = match source {
             None => (None, None),
             Some(source) => {
-                let planned = self.plan_source(&tool, &source, &mut connections);
+                let planned = self.plan_source(&source, &mut connections);
                 let (source, arguments) = planned.await?;
                 (Some(source), Some(arguments))
             }
@@ -262,17 +262,13 @@ impl ToolExecutor {
         Ok((InvocationPlan { call, admission }, output_schema))
     }
 
-    /// Plan a source argument's read where the file lives, authorized with the
+    /// Plan a source argument's read where the source is, authorized with the
     /// call it feeds; one in this process resolves now.
     async fn plan_source(
         &self,
-        tool: &crate::tool::RegisteredTool,
         source: &TargetedPath,
         connections: &mut Vec<PlannedConnection>,
     ) -> Result<(PlannedSource, SourceArguments), ToolError> {
-        if !self.capabilities.contains(&Capability::Read) {
-            return Err(ToolError::unavailable(tool.name()));
-        }
         let SelectedLocation { location, machine } = self
             .select_location(source.target.clone())
             .map_err(|error| {
@@ -655,6 +651,9 @@ pub(super) mod tests {
         assert!(!routes.is_empty() && routes.iter().all(|p| p.capability == Capability::Targets));
     }
 
+    /// A copy's source on another target than its destination's is planned as a read
+    /// there, under the call's approval. One named as the destination's target
+    /// resolves with the call's own paths, as a read of the workspace it runs in.
     #[tokio::test]
     async fn sources_plan_as_reads_on_their_own_target_under_the_same_approval() {
         let runtime = crate::tests::TestRuntime::new().await;
@@ -668,8 +667,10 @@ pub(super) mod tests {
         let targeted = executor.clone().with_capabilities(capabilities);
         let agent = &runtime.agent;
 
-        let remote = serde_json::json!({"path":"copy.bin", "source":{"path":"/build/out.bin", "target":"build"}});
-        let plan_remote = plan(&targeted, agent, "write", remote.clone()).await;
+        let remote = serde_json::json!({
+            "from": {"path": "/build/out.bin", "target": "build"}, "to": {"path": "copy.bin"},
+        });
+        let plan_remote = plan(&targeted, agent, "copy", remote.clone()).await;
         let (connections, pending) = plan_remote.routed();
         assert!(matches!(pending.call, CallSite::Here(..)));
         assert!(matches!(
@@ -684,30 +685,20 @@ pub(super) mod tests {
         );
 
         std::fs::write(runtime.root.path().join("local.bin"), b"bytes").unwrap();
-        let local = serde_json::json!({"path":"copy.bin", "source":{"path":"local.bin"}});
-        let plan_local = plan(&executor, agent, "write", local).await;
-        assert!(plan_local.resolved().source.is_some());
-        // Selecting a source target needs the targets capability, and a write
-        // takes exactly one of content or source.
-        for (executor, arguments) in [
-            (&executor, remote),
-            (&targeted, serde_json::json!({"path":"copy.bin"})),
-            (
-                &targeted,
-                serde_json::json!({"path":"copy.bin", "content":"x", "source":{"path":"local.bin"}}),
-            ),
-        ] {
-            let planned = executor
-                .plan_registered(
-                    InvocationKind::Host,
-                    agent.clone(),
-                    "write",
-                    arguments.clone(),
-                    None,
-                )
-                .await;
-            assert!(planned.is_err(), "{arguments}");
-        }
+        let local = serde_json::json!({"from": {"path": "local.bin"}, "to": {"path": "copy.bin"}});
+        let plan_local = plan(&executor, agent, "copy", local).await;
+        let resolved = plan_local.resolved();
+        assert!(resolved.source.is_none());
+        let workspace =
+            ResourceId::workspace(&TargetRef::Root, &executor.root_location().workspace);
+        let scoped = [Capability::Read, Capability::Write]
+            .map(|capability| PermissionUse::new(capability, workspace.clone()));
+        assert_eq!(resolved.permissions, scoped);
+        // Selecting a source target needs the targets capability.
+        let planned = executor
+            .plan_registered(InvocationKind::Host, agent.clone(), "copy", remote, None)
+            .await;
+        assert!(planned.is_err());
     }
 
     /// A call that connects resolves its paths on the session host as it is planned:
@@ -729,20 +720,20 @@ pub(super) mod tests {
         capabilities.insert(Capability::Targets);
         let executor = (runtime.routed_executor(builder, router)).with_capabilities(capabilities);
         let remote = serde_json::json!({"path": "/build/out.bin", "target": "build"});
-        // Without a destination a write runs where its caller works.
+        // Without a destination target a copy runs where its caller works.
         let on_build = ExecutionLocation::named("build".parse().unwrap(), "/build".into());
         let local = serde_json::json!({"path": "alias", "target": "root"});
         for (executor, arguments) in [
             (
                 executor.clone(),
-                serde_json::json!({"path": "alias", "source": remote}),
+                serde_json::json!({"from": remote, "to": {"path": "alias"}}),
             ),
             (
                 executor.with_location(on_build),
-                serde_json::json!({"path": "copy.bin", "source": local}),
+                serde_json::json!({"from": local, "to": {"path": "copy.bin"}}),
             ),
         ] {
-            let ran = executor.run_host(&runtime.agent, "write", arguments.clone());
+            let ran = executor.run_host(&runtime.agent, "copy", arguments.clone());
             let error = crate::tests::bounded(ran).await.unwrap_err();
             assert_matches!(
                 error.diagnostic().cause,

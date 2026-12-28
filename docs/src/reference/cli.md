@@ -265,4 +265,4 @@ The [server](../guide/server.md#running-it) is configured by its environment alo
 The [configuration overview](../configuration/overview.md) describes configuration paths
 and the full example. [Authentication](../configuration/authentication.md#environment-files)
 documents invocation-directory `.env` loading. [Terminal interface](../guide/terminal-interface.md)
-documents slash commands, keybindings, model selection, and saved UI state.
+documents slash commands, keybindings, colours, model selection, and saved UI state.

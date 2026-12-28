@@ -16,7 +16,7 @@ use crate::{
             SystemSegment, Usage,
         },
     },
-    session::{CompactionFault, Failure},
+    session::{CompactionFault, CompactionSummary, Failure, Handover},
     session::{Message, UserPart},
 };
 use skyhook_base::enums::{Kinds, NamedEnum};
@@ -253,7 +253,14 @@ pub struct ProfileSnapshot {
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
 pub struct CompactionCheckpoint {
     pub frontier: RecordSeq,
-    pub message: Message,
+    /// The summary the replacement history opens with.
+    pub summary: CompactionSummary,
+    /// The jobs the summary selected that no retained message or other selected job
+    /// already shows, each as handed over.
+    pub handover: Vec<Handover>,
+    /// The agent's jobs under way during the summary that no model call started, in id
+    /// order.
+    pub launched: Vec<JobId>,
     /// Reconciled owner todos, activated atomically with this history replacement.
     pub todos: Vec<crate::session::TodoItem>,
     pub retained: Vec<MessageSeq>,

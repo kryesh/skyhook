@@ -29,10 +29,10 @@ use skyhook_display::provider::model::ProviderName;
 use skyhook_display::provider::protocol::{AssistantItem, BlockRef, ItemKind};
 use skyhook_display::reasoning::{self, ReasoningStatus};
 use skyhook_display::session::{
-    Applied, CompactionFailure, ConversationPage, ConversationRecord, EventRecord, MessageSeq,
-    ModelPurpose, ObservationSnapshot, ObservedResponse, PageFacts, Presented, RecordSeq,
-    RequestFailure, RequestPhase, RequestRecord, RequestSeq, Sender, SessionEvent, Settlement,
-    UserBlock,
+    Applied, CompactionCheckpoint, CompactionFailure, ConversationPage, ConversationRecord,
+    EventRecord, MessageSeq, ModelPurpose, ObservationSnapshot, ObservedResponse, PageFacts,
+    Presented, RecordSeq, RequestFailure, RequestPhase, RequestRecord, RequestSeq, Sender,
+    SessionEvent, Settlement, UserBlock,
 };
 use skyhook_media::AttachmentRef;
 
@@ -645,6 +645,7 @@ impl Window {
                             continue;
                         }
                         UserBlock::Compaction(_) => continue,
+                        UserBlock::Note(text) => Kind::Note(text),
                     };
                     folded.push(key, kind);
                 }
@@ -726,8 +727,9 @@ impl Window {
             Presented::Status(message) => {
                 folded.push(Key::Part(seq, 0), Kind::Status(message.to_owned()));
             }
-            Presented::Compaction(checkpoint) => {
-                folded.push(Key::Part(seq, 0), Kind::Status(checkpoint.trigger.status()));
+            Presented::Compaction(_) => {
+                let checkpoint = Checkpoint(record.clone());
+                folded.push(Key::Part(seq, 0), Kind::Compaction(checkpoint));
             }
             Presented::CompactionFailed(_) => {
                 let said = CompactionFailure::STATUS.to_owned();
@@ -957,6 +959,10 @@ pub enum Kind {
     Failure(Failure),
     /// What the session's host said, never part of any agent's context.
     Status(String),
+    /// What the harness told the agent about the message below.
+    Note(&'static str),
+    /// A compaction: what triggered it, opening onto what its checkpoint holds.
+    Compaction(Checkpoint),
     /// A turn's answer: the model that answered it, how long its request took, and its
     /// text.
     Answered {
@@ -964,6 +970,25 @@ pub enum Kind {
         took: Option<i64>,
         text: AnswerText,
     },
+}
+
+/// A compaction's checkpoint, held by its record: comparing it need not walk its summary.
+#[derive(Clone, Debug)]
+pub struct Checkpoint(ConversationRecord);
+
+impl PartialEq for Checkpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.sequence() == other.0.sequence()
+    }
+}
+
+impl Checkpoint {
+    pub fn get(&self) -> &CompactionCheckpoint {
+        let Presented::Compaction(checkpoint) = self.0.presented() else {
+            unreachable!("only a compaction holds a checkpoint")
+        };
+        checkpoint
+    }
 }
 
 /// The copy action needs the whole answer, including whitespace-only blocks
@@ -1363,6 +1388,8 @@ pub(crate) mod tests {
                 Kind::Steps { .. } => "steps",
                 Kind::Failure(_) => "failure",
                 Kind::Status(_) => "status",
+                Kind::Note(_) => "note",
+                Kind::Compaction(_) => "compaction",
                 Kind::Answered { .. } => "answered",
             })
             .collect()

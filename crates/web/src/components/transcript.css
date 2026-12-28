@@ -10,7 +10,8 @@
 :is(.transcript-reasoning, .transcript-tools) + .transcript-reasoning { margin-top: 10px; }
 .transcript-item + .transcript-answered { margin-top: 1px; }
 .transcript-item { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
-.transcript-status { font-size: var(--sk-text-small); color: var(--sk-ink-muted); }
+.transcript-status, .transcript-note { font-size: var(--sk-text-small); color: var(--sk-ink-muted); }
+.transcript-note { text-align: end; }
 .transcript-attachment { justify-items: end; }
 .transcript-answered {
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; font-size: var(--sk-text-caption);
@@ -23,6 +24,10 @@
 .transcript-working { color: var(--sk-accent); }
 .transcript-standing-words { font-weight: 500; }
 .transcript-standing-time { font-family: var(--sk-font-mono); font-size: var(--sk-text-caption); }
+.transcript-checkpoint { display: flex; flex-direction: column; gap: 10px; padding: 4px 8px 0 24px; }
+.transcript-checkpoint-part { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.transcript-checkpoint-entry + .transcript-checkpoint-entry { padding-top: 4px; border-top: 1px solid var(--sk-hairline); }
+.transcript-checkpoint-line { font-size: var(--sk-text-small); color: var(--sk-ink-2); overflow-wrap: anywhere; }
 .transcript-events { padding: 0 8px 0 24px; }
 .transcript-event { padding: 5px 0; }
 .transcript-event + .transcript-event { border-top: 1px solid var(--sk-hairline); }

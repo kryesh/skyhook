@@ -1435,8 +1435,8 @@ The [trust model](../development/trust-model.md#without-a-credential) says what 
 session's model.
 
 Its skills are the system's and its account's, as the [skills](#skills-and-instruction-text)
-section says, offered at their directories on the server, so a session copies a skill's file
-into its scratch directory with `write` and a `source`. Its agents are given the instruction
+section says, offered at their directories on the server, so a session copies a skill's files
+into its scratch directory with `copy`. Its agents are given the instruction
 text of both layers.
 
 A session in the scratch place has no owner. A viewer leaving, or its connection ending, stops
@@ -2102,7 +2102,10 @@ index is corrupt.
 that agent's live todos, running jobs, brief and details. Its conversation, requests and jobs
 follow the selection, keeping your place in each agent's history. Select a running agent job
 to inspect its child without leaving the current tab. The totals, scope and grants of the
-session stay with the tree, whichever agent you select.
+session stay with the tree, whichever agent you select. A failed agent's row, there and in the
+agent switcher, gives the kind of failure and the provider's message; hover over a long one to
+read it all. The agent call that started it shows the message too when opened. The calling
+agent is told only the kind of failure.
 
 The circles in the tree and agent switcher show how much of each agent's context window
 is in use, not its total input over the session. In the bottom bar, the circle follows the
@@ -2174,6 +2177,11 @@ shows what the agent received at the time, even if the job has run again since.
 **Input requested** marks a question even after it has been answered. The copy icon
 beside an event copies its original data as JSON, including any preview information.
 
+A compaction shows as a collapsed row naming what triggered it. Expand it to read what its
+checkpoint holds: each section of the summary that has entries, titled with how many and
+rendered as Markdown, then the reconciled todos with their statuses, the jobs handed over,
+the host work under way and the messages retained.
+
 Before its next request, the root agent receives a list of paths changed in **Files**,
 including deleted files and folders. Each path counts once. For example, renaming a
 folder shows **Changed 2 paths** for its old and new names. These changes alone don't
@@ -2213,7 +2221,9 @@ Wait for files you chose or pasted to finish loading before sending or saving. A
 appears with the message you were writing. Choosing another file clears that error without
 hiding why a send or queue change failed.
 
-While the root is busy, messages queue for its next model request. Sending a message or
+While the root is busy, messages queue for its next model request. If the agent replies
+while a message waits, the conversation shows above the message the note the model is given
+with it, as the [terminal](terminal-interface.md#conversation-and-inspector) does. Sending a message or
 switching models or delegations during a retry countdown interrupts the wait. **Continue** resumes
 a stopped turn with the available messages, using your draft’s model and mode, not an
 unfinished edit’s. Look above the message box or in the session menu.
@@ -2221,13 +2231,14 @@ unfinished edit’s. Look above the message box or in the session menu.
 Expand a preview to read the full message. In chat or the workbench you can remove a waiting
 message or choose **Edit**. This sets aside your draft, attachments and choices. The message's
 batch and all later messages wait across all viewers. **Interrupt** stays available. Choosing
-a model or mode while editing changes only that message. **Save** replaces it in place; **Cancel edit**
-keeps the original. Either brings your draft back.
+a model or mode while editing changes only that message. **Save** replaces it in place.
+**Cancel edit** keeps the original. **Remove** takes it out of the queue without first
+releasing it for delivery. All three bring your draft back.
 
-Leaving the session or disconnecting before saving or cancelling releases the original and
+Leaving the session or disconnecting during an unfinished edit releases the original and
 keeps your changes under **Not sent** once any attachment reads finish. If you already
-pressed **Save** or **Cancel edit**, switching sessions lets it finish. Only a failed save
-brings the replacement back under **Not sent**.
+pressed **Save**, **Cancel edit** or **Remove**, switching sessions lets it finish. Only a
+failed save brings the replacement back under **Not sent**.
 **Restore** brings an unsent message back into the box without merging it with your draft.
 
 Questions and approvals belong to the whole session. They appear above the message box in the

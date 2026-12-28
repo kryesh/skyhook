@@ -17,7 +17,8 @@ Each agent and tab retains its reading position and expanded rows. Agents using 
 show **Waiting** rather than **Running tools**. Tree rows show `@target` for remote agents and their
 own token totals, context usage and time: output · input (uncached) · context · time. The time is
 how long a busy agent's current turn has run; once it isn't busy, how long a child ran its job, or
-how long the root agent's last turn took.
+how long the root agent's last turn took. A failed agent's row, there and in the agents menu,
+gives the kind of failure and the provider's message, cut to the row.
 Agent call previews show the child's target even while queued or running; an omitted target
 inherits the caller's target. Completed final replies identify the model that answered in a
 footer below the reply, with how long that response took and, when tool rounds came first, how
@@ -25,11 +26,14 @@ long the whole turn took.
 
 The composer always sends to the root agent. While the root is busy, Enter queues a message
 for its next model request without interrupting the current request or tools. Sending during
-a retry countdown ends the wait.
+a retry countdown ends the wait. If the agent replies while a message waits, the model is told
+that the message was sent before that reply, and the conversation shows the same note above
+the message. A message edited in the queue counts as sent when the edit is saved.
 
 Use `/queue` to edit or remove a waiting message. Editing sets aside your draft, attachments,
-model and mode. Enter saves the replacement in place. Enter with an empty composer or
-`/resume` cancels the edit and keeps the original. Either way your draft comes back unsent.
+model and mode. Enter saves the replacement in place. Enter with an empty composer removes
+the message. `/resume` cancels the edit and keeps the original. In every case your draft
+comes back unsent.
 
 Local delivery pauses while you edit. Messages in transit show as sending. Once the session
 has a message, all viewers see it and can edit or withdraw it until submission. During an
@@ -89,13 +93,20 @@ it left out, and where to find each field kept in a [file](../reference/job-outp
 Expand a call under a script to see its own result. For [snapshots kept on the
 root](../reference/job-output.md#script-calls-on-a-connected-root), the card loads the preview
 from there while connected. Reading it does not acknowledge the agent's pending
-notifications. Select a job and press `c` to confirm, then request cancellation (useful for
+notifications. When a child agent failed on its provider, its expanded `agent` card starts with
+the provider's whole message; the calling agent is told only the kind of failure. Select a job
+and press `c` to confirm, then request cancellation (useful for
 background jobs, since interrupting already cancels the foreground tool).
 
 Expandable **Job event** cards keep child-agent messages, questions and results as the
 agent received them, even after a job completes or resumes. **Input requested** marks a
 question even after it has been answered. For changes made in the web client's **Files**
 tab, the card lists affected paths, including both paths of a rename.
+
+A compaction appears in the conversation as a card naming what triggered it. Expand it to
+read what its checkpoint holds: each section of the summary that has entries, titled with how
+many and rendered as Markdown, then the reconciled todos with their statuses, the jobs handed
+over, the host work under way and the messages retained.
 
 Child-agent messages and answers, and question prompts and option descriptions, render
 as Markdown, both in cards and in the question prompt. Remote
@@ -212,6 +223,32 @@ not report adds nothing. Context includes instructions, tools, history, runtime 
 response; it is not cumulative usage. It appears as `—` until a response reports its prompt,
 including after compaction.
 
+## Colours
+
+The interface draws in one of two sets of colours, chosen once as it starts.
+
+**Full colours** are the product's own look: 24-bit colour on its own dark background.
+
+**Simple colours** use only what every colour terminal has: your terminal's default
+foreground and background, its red, green, yellow, magenta and cyan, and bold, dim and
+reverse video. They follow your terminal theme, light or dark, and are the same in every
+product. Secondary text is dim, selections are in reverse video, and lines mark the
+composer and menus off from the conversation. Italic, underline and strikethrough are not
+drawn.
+
+The first of these that applies decides:
+
+1. `SKYHOOK_COLORS=full` or `SKYHOOK_COLORS=simple` in the environment.
+2. `COLORTERM=truecolor` or `COLORTERM=24bit`, which most terminals that draw 24-bit colour
+   set: full colours.
+3. The terminal's own answer. Skyhook asks it whether it keeps a 24-bit colour and uses
+   simple colours only if it answers that it does not. A terminal that does not say gets
+   full colours, since most terminals draw them.
+
+A terminal that cannot draw 24-bit colour and does not say so therefore gets full colours:
+set `SKYHOOK_COLORS=simple` there. A terminal that answers nothing at all delays startup by
+two seconds; setting `SKYHOOK_COLORS` or `COLORTERM` skips the question.
+
 ## Keyboard and mouse
 
 The command palette and `/help` also list these shortcuts. `Ctrl+X` is a leader: release it, then press the next key when ready, or `Esc` to cancel.
@@ -223,7 +260,7 @@ The command palette and `/help` also list these shortcuts. `Ctrl+X` is a leader:
 | `Ctrl+X L`, `/rename` | Rename the session |
 | `Ctrl+X M`, `/model` | Delegation or model for subsequent user messages |
 | `Ctrl+X A` | Agent picker |
-| `Ctrl+X I`, `/queue` | Edit queued prompts |
+| `Ctrl+X I`, `/queue` | Edit or remove queued prompts |
 | `/resume` | Send locally queued prompts with their original choices |
 | `Ctrl+X C`, `/retry` | Continue failed or interrupted turns; use the current model and mode for all held prompts |
 | `Ctrl+X T`, `/details` | Toggle tool details |

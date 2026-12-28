@@ -1005,7 +1005,9 @@ mod tests {
         assert_eq!(gauge(&hub), Some((1_010, capacity)));
         let checkpoint = CompactionCheckpoint {
             frontier: 20.into(),
-            message: Message::User(Vec::new()),
+            summary: Default::default(),
+            handover: Vec::new(),
+            launched: Vec::new(),
             todos: Vec::new(),
             retained: Vec::new(),
             attempt: done(16, 1),

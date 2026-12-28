@@ -164,7 +164,11 @@ summary can still be incomplete or inaccurate.
 Invalid, truncated, cancelled, or unsaved summaries leave the preceding context and todos
 active. Every valid, successfully persisted summary installs a checkpoint and its reconciled
 todos, even if the replacement context is not smaller. The terminal reports compaction start,
-the reported occupancy that triggered it, and failures without printing the summary. Eligible
+the reported occupancy that triggered it, and failures. In the terminal and the web client, a
+compaction in the conversation expands to show what its checkpoint holds: each section of the
+summary that has entries, with how many, then the reconciled todos with their statuses, the
+jobs handed over, the host work under way (jobs running during the summary that none of the
+agent's calls started) and the messages retained. Eligible
 compaction failures, such as a truncated or invalid summary, have a bounded retry policy,
 separate from transient model failures, which retry until success, replacement or cancellation. A refused
 summary is not retried. See

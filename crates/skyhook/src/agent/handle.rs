@@ -394,7 +394,7 @@ impl SessionHandle {
             let running = self
                 .runtime
                 .agents(|agents| agents.contains_key(&self.root));
-            let root = running.then(|| self.runtime.held(&self.root, |_, _, granted| granted));
+            let root = running.then(|| self.runtime.held(&self.root, |_, granted| granted));
             let root = root.flatten();
             let capabilities =
                 root.ok_or_else(|| (self.runtime.store).read(super::refused_input))?;

@@ -15,7 +15,7 @@ pub use options::{ResultDocs, ToolOptions};
 pub use registration::ToolRegistryBuilder;
 pub use schema::{MAX_TOOL_NAME_BYTES, is_tool_name_char, is_valid_tool_name};
 pub use skyhook_tools::schema::ResultSchema;
-pub use surface::AgentLevel;
+pub use surface::{AgentLevel, ChildOffer};
 pub use surface::{ToolRegistry, ToolSpec, ToolSurface};
 
 use std::{future::Future, sync::Arc};
@@ -61,14 +61,24 @@ pub enum ToolPlacement {
 pub enum TargetInput {
     Execution,
     Destination,
+    /// None of the tool's own: each of its [`TargetedPath`] arguments names the target
+    /// holding its path, and the call runs where the path of the argument named here is.
+    Path(&'static str),
 }
 
 impl TargetInput {
-    fn schema(self) -> Value {
-        match self {
-            Self::Execution => skyhook_config::target::TargetRef::schema(),
-            Self::Destination => serde_json::json!({"type": "string"}),
-        }
+    /// Offer target selection in `schema`, a tool's input.
+    fn offer(self, schema: &mut Value) {
+        let (held, target) = match self {
+            Self::Execution => ("", skyhook_config::target::TargetRef::schema()),
+            Self::Destination => ("", serde_json::json!({"type": "string"})),
+            Self::Path(_) => (
+                TargetedPath::SCHEMA,
+                TargetedPath::target_schema(&schemars::generate::Contract::Deserialize),
+            ),
+        };
+        let held = schema.pointer_mut(held);
+        held.expect("a tool placed by a path declares one")["properties"][TARGET] = target;
     }
 }
 
@@ -192,8 +202,8 @@ pub struct Admitted {
     /// Where the input places a host tool's job, selected before the job exists, so
     /// even a background handle reports it.
     pub(crate) job: Option<JobLocation>,
-    /// The file whose bytes the call reads, on whichever target holds it: the executor
-    /// authorizes and loads it with the call.
+    /// The file or directory the call copies from, on whichever target holds it: the
+    /// executor authorizes and opens it with the call.
     pub(crate) source: Option<TargetedPath>,
     /// The schema the call's stored result follows, chosen from its input: it describes
     /// the result to detection, presentation and scripts, but tool descriptions leave

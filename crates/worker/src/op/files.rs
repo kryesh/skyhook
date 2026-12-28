@@ -104,6 +104,18 @@ impl Mode {
     pub fn bits(self) -> u32 {
         u64::from(self.0) as u32
     }
+
+    /// The permission bits of the file `metadata` describes.
+    pub fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        let bits = Some(std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777);
+        #[cfg(not(unix))]
+        let bits = {
+            let _ = metadata;
+            None::<u32>
+        };
+        bits.map(|bits| Self::try_from(bits).expect("masked to the permission bits"))
+    }
 }
 
 impl TryFrom<u32> for Mode {
@@ -119,8 +131,6 @@ pub enum Content {
     Inline(#[serde(with = "serde_bytes")] Vec<u8>),
     /// Streamed by the host as the write runs.
     Streamed(#[serde(with = "super::input")] Input),
-    /// Another regular file on the same target.
-    Copy(TargetPath),
 }
 
 #[derive(Debug, Deserialize, Serialize)]

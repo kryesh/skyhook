@@ -1,4 +1,5 @@
 //! The entries one source of a history shows.
+use super::super::checkpoint::checkpoint_entry;
 use super::super::jobs::{call_entry, job_entry};
 use super::super::live::{block_key, reasoning_entries, response_entries};
 use super::super::notifications::job_event_entry;
@@ -169,6 +170,14 @@ fn conversation(
                         continue;
                     }
                     UserBlock::Compaction(text) => ("Compaction", text.to_owned(), Surface::Muted),
+                    UserBlock::Note(text) => {
+                        let key = EntryKey::UserBlock {
+                            record: record.sequence(),
+                            index: i,
+                        };
+                        built.push(Entry::new(key, text.to_owned(), Surface::Muted), None);
+                        continue;
+                    }
                 };
                 let key = EntryKey::UserBlock {
                     record: record.sequence(),
@@ -186,12 +195,7 @@ fn conversation(
         }
         Presented::Compaction(checkpoint) => {
             let open = view.is_expanded(&key, false);
-            let title = checkpoint.trigger.status();
-            let body = || format!("Summary and retained sources\n{}", pretty(checkpoint));
-            built.push(
-                Entry::disclosed(key, title, open, Surface::Muted, body),
-                None,
-            );
+            built.push(checkpoint_entry(key, checkpoint, open), None);
         }
         Presented::Status(message) => built.push(status_entry(key, &message), None),
         // A failure its request's card reports is not repeated.

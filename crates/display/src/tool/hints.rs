@@ -69,6 +69,7 @@ const HINTS: &[(Option<&str>, Hint)] = &[
     (Some(SCRIPT), Source("source", Named("js"), Plain)),
     (Some("exec"), Source("command", Named("sh"), Plain)),
     (Some("exec"), Outcome("exit")),
+    (Some("copy"), Summary("to")),
     (Some("write"), Source("content", Path("path"), Plain)),
     (Some("replace"), Source("old", Path("path"), Removed)),
     (Some("replace"), Source("new", Path("path"), Added)),
@@ -177,6 +178,11 @@ fn subject<'a>(tool: &str, get: impl Fn(&str) -> Option<&'a Value>) -> Subject {
             Summary(argument) => match get(argument)? {
                 Value::String(text) if argument == "path" => Some(Subject::Path(text.clone())),
                 Value::String(text) => Some(Subject::Text(text.clone())),
+                // A path on a target, as each end of a copy is.
+                Value::Object(held) => {
+                    let path = held.get("path")?.as_str()?;
+                    Some(Subject::Path(path.to_owned()))
+                }
                 Value::Array(words) => {
                     let words = words.iter().filter_map(Value::as_str);
                     Some(Subject::Text(words.collect::<Vec<_>>().join(" ")))
@@ -456,6 +462,8 @@ mod tests {
         );
         let path = json!({"path":r"dir\file"});
         assert_eq!(summary("read", path).first_line(), (r"dir\", "file"));
+        let copy = json!({"from":{"path":"out"}, "to":{"path":r"backup\out"}});
+        assert_eq!(summary("copy", copy).first_line(), (r"backup\", "out"));
         let command = "cd crates/web\ncargo test --lib";
         let exec = summary("exec", json!({"command":command}));
         assert_eq!(exec.text(), command);

@@ -2,13 +2,15 @@
 //! a call's operation runs there and its output is imported into the call's job.
 use crate::remote::{Flown, Landed, PreparedConnection, RemoteError};
 use crate::tool::catalog::{
-    Admitted, Invocation, RegistryError, TARGET, TargetInput, ToolOptions, ToolPlacement, Work,
+    Admitted, Invocation, RegistryError, TargetInput, ToolOptions, ToolPlacement, Work,
 };
 use crate::tool::{ToolContext, ToolError, ToolOutput, ToolRegistryBuilder};
 use futures_util::{StreamExt as _, future::BoxFuture};
 use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
 use skyhook_tools::{
-    builtins::{Fetch, Glob, Read, RemoveEntry, ReplaceText, RunCommand, Search, WriteFile},
+    builtins::{
+        CopyTree, Fetch, Glob, Read, RemoveEntry, ReplaceText, RunCommand, Search, WriteFile,
+    },
     error::AdmissionError,
     output::{OutputContext, OutputEvent, OutputSink},
     path::PathArgument,
@@ -143,17 +145,12 @@ fn writes() -> ToolOptions {
 
 pub(crate) fn filesystem(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
     register_read::<Read>(builder)?;
-    // The source's `target` follows the tool-level target rules.
-    let source = writes()
-        .conditional_nested_input(
-            TargetedPath::SCHEMA,
-            TARGET,
-            Capability::Targets,
-            TargetedPath::target_schema(&schemars::generate::Contract::Deserialize),
-        )
-        .without(Capability::Read, WriteFile::content_only);
-    let named = <<WriteFile as TargetTool>::Admitted>::source;
-    register_target::<WriteFile>(builder, source, None, Some(named))?;
+    // A copy runs where its destination is, and reads its source wherever that is.
+    let copy = ToolOptions::new(vec![Capability::Read, Capability::Write])
+        .placement(ToolPlacement::Workspace(TargetInput::Path("to")));
+    let named = <<CopyTree as TargetTool>::Admitted>::source;
+    register_target::<CopyTree>(builder, copy, None, Some(named))?;
+    register_target::<WriteFile>(builder, writes(), None, None)?;
     register_target::<ReplaceText>(builder, writes(), None, None)?;
     register_target::<RemoveEntry>(builder, writes(), None, None)
 }
@@ -926,8 +923,8 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         unasked(&spilling(&runtime, policy())).await;
     }
 
-    /// File inputs need read, saving a response needs write, and only callers
-    /// with target selection may name a destination or a source target.
+    /// File inputs need read, saving a response needs write, a copy needs both, and
+    /// only callers with target selection may name a destination or a source target.
     #[test]
     fn file_alternatives_follow_capabilities() {
         use crate::tool::catalog::{InvocationKind, split_envelope};
@@ -951,7 +948,8 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
                     .into_iter()
                     .flatten()
                     .collect();
-                    let surface = registry.surface_for_agent(&capabilities, None, &root);
+                    let surface =
+                        registry.surface_for_agent(&capabilities, Default::default(), &root);
                     let admit = |name: &str, arguments: &Value, offered| {
                         let spec = surface.offered(name).unwrap();
                         let validator =
@@ -976,10 +974,15 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
                             "{arguments} {capabilities:?}: {result:?}"
                         );
                     };
+                    assert_eq!(surface.offered("copy").is_ok(), read && write);
+                    if read && write {
+                        let (from, to) = (json!({"path":"in"}), json!({"path":"out"}));
+                        check("copy", json!({"from":from,"to":to}), true);
+                        let there = json!({"path":"in","target":"db"});
+                        check("copy", json!({"from":there,"to":to}), targets);
+                        check("copy", json!({"from":from,"to":there}), targets);
+                    }
                     if write {
-                        let description = &surface.offered("write").unwrap().description;
-                        assert_eq!(description.contains("copy"), read);
-                        assert_eq!(description.contains("source"), read);
                         check("write", json!({"path":"out","content":"text"}), true);
                         check(
                             "write",
@@ -993,22 +996,6 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
                         );
                         check("remove", json!({"path":"out","target":"db"}), targets);
                         check("remove", json!({"path":"out","target":null}), false);
-                        check("write", json!({"path":"out","source":{"path":"in"}}), read);
-                        check(
-                            "write",
-                            json!({"path":"out","source":{"path":"in","target":"db"}}),
-                            read && targets,
-                        );
-                        // With read, the type decides exclusivity. Otherwise the
-                        // schema itself must require string content.
-                        for invalid in [json!({"path":"out"}), json!({"path":"out","content":null})]
-                        {
-                            let error = admit("write", &invalid, read).unwrap_err().to_string();
-                            assert!(error.contains("content"), "{error}");
-                            assert_eq!(error.contains("source"), read, "{error}");
-                        }
-                        let both = json!({"path":"out","content":"text","source":{"path":"in"}});
-                        assert!(admit("write", &both, read).is_err());
                     }
                     let url = "https://example.org";
                     check("fetch", json!({"url":url}), true);

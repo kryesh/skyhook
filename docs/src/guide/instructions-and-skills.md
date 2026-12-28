@@ -128,15 +128,15 @@ with why, and gives no location. So does a skill the root's machine cannot keep 
 on Windows, one with an entry named for a device, such as `CON` or `lpt1.txt`, an entry ending
 in a dot or a space, one holding any of `<>:"|?*\`, two entries of one directory whose names
 differ only by case, or a name that differs only by case from another skill the host offers;
-the call names the entry, and nothing is copied. Copy an asset with
-[`write`'s `source`](../reference/tools.md#creating-files-with-write), which also delivers it
+the call names the entry, and nothing is copied. Copy an asset, or the whole directory, with
+[`copy`](../reference/tools.md#copying-files-and-directories-with-copy), which also delivers it
 to an agent working on a remote target:
 
 ```js
 const { location } = (await tool.skill({ name: "release" })).unwrap();
-await tool.write({
-  path: "tmp/release.py",
-  source: { path: `${location.path}/scripts/release.py`, target: "root" },
+await tool.copy({
+  from: { path: `${location.path}/scripts/release.py`, target: "root" },
+  to: { path: "tmp/release.py" },
 });
 ```
 

@@ -17,7 +17,6 @@ use crate::{
 };
 use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_base::job::JobId;
-use skyhook_display::config::delegation::Delegates;
 use skyhook_display::config::mode::Mode;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::AgentId;
@@ -42,8 +41,8 @@ pub(super) struct AgentArgs {
     pub(super) prompt: String,
     /// Initial checklist for multi-step work
     pub(super) todos: Option<Vec<TodoItem>>,
-    /// Delegation depth available to the child; must be less than your available_depth
     #[serde(default)]
+    #[schemars(skip)]
     pub(super) depth: usize,
     #[schemars(skip)]
     pub(super) model: Option<String>,
@@ -94,9 +93,19 @@ Foreground calls wait for completion. If the child asks, you get a question even
             .result::<crate::job::ChildResult>()
             .named()
             .requires(Capability::Agents)
+            .computed_input("depth", |_, offer| {
+                let deepest = offer.available_depth.checked_sub(1)?;
+                Some(json!({
+                    "type": "integer",
+                    "description": "Levels of delegation the child may use; 0 means it cannot start children",
+                    "minimum": 0,
+                    "maximum": deepest,
+                    "default": 0
+                }))
+            })
             .conditional_input(TARGET, Capability::Targets, skyhook_config::target::TargetRef::schema())
             .computed_input("model", move |_, offer| {
-                let offered = offer.into_iter().flat_map(Delegates::iter);
+                let offered = offer.delegates.iter().flat_map(|delegates| delegates.iter());
                 let choices: Vec<_> = offered.map(|(name, hint)| (name.to_string(), format!(": {hint}"))).collect();
                 choice_input("Model for the child; omitted inherits yours", &choices)
             })
@@ -125,9 +134,9 @@ Foreground calls wait for completion. If the child asks, you get a question even
                 let owner = context.agent();
                 let unstarted = || ToolError::failed("parent agent never started")
                     .operation(Operation::Lookup, Subject::Label(format!("parent agent {owner}"))).effects(Effects::NotStarted);
-                let held = runtime.held(owner, |contract, depth, _| {
+                let held = runtime.held(owner, |contract, _| {
                     let runs = super::Runs { model: contract.profile.name.clone(), delegation: contract.delegation.clone() };
-                    (runs, contract.mode.clone(), depth)
+                    (runs, contract.mode.clone())
                 });
                 let caller = held.ok_or_else(unstarted)?;
                 let location = context.job_location().clone();
@@ -168,14 +177,14 @@ fn launch_error(error: HarnessError, child: &skyhook_display::identity::AgentId)
 }
 
 /// Check `input` as the launch its call makes, with the prompt that begins it,
-/// against its caller's depth, what it now holds, what it runs on and how deep it may
-/// delegate. The child is offered what its caller is; the schema admitted only a model
-/// the caller is offered, which the catalog may no longer serve.
+/// against its caller's depth, what it now holds and what it runs on. The child is offered
+/// what its caller is; the schema admitted only a depth the caller may give and a model it
+/// is offered, which the catalog may no longer serve.
 fn child_launch(
     runtime: &SessionRuntime,
     input: AgentArgs,
     (depth, caller): (usize, &CapabilitySet),
-    (runs, inherited, available_depth): (super::Runs, Option<crate::session::AppliedMode>, usize),
+    (runs, inherited): (super::Runs, Option<crate::session::AppliedMode>),
     location: skyhook_tools::target::ExecutionLocation,
     facts: Option<skyhook_worker::target::Facts>,
 ) -> Result<(AgentLaunch, String), ToolError> {
@@ -220,12 +229,6 @@ fn child_launch(
         // A retained caller can still hold a mode the host no longer defines.
         (inherited, ceiling)
     };
-    if input.depth >= available_depth {
-        return Err(invalid_argument(
-            ["depth"],
-            format!("depth must be less than the caller's available depth of {available_depth}"),
-        ));
-    }
     let launch = AgentLaunch::New {
         model,
         delegation,
@@ -504,7 +507,9 @@ mod tests {
 
     /// An agent may name only the models its delegation offers, with their hints in its
     /// order, and the modes offered to it, which it is told per agent; with none to name,
-    /// as on a model alone, the input is absent. A chosen mode is the child's.
+    /// as on a model alone, the input is absent. A chosen mode is the child's. A child must
+    /// get less depth than its parent has, so only zero is offered when a lowered limit
+    /// leaves a reopened agent with one level.
     #[tokio::test]
     async fn children_take_only_their_delegations_models_and_modes_their_parent_could_hold() {
         use skyhook_display::config::delegation::Delegation;
@@ -519,11 +524,25 @@ mod tests {
                 .find(|tool| tool.name == "agent");
             agent.unwrap().input_schema["properties"][name].clone()
         };
-        let plain = Harness::new(builder(root.path(), requests.clone()));
-        let plain = plain.await.unwrap();
-        let session = open_session(&plain).await;
+        let plain = |max_child_depth| {
+            Harness::new(HarnessConfig {
+                max_child_depth,
+                ..builder(root.path(), requests.clone())
+            })
+        };
+        let session = open_session(&plain(2).await.unwrap()).await;
         session.prompt("root request").await.unwrap();
         assert!(agent_input(0, "model").is_null() && agent_input(0, "mode").is_null());
+        let depth_bounds = |index| {
+            let offered = agent_input(index, "depth");
+            ["minimum", "maximum", "default"].map(|bound| offered[bound].clone())
+        };
+        assert_eq!(depth_bounds(0), [0, 1, 0]);
+        let id = session.id();
+        shutdown_session(session).await;
+        let session = plain(1).await.unwrap().resume_session(id).await.unwrap();
+        session.prompt("root request").await.unwrap();
+        assert_eq!(depth_bounds(1), [0, 0, 0]);
         shutdown_session(session).await;
         requests.lock().unwrap().clear();
 
@@ -878,13 +897,10 @@ mod tests {
         let resolved = std::fs::canonicalize(workspace.join("sub")).unwrap();
         assert_eq!(started, [crate::tests::text(resolved)]);
         let fresh = workspace.join("fresh");
-        let invalid = json!({"prompt":"work", "workspace":"fresh", "depth":99});
-        for launch in [invalid, duplicate] {
-            let refused = executor.execute(session.root.clone(), "agent", launch, None);
-            let refused = bounded(refused).await.unwrap_err();
-            assert_eq!(refused.diagnostic().context.effects, Effects::NotStarted);
-            assert!(!fresh.exists());
-        }
+        let refused = executor.execute(session.root.clone(), "agent", duplicate, None);
+        let refused = bounded(refused).await.unwrap_err();
+        assert_eq!(refused.diagnostic().context.effects, Effects::NotStarted);
+        assert!(!fresh.exists());
         // A call that passed planning can still lose at installation, after
         // creating its workspace. It reports what it changed.
         let refused = bounded(executor.run(racing)).await.unwrap_err();

@@ -14,9 +14,10 @@ use skyhook_display::{
     provider::protocol::{ItemKind, ReasoningSpan, Usage},
     session::{
         AttemptFailure, AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionFault,
-        CompactionTrigger, CompletedOutcome, Failure, FailureRun, FaultKind, MessageRole,
-        ProfileSnapshot, RequestNumber, RequestPhase, RequestRecord, RequestRow, RequestSeq,
-        RetryDelay, SessionEvent, SortedPage, TodoItem, requests::PhaseKind,
+        CompactionSummary, CompactionTrigger, CompletedOutcome, Failure, FailureRun, FaultKind,
+        MessageRole, ProfileSnapshot, RequestNumber, RequestPhase, RequestRecord, RequestRow,
+        RequestSeq, RetryDelay, SessionEvent, SortedPage, SummarySection, TodoItem,
+        requests::PhaseKind,
     },
 };
 
@@ -407,7 +408,7 @@ impl Encoder {
                 }
                 Ok(())
             }
-            SessionEvent::Compaction { checkpoint } => self.compaction(db, seq, checkpoint),
+            SessionEvent::Compaction { checkpoint } => compaction(db, seq, checkpoint),
             SessionEvent::ModelAttemptStarted(attempt) => db
                 .execute(
                     "INSERT INTO model_attempt (entry, request, attempt) VALUES (?1, ?2, ?3)",
@@ -487,31 +488,51 @@ impl Encoder {
             _ => unreachable!("{} is not a request event", event.kind()),
         }
     }
+}
 
-    fn compaction(&mut self, db: &Db, seq: u64, checkpoint: &CompactionCheckpoint) -> DbResult<()> {
-        let message = self.message(db, &checkpoint.message, None)?;
-        outcome(db, seq, checkpoint.attempt)?;
-        db.execute(
-            "INSERT INTO compaction (entry, frontier, message, reported_tokens) \
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                seq,
-                checkpoint.frontier,
-                message,
-                match checkpoint.trigger {
-                    CompactionTrigger::Occupancy(tokens) => Some(tokens),
-                    CompactionTrigger::Overflow => None,
-                }
-            ],
-        )?;
-        for source in &checkpoint.retained {
+fn compaction(db: &Db, seq: u64, checkpoint: &CompactionCheckpoint) -> DbResult<()> {
+    outcome(db, seq, checkpoint.attempt)?;
+    db.execute(
+        "INSERT INTO compaction (entry, frontier, reported_tokens) VALUES (?1, ?2, ?3)",
+        params![
+            seq,
+            checkpoint.frontier,
+            match checkpoint.trigger {
+                CompactionTrigger::Occupancy(tokens) => Some(tokens),
+                CompactionTrigger::Overflow => None,
+            }
+        ],
+    )?;
+    for (section, entries) in checkpoint.summary.sections() {
+        for (position, text) in entries.iter().enumerate() {
             db.execute(
-                "INSERT INTO compaction_retained (compaction, source) VALUES (?1, ?2)",
-                params![seq, *source],
+                "INSERT INTO compaction_entry (compaction, section, position, text) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![seq, section, position, text],
             )?;
         }
-        super::message::todos(db, seq, &checkpoint.todos)
     }
+    for (position, handed) in checkpoint.handover.iter().enumerate() {
+        let job = (handed.view.id).ok_or_else(|| rejected("handed-over view names no job"))?;
+        db.execute(
+            "INSERT INTO compaction_handover (compaction, position, job, view) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![seq, position, job.get(), json(&handed.view)?],
+        )?;
+    }
+    for job in &checkpoint.launched {
+        db.execute(
+            "INSERT INTO compaction_launch (compaction, job) VALUES (?1, ?2)",
+            params![seq, job.get()],
+        )?;
+    }
+    for source in &checkpoint.retained {
+        db.execute(
+            "INSERT INTO compaction_retained (compaction, source) VALUES (?1, ?2)",
+            params![seq, *source],
+        )?;
+    }
+    super::message::todos(db, seq, &checkpoint.todos)
 }
 
 fn failure(db: &Db, seq: u64, failure: &Failure, retry_millis: Option<u64>) -> DbResult<()> {
@@ -687,14 +708,42 @@ pub(super) fn events(
         ),
         |_, cells| cells.read(),
     )?;
+    let mut entries = grouped(
+        db,
+        events.scoped(
+            "SELECT compaction, section, CAST(text AS BLOB) FROM compaction_entry {scope} \
+             ORDER BY compaction, section, position",
+            "compaction",
+        ),
+        |_, cells| {
+            let section = cells.read::<SummarySection>()?;
+            Ok((section, utf8(cells.read()?, "a summary entry")?))
+        },
+    )?;
+    let mut handover = job::handover(events)?;
+    let mut launched = grouped(
+        db,
+        events.scoped(
+            "SELECT compaction, job FROM compaction_launch {scope} ORDER BY compaction, job",
+            "compaction",
+        ),
+        |_, cells| cells.read(),
+    )?;
     events.load(
-        "SELECT entry, frontier, message, reported_tokens FROM compaction {scope}",
+        "SELECT entry, frontier, reported_tokens FROM compaction {scope}",
         "entry",
         |seq, cells| {
+            let mut entries = take(&mut entries, seq);
+            let summary = CompactionSummary::from_fn(|section| {
+                let written = entries.extract_if(.., |(of, _)| *of == section);
+                written.map(|(_, text)| text).collect()
+            });
             Ok(SessionEvent::Compaction {
                 checkpoint: CompactionCheckpoint {
                     frontier: cells.read()?,
-                    message: messages.message(cells.read()?)?,
+                    summary,
+                    handover: take(&mut handover, seq),
+                    launched: take(&mut launched, seq),
                     todos: take(todos, seq),
                     retained: retained.get(&seq).cloned().unwrap_or_default(),
                     attempt: ended(&mut outcomes, seq)?,

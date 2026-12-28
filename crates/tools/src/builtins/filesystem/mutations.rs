@@ -14,80 +14,52 @@ use crate::{
     output::ProducedOutput,
     path::{PathAccess, PathArgument},
     schema::ResultSchema,
-    spec::{Call, SOURCE_ARGUMENT, TargetTool, ended},
-    target::TargetedPath,
+    spec::{Call, TargetTool, ended},
 };
 
 /// Atomically create or replace a file.
 pub struct WriteFile;
 
-impl WriteFile {
-    /// A caller that cannot read can only supply an inline write.
-    pub fn content_only(schema: &mut serde_json::Value, description: &mut String) {
-        *schema = crate::schema::input_schema_for::<Inline>();
-        *description = "Atomically create or replace a workspace file with UTF-8 `content`".into();
-    }
-}
-
 impl TargetTool for WriteFile {
     const NAME: &'static str = "write";
-    const DESCRIPTION: &'static str = "Atomically create or replace a workspace file with UTF-8 `content`, or copy the bytes of a `source` file";
+    const DESCRIPTION: &'static str =
+        "Atomically create or replace a workspace file with UTF-8 `content`";
     type Input = WriteArgs;
-    type Admitted = Write;
+    type Admitted = WriteArgs;
     type Op = op::Write;
     const RESULT: Option<fn() -> ResultSchema> = Some(ResultSchema::of::<WriteOutput>);
 
-    fn admit(input: WriteArgs) -> Result<Write, AdmissionError> {
-        let path = input.path;
-        match (input.content, input.source) {
-            (Some(content), None) if content.len() > MODEL_CONTENT_BYTES => {
-                let message =
-                    crate::diagnostic::write_too_large(content.len(), MODEL_CONTENT_BYTES);
-                Err(AdmissionError::failed(message).context(unchanged(Operation::Validate, &path)))
-            }
-            (Some(content), None) => Ok(Write::Content(Inline { path, content })),
-            (None, Some(source)) => Ok(Write::Copy { path, source }),
-            _ => Err(
-                AdmissionError::invalid_arguments("supply exactly one of content or source")
-                    .context(unchanged(Operation::Validate, &path)),
-            ),
+    fn admit(write: WriteArgs) -> Result<WriteArgs, AdmissionError> {
+        if write.content.len() <= MODEL_CONTENT_BYTES {
+            return Ok(write);
         }
+        let message = crate::diagnostic::write_too_large(write.content.len(), MODEL_CONTENT_BYTES);
+        Err(AdmissionError::failed(message).context(unchanged(Operation::Validate, &write.path)))
     }
 
-    fn paths(write: &mut Write) -> Vec<PathArgument<'_>> {
-        let (Write::Content(Inline { path, .. }) | Write::Copy { path, .. }) = write;
+    fn paths(write: &mut WriteArgs) -> Vec<PathArgument<'_>> {
         vec![PathArgument::new(
-            path,
+            &mut write.path,
             PathAccess::Write,
             PathKind::Writable,
         )]
     }
 
-    fn op(write: &mut Write, call: &Call) -> Result<op::Write, CallError> {
-        let (path, content) = match write {
-            Write::Content(Inline { path, content }) => {
-                (path, op::Content::Inline(std::mem::take(content).into()))
-            }
-            Write::Copy { path, .. } => (path, call.source()?.content()?),
-        };
+    fn op(write: &mut WriteArgs, _: &Call) -> Result<op::Write, CallError> {
         Ok(op::Write {
-            path: path.clone(),
-            content,
+            path: write.path.clone(),
+            content: op::Content::Inline(std::mem::take(&mut write.content).into()),
             mode: None,
             expected: None,
         })
     }
 
     async fn render<U: Into<CallError> + Send + 'static>(
-        _: Write,
+        _: WriteArgs,
         running: op::Running<op::Write, U>,
         _: &Call,
     ) -> Result<ProducedOutput, CallError> {
-        // The target names every failure but its source's, which only this tool names.
-        let source = PartialContext::new(Operation::Read, Subject::argument([SOURCE_ARGUMENT]));
-        let written = ended(running).await?;
-        let op::Written { bytes } =
-            written.map_err(|failure| CallError::from(failure).or(source))?;
+        let op::Written { bytes } = ended(running).await??;
         Ok(ProducedOutput::serialized(WriteOutput { bytes })?)
     }
 }
@@ -189,36 +161,7 @@ fn unchanged(operation: Operation, path: &TargetPath) -> PartialContext {
 pub struct WriteArgs {
     path: TargetPath,
     /// Complete replacement file contents
-    content: Option<String>,
-    source: Option<TargetedPath>,
-}
-
-#[derive(JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Inline {
-    path: TargetPath,
-    /// Complete replacement file contents
     content: String,
-}
-
-/// A write admitted with exactly one of content or a source.
-pub enum Write {
-    Content(Inline),
-    /// The executor loads the source's bytes into the call's context.
-    Copy {
-        path: TargetPath,
-        source: TargetedPath,
-    },
-}
-
-impl Write {
-    /// The file whose bytes the write copies, when it names one.
-    pub fn source(&self) -> Option<&TargetedPath> {
-        match self {
-            Write::Copy { source, .. } => Some(source),
-            Write::Content(_) => None,
-        }
-    }
 }
 
 #[derive(Serialize, JsonSchema)]

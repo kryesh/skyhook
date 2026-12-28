@@ -93,14 +93,9 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, rect: Rect) {
         lines.push(SidebarLine::Blank);
     }
     for item in todos {
-        // The agent tree's status vocabulary.
-        let (mark, mark_color, color) = match item.status {
-            TodoStatus::Pending => ("·", theme().ui.muted, theme().ui.muted),
-            TodoStatus::InProgress => ("●", theme().ui.emphasis, theme().ui.fg),
-            TodoStatus::Completed => ("✓", theme().ui.success, theme().ui.muted),
-        };
+        let (mark, marked, role) = crate::tui::model::todo_mark(item.status);
         let text = format!("{mark} {}", item.text);
-        lines.push(SidebarLine::Item(text, color, Some(mark_color)));
+        lines.push(SidebarLine::Item(text, role.color(), Some(marked.color())));
     }
 
     // Host capabilities take this product's titles; undeclared ones keep their names.

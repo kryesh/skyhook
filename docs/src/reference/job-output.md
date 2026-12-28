@@ -394,7 +394,7 @@ over a result, reads the field into memory within the 64 MiB limit. The script's
 bounds its whole view.
 
 The session can read its own spills without a new file approval, even after reopening. This
-includes using a returned `fetch` path with `read` or as a `write` source. A remote connection
+includes using a returned `fetch` path with `read` or as the source of a `copy`. A remote connection
 still needs the usual route approval. Other paths in the spill directory follow the normal
 rules for reads outside the workspace.
 

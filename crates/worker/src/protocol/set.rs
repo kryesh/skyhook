@@ -99,7 +99,7 @@ macro_rules! __operations {
         $crate::$declare! {
             [
                 Resolve, Read, Write, Replace, Remove, CreateDirs, Search, Glob, Exec, Fetch, Open,
-                Workspace, Subdirectories, CreateDir, Rename
+                Workspace, Subdirectories, CreateDir, Rename, Copy, Offer
             ]
             $($rest)*
         }

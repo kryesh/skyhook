@@ -21,7 +21,7 @@ use skyhook_display::{
     Attendance, Catalog, DraftCatalog, FirstMessage, Listed, ModeStatus, Offered, Opening, Picked,
     Place, PlaceKind, PreferencesFor, Selection,
 };
-use skyhook_display::{Enqueue, FinishEdit, Queued};
+use skyhook_display::{EditEnd, Enqueue, FinishEdit, Queued};
 use skyhook_media::Attachment;
 
 /// The selection for one message. Only an absent choice follows the root.
@@ -599,21 +599,20 @@ impl Editing {
         }
     }
 
-    pub fn finish(&mut self, replacement: Option<Queued>) -> FinishEdit {
+    pub fn finish(&mut self, end: EditEnd) -> FinishEdit {
         let Self::Active(edit) = std::mem::take(self) else {
             unreachable!("only an active edit can be submitted");
         };
-        let request = FinishEdit {
-            row: edit.row,
-            replacement: replacement
-                .as_ref()
-                .map(|message| edit.replacement(message.clone())),
+        let row = edit.row;
+        let (end, save) = match end {
+            EditEnd::Save(message) => (
+                EditEnd::Save(edit.replacement(message.clone())),
+                Some((edit, message)),
+            ),
+            end => (end, None),
         };
-        *self = Self::Finishing {
-            save: replacement.map(|message| (edit, message)),
-            left: false,
-        };
-        request
+        *self = Self::Finishing { save, left: false };
+        FinishEdit { row, end }
     }
 
     /// Only a refusal on the original visit can reopen the edit.
@@ -766,6 +765,7 @@ mod tests {
             owner_job: None,
             brief: None,
             todos: Vec::new(),
+            failure: None,
         }
     }
 
@@ -788,7 +788,9 @@ mod tests {
         });
         let request = draft.selection().unwrap();
         assert_eq!((request.choice, request.mode), (choice, mode));
-        let saved = editing.finish(Some(edited.clone())).replacement.unwrap();
+        let EditEnd::Save(saved) = editing.finish(EditEnd::Save(edited.clone())).end else {
+            panic!("save")
+        };
         assert_eq!((saved.choice, saved.mode), (edited.choice, edited.mode));
     }
 
@@ -1003,35 +1005,45 @@ mod tests {
                 original: Queued::default(),
             })
         };
-        for (save, accepted) in [(false, true), (false, false), (true, true), (true, false)] {
-            let mut editing = active();
-            let mut unsent = Unsent::default();
-            let mut names = Names::default();
-            let request = editing.finish(save.then(|| message.clone()));
-            editing.leave();
-            let retry = editing.complete(accepted, &mut names, &mut unsent);
-            assert!(retry.is_none());
-            if save && !accepted {
-                let recovered = unsent.take(0);
-                assert_eq!(recovered.text, message.text);
-                assert_eq!(recovered.attachments, message.attachments);
-            }
-            assert!(unsent.messages().is_empty());
-            if save && accepted {
-                let mut saved = request.replacement.unwrap();
-                names.restore(row, &mut saved.attachments);
-                assert_eq!(saved.attachments, message.attachments);
+        for end in [
+            EditEnd::Cancel,
+            EditEnd::Remove,
+            EditEnd::Save(message.clone()),
+        ] {
+            for accepted in [true, false] {
+                let mut editing = active();
+                let mut unsent = Unsent::default();
+                let mut names = Names::default();
+                let request = editing.finish(end.clone());
+                assert_eq!(request.row, row);
+                editing.leave();
+                let retry = editing.complete(accepted, &mut names, &mut unsent);
+                assert!(retry.is_none());
+                match (&end, request.end) {
+                    (EditEnd::Cancel, EditEnd::Cancel) | (EditEnd::Remove, EditEnd::Remove) => {}
+                    (EditEnd::Save(_), EditEnd::Save(mut saved)) if accepted => {
+                        names.restore(row, &mut saved.attachments);
+                        assert_eq!(saved.attachments, message.attachments);
+                    }
+                    (EditEnd::Save(_), EditEnd::Save(_)) => {
+                        let recovered = unsent.take(0);
+                        assert_eq!(recovered.text, message.text);
+                        assert_eq!(recovered.attachments, message.attachments);
+                    }
+                    _ => panic!("wrong edit request"),
+                }
+                assert!(unsent.messages().is_empty());
             }
         }
 
         // Without leaving, a refused save still has its hold and can be corrected.
         let mut editing = active();
-        editing.finish(Some(message));
+        editing.finish(EditEnd::Save(message));
         let retry = editing
             .complete(false, &mut Names::default(), &mut Unsent::default())
             .unwrap();
         assert_eq!(retry.text, "replacement");
-        assert_eq!(editing.finish(None).row, row);
+        assert_eq!(editing.finish(EditEnd::Cancel).row, row);
     }
 
     /// A delegation shows the model it runs on, a product's own with its badge; a model,

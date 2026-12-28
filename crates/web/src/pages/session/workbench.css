@@ -63,7 +63,8 @@
 
 /* One set of columns for the treegrid and the agent switcher. */
 .agent-cells {
-  --step: 16px; box-sizing: border-box; display: grid; width: 100%; height: max(var(--sk-h-table-dense), var(--sk-h-row));
+  --step: 16px; box-sizing: border-box; display: grid; width: 100%;
+  --row: max(var(--sk-h-table-dense), var(--sk-h-row)); height: var(--row);
   --metrics: 87px 46px 46px 56px 52px;
   grid-template-columns: minmax(var(--agent-min, 0px), 1fr) var(--metrics); gap: 9px; align-items: center; padding: 0 8px;
   text-align: right; white-space: nowrap; font-size: var(--sk-text-caption); font-weight: 400;
@@ -74,8 +75,14 @@
 .agent-cells > span:nth-child(-n+2) { text-align: left; }
 .agent-columns { flex: none; height: 22px; color: var(--sk-ink-muted); }
 .switcher .agent-columns { margin: 5px 5px 0; width: auto; }
-.switcher .agent-cells:not(.agent-columns) { height: var(--sk-h-tab); }
+.switcher .agent-cells:not(.agent-columns) { --row: var(--sk-h-tab); }
 .switcher:has(input:not(:placeholder-shown)) .agent-guides { display: none; }
+/* Why an agent failed, on a line of its own under its cells. */
+.agent-cells:has(> .agent-failure) { height: auto; grid-template-rows: var(--row) auto; row-gap: 0; padding-bottom: 5px; }
+.agent-cells > .agent-failure {
+  grid-column: 1 / -1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+  text-align: left; white-space: normal; overflow-wrap: anywhere; color: var(--sk-bad);
+}
 .agent-count, .agent-time { font-family: var(--sk-font-mono); color: var(--sk-ink-muted); }
 .agent-time { white-space: normal; line-height: 1.1; max-height: 100%; }
 .agent-uncached { display: none; }

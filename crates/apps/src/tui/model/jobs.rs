@@ -139,9 +139,10 @@ pub(super) fn job_entry(
         body.line(location, Role::Muted);
         body.arguments(hints);
         let output = outputs.get(&job.id);
-        let error = projection.job_error(job);
+        let (untold, error) = (projection.untold(job), projection.job_error(job));
         let failure = output.and_then(|output| output.as_ref().err().map(ToString::to_string));
-        let summaries: Vec<&str> = error.iter().chain(&failure).map(String::as_str).collect();
+        let summaries = untold.iter().chain(&error).chain(&failure);
+        let summaries: Vec<&str> = summaries.map(String::as_str).collect();
         let loaded = output.and_then(|output| output.as_ref().ok());
         if shown::headed(loaded.map(|read| &read.view), &summaries) {
             body.output(hints, loaded.map(|read| &read.view), &summaries);

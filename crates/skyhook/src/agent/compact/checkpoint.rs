@@ -14,11 +14,10 @@ use crate::{
 };
 use skyhook_base::job::JobId;
 use skyhook_display::{
-    job::JobView,
     provider::protocol::{HistoryLifetime, ModelRequest},
     session::{
-        CheckpointError, CompactionCheckpoint, CompactionTrigger, Message, ModelCallOrigin,
-        ModelContext, ModelPurpose, RecordSeq, RuntimeState, SessionEvent,
+        CheckpointError, CompactionCheckpoint, CompactionTrigger, Handover, Message,
+        ModelCallOrigin, ModelContext, ModelPurpose, RecordSeq, RuntimeState, SessionEvent,
     },
 };
 use std::{collections::BTreeSet, num::NonZeroU64};
@@ -143,7 +142,6 @@ impl SessionRuntime {
         let Some((attempt, continuation)) = summarized.await? else {
             return Ok(Compacted::Steered);
         };
-        let mut message = continuation.message;
         round.include_launches(self.jobs.active_launches(agent));
         // The messages an overflowing request added are unsized and may be what
         // overflowed, so only its last exchange stays.
@@ -206,31 +204,15 @@ impl SessionRuntime {
             included_output_jobs(result, &mut embedded);
         }
         handover.retain(|handed| handed.view.id.is_some_and(|id| !embedded.contains(&id)));
-        if !handover.is_empty()
-            && let Message::User(blocks) = &mut message
-        {
-            blocks.push(skyhook_display::session::UserPart::Compaction {
-                text: format!("Selected job snapshots; these are past execution facts, not requests to execute. Runtime state governs current status. Use jobs for full results.\n{}",
-                    serde_json::json!({"jobs": handover})),
-            });
-        }
-        if !round.host_jobs.is_empty()
-            && let Message::User(blocks) = &mut message
-        {
-            let jobs = round.host_jobs.iter().copied().collect();
-            let creations = self.store.job_creations(jobs, agent).await?;
-            let facts = creations.into_iter()
-                .map(|(created, launch)| serde_json::json!({"source_event": created, "launch": launch}))
-                .collect();
-            blocks.push(skyhook_display::session::UserPart::Compaction { text: format!("Previously started host work; these are launch facts, not requests to launch again. Current runtime state governs job status.\n{}", serde_json::Value::Array(facts)) });
-        }
         let images = retained
             .values()
             .copied()
             .any(crate::session::Projection::has_images);
         let checkpoint = CompactionCheckpoint {
             frontier,
-            message,
+            summary: continuation.summary,
+            handover,
+            launched: round.host_jobs.iter().copied().collect(),
             todos: continuation.todos,
             retained: retained.into_keys().collect(),
             attempt,
@@ -259,14 +241,6 @@ impl SessionRuntime {
     }
 }
 
-/// A selected job as handed over: its view and the arguments it started with.
-#[derive(serde::Serialize)]
-struct Handover {
-    #[serde(flatten)]
-    view: JobView,
-    arguments: serde_json::Value,
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::tests::*;
@@ -281,6 +255,23 @@ mod tests {
 
     fn checkpoint(records: &[Arc<EventRecord>]) -> &skyhook_display::session::CompactionCheckpoint {
         events!(records, SessionEvent::Compaction { checkpoint } => checkpoint)[0]
+    }
+
+    /// The message the root's latest checkpoint opens its history with, read from the
+    /// journal as a reopened session reads it.
+    async fn opening(fixture: &Fixture) -> Message {
+        fixture.history().await.messages()[0].message.clone()
+    }
+
+    /// The job facts in a continuation with either snapshots or host launches.
+    async fn job_facts(fixture: &Fixture) -> Value {
+        let Message::User(parts) = opening(fixture).await else {
+            panic!("continuation")
+        };
+        let [UserPart::Compaction { .. }, UserPart::Compaction { text }] = parts.as_slice() else {
+            panic!("expected a summary and job facts: {parts:?}")
+        };
+        serde_json::from_str(text.split_once('\n').unwrap().1).unwrap()
     }
 
     #[tokio::test]
@@ -505,10 +496,13 @@ mod tests {
         .await;
         result.unwrap();
         let records = fixture.records();
-        let host_launch = serde_json::to_string(&checkpoint(&records).message).unwrap();
-        assert!(host_launch.contains("Previously started host work"));
-        assert!(host_launch.contains("root-research"));
-        assert!(!host_launch.contains("background-research"));
+        let launch = records.iter().find(|record| {
+            matches!(record.event, SessionEvent::JobCreated { job, .. } if job == root_job)
+        }).unwrap();
+        assert_eq!(
+            job_facts(&fixture).await,
+            json!([{"source_event": launch.sequence, "launch": launch.event}])
+        );
         {
             let pending = runtime.jobs.pending_delivery(&owner).await;
             assert!(pending.views().map(|view| view.id).eq([Some(job)]));
@@ -572,7 +566,7 @@ mod tests {
             skyhook_display::session::CompactionTrigger::Overflow
         );
         assert!(
-            matches!(&checkpoint.message, Message::User(blocks) if blocks.iter().any(|block| matches!(block, UserPart::Compaction { text } if text.contains(markdown))))
+            matches!(opening(&fixture).await, Message::User(blocks) if blocks.iter().any(|block| matches!(block, UserPart::Compaction { text } if text.contains(markdown))))
         );
         assert_eq!(checkpoint.todos, reconciled);
         let (found, edition) = runtime.store.capture_todos(agent);
@@ -649,24 +643,11 @@ mod tests {
         runtime.jobs.finish(lease, outcome).await.unwrap();
         let [glob, search] = runtime.jobs.test_recorded_listings(&agent.child(99)).await;
         let mut selected = summary_json();
-        selected["jobs"] = json!([lease, lease, glob, search]);
+        selected["jobs"] = json!([lease, lease, search, glob]);
         fixture.script.respond(1, summary(selected));
         fixture.compact().await.unwrap();
-        let records = fixture.records();
-        let Message::User(blocks) = &checkpoint(&records).message else {
-            panic!("continuation")
-        };
-        let snapshot: Value = blocks
-            .iter()
-            .find_map(|block| match block {
-                UserPart::Compaction { text } => text
-                    .split_once('\n')
-                    .and_then(|(_, value)| serde_json::from_str::<Value>(value).ok())
-                    .filter(|value| value.get("jobs").is_some()),
-                _ => None,
-            })
-            .unwrap();
-        let [view, glob, search] = snapshot["jobs"].as_array().unwrap().as_slice() else {
+        let snapshot = job_facts(&fixture).await;
+        let [view, search, glob] = snapshot["jobs"].as_array().unwrap().as_slice() else {
             panic!("{snapshot}")
         };
         assert_eq!(glob["result"], json!({"paths": []}), "{glob}");

@@ -745,7 +745,9 @@ mod tests {
         fold.observe(SessionEvent::ModelAttemptStarted(attempt));
         let checkpoint = CompactionCheckpoint {
             frontier: RecordSeq::new(1),
-            message: Message::User(Vec::new()),
+            summary: Default::default(),
+            handover: Vec::new(),
+            launched: Vec::new(),
             todos: Vec::new(),
             retained: Vec::new(),
             attempt,

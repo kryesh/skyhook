@@ -173,8 +173,16 @@ the host's policy regardless of attendance.
 Every viewer sees the root's queue. Any viewer can withdraw a row until a request boundary
 claims it or a viewer edits it. An edit holds the original batch and all later rows in place.
 A model named by the edit supersedes a choice made before the row was queued, not one made
-since. Only the editor can save or cancel; losing that viewer cancels its edits. Queued rows
-keep the session open even between releasing an edit and claiming the rows.
+since. Only the editor can save, cancel or remove the held row. Losing that viewer cancels
+its edits. Queued rows keep the session open even between releasing an edit and claiming the rows.
+
+Each row of the root's queue records whether the root has replied since it was sent: the
+commit of a root response with visible text marks every row then queued, a direct prompt's
+included, in the core change that applies it, and saving an edit's replacement clears the
+row's mark. The boundary that takes a marked row commits its message behind the note, so the
+journal holds the fact with the message and every later request, replay and summary reads it
+there. Trimming keeps the note only while the message still has dialogue. A response of only
+reasoning or tool calls marks nothing, nor does anything a child commits.
 
 A stop holds input until continuation or redirection, even if the interrupted wait has
 since ended. The sender's observation revision distinguishes input queued before it saw the
@@ -274,8 +282,8 @@ Editing a queued row preserves omitted choices unless the editor picks replaceme
 message, including an edit or opening, waits for its own attachment reads before submission.
 The terminal edits local and shared rows in place. Leaving a browser edit releases the row
 and keeps unsaved changes locally, letting attachment reads finish against that edit
-before returning it to unsent messages. If Save or Cancel was already submitted, only a
-failed save leaves local input after departure.
+before returning it to unsent messages. If Save, Cancel or Remove was already submitted,
+only a failed save leaves local input after departure.
 
 The terminal serializes notices, queue operations, scripts, interrupts, continuations and
 activations through one task. The viewer can serve calls concurrently, so the terminal waits
@@ -1393,10 +1401,11 @@ interrupt that lands as the read finishes still withdraws it. Read once, it stay
 the session is open.
 
 The session owns the durable conversation (`skyhook_display::session::Message`): user text and attachments, job
-events (child replies and presented job views), parent input and compaction summaries, assistant
+events (child replies and presented job views), parent input and compaction summaries, the note
+that a queued message was sent before the root's last reply, assistant
 items, tool results, and the agent's state (date, live jobs, todos, and a host-supplied section)
 as a message of its own. Providers receive it rendered:
-state becomes a context state entry and job events runtime text, so the provider layer knows
+state becomes a context state entry and job events and that note runtime text, so the provider layer knows
 nothing about jobs or todos, and those renderers are part of the session format.
 
 Providers receive complete provider-neutral requests; they do not privately replay failed
@@ -1586,8 +1595,11 @@ before checking occupancy. The summary sees the committed list and the completed
 without waiting for background work. It is a separate journaled request with a structured
 response schema and no callable tools. Its checkpoint installs the replacement history and the
 reconciled todos in one commit, refused if the list changed after the summary's frontier. Normal
-state snapshots show the complete list in the same order as positional status updates. Replay
-uses the stored continuation rather than rerunning the summary.
+state snapshots show the complete list in the same order as positional status updates. The
+checkpoint journals the summary's sections, the jobs handed over and the agent's jobs under
+way during the summary that no model call started. Reading the history renders the
+continuation from them (`CompactionCheckpoint::message`), so replay never reruns the summary,
+and the clients show the same sections (`CompactionCheckpoint::parts`).
 
 When an overflow forces a shorter summary request, the opening and recent exchanges stay whole.
 The intervening history keeps user and parent text and visible assistant replies in order, even
@@ -1626,10 +1638,11 @@ it delegates [script reads](#script-execution) to the session's root. A registra
 call once, before authorization, turning its parsed input into the call it runs. Only model
 arguments get a lossless repair, kept only if the whole call validates.
 A JSON object or array sent as text stays text if any object in it repeats a key. Programs
-must supply the declared types. Without read, `write` requires string `content` and offers no
-copy source, and `fetch` offers no file body. With `targets`, workspace tools can select an
-execution target, including the destination of `write`, `replace` and `remove`. A copy selects
-its source independently; each selection defaults to the caller's location.
+must supply the declared types. Without read, `fetch` offers no file body, and `copy`, which
+needs read and write, is not offered. With `targets`, workspace tools can select an
+execution target, including the destination of `write`, `replace` and `remove`. A `copy`
+names a target at each end and runs where its destination is; each selection defaults to the
+caller's location.
 Only a target tool's call names path arguments.
 These resolve in place where it runs; an admitted call also carries the permissions its input
 derives, so an inadmissible call never asks for approval. Presentation and scripts read the
@@ -1701,8 +1714,26 @@ run on a machine, the one its caller works on or its `target` selects: the `root
 session's process or over the connection its host supplies, or a named target over a
 connection. A tool may declare a source argument, a
 `TargetedPath` on any target: the executor selects its location like a tool target, authorizes
-the read with the call, and opens it for the call's context. A host tool whose input places its
-job on a machine, such as a child agent's target and workspace, has that location selected
+the read with the call, and opens it for the call's context. `copy` declares one for a source
+named apart from its destination's target; ends that name the same target are both the call's
+own paths, resolved and performed in one call there (`skyhook_worker::op::Copy`). A source on
+another machine is offered there by one operation (`op::Offer`), and the session relays what
+the offer and the copy each emit as the other's input, reading neither. The two take turns, so
+neither sends while the other does: the offer sends a batch of entries; the copy answers each
+file as wanted, held at that length and permission bits, or refused, then sends the SHA-256 of
+each it holds while the offer hashes its own; and the offer then sends, in the batch's order,
+each file the copy lacks or holds with another digest. The offer marks completion explicitly,
+so the relay can end a failed offer's stream without cancelling the copy. A copy cut short
+reports the source failure together with any effects the destination observed.
+
+Entry names and link contents travel as text or, outside Unicode, as native bytes or UTF-16
+units. The destination decides what it can represent. On Windows it checks for case collisions
+within each directory as entries arrive, including files still awaiting their bytes. A copy
+places each entry under one name in a directory it entered without following a link, so the
+copy stays within its resolved destination.
+
+A host tool whose input places its job on a machine, such as a child agent's target and
+workspace, has that location selected
 before the job exists, so every view of the job reports it; a workspace on the root is resolved
 and authorized there as one of the call's paths, and made when it is missing, while a named
 target's is resolved by its worker as the job's connection opens, and refused there when it
@@ -2443,9 +2474,12 @@ its original ending, and loading more text never changes breaks already in the d
 ## Terminal history window
 
 The terminal builds its tree and agent menu from the session's agent outlines. A child takes
-its name, when given, from its owner job and ends or resumes with it. A newly finished child
-stays in the tree briefly; viewing it or a descendant keeps it visible. The session switcher
-keeps a saved session selected by id as its position and status change.
+its name, when given, from its owner job and ends or resumes with it. Both clients show why
+the child failed on its row and on its owner job's card. Restarting the job clears that detail
+even before the child asks its model again. The owner's error, which its parent's model reads,
+names a provider failure by class alone. A newly finished child stays in the tree briefly;
+viewing it or a descendant keeps it visible. The session switcher keeps a saved session
+selected by id as its position and status change.
 
 The terminal shows the viewed agent's tab from a window of its history, so drawing reads only
 memory and what the terminal holds is bounded by the view, not by the history. Each tab is one

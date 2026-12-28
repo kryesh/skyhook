@@ -747,18 +747,6 @@ impl SessionStore {
         self.reads().hold(move || reads.read(read)).await
     }
 
-    /// The entries that created those of `jobs` that `agent` created, with their
-    /// creations, in id order.
-    pub(crate) async fn job_creations(
-        &self,
-        jobs: Vec<JobId>,
-        agent: &AgentId,
-    ) -> Result<Vec<(RecordSeq, SessionEvent)>, SessionError> {
-        let session = self.id();
-        let read = move |db: &crate::db::Db, row| db::creations(db, session, &jobs, row);
-        self.read_agent(agent, Vec::new(), read).await
-    }
-
     /// Record where `run` keeps files of its output: on the machine its connection
     /// reached along `route`, each target on it at the revision that connection was
     /// admitted at, none for the session host. The files in `spilled`, which that

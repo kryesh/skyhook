@@ -42,7 +42,7 @@ pub enum Work {
     },
     EditFinished {
         row: skyhook_display::agent::RowId,
-        failed: Option<(Refusal, Option<skyhook_display::Queued>)>,
+        failed: Option<(Refusal, skyhook_display::EditEnd)>,
     },
     /// The session took on the script this app offered it.
     Scripted(skyhook_display::Scripted),

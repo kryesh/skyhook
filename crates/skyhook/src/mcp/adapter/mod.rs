@@ -161,7 +161,7 @@ for line in sys.stdin:
             assert!(
                 tool.spec(
                     &without(missing),
-                    None,
+                    &Default::default(),
                     crate::tool::catalog::AgentLevel::Root
                 )
                 .is_err()

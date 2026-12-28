@@ -707,9 +707,9 @@ mod tests {
             .collect();
         std::fs::write(workspace.join("remote.bin"), &binary).unwrap();
         let arguments = serde_json::json!({
-            "path": "copy.bin", "source": {"path": "remote.bin", "target": "build"},
+            "from": {"path": "remote.bin", "target": "build"}, "to": {"path": "copy.bin"},
         });
-        executor.run_host(agent, "write", arguments).await.unwrap();
+        executor.run_host(agent, "copy", arguments).await.unwrap();
         assert_eq!(
             std::fs::read(runtime.root.path().join("copy.bin")).unwrap(),
             binary
@@ -718,8 +718,44 @@ mod tests {
         router.shutdown().await;
     }
 
+    /// A read fails only after the destination has made the directory and requested
+    /// its file. The call reports both the source's failure and the destination's change.
+    #[tokio::test]
+    async fn cross_target_copy_reports_partial_changes_when_the_source_fails() {
+        let runtime = crate::tests::TestRuntime::new().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let policy = Arc::new(crate::tool::policy::AllowAll);
+        let (executor, router) = served(&runtime, workspace.path(), policy).await;
+        let root = executor.root_location();
+        let build = ExecutionLocation::named(
+            "build".parse().unwrap(),
+            crate::tests::text(workspace.path()),
+        );
+        for (from, to) in [(root, &build), (&build, root)] {
+            let tree = from.workspace.native().join("tree");
+            std::fs::create_dir(&tree).unwrap();
+            let file = tree.join("live.db");
+            std::fs::write(&file, "data").unwrap();
+            let _held =
+                skyhook_worker::fs::live::Held::new(&file, std::time::Duration::ZERO).unwrap();
+            let copy = serde_json::json!({
+                "from": {"path": "tree", "target": from.target.as_str()},
+                "to": {"path": "out", "target": to.target.as_str()},
+            });
+            let result = bounded(executor.run_host(&runtime.agent, "copy", copy)).await;
+            let context = result.unwrap_err().diagnostic().context;
+            assert!(to.workspace.native().join("out").is_dir());
+            assert_eq!(context.operation, Operation::Read);
+            assert_eq!(context.subject, Subject::path(crate::tests::text(file)));
+            assert_eq!(context.site, FailureSite::Execution(from.clone()));
+            assert_eq!(context.effects, Effects::PartialChange);
+        }
+        router.shutdown().await;
+    }
+
     /// A copy reads from its caller by default, even when it writes elsewhere.
-    /// The route comes first, then both files on their respective machines.
+    /// The route comes first, then both files on their respective machines. Ends on one
+    /// machine that name it differently are copied there.
     #[tokio::test]
     async fn mutations_select_their_destination_independently_of_the_source() {
         use serde_json::json;
@@ -738,11 +774,12 @@ mod tests {
         let remote = scratch.join("file");
         let build =
             ExecutionLocation::named("build".parse().unwrap(), crate::tests::text(&workspace));
-        let copy = json!({"path": "out/file", "source": {"path": "file"}, "target": "build"});
+        let copy = json!({"from": {"path": "file"}, "to": {"path": "out/file", "target": "build"}});
         executor
-            .run_host(agent, "write", copy.clone())
+            .run_host(agent, "copy", copy.clone())
             .await
             .unwrap();
+        assert_eq!(std::fs::read_to_string(&remote).unwrap(), "original");
         let requests = std::mem::take(&mut *policy.requests.lock().unwrap());
         let [route, files] = requests.try_into().unwrap();
         assert_eq!(route.arguments["route"]["destination"], "build");
@@ -756,6 +793,10 @@ mod tests {
         let write = PermissionUse::exact(Capability::Write, path);
         assert!(files.permissions.contains(&read));
         assert!(files.permissions.contains(&write));
+        let twin = json!({"from": {"path": "file"}, "to": {"path": "twin", "target": "root"}});
+        executor.run_host(agent, "copy", twin).await.unwrap();
+        let twin = std::fs::read_to_string(runtime.root.path().join("twin"));
+        assert_eq!(twin.unwrap(), "original");
 
         let replace = json!({
             "path": "out/file", "old": "original", "new": "edited", "target": "build"
@@ -1628,7 +1669,9 @@ mod tests {
 
     /// A target whose definition spells its workspace through a link runs its calls
     /// in the workspace it resolved: a path inside is inside, so the call flies and a
-    /// source there needs no permission of its own.
+    /// source there needs no permission of its own. A copy from it resolves its source
+    /// and runs one offer there, and a copy within it is one call that resolves both
+    /// its paths.
     #[tokio::test]
     async fn a_workspace_spelled_through_a_link_holds_its_paths() {
         use skyhook_display::tool::policy::ResourceId;
@@ -1647,8 +1690,18 @@ mod tests {
         assert_eq!(factory.served(), ["ContainedRead"]);
         let output = runtime.jobs.output(read.unwrap().job).await;
         assert_eq!(output.test_bytes("/result/content").unwrap(), b"inside");
-        let write = serde_json::json!({"path": "copy.txt", "source": source});
-        executor.run_host(agent, "write", write).await.unwrap();
+        let copy = serde_json::json!({"from": source, "to": {"path": "copy.txt"}});
+        executor.run_host(agent, "copy", copy).await.unwrap();
+        assert_eq!(factory.served(), ["Resolve", "Offer"]);
+        let copied = std::fs::read(runtime.root.path().join("copy.txt")).unwrap();
+        assert_eq!(copied, b"inside");
+        let within = serde_json::json!({
+            "from": {"path": ".", "target": "build"}, "to": {"path": "twin/", "target": "build"},
+        });
+        let within = executor.run_host(agent, "copy", within).await.unwrap();
+        assert_eq!(factory.served(), ["ContainedCopy"]);
+        assert_eq!(within.output.value["copied"], 1);
+        assert!(scratch.join("real/workspace/twin/inside.txt").exists());
         let requests = std::mem::take(&mut *policy.requests.lock().unwrap());
         let path = |p: &PermissionUse| matches!(p.resource, ResourceId::Path { .. });
         let mut requested = requests.iter().flat_map(|request| &request.permissions);

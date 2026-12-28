@@ -48,7 +48,7 @@ impl Replace {
 
     /// Read and prepare one edit off the async runtime. Only the caller may start
     /// a write, so dropping the operation during preparation cannot commit it.
-    fn prepare(&self) -> Result<Option<(Contents, Option<Expected>)>, Failure> {
+    fn prepare(&self) -> Result<Option<(Contents<'static>, Option<Expected>)>, Failure> {
         let path = self.path.native();
         // The commit judges the file the path itself names, which the read reads unless
         // a link was put there since the path resolved: that is read through and

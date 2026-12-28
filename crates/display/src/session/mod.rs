@@ -1,4 +1,5 @@
 pub mod agent_state;
+mod compaction;
 mod content;
 mod event;
 mod failure;
@@ -12,6 +13,7 @@ mod summary;
 mod todo;
 
 pub use agent_state::Turns;
+pub use compaction::{CheckpointBody, CheckpointPart, CompactionSummary, Handover, SummarySection};
 pub use content::{
     EventSource, HostCursor, HostEvent, HostView, JobEvent, Message, NegativeCursor, RuntimeState,
     Sender, StateJob, StateJobKind, UserBlock, UserPart, ViewNamesKind,

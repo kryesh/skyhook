@@ -5,9 +5,10 @@ use crate::tui::format::Timing;
 use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::{JobEnvelope, JobState, RunTiming};
-use skyhook_display::session::{AgentOutline, ObservationSnapshot, SessionEvent};
+use skyhook_display::session::{AgentDisplayState, AgentOutline, Failure};
 use skyhook_display::session::{AgentsPage, EventRecord, RecordSeq, Turns};
 use skyhook_display::session::{Folded, Outlines};
+use skyhook_display::session::{ObservationSnapshot, SessionEvent};
 use skyhook_display::session::{RequestSeq, StoppedReading};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -244,6 +245,11 @@ impl Projection {
         self.outlines.get(agent)
     }
 
+    /// Why `agent` failed, where its row shows it so as `state`.
+    pub fn failure(&self, agent: &AgentId, state: AgentDisplayState) -> Option<&Failure> {
+        self.outline(agent)?.failed(state)
+    }
+
     /// The target `agent` runs on, as its row names it after its name.
     pub fn target_suffix(&self, agent: &AgentId) -> String {
         (self.outline(agent)).map_or_else(String::new, |outline| {
@@ -312,6 +318,10 @@ impl Projection {
             self.outline(&job.agent)
                 .map(|outline| &outline.capabilities),
         )
+    }
+    /// The failure of the child `job` ran that its error leaves out.
+    pub(super) fn untold(&self, job: &JobEnvelope) -> Option<String> {
+        (self.outlines.untold(job.id, job.state)).map(ToString::to_string)
     }
     /// An agent's footer statistics.
     pub fn agent_stats(&self, snapshot: &ObservationSnapshot, agent: &AgentId) -> [String; 3] {

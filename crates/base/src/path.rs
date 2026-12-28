@@ -1,5 +1,7 @@
 //! A path as its target spells it, and what resolving one finds. The host treats a
 //! target's paths as opaque text whose components only the target supplies.
+pub mod windows;
+
 use serde::{Deserialize, Serialize};
 
 use crate::failure::Failure;

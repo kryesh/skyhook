@@ -278,7 +278,7 @@ impl SessionRuntime {
         // Settlement closes only what preparing already read as stopped.
         let root = AgentId::root(self.store.id());
         let picked = |choice: ModelChoice| {
-            let held = |contract: &crate::session::Contract, _, _| {
+            let held = |contract: &crate::session::Contract, _| {
                 let current = (&contract.profile.name, contract.delegation.as_ref());
                 self.picked(&choice, current)
             };
@@ -2206,7 +2206,7 @@ mod tests {
             assert_eq!(captured.len(), 4, "exactly one resumed provider invocation");
             let first = &captured[3];
             let persisted = skyhook_display::provider::protocol::StateLifetime::Persisted;
-            let opening = checkpoint.message.entry(persisted);
+            let opening = checkpoint.message(&[]).entry(persisted);
             assert_eq!(first.context.first(), Some(&opening));
             assert_eq!(first.system, prior_request.system);
             assert_eq!(first.tools, prior_request.tools);

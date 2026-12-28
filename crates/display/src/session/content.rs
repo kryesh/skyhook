@@ -1,6 +1,6 @@
 //! The durable conversation: what the session journals and projects. Providers
-//! see it as context entries: runtime state as state, job events as runtime text,
-//! so the renderers here are part of the session format.
+//! see it as context entries: runtime state as state, job events and the harness's
+//! notes as runtime text, so the renderers here are part of the session format.
 
 use std::fmt;
 
@@ -49,6 +49,9 @@ pub enum UserPart {
     Compaction {
         text: String,
     },
+    /// The parts after it are a queued message its agent replied past: they were sent
+    /// before that reply.
+    SentBeforeReply,
 }
 
 impl Message {
@@ -115,8 +118,8 @@ impl Message {
     }
 
     /// The context entry the message projects: its state with `lifetime`, or
-    /// conversation, job events as runtime text and parent input and compaction
-    /// summaries as user text.
+    /// conversation, job events and the note on a message sent before a reply as
+    /// runtime text and parent input and compaction summaries as user text.
     #[must_use]
     pub fn entry(&self, lifetime: StateLifetime) -> Entry {
         Entry::Message(match self {
@@ -146,6 +149,8 @@ pub enum UserBlock<'a> {
     Attachment(&'a AttachmentRef),
     JobEvents(&'a [JobEvent]),
     Compaction(&'a str),
+    /// What the harness told the recipient about the parts after it.
+    Note(&'static str),
 }
 
 impl UserPart {
@@ -162,6 +167,7 @@ impl UserPart {
             Self::Attachment { attachment } => UserBlock::Attachment(attachment),
             Self::JobEvents { events } => UserBlock::JobEvents(events),
             Self::Compaction { text } => UserBlock::Compaction(text),
+            Self::SentBeforeReply => UserBlock::Note(SENT_BEFORE_REPLY),
         }
     }
 
@@ -185,9 +191,15 @@ impl UserPart {
             Self::JobEvents { events } => protocol::UserContent::Runtime {
                 text: job_events_text(events),
             },
+            Self::SentBeforeReply => protocol::UserContent::Runtime {
+                text: SENT_BEFORE_REPLY.to_owned(),
+            },
         }
     }
 }
+
+/// What the model reads above a queued message it replied past.
+const SENT_BEFORE_REPLY: &str = "The message below was sent before your last reply.";
 
 /// The agent's current state at a request.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

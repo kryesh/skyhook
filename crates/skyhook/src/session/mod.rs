@@ -1082,7 +1082,9 @@ pub(crate) mod tests {
         assert_eq!(stopped().await, interrupted);
         let checkpoint = CompactionCheckpoint {
             frontier: answered,
-            message: text("summary"),
+            summary: Default::default(),
+            handover: Vec::new(),
+            launched: Vec::new(),
             todos: Vec::new(),
             retained: Vec::new(),
             attempt: AttemptRef {

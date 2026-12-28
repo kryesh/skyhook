@@ -143,7 +143,8 @@ impl Projection {
         self.keep_dialogue(opening..cut).then_some(from)
     }
 
-    /// Keep the speakers and original order, including visible replies beside calls.
+    /// Keep the speakers and original order, including visible replies beside calls
+    /// and the note on a message sent before one.
     /// Only an actual omission invalidates the earlier occupancy report.
     fn keep_dialogue(&mut self, range: std::ops::Range<usize>) -> bool {
         let mut shortened = false;
@@ -153,11 +154,17 @@ impl Projection {
                 Message::User(parts) => {
                     source.prepared = Prepared::None;
                     let before = parts.len();
-                    parts.retain(|part| {
-                        matches!(part, UserPart::Text { .. } | UserPart::ParentInput { .. })
+                    let mut dialogue = false;
+                    parts.retain(|part| match part {
+                        UserPart::Text { text } | UserPart::ParentInput { text } => {
+                            dialogue |= !text.trim().is_empty();
+                            true
+                        }
+                        UserPart::SentBeforeReply => true,
+                        _ => false,
                     });
                     shortened |= parts.len() != before;
-                    parts.is_empty()
+                    !dialogue
                 }
                 Message::Assistant(items) => {
                     let before = items.len();
@@ -516,8 +523,11 @@ mod tests {
         let (mut history, _) = db::history::project(db, session, row, *checkpoint, before).unwrap();
         // The history ends at `through`, after its checkpoint's opening.
         let opening = checkpoint.map_or(0, |checkpoint| {
-            let compaction = db::history::compaction(db, checkpoint).unwrap();
-            compaction.map_or(0, |(.., retained)| 1 + retained.len())
+            let records = db::decode_records(db, session, db::Entries::Only(&[checkpoint]));
+            let SessionEvent::Compaction { checkpoint } = &records.unwrap()[0].event else {
+                panic!("a request's checkpoint is not a compaction");
+            };
+            1 + checkpoint.retained.len()
         });
         let through = through.map(RecordSeq::from);
         let kept = history.messages[opening..].partition_point(|projected| {
@@ -601,7 +611,9 @@ mod tests {
         let checkpoint = CompactionCheckpoint {
             todos: Vec::new(),
             frontier: research,
-            message: text_message("first summary"),
+            summary: Default::default(),
+            handover: Vec::new(),
+            launched: Vec::new(),
             retained: vec![plan.message()],
             attempt: attempt(first_summary),
             trigger: CompactionTrigger::Occupancy(100),
@@ -619,7 +631,6 @@ mod tests {
         let second = SessionEvent::Compaction {
             checkpoint: CompactionCheckpoint {
                 frontier: continued,
-                message: text_message("second summary with inherited plan"),
                 retained: vec![plan.message(), steering.message()],
                 attempt: attempt(second_summary),
                 ..checkpoint
@@ -823,6 +834,38 @@ mod tests {
         assert_eq!(
             history.context(None),
             [text_message("keep").entry(StateLifetime::Persisted)]
+        );
+    }
+
+    #[test]
+    fn trimming_keeps_a_queued_note_only_with_its_message() {
+        use crate::provider::codec::common::tests::notes;
+
+        let noted = |text: &str| {
+            vec![
+                UserPart::SentBeforeReply,
+                UserPart::Text { text: text.into() },
+            ]
+        };
+        let queued = |sequence, text: &str| {
+            let mut parts = noted(text);
+            parts.push(UserPart::Attachment {
+                attachment: skyhook_media::AttachmentRef::Text(notes()),
+            });
+            Projected::unbound(RecordSeq::new(sequence), Message::User(parts))
+        };
+        let next = text_message("unrelated");
+        let mut history = Projection::from_commits(vec![
+            queued(1, "keep"),
+            queued(2, ""),
+            queued(3, " \n"),
+            Projected::unbound(RecordSeq::new(4), next.clone()),
+        ]);
+        assert!(history.keep_dialogue(0..3));
+        let kept = [Message::User(noted("keep")), next];
+        assert_eq!(
+            history.context(None),
+            kept.map(|message| message.entry(StateLifetime::Persisted))
         );
     }
 

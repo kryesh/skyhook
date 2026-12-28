@@ -36,7 +36,7 @@ impl Perform<Viewer> for EditRow {
 impl Perform<Viewer> for FinishEdit {
     async fn perform(self, on: &Viewer) -> Result<(), Refusal> {
         on.session()
-            .finish_edit(self.row, on.editor(), self.replacement)
+            .finish_edit(self.row, on.editor(), self.end)
             .await
     }
 }
@@ -48,10 +48,10 @@ pub(in crate::display) mod tests {
     use crate::display::local::tests::{new, sessions};
     use crate::tests::bounded;
     use skyhook_display::Attendance::Attended;
-    use skyhook_display::Update;
     use skyhook_display::agent::Seen;
     use skyhook_display::provider::model::ModelRef;
     use skyhook_display::session::{RuntimeEvent, SessionEvent};
+    use skyhook_display::{EditEnd, Update};
     use skyhook_media::Attachment;
 
     /// `text` to queue, on the root's own model and in its mode.
@@ -128,7 +128,7 @@ pub(in crate::display) mod tests {
         let edit = || EditRow { row: id };
         let cancel = || FinishEdit {
             row: id,
-            replacement: None,
+            end: EditEnd::Cancel,
         };
         let mut original = bounded(first.call(edit())).await.unwrap();
         assert_eq!(
@@ -149,7 +149,7 @@ pub(in crate::display) mod tests {
         original.mode = Some("gone".parse().unwrap());
         let save = FinishEdit {
             row: id,
-            replacement: Some(original),
+            end: EditEnd::Save(original),
         };
         assert!(matches!(
             bounded(first.call(save)).await,

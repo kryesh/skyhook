@@ -140,7 +140,11 @@ mod tests {
             .register_schema("mcp", "", arguments.schema.clone(), options, admit)
             .map_err(|error| error.to_string())?;
         let tool = builder.build().get("mcp").unwrap();
-        let spec = tool.spec(&CapabilitySet::default(), None, AgentLevel::Root);
+        let spec = tool.spec(
+            &CapabilitySet::default(),
+            &Default::default(),
+            AgentLevel::Root,
+        );
         Ok((spec.map_err(|error| error.to_string())?, arguments))
     }
 

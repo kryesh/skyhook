@@ -16,7 +16,7 @@ use skyhook_display::{FileRead, PageEnd, WorkspaceEdit};
 use skyhook_root::{Base, Diff, Digest, Find, Tree};
 use skyhook_worker::{
     fs::PermissionPolicy,
-    op::{self, Answer, Content, Input, PathKind, RemoveKind, Written},
+    op::{self, Answer, Content, Copied, Input, PathKind, RemoveKind, Written},
     target::Target as _,
 };
 use tokio::io::AsyncRead;
@@ -102,16 +102,6 @@ impl RootFiles {
         self.put(path, Content::Streamed(streamed)).await
     }
 
-    /// Create or replace the file at `path` with the regular file `source` holds on
-    /// the root, whose bytes never leave it.
-    pub async fn copy(
-        &self,
-        source: TargetPath,
-        path: TargetPath,
-    ) -> Answer<Written, Failure, ToolError> {
-        self.put(path, Content::Copy(source)).await
-    }
-
     async fn put(&self, path: TargetPath, content: Content) -> Answer<Written, Failure, ToolError> {
         let write = op::Write {
             path: path.clone(),
@@ -123,6 +113,23 @@ impl RootFiles {
         self.changed(&written, ChangeAuthor::Host, [(path, ChangeKind::Written)])
             .await?;
         written.map_err(ToolError::from)
+    }
+
+    /// Copy the file or directory tree `source` holds on the root to `path` there, as the
+    /// `copy` tool copies one: nothing of it leaves the root.
+    pub async fn copy(
+        &self,
+        source: TargetPath,
+        path: TargetPath,
+    ) -> Answer<Copied, Failure, ToolError> {
+        let (from, to) = (op::CopyFrom::Here(source), path.clone());
+        let copied = match self.0.root.machine().run(op::Copy { from, to }).await {
+            Ok(copying) => copying.end().await,
+            Err(unreached) => Err(unreached),
+        };
+        self.changed(&copied, ChangeAuthor::Host, [(path, ChangeKind::Written)])
+            .await?;
+        copied.map_err(ToolError::from)
     }
 
     /// Create the directory `path` and its missing parents, unless it is there.

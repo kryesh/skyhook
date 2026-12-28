@@ -439,9 +439,9 @@ fn tab_lines(
             crate::tui::app::TabState::Current => (
                 format!(" {header} "),
                 Style::default()
-                    .fg(theme().ui.input)
-                    .bg(theme().ui.emphasis)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(theme().ui.emphasis)
+                    .bg(theme().ui.input)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
             ),
             crate::tui::app::TabState::Answered => (
                 format!("✓ {header}"),

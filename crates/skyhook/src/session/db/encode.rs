@@ -302,9 +302,9 @@ mod tests {
         },
         session::{
             AttemptRef, ChangeAuthor, ChangeKind, CompactionCheckpoint, CompactionFailure,
-            CompactionFault, CompletedOutcome, FileChange, JobEvent, Message, ModelCallOrigin,
-            ModelContext, ModelPurpose, RecordSeq, RuntimeState, SessionEvent, StateJob,
-            StateJobKind, TitleSource, Truncation, UserPart,
+            CompactionFault, CompactionSummary, CompletedOutcome, FileChange, JobEvent, Message,
+            ModelCallOrigin, ModelContext, ModelPurpose, RecordSeq, RuntimeState, SessionEvent,
+            StateJob, StateJobKind, SummarySection, TitleSource, Truncation, UserPart,
         },
     };
     use skyhook_media::{AttachmentRef, ImageFormat, ImageRef, TextRef};
@@ -400,6 +400,7 @@ mod tests {
         });
         let prompt = one!(SessionEvent::MessageCommitted {
             message: Message::User(vec![
+                UserPart::SentBeforeReply,
                 UserPart::Text {
                     text: "look".into(),
                 },
@@ -695,12 +696,30 @@ mod tests {
             text: "kept".parse().unwrap(),
             status: skyhook_display::session::TodoStatus::Pending,
         }];
+        // Entries keep their sections and order, an empty one and text after a NUL
+        // included. A handed-over job takes its arguments from its call or, repaired,
+        // from its own row.
+        let handed = |id, path: &str| skyhook_display::session::Handover {
+            view: JobView {
+                id: Some(JobId::new(id).unwrap()),
+                state: Some(JobState::Completed),
+                result: Some(json!({"content": "kept"})),
+                ..JobView::default()
+            },
+            arguments: json!({"path": path}),
+        };
         let checkpoint = one!(SessionEvent::Compaction {
             checkpoint: CompactionCheckpoint {
                 frontier,
-                message: Message::User(vec![UserPart::Compaction {
-                    text: "summary".into(),
-                }]),
+                summary: CompactionSummary::from_fn(|section| match section {
+                    SummarySection::Objective => vec!["summary".into()],
+                    SummarySection::Findings => {
+                        vec!["first\0finding".into(), String::new(), "third".into()]
+                    }
+                    _ => Vec::new(),
+                }),
+                handover: vec![handed(3, "a/"), handed(1, "b")],
+                launched: vec![JobId::new(4).unwrap()],
                 todos: reconciled.clone(),
                 retained: vec![prompt.message()],
                 attempt: summary_attempt,

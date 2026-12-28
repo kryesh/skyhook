@@ -68,7 +68,7 @@ impl Encoder {
                         | UserPart::ParentInput { text }
                         | UserPart::Compaction { text } => (Some(text), None),
                         UserPart::Attachment { attachment } => (None, Some(attachment)),
-                        UserPart::JobEvents { .. } => (None, None),
+                        UserPart::JobEvents { .. } | UserPart::SentBeforeReply => (None, None),
                     };
                     let (blob, format, file) = match attachment {
                         Some(AttachmentRef::Text(text)) => {
@@ -532,7 +532,6 @@ impl Messages {
         }
         let query = events.scoped(
             "SELECT message FROM message_commit {scope} \
-             UNION ALL SELECT message FROM compaction {scope} \
              UNION ALL SELECT t.message FROM model_request_tail t \
              WHERE t.request IN (SELECT entry FROM model_request {scope})",
             "entry",
@@ -659,6 +658,7 @@ pub(super) fn users(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec
                 UserPartKind::JobEvents => UserPart::JobEvents {
                     events: take(&mut job_events, id),
                 },
+                UserPartKind::SentBeforeReply => UserPart::SentBeforeReply,
                 UserPartKind::Attachment => {
                     cells.skip(1);
                     if cells.null() {

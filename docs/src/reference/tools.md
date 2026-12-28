@@ -1,7 +1,7 @@
 # Built-in tools
 
-`read`, `search`, `glob`, `exec`, `fetch`, `write`, `replace`, `remove`, `script`, `targets`,
-`target_add`, `skill`, `jobs`, `control`, `wait`, `ask`, `todo`, and `agent`. Calls use the
+`read`, `search`, `glob`, `exec`, `fetch`, `write`, `replace`, `remove`, `copy`, `script`,
+`targets`, `target_add`, `skill`, `jobs`, `control`, `wait`, `ask`, `todo`, and `agent`. Calls use the
 [common JobView envelope](javascript.md#jobview-response-contract); native payloads are in `.result`.
 `skill` is offered only when skills were discovered.
 
@@ -81,16 +81,64 @@ other hard links still point to the original.
 directories first, for example `write({path: "reports/run/summary.md", content: "..."})`. As in the
 operating system, `..` cannot follow a directory that does not exist yet, so `missing/../file` fails.
 
-With `read`, `write({path, source: {path, target?}, target?})` copies another file's bytes
-exactly, including binary files of any size. Supply exactly one of `content` or `source`.
-With `targets`, `target` selects the destination and `source.target` selects the source. Each
-defaults to the caller's own [target and workspace](../guide/execution-targets.md#using-targets).
-For example, `write({path: "tool.bin", source: {path: "out/tool.bin"}, target: "build"})`
-copies from the caller's workspace to the workspace on `build`.
+## Copying files and directories with `copy`
+
+`copy({from: {path, target?}, to: {path, target?}})` copies a regular file or a directory tree,
+byte for byte and of any size. It needs both `read` and `write`. `to` names the destination
+itself, never a directory to copy into: for a file it is the file's path, and for a directory
+it is the directory that receives the tree's contents. Missing directories are created,
+including those above the destination. Links in the named paths, including at `from` or `to`
+itself, are resolved before copying.
+
+```js
+copy({from: {path: "out/tool.bin"}, to: {path: "bin/tool.bin"}})
+// releases/1.2/ then holds what dist/ holds.
+copy({from: {path: "dist"}, to: {path: "releases/1.2"}})
+```
+
+- A file the destination already holds with the same bytes and permission bits is left as it
+  is, so running a copy again writes only what changed. Every other file is replaced
+  atomically, one file at a time; the tree as a whole is not atomic.
+- Nothing at the destination is removed. Files and directories that exist only there stay;
+  delete with `remove`.
+- Each copied file takes its source's nine Unix permission bits, so an executable stays
+  executable. They have no effect on Windows.
+- Inside the tree a symbolic link is recreated with the same target, never followed. Entry
+  names and link targets need not be UTF-8 when copying on Linux or between Linux targets.
+- On a case-insensitive Windows destination, if names in one source directory differ only
+  by case, the first encountered is copied and the others are skipped.
+- A directory below the destination is entered only when it is a directory itself. Where the
+  destination holds a link or a file in a directory's place, or a directory in a file's, the
+  copy fails rather than write through it or replace it.
+- A destination inside the tree being copied is not copied into itself.
+
+`.result` is `{copied, unchanged, bytes, skipped?}`: the files written and links made, the
+files and links the destination already held as they are, and the bytes written. `skipped`
+lists each entry left out by its path below `from`, with a `reason`. A skipped directory
+stands for its whole subtree. Names outside Unicode are shown with escapes.
+
+| Reason | Entry |
+| --- | --- |
+| `special_file` | A socket, device, pipe or other entry that is no file, directory or link. |
+| `link_not_created` | A link the destination could not create, for example because it cannot represent the target or lacks the privilege. |
+| `unusable_name` | A name the destination cannot keep as a distinct entry, such as `a?b` on Windows. |
+
+Any other failure fails the call, such as a file that cannot be read. What was already copied
+stays, and running the copy again leaves it as it is. If a source read fails after the
+destination has changed, the error reports the read failure and warns that partial changes
+may remain.
+
+With `targets`, each end takes its own `target`, and each defaults to the caller's own
+[target and workspace](../guide/execution-targets.md#using-targets). For example,
+`copy({from: {path: "dist"}, to: {path: "/srv/app", target: "web"}})` copies from the caller's
+workspace to `/srv/app` on `web`. A copy within one target never leaves it. A copy between
+targets passes through the session host once: the two ends first compare what the destination
+holds, by length and then by SHA-256 computed at each end, so the bytes of an unchanged file
+are not sent.
 
 Skyhook requests approval for any required routes before connecting, then for reading the
-source and writing the destination together. A copy between machines passes through the
-session host, and the destination is replaced only once the whole copy has arrived.
+source and writing the destination together. Each end is approved by its path as its target
+resolved it, a tree by its root rather than file by file.
 
 ## Further contracts
 
